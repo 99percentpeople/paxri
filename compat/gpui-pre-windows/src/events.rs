@@ -17,6 +17,7 @@ use windows::{
     core::PCWSTR,
 };
 
+use crate::ime::ImeEndAction;
 use crate::*;
 use gpui::*;
 
@@ -29,6 +30,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
 pub(crate) const WM_GPUI_KEYDOWN: u32 = WM_USER + 8;
 pub(crate) const WM_GPUI_END_SESSION: u32 = WM_USER + 9;
+const WM_GPUI_FINISH_IME: u32 = WM_USER + 10;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -157,11 +159,30 @@ impl WindowsWindowInner {
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_GPUI_KEYDOWN => self.handle_keydown_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
-            WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
+            WM_IME_CHAR => {
+                // This is a Unicode window. Apply the IME character without waiting for
+                // DefWindowProc to turn it into WM_CHAR after the composition ends.
+                self.handle_char_msg(wparam);
+                Some(0)
+            }
+            WM_IME_STARTCOMPOSITION => {
+                self.clear_pending_ime_end();
+                self.handle_ime_position(handle)
+            }
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
+            WM_IME_ENDCOMPOSITION => {
+                self.defer_ime_end(handle, ImeEndAction::Cancel);
+                None
+            }
+            WM_IME_NOTIFY => self.handle_ime_notify(handle, wparam.0 as u32),
+            WM_GPUI_FINISH_IME => self.finish_ime(handle, wparam.0),
+            WM_KILLFOCUS => {
+                self.clear_pending_ime_end();
+                None
+            }
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
-            WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
+            WM_INPUTLANGCHANGE => self.handle_input_language_changed(handle, HKL(lparam.0 as _)),
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
@@ -480,6 +501,7 @@ impl WindowsWindowInner {
 
     fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
         let input = self.parse_char_message(wparam)?;
+        self.clear_pending_ime_end();
         self.with_input_handler(|input_handler| {
             input_handler.replace_text_in_range(None, &input);
         });
@@ -822,55 +844,108 @@ impl WindowsWindowInner {
         }
     }
 
-    fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        let ctx = ImeContext::get(handle)?;
-        self.handle_ime_composition_inner(*ctx, lparam)
+    fn handle_ime_notify(&self, handle: HWND, notification: u32) -> Option<isize> {
+        if matches!(notification, IMN_SETCONVERSIONMODE | IMN_SETOPENSTATUS) {
+            let ctx = ImeContext::get(handle)?;
+            let direct_input = unsafe {
+                if notification == IMN_SETOPENSTATUS {
+                    !ImmGetOpenStatus(*ctx).as_bool()
+                } else {
+                    let mut mode = IME_CONVERSION_MODE::default();
+                    ImmGetConversionStatus(*ctx, Some(&mut mode), None).as_bool()
+                        && mode.0 & IME_CMODE_NATIVE.0 == 0
+                }
+            };
+            if direct_input {
+                self.defer_ime_end(handle, ImeEndAction::CommitAscii);
+            }
+        }
+        None
     }
 
-    fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
-        let lparam = lparam.0 as u32;
-        if lparam == 0 {
-            // Japanese IME may send this message with lparam = 0, which indicates that
-            // there is no composition string.
+    fn defer_ime_end(&self, handle: HWND, action: ImeEndAction) {
+        let mut pending = self.state.pending_ime_end.get();
+        let ticket = pending.schedule(action);
+        self.state.pending_ime_end.set(pending);
+        if let Some(ticket) = ticket {
+            // Some IMEs send a result or a mode change after ending composition.
+            // Process already queued IME messages before acting on any remaining mark.
+            if unsafe { PostMessageW(Some(handle), WM_GPUI_FINISH_IME, WPARAM(ticket), LPARAM(0)) }
+                .log_err()
+                .is_none()
+            {
+                self.clear_pending_ime_end();
+            }
+        }
+    }
+
+    fn clear_pending_ime_end(&self) {
+        let mut pending = self.state.pending_ime_end.get();
+        pending.clear();
+        self.state.pending_ime_end.set(pending);
+    }
+
+    fn finish_ime(&self, handle: HWND, ticket: usize) -> Option<isize> {
+        let mut pending = self.state.pending_ime_end.get();
+        let action = pending.take(ticket);
+        self.state.pending_ime_end.set(pending);
+        if let Some(action) = action
+            && unsafe { GetFocus() } == handle
+        {
             self.with_input_handler(|input_handler| {
-                input_handler.replace_text_in_range(None, "");
-            })?;
-            Some(0)
-        } else {
-            if lparam & GCS_RESULTSTR.0 > 0 {
-                let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
+                if let Some(marked) = input_handler.marked_text_range() {
+                    let text = action.replacement(|| input_handler.text_for_range(marked, &mut None));
+                    input_handler.replace_text_in_range(None, &text);
+                }
+            });
+        }
+        Some(0)
+    }
+
+    fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        let flags = lparam.0 as u32;
+        if flags == 0 {
+            self.defer_ime_end(handle, ImeEndAction::Cancel);
+            return Some(0);
+        }
+
+        let ctx = ImeContext::get(handle)?;
+        if flags & GCS_RESULTSTR.0 != 0 {
+            let result = parse_ime_composition_string(*ctx, GCS_RESULTSTR)?;
+            if result.is_empty() {
+                self.defer_ime_end(handle, ImeEndAction::Cancel);
+            } else {
+                self.clear_pending_ime_end();
                 self.with_input_handler(|input_handler| {
-                    input_handler
-                        .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
+                    input_handler.replace_text_in_range(None, &String::from_utf16_lossy(&result));
                 })?;
             }
-            if lparam & GCS_COMPSTR.0 > 0 {
-                let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
-                let caret_pos =
-                    (!comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0).then(|| {
-                        let cursor_pos = retrieve_composition_cursor_position(ctx);
-                        let pos = if should_use_ime_cursor_position(ctx, cursor_pos) {
-                            cursor_pos
-                        } else {
-                            comp_string.len()
-                        };
-                        pos..pos
-                    });
+        }
+        if flags & GCS_COMPSTR.0 != 0 {
+            let comp = parse_ime_composition_string(*ctx, GCS_COMPSTR)?;
+            if comp.is_empty() {
+                self.defer_ime_end(handle, ImeEndAction::Cancel);
+            } else {
+                self.clear_pending_ime_end();
+                let caret = (flags & GCS_CURSORPOS.0 != 0).then(|| {
+                    let cursor_pos = retrieve_composition_cursor_position(*ctx);
+                    let pos = if should_use_ime_cursor_position(*ctx, cursor_pos) {
+                        cursor_pos
+                    } else {
+                        comp.len()
+                    };
+                    pos..pos
+                });
                 self.with_input_handler(|input_handler| {
                     input_handler.replace_and_mark_text_in_range(
                         None,
-                        &String::from_utf16_lossy(&comp_string),
-                        caret_pos,
+                        &String::from_utf16_lossy(&comp),
+                        caret,
                     );
                 })?;
             }
-            if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 {
-                return Some(0);
-            }
-
-            // currently, we don't care other stuff
-            None
         }
+        (flags & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) != 0).then_some(0)
     }
 
     fn handle_calc_client_size(
@@ -1348,7 +1423,13 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_input_language_changed(&self) -> Option<isize> {
+    fn handle_input_language_changed(&self, handle: HWND, layout: HKL) -> Option<isize> {
+        let action = if unsafe { ImmIsIME(layout) }.as_bool() {
+            ImeEndAction::Cancel
+        } else {
+            ImeEndAction::CommitAscii
+        };
+        self.defer_ime_end(handle, action);
         unsafe {
             PostMessageW(
                 Some(self.platform_window_handle),
