@@ -33,8 +33,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, WaylandClientStatePtr, get_window};
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, ExternalDragPayload, GpuSpecs,
-    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    AnyWindowHandle, Bounds, Capslock, CompositionEdit, Decorations, DevicePixels,
+    ExternalDragPayload, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler,
     PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size,
     Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
     WindowControls, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
@@ -747,12 +748,6 @@ enum FrameLoop {
 }
 
 pub(crate) struct WaylandWindow(pub WaylandWindowStatePtr);
-pub enum ImeInput {
-    InsertText(String),
-    SetMarkedText(String),
-    UnmarkText,
-    DeleteText,
-}
 
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
@@ -1430,29 +1425,13 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    pub fn handle_ime(&self, ime: ImeInput) {
+    pub fn handle_ime(&self, edit: CompositionEdit<'_>) {
         if self.is_blocked() {
             return;
         }
-        let mut state = self.state.borrow_mut();
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            match ime {
-                ImeInput::InsertText(text) => {
-                    input_handler.replace_text_in_range(None, &text);
-                }
-                ImeInput::SetMarkedText(text) => {
-                    input_handler.replace_and_mark_text_in_range(None, &text, None);
-                }
-                ImeInput::UnmarkText => {
-                    input_handler.unmark_text();
-                }
-                ImeInput::DeleteText => {
-                    if let Some(marked) = input_handler.marked_text_range() {
-                        input_handler.replace_text_in_range(Some(marked), "");
-                    }
-                }
-            }
+        let input_handler = self.state.borrow_mut().input_handler.take();
+        if let Some(mut input_handler) = input_handler {
+            input_handler.apply_composition(edit);
             self.state.borrow_mut().input_handler = Some(input_handler);
         }
     }

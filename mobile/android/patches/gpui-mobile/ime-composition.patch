@@ -132,3 +132,46 @@
      }
  
      private static native void nativeIme(long session, int kind, String text, int start, int end);
+--- a/src/android/text_input.rs
++++ b/src/android/text_input.rs
+@@ -3,5 +3,6 @@
+ use gpui::{
+-    DispatchEventResult, KeyDownEvent, Keystroke, Modifiers, PlatformInput, PlatformInputHandler,
++    CompositionEdit, DispatchEventResult, KeyDownEvent, Keystroke, Modifiers, PlatformInput,
++    PlatformInputHandler,
+ };
+ use parking_lot::Mutex;
+ use std::{
+@@ -68,17 +69,15 @@
+         };
+         match event.kind {
+             0 => {
+-                COMPOSING.store(true, Ordering::Release);
+-                handler.replace_and_mark_text_in_range(
+-                    None,
+-                    &event.text,
+-                    Some(event.start..event.end),
+-                );
++                COMPOSING.store(!event.text.is_empty(), Ordering::Release);
++                handler.apply_composition(CompositionEdit::Preedit {
++                    text: &event.text,
++                    selection: Some(event.start..event.end),
++                });
+             }
+             1 => {
+                 COMPOSING.store(false, Ordering::Release);
+-                handler.replace_text_in_range(None, &event.text);
+-                handler.unmark_text();
++                handler.apply_composition(CompositionEdit::Commit(&event.text));
+             }
+             2 | 3 => {
+                 if let Some(selection) = handler.selected_text_range(false) {
+@@ -110,7 +109,7 @@
+     }
+     let handler = slot.borrow_mut().take();
+     if let Some(mut handler) = handler {
+-        handler.unmark_text();
++        handler.apply_composition(CompositionEdit::Cancel);
+         let mut current = slot.borrow_mut();
+         if current.is_none() {
+             *current = Some(handler);

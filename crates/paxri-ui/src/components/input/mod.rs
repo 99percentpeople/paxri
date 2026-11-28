@@ -178,6 +178,14 @@ impl<const MULTILINE: bool> TextInput<MULTILINE> {
         window.is_window_active() && self.focus.is_focused(window)
     }
 
+    fn discard_preedit(&mut self) -> bool {
+        if !self.buffer.cancel_composition() {
+            return false;
+        }
+        self.after_edit();
+        true
+    }
+
     fn observe_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = window.window_handle().window_id();
         if self
@@ -194,10 +202,9 @@ impl<const MULTILINE: bool> TextInput<MULTILINE> {
             {
                 field.drag_steps = None;
             }
-            if field.buffer.cancel_composition() {
+            if field.discard_preedit() {
                 #[cfg(windows)]
                 crate::ime::blur(_window);
-                field.after_edit();
                 cx.notify();
             }
             if field.commit_on_finish {
@@ -844,6 +851,11 @@ impl<const MULTILINE: bool> EntityInputHandler for TextInput<MULTILINE> {
             cx.notify();
         }
     }
+    fn cancel_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_focused(window) && self.discard_preedit() {
+            cx.notify();
+        }
+    }
     fn replace_text_in_range(
         &mut self,
         r: Option<Range<usize>>,
@@ -852,9 +864,7 @@ impl<const MULTILINE: bool> EntityInputHandler for TextInput<MULTILINE> {
         cx: &mut Context<Self>,
     ) {
         if self.is_focused(window) {
-            if text.is_empty() && r.is_none() && self.buffer.cancel_composition() {
-                self.after_edit();
-            } else {
+            if !(text.is_empty() && r.is_none() && self.discard_preedit()) {
                 self.replace(r, text);
             }
             cx.notify();

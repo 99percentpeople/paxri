@@ -75,10 +75,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 use xkbcommon::xkb::ffi::XKB_KEYMAP_FORMAT_TEXT_V1;
 use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
-use super::{
-    display::WaylandDisplay,
-    window::{ImeInput, WaylandWindowStatePtr},
-};
+use super::{display::WaylandDisplay, window::WaylandWindowStatePtr};
 
 use crate::linux::{
     DOUBLE_CLICK_INTERVAL, LinuxClient, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
@@ -96,10 +93,10 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, DisplayId, ExternalDragPayload,
-    FileDragPaths, FileDropEvent, ForegroundExecutor, KeyDownEvent, KeyUpEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay, PlatformInput,
+    AnyWindowHandle, Bounds, Capslock, CompositionEdit, CursorStyle, DevicePixels, DisplayId,
+    ExternalDragPayload, FileDragPaths, FileDropEvent, ForegroundExecutor, KeyDownEvent, KeyUpEvent,
+    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay, PlatformInput,
     PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta, ScrollWheelEvent, SharedString,
     Size, TouchPhase, WindowButtonLayout, WindowKind, WindowParams, point, profiler, px, size,
 };
@@ -312,6 +309,12 @@ pub struct Output {
     pub subpixel: Option<wl_output::Subpixel>,
 }
 
+#[derive(Default)]
+struct PendingIme {
+    preedit: Option<String>,
+    commit: Option<String>,
+}
+
 pub(crate) struct WaylandClientState {
     serial_tracker: SerialTracker,
     globals: Globals,
@@ -329,7 +332,7 @@ pub(crate) struct WaylandClientState {
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
     pre_edit_text: Option<String>,
-    ime_pre_edit: Option<String>,
+    pending_ime: PendingIme,
     composing: bool,
     last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
     // Surface to Window mapping
@@ -652,6 +655,7 @@ impl WaylandClientStatePtr {
         let client = self.get_client();
         let mut state = client.borrow_mut();
         state.ime_enabled = Some(false);
+        state.pending_ime = PendingIme::default();
         state.composing = false;
         if let Some(text_input) = &state.text_input {
             text_input.disable();
@@ -1003,7 +1007,7 @@ impl WaylandClient {
             primary_selection,
             text_input: None,
             pre_edit_text: None,
-            ime_pre_edit: None,
+            pending_ime: PendingIme::default(),
             composing: false,
             last_ime_cursor_rectangle: None,
             outputs: HashMap::default(),
@@ -1800,7 +1804,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 if let Some(text_input) = state.text_input.take() {
                     text_input.destroy();
-                    state.ime_pre_edit = None;
+                    state.pending_ime = PendingIme::default();
                     state.composing = false;
                 }
 
@@ -1983,6 +1987,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             wl_keyboard::Event::Leave { surface, .. } => {
                 let keyboard_focused_window = get_window(&mut state, &surface.id());
                 state.keyboard_focused_window = None;
+                state.pending_ime = PendingIme::default();
+                state.composing = false;
                 state.enter_token.take();
                 // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
                 state.repeat.current_id += 1;
@@ -1994,7 +2000,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     }
                     state.pre_edit_text.take();
                     drop(state);
-                    window.handle_ime(ImeInput::DeleteText);
+                    window.handle_ime(CompositionEdit::Cancel);
                     window.set_focused(false);
                 }
             }
@@ -2062,7 +2068,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     let pre_edit =
                                         state.pre_edit_text.clone().unwrap_or(String::default());
                                     drop(state);
-                                    focused_window.handle_ime(ImeInput::SetMarkedText(pre_edit));
+                                    focused_window.handle_ime(CompositionEdit::preedit(&pre_edit));
                                     state = client.borrow_mut();
                                 }
 
@@ -2079,11 +2085,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     state.pre_edit_text = new_pre_edit.clone();
                                     drop(state);
                                     if let Some(pre_edit) = pre_edit {
-                                        focused_window.handle_ime(ImeInput::InsertText(pre_edit));
+                                        focused_window.handle_ime(CompositionEdit::Commit(&pre_edit));
                                     }
                                     if let Some(current_key) = new_pre_edit {
-                                        focused_window
-                                            .handle_ime(ImeInput::SetMarkedText(current_key));
+                                        focused_window.handle_ime(CompositionEdit::preedit(&current_key));
                                     }
                                     compose.feed(keysym);
                                     state = client.borrow_mut();
@@ -2174,49 +2179,51 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 drop(state);
                 this.enable_ime();
             }
-            zwp_text_input_v3::Event::Leave { .. } => {
+            zwp_text_input_v3::Event::Leave { surface } => {
+                let window = get_window(&mut state, &surface.id());
                 drop(state);
                 this.disable_ime();
+                if let Some(window) = window {
+                    window.handle_ime(CompositionEdit::Cancel);
+                }
             }
-            zwp_text_input_v3::Event::CommitString { text } => {
-                state.composing = false;
+            zwp_text_input_v3::Event::CommitString { text } => state.pending_ime.commit = text,
+            zwp_text_input_v3::Event::PreeditString { text, .. } => state.pending_ime.preedit = text,
+            zwp_text_input_v3::Event::Done { serial } => {
+                let last_serial = state.serial_tracker.get(SerialKind::InputMethod);
+                state.serial_tracker.update(SerialKind::InputMethod, serial);
+                let PendingIme { preedit, commit } = std::mem::take(&mut state.pending_ime);
                 let Some(window) = state.keyboard_focused_window.clone() else {
                     return;
                 };
+                if state.ime_enabled == Some(false) {
+                    return;
+                }
+                let preedit = preedit.filter(|text| !text.is_empty());
+                let commit = commit.filter(|text| !text.is_empty());
+                let was_composing = std::mem::replace(&mut state.composing, preedit.is_some());
+                drop(state);
 
-                if let Some(commit_text) = text {
-                    drop(state);
-                    // IBus Intercepts keys like `a`, `b`, but those keys are needed for vim mode.
-                    // We should only send ASCII characters to Zed, otherwise a user could remap a letter like `か` or `相`.
-                    if commit_text.len() == 1 {
+                // Wayland delivers a batch: commit the old composition before displaying a new one.
+                let has_commit = commit.is_some();
+                if let Some(text) = commit {
+                    if !was_composing && text.len() == 1 {
+                        // IBus can route an ordinary ASCII keystroke through the IME.
                         window.handle_input(PlatformInput::KeyDown(KeyDownEvent {
                             keystroke: Keystroke {
                                 modifiers: Modifiers::default(),
-                                key: commit_text.clone(),
-                                key_char: Some(commit_text),
+                                key: text.clone(),
+                                key_char: Some(text),
                             },
                             is_held: false,
                             prefer_character_input: false,
                         }));
                     } else {
-                        window.handle_ime(ImeInput::InsertText(commit_text));
+                        window.handle_ime(CompositionEdit::Commit(&text));
                     }
                 }
-            }
-            zwp_text_input_v3::Event::PreeditString { text, .. } => {
-                state.composing = true;
-                state.ime_pre_edit = text;
-            }
-            zwp_text_input_v3::Event::Done { serial } => {
-                let last_serial = state.serial_tracker.get(SerialKind::InputMethod);
-                state.serial_tracker.update(SerialKind::InputMethod, serial);
-                let Some(window) = state.keyboard_focused_window.clone() else {
-                    return;
-                };
-
-                if let Some(text) = state.ime_pre_edit.take() {
-                    drop(state);
-                    window.handle_ime(ImeInput::SetMarkedText(text));
+                if let Some(text) = preedit {
+                    window.handle_ime(CompositionEdit::preedit(&text));
                     if let Some(area) = window.get_ime_area() {
                         let mut state = client.borrow_mut();
                         set_ime_cursor_rectangle_after_done(
@@ -2226,10 +2233,8 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                             last_serial.as_raw() == serial,
                         );
                     }
-                } else {
-                    state.composing = false;
-                    drop(state);
-                    window.handle_ime(ImeInput::DeleteText);
+                } else if !has_commit {
+                    window.handle_ime(CompositionEdit::Cancel);
                 }
             }
             _ => {}
@@ -2407,15 +2412,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 drop(state);
                                 // text_input_v3 don't have something like a reset function
                                 this.disable_ime();
+                                window.handle_ime(CompositionEdit::Cancel);
                                 this.enable_ime();
-                                window.handle_ime(ImeInput::UnmarkText);
                                 state = client.borrow_mut();
                             } else if let (Some(text), Some(compose)) =
                                 (state.pre_edit_text.take(), state.compose_state.as_mut())
                             {
                                 compose.reset();
                                 drop(state);
-                                window.handle_ime(ImeInput::InsertText(text));
+                                window.handle_ime(CompositionEdit::Commit(&text));
                                 state = client.borrow_mut();
                             }
                         }

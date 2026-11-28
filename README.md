@@ -59,7 +59,7 @@ paxri cp -rp home:projects/demo ./backups/
 
 **Terminal.** The gateway starts a native PTY under its own account. Windows prefers PowerShell 7 and falls back to Windows PowerShell 5.1. On Unix it uses the account’s shell. `exec` preserves terminal input, resize events, and the remote exit status. Captured output can contain both output streams and terminal escape sequences. A redirected session starts at 80 columns by 24 rows. An unprivileged gateway can host terminal and file sessions.
 
-On Windows, switching from Chinese composition to English input commits the pending letters as normal text. Pressing Esc to cancel composition does not insert them.
+On Windows, switching from Chinese composition to English input commits the pending letters as normal text. On Linux, ending composition clears any leftover preview. When the input method cancels composition, it does not insert the preview.
 
 Open **Settings → Terminal controls** on desktop or Android to view or change the hardware keyboard shortcuts for copy, paste, zoom in, zoom out, and reset zoom. Select the current binding and press the desired keys together to save it. Esc cancels recording. The menu beside each binding can restore its platform default or disable the shortcut. **Copy** copies the local selection. With no selection, the key follows normal terminal input handling. The same page controls whether programs in the active terminal can write to this device’s clipboard. On Android, **Choose keys on screen** in the binding menu lets you select modifiers and a key by touch. **Terminal keys** opens the on-screen key editor.
 

@@ -3,6 +3,7 @@
 This is the published `gpui-pre` 0.3.6 package (Zed `bcf6582ce3500df93a8a39366640173e6786cea6`), with its standalone examples and integration test targets omitted. Desktop and Android select this same package through the workspace patch.
 
 - `src/gestures.rs` preserves Android's immediate vertical scrolling while rejecting small movements as taps.
+- `src/input/composition.rs` and `src/platform.rs` expose shared preedit, commit, and cancellation edits for native IME adapters. Cancellation never deletes an unrelated selection, and editors can restore their pre-composition text and selection.
 - `src/text_system.rs` and `src/text_system/line_wrapper.rs` share character widths without retaining closed windows' text systems and fonts.
 - `src/elements/text.rs` refits truncated single-line labels against the final layout width so tabs, menus, and lists keep their ellipsis.
 - `src/window/tooltip.rs` preserves cursor and element anchors, four preferred sides, automatic flipping, and viewport clamping for desktop tooltips. Builders that do not request placement keep the upstream behavior.

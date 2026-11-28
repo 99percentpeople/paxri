@@ -36,7 +36,7 @@ pub(crate) type PlatformScreenCaptureFrame =
     objc2_core_foundation::CFRetained<objc2_core_video::CVImageBuffer>;
 
 use crate::{
-    Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds,
+    Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds, CompositionEdit,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
     FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId, GpuSpecs, Hsla, ImageSource, Keymap,
     LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority,
@@ -1745,6 +1745,22 @@ impl PlatformInputHandler {
             .ok();
     }
 
+    /// Apply a platform's preedit, commit, or cancellation to the focused editor.
+    pub fn apply_composition(&mut self, edit: CompositionEdit<'_>) {
+        self.cx
+            .update(|window, cx| match edit.normalized() {
+                CompositionEdit::Preedit { text, selection } => {
+                    self.handler
+                        .replace_and_mark_text_in_range(None, text, selection, window, cx);
+                }
+                CompositionEdit::Commit(text) => {
+                    self.handler.replace_text_in_range(None, text, window, cx);
+                }
+                CompositionEdit::Cancel => self.handler.cancel_composition(window, cx),
+            })
+            .ok();
+    }
+
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub fn unmark_text(&mut self) {
         self.cx
@@ -1980,6 +1996,15 @@ pub trait InputHandler: 'static {
     /// Remove the IME 'composing' state from the document
     /// Corresponds to [unmarkText()](https://developer.apple.com/documentation/appkit/nstextinputclient/1438239-unmarktext)
     fn unmark_text(&mut self, window: &mut Window, cx: &mut App);
+
+    /// Discard an unfinished composition, leaving non-composing text alone.
+    /// Unlike [`Self::unmark_text`], this does not keep the marked text.
+    /// Editors that save the original text and selection can restore them here.
+    fn cancel_composition(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(marked) = self.marked_text_range(window, cx) {
+            self.replace_text_in_range(Some(marked), "", window, cx);
+        }
+    }
 
     /// Insert a platform-initiated paste at the current selection.
     ///

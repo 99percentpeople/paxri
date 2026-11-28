@@ -6,6 +6,7 @@ use xim::{AHashMap, AttributeName, Client, ClientError, ClientHandler, InputStyl
 pub enum XimCallbackEvent {
     XimXEvent(x11rb::protocol::Event),
     XimPreeditEvent(xproto::Window, String),
+    XimPreeditDone(xproto::Window),
     XimCommitEvent(xproto::Window, String),
 }
 
@@ -103,6 +104,16 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
 
     fn handle_close(&mut self, client: &mut C, _input_method_id: u16) -> Result<(), ClientError> {
         client.disconnect()
+    }
+
+    fn handle_preedit_done(
+        &mut self,
+        _client: &mut C,
+        _input_method_id: u16,
+        _input_context_id: u16,
+    ) -> Result<(), ClientError> {
+        self.last_callback_event = Some(XimCallbackEvent::XimPreeditDone(self.window));
+        Ok(())
     }
 
     fn handle_preedit_draw(

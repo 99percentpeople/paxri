@@ -503,7 +503,7 @@ impl WindowsWindowInner {
         let input = self.parse_char_message(wparam)?;
         self.clear_pending_ime_end();
         self.with_input_handler(|input_handler| {
-            input_handler.replace_text_in_range(None, &input);
+            input_handler.apply_composition(CompositionEdit::Commit(&input));
         });
 
         Some(0)
@@ -893,10 +893,13 @@ impl WindowsWindowInner {
             && unsafe { GetFocus() } == handle
         {
             self.with_input_handler(|input_handler| {
-                if let Some(marked) = input_handler.marked_text_range() {
-                    let text = action.replacement(|| input_handler.text_for_range(marked, &mut None));
-                    input_handler.replace_text_in_range(None, &text);
-                }
+                let text = action.commit_text(|| {
+                    let marked = input_handler.marked_text_range()?;
+                    input_handler.text_for_range(marked, &mut None)
+                });
+                input_handler.apply_composition(
+                    text.as_deref().map_or(CompositionEdit::Cancel, CompositionEdit::Commit),
+                );
             });
         }
         Some(0)
@@ -917,7 +920,9 @@ impl WindowsWindowInner {
             } else {
                 self.clear_pending_ime_end();
                 self.with_input_handler(|input_handler| {
-                    input_handler.replace_text_in_range(None, &String::from_utf16_lossy(&result));
+                    input_handler.apply_composition(CompositionEdit::Commit(
+                        &String::from_utf16_lossy(&result),
+                    ));
                 })?;
             }
         }
@@ -937,11 +942,10 @@ impl WindowsWindowInner {
                     pos..pos
                 });
                 self.with_input_handler(|input_handler| {
-                    input_handler.replace_and_mark_text_in_range(
-                        None,
-                        &String::from_utf16_lossy(&comp),
-                        caret,
-                    );
+                    input_handler.apply_composition(CompositionEdit::Preedit {
+                        text: &String::from_utf16_lossy(&comp),
+                        selection: caret,
+                    });
                 })?;
             }
         }

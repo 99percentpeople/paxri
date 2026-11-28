@@ -4,6 +4,9 @@ use crate::{
 };
 use std::ops::Range;
 
+mod composition;
+pub use composition::CompositionEdit;
+
 /// Implement this trait to allow views to handle textual input when implementing an editor, field, etc.
 ///
 /// Once your view implements this trait, you can use it to construct an [`ElementInputHandler<V>`].
@@ -37,6 +40,13 @@ pub trait EntityInputHandler: 'static + Sized {
 
     /// See [`InputHandler::unmark_text`] for details
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>);
+
+    /// See [`InputHandler::cancel_composition`] for details.
+    fn cancel_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(marked) = self.marked_text_range(window, cx) {
+            self.replace_text_in_range(Some(marked), "", window, cx);
+        }
+    }
 
     /// See [`InputHandler::paste`] for details
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
@@ -205,6 +215,11 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
     fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
         self.view
             .update(cx, |view, cx| view.unmark_text(window, cx));
+    }
+
+    fn cancel_composition(&mut self, window: &mut Window, cx: &mut App) {
+        self.view
+            .update(cx, |view, cx| view.cancel_composition(window, cx));
     }
 
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut App) {

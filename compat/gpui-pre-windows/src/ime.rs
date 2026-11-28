@@ -5,17 +5,19 @@ pub(crate) enum ImeEndAction {
 }
 
 impl ImeEndAction {
-    pub(crate) fn replacement(self, marked_text: impl FnOnce() -> Option<String>) -> String {
-        if self == Self::CommitAscii
-            && let Some(text) = marked_text()
-            && text
-                .bytes()
-                .all(|byte| byte.is_ascii_graphic() || byte == b' ')
-        {
-            text
-        } else {
-            String::new()
+    pub(crate) fn commit_text(
+        self,
+        marked_text: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        if self != Self::CommitAscii {
+            return None;
         }
+        marked_text().filter(|text| {
+            !text.is_empty()
+                && text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+        })
     }
 }
 
@@ -61,7 +63,10 @@ mod tests {
             let ticket = end.schedule(first).unwrap();
             assert_eq!(end.schedule(second), None);
             let action = end.take(ticket).unwrap();
-            assert_eq!(action.replacement(|| Some("nihao".into())), "nihao");
+            assert_eq!(
+                action.commit_text(|| Some("nihao".into())).as_deref(),
+                Some("nihao")
+            );
             assert_eq!(end.take(ticket), None);
         }
     }
@@ -79,16 +84,16 @@ mod tests {
     #[test]
     fn cancellation_does_not_read_or_commit_the_marked_text() {
         assert_eq!(
-            Cancel.replacement(|| panic!("read during cancellation")),
-            ""
+            Cancel.commit_text(|| panic!("read during cancellation")),
+            None
         );
     }
 
     #[test]
     fn fallback_never_commits_non_ascii_text_or_control_keys() {
         for marked in ["ni你", "ni\r", "ni\x1b", ""] {
-            assert_eq!(CommitAscii.replacement(|| Some(marked.into())), "");
+            assert_eq!(CommitAscii.commit_text(|| Some(marked.into())), None);
         }
-        assert_eq!(CommitAscii.replacement(|| None), "");
+        assert_eq!(CommitAscii.commit_text(|| None), None);
     }
 }
