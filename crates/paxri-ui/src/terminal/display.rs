@@ -436,7 +436,9 @@ pub fn paint(
                     break;
                 }
             }
-            let bounds = rect(first, col);
+            // Glyphs use subpixel positions. Rounding a style run's origin here
+            // changes the position of its suffix when the font weight changes.
+            let bounds = Bounds::from_corners(origin(row, first), origin(row + 1, col));
             let text_glyph = matches!(face.glyph, GlyphSource::Text | GlyphSource::WideText);
             let part_ink = |paint: CellPaint| {
                 if light_surface && text_glyph && !paint.block {
@@ -540,7 +542,7 @@ pub fn paint(
                     let start = preedit.at + point(px(columns.start as f32 * cell.width), px(0.));
                     let end =
                         preedit.at + point(px(columns.end as f32 * cell.width), px(cell.height));
-                    let bounds = grid_glyph::pixel_bounds(start, end, scale);
+                    let bounds = Bounds::from_corners(start, end);
                     let glyph = if wide { GlyphSource::WideText } else { GlyphSource::Text };
                     let style = Style { fg, glyph, ..style };
                     paint_ink(text, &screen.font, span.baseline, style, bounds, window, cx);

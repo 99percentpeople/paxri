@@ -899,7 +899,7 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
     let mut glyph_pos: usize = 0;
     // NEG_INFINITY ensures the first glyph is always classified as a base.
     let mut last_base_shaped_x = px(f32::NEG_INFINITY);
-    let mut last_base_actual_x = px(0.);
+    let mut last_base_grid_x = px(0.);
 
     for run in layout.runs.iter_mut() {
         for glyph in run.glyphs.iter_mut() {
@@ -907,14 +907,14 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
 
             if shaped_x > last_base_shaped_x + force_width * 0.5 {
                 let forced_x = glyph_pos * force_width;
-                if (shaped_x - forced_x).abs() > px(1.) {
-                    glyph.position.x = forced_x;
-                }
+                // A new font run can begin at any cell. Keeping even a small
+                // natural advance here makes later glyphs shift when a run splits.
+                glyph.position.x = forced_x;
                 last_base_shaped_x = shaped_x;
-                last_base_actual_x = glyph.position.x;
+                last_base_grid_x = forced_x;
                 glyph_pos += 1;
             } else {
-                glyph.position.x = last_base_actual_x + (shaped_x - last_base_shaped_x);
+                glyph.position.x = last_base_grid_x + (shaped_x - last_base_shaped_x);
             }
         }
     }
@@ -1161,9 +1161,8 @@ mod tests {
     #[test]
     fn test_force_width_corrects_drifted_base_positions() {
         let cell_width = px(8.);
-        // Font metrics don't perfectly match cell grid — glyphs drift >1px from cell boundary
         let mut layout = make_layout(vec![
-            glyph_at(0.5, 0),  // within 1px tolerance, kept as-is
+            glyph_at(0.5, 0),  // subpixel drift also moves a glyph off the grid
             glyph_at(10.2, 1), // >1px off from 8.0, corrected
             glyph_at(19.8, 2), // >1px off from 16.0, corrected
         ]);
@@ -1171,19 +1170,34 @@ mod tests {
         apply_force_width_to_layout(&mut layout, cell_width);
 
         let positions = glyph_x_positions(&layout);
-        assert_eq!(positions, vec![0.5, 8., 16.]);
+        assert_eq!(positions, vec![0., 8., 16.]);
     }
 
     #[test]
-    fn test_force_width_combining_mark_after_within_tolerance_base() {
+    fn test_force_width_preserves_combining_mark_offset_from_snapped_base() {
         let cell_width = px(8.);
-        // Base glyph is within 1px of grid so it keeps its shaped position.
-        // The combining mark must align to the base's actual position, not the grid slot.
-        let mut layout = make_layout(vec![glyph_at(0.5, 0), glyph_at(0.5, 3)]);
+        let mut layout = make_layout(vec![glyph_at(0.5, 0), glyph_at(0.75, 3)]);
 
         apply_force_width_to_layout(&mut layout, cell_width);
 
         let positions = glyph_x_positions(&layout);
-        assert_eq!(positions, vec![0.5, 0.5]);
+        assert_eq!(positions, vec![0., 0.25]);
+    }
+
+    #[test]
+    fn fixed_width_suffix_stays_in_place_when_a_bold_prefix_splits_the_line() {
+        let cell = px(9.625);
+        let layout = |len: usize| {
+            let mut line = make_layout((0..len).map(|i| glyph_at(i as f32 * 9.5, i)).collect());
+            apply_force_width_to_layout(&mut line, cell);
+            glyph_x_positions(&line)
+        };
+        // zsh switches back to regular weight after the "alpha" in "alpha-suffix".
+        let plain = layout("alpha-suffix".len());
+        let prefix = "alpha".len();
+        let suffix = layout("-suffix".len());
+        for (i, x) in suffix.into_iter().enumerate() {
+            assert_eq!(f32::from(cell) * prefix as f32 + x, plain[prefix + i]);
+        }
     }
 }
