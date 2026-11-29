@@ -59,10 +59,10 @@ final class SystemBars {
 
     private static Insets safeArea(View view, WindowInsets insets) {
         if (Build.VERSION.SDK_INT >= 30) {
-            return insets.getInsets(WindowInsets.Type.displayCutout() | WindowInsets.Type.systemGestures()
+            return insets.getInsets(WindowInsets.Type.displayCutout()
                     | WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
         }
-        Insets safe = Insets.max(insets.getSystemGestureInsets(), insets.getSystemWindowInsets());
+        Insets safe = insets.getSystemWindowInsets();
         DisplayCutout cutout = insets.getDisplayCutout();
         if (cutout != null) {
             safe = Insets.max(safe, Insets.of(cutout.getSafeInsetLeft(), cutout.getSafeInsetTop(),
