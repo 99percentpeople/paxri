@@ -716,7 +716,7 @@ impl Mobile {
         ))
     }
 
-    pub(super) fn sessions_page(&self, ui: Ui, cx: &Context<Self>) -> Div {
+    pub(super) fn sessions_page(&self, ui: Ui, cx: &Context<Self>) -> (AnyElement, Option<views::FloatingAction>) {
         let filters = &self.session_filters;
         let query = filters.query(cx);
         let mut devices: Vec<DeviceOption> = self
@@ -725,7 +725,7 @@ impl Mobile {
             .map(|(id, p)| (id.clone(), p.name.clone(), p.platform))
             .collect();
         devices.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-        let targets = devices
+        let targets: Vec<_> = devices
             .iter()
             .filter(|(id, _, _)| {
                 self.peer_connection(id).is_connected()
@@ -734,10 +734,7 @@ impl Mobile {
             })
             .cloned()
             .collect();
-        let launcher = ui.session_launcher(
-            targets,
-            cx.listener(|v, id: &String, w, cx| v.open(id.clone(), None, w, cx)),
-        );
+        let launcher = (!targets.is_empty()).then_some(views::FloatingAction::Sessions(targets));
         let mut rows = Vec::new();
         let mut failed = Vec::new();
         let mut total = 0;
@@ -813,7 +810,7 @@ impl Mobile {
             }
         }
         let has_action = launcher.is_some();
-        div()
+        let page = div()
             .relative()
             .min_h_0()
             .flex_1()
@@ -849,9 +846,7 @@ impl Mobile {
                         .with_floating_action(has_action)
                         .children(rows),
                 )
-            })
-            .when_some(launcher, |page, button| {
-                page.child(paxri_ui::components::floating_corner().child(button))
-            })
+            });
+        (page.into_any_element(), launcher)
     }
 }

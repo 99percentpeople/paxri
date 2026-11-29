@@ -196,6 +196,15 @@ impl Session {
     }
 }
 
+#[derive(PartialEq)]
+pub(super) struct TouchArea {
+    pub(super) session: u64,
+    pub(super) rect: [i32; 5],
+    pub(super) keys: Arc<KeybarSettings>,
+    pub(super) touchable: bool,
+    pub(super) animating: bool,
+}
+
 impl Mobile {
     pub(super) fn show_terminal_keyboard(&self, id: u64) {
         if let Err(error) = activity_action(&self.android, ActivityAction::ShowTerminalKeyboard(id)) {
@@ -209,18 +218,19 @@ impl Mobile {
             s.screen.mouse_enabled(connected)
                 && TouchMouseDrag::requested(*s.screen.term.mode())
         });
-        DRAG_SESSION.store(if drag { id } else { 0 }, Ordering::Relaxed);
-        if self
-            .touch_area
-            .as_ref()
-            .is_some_and(|(session, bounds, layout, enabled)| {
-                *session == id && *bounds == rect && *layout == keys && *enabled == touchable
-            })
-        {
+        DRAG_SESSION.store(if touchable && drag { id } else { 0 }, Ordering::Relaxed);
+        let area = TouchArea {
+            session: id,
+            rect,
+            keys,
+            touchable,
+            animating: id != 0 && (self.route.is_active() || self.keybar_reveal(id) < 1.),
+        };
+        if self.touch_area.as_ref() == Some(&area) {
             return;
         }
-        match activity_action(&self.android, ActivityAction::TouchArea(id, rect, &keys, touchable)) {
-            Ok(()) => self.touch_area = Some((id, rect, keys, touchable)),
+        match activity_action(&self.android, ActivityAction::TouchArea(&area)) {
+            Ok(()) => self.touch_area = Some(area),
             Err(error) => log::warn!("Setting terminal touch area: {error}"),
         }
     }

@@ -173,6 +173,9 @@ final class TerminalKeybar extends LinearLayout {
         HorizontalScrollView strip = new HorizontalScrollView(activity);
         strip.setFillViewport(true);
         strip.setHorizontalScrollBarEnabled(false);
+        if (session != 0) {
+            strip.setOnScrollChangeListener((view, x, y, oldX, oldY) -> activity.scheduleKeybarSnapshot());
+        }
         strip.addView(row, new FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT));
         addView(strip, new LayoutParams(LayoutParams.MATCH_PARENT, dp(rowHeight)));
         for (int i = 0; i < keys.length(); i++) {
@@ -268,6 +271,7 @@ final class TerminalKeybar extends LinearLayout {
             button.setBackground(surface(colors.fill));
             button.setTextColor(colors.ink);
         }
+        activity.scheduleKeybarSnapshot();
     }
 
     int takeModifiers() {
@@ -282,7 +286,11 @@ final class TerminalKeybar extends LinearLayout {
 
     private void refresh() {
         for (Button button : modifiers.keySet()) {
-            button.setSelected(((held | latched) & modifiers.get(button)) != 0);
+            boolean selected = ((held | latched) & modifiers.get(button)) != 0;
+            if (button.isSelected() != selected) {
+                button.setSelected(selected);
+                activity.scheduleKeybarSnapshot();
+            }
         }
     }
 }

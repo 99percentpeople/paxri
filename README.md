@@ -90,7 +90,7 @@ Open `http://127.0.0.1:8080` on this computer to reach port 3000 on `home`. Both
 
 The ARM64 Android client uses GPUI for the device list and terminal, the Android input method for typing, and the desktop gateway's pairing and PTY protocols. It requires Android 10 or later and a Vulkan-capable GPU.
 
-Swipe right on a settings detail page to go back. Cancelling the swipe keeps the current field and keyboard open. Dialogs and in-app messages stay above the on-screen keyboard.
+Swipe right on a settings detail page to preview the previous page. The page moves a short distance until you release the gesture. A thin divider follows the page edge when you open the navigation drawer or slide between pages. The terminal shortcut bar slides up when you enter a session and starts sliding down as soon as you begin to leave. The floating action button shrinks and fades out as soon as you leave. The next page’s button grows and fades in once the page transition finishes. Cancelling a back gesture reverses these animations from their current position and keeps the current field and keyboard open. Dialogs and in-app messages stay above the on-screen keyboard.
 
 On the **Devices** home screen, search the device list or filter by operating system. Open **Sessions** from the navigation menu for the same session search, filters, and floating terminal button as on desktop. Use the session row menu to end or rename a session. **Rename session** is also available in the terminal menu. A manual name stays with that session across app restarts. Clear the name to follow the terminal title again.
 

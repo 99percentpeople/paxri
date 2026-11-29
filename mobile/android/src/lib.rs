@@ -18,7 +18,7 @@ use bridge::*;
 use client::{Client, Peers, Presence};
 use gateway::{GATEWAY, GatewayPolicy, GatewayStatus};
 use gpui::{prelude::*, *};
-use navigation::{Drawer, RouteKind, Router};
+use navigation::{ControlMotion, Drawer, RouteKind, Router};
 use paxri_config::keybar::KeybarSettings;
 use paxri_config::shortcuts::{TerminalAction, TerminalControls};
 use paxri_terminal::managed::{Key as SessionKey, Request as TerminalRequest};
@@ -82,6 +82,7 @@ enum Update {
         held: Modifiers,
     },
     DisplayChanged,
+    KeybarSnapshot(u64, Arc<RenderImage>),
     DeviceNameChanged,
     Gesture(u64, touch::Gesture),
     Close,
@@ -160,7 +161,8 @@ struct Mobile {
     terminal_zoom: f32,
     font: TerminalFont,
     selection_handles: Option<(u64, [i32; 5], bool)>,
-    touch_area: Option<(u64, [i32; 5], Arc<KeybarSettings>, bool)>,
+    touch_area: Option<touch::TouchArea>,
+    keybar_snapshot: Option<(u64, Arc<RenderImage>)>,
     keyboard_on_entry: Option<u64>,
     rt: Handle,
     client: Option<Arc<Client>>,
@@ -186,6 +188,8 @@ struct Mobile {
     terminal_return: Page,
     page: Page,
     route: Router,
+    keybar_motion: ControlMotion<u64>,
+    floating_motion: ControlMotion<views::FloatingAction>,
     drawer: Drawer,
     modal: Option<Modal>,
     name_input: Entity<paxri_ui::components::input::Input>,
@@ -855,6 +859,11 @@ impl Mobile {
                 }
             }
             Update::DisplayChanged => {}
+            Update::KeybarSnapshot(id, image) => {
+                if let Some((_, old)) = self.keybar_snapshot.replace((id, image)) {
+                    cx.drop_image(old, None);
+                }
+            }
             Update::DeviceNameChanged => {
                 let names = DEVICE_NAME.borrow().clone();
                 self.name_input
@@ -1448,6 +1457,7 @@ fn android_main(android: AndroidApp) {
                     ui_font,
                     font,
                     touch_area: None,
+                    keybar_snapshot: None,
                     keyboard_on_entry: None,
                     selection_handles: None,
                     rt: handle,
@@ -1470,6 +1480,8 @@ fn android_main(android: AndroidApp) {
                     rule_form,
                     page: Page::Devices,
                     route: Router::default(),
+                    keybar_motion: ControlMotion::new(),
+                    floating_motion: ControlMotion::new(),
                     drawer: Drawer::default(),
                     modal: None,
                     settings_scroll: ScrollHandle::new(),

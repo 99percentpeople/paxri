@@ -16,7 +16,7 @@ enum ButtonLayout {
     Key,
     Icon,
     Circular,
-    Floating,
+    Floating(f32),
     Row,
     Field,
     Card,
@@ -74,8 +74,10 @@ impl Ui {
     }
 
     pub fn floating_action(self, id: &'static str, icon: Icon, label: &'static str) -> Button {
-        let button = self.button(ButtonVariant::Primary, id, icon.draw(if cfg!(target_os = "android") { 24. } else { 21. }))
-            .floating().occlude().tooltip(tooltip(label.into()));
+        let icon_size = if cfg!(target_os = "android") { 24. } else { 21. };
+        let mut button = self.button(ButtonVariant::Primary, id, icon.draw(icon_size * self.floating_scale))
+            .occlude().tooltip(tooltip(label.into()));
+        button.layout = ButtonLayout::Floating(self.floating_scale);
         #[cfg(target_os = "android")]
         let button = button.role(Role::Button).aria_label(label);
         button
@@ -134,7 +136,7 @@ impl Button {
 
     /// A circular floating action button with a touch-sized target.
     pub fn floating(mut self) -> Self {
-        self.layout = ButtonLayout::Floating;
+        self.layout = ButtonLayout::Floating(1.);
         self
     }
 
@@ -226,7 +228,10 @@ impl RenderOnce for Button {
             ButtonLayout::Key => root.flex_1().min_w_0().px(SPACE_1),
             ButtonLayout::Icon => root.w(BUTTON_HEIGHT),
             ButtonLayout::Circular => root.size(TOUCH_TARGET).rounded_full(),
-            ButtonLayout::Floating => root.size(px(if cfg!(target_os = "android") { 56. } else { 48. })).rounded_full().shadow_md(),
+            ButtonLayout::Floating(scale) => {
+                let diameter = px(if cfg!(target_os = "android") { 56. } else { 48. });
+                root.size(diameter * scale).m(diameter * ((1. - scale) / 2.)).rounded_full().shadow_md()
+            }
             ButtonLayout::Row => row_layout(root),
             ButtonLayout::Field => root.w_full().min_w_0().overflow_hidden().px(SPACE_3).justify_between(),
             ButtonLayout::Card => root.w_full().min_w_0().h_auto().p(SPACE_2),

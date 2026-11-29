@@ -3,6 +3,8 @@ package org.paxri.android;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Rect;
 import android.graphics.Insets;
 import android.database.ContentObserver;
@@ -48,6 +50,7 @@ public final class PaxriActivity extends GpuiInputActivity {
     private static native void backStarted(int edge);
     private static native void backProgressed(float progress, int edge);
     private static native void backCancelled();
+    private static native void keybarSnapshot(long session, int width, int height, int[] argb);
     private static native void terminalKey(long session, String value, boolean named, int first, int rest);
     private static native void composingTextChanged(long terminal, String text, int start, int end);
     private static native void startKeyboardSession();
@@ -63,6 +66,9 @@ public final class PaxriActivity extends GpuiInputActivity {
     private String keyLayout;
     private TerminalKeybar.Colors keyColors;
     private ScrollView keybarScroll;
+    private boolean keybarAnimating;
+    private boolean snapshotPending;
+    private final Runnable snapshot = this::captureKeybar;
     private Rect touchArea = new Rect();
     private boolean visible;
     private static int startedActivities;
@@ -314,18 +320,24 @@ public final class PaxriActivity extends GpuiInputActivity {
         });
     }
 
-    public void setTerminalTouchArea(long session, int x, int y, int width, int height, int toolbarHeight, String layout, boolean touchable) {
+    public void setTerminalTouchArea(long session, int x, int y, int width, int height,
+            int toolbarHeight, String layout, boolean touchable, boolean animating) {
         runOnUiThread(() -> {
+            if (snapshotPending && (touchSession != session || (!keybarAnimating && animating))) {
+                captureKeybar();
+            }
             if (touchSession != session) dismissTerminalTouch();
             if (width > 0 && keybarScroll != null && !layout.equals(keyLayout)) {
                 keybarScroll.removeAllViews();
                 keybar = new TerminalKeybar(this, session, layout, keyColors);
                 keybarScroll.addView(keybar);
+                scheduleKeybarSnapshot();
             }
             keyLayout = layout;
             touchSession = session;
             if (terminalTouchable && !touchable && keybar != null) keybar.cancelPendingInputEvents();
             terminalTouchable = touchable;
+            keybarAnimating = animating;
             keybarHeight = toolbarHeight;
             touchArea.set(x, y, x + width, y + height);
             updateTerminalTouch();
@@ -347,9 +359,40 @@ public final class PaxriActivity extends GpuiInputActivity {
         });
     }
 
+    void scheduleKeybarSnapshot() {
+        if (keybarScroll == null || touchSession == 0) return;
+        snapshotPending = true;
+        keybarScroll.removeCallbacks(snapshot);
+        // Coalesce scroll, layout and modifier changes without copying a bitmap on every frame.
+        keybarScroll.postDelayed(snapshot, 32);
+    }
+
+    private void captureKeybar() {
+        if (keybarScroll == null || touchSession == 0) return;
+        keybarScroll.removeCallbacks(snapshot);
+        snapshotPending = false;
+        int w = keybarScroll.getWidth(), h = keybarScroll.getHeight();
+        if (w == 0 || h == 0) return;
+        Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(bitmap);
+            canvas.translate(keybar.getLeft() - keybarScroll.getScrollX(),
+                    keybar.getTop() - keybarScroll.getScrollY());
+            keybar.draw(canvas);
+            int[] argb = new int[w * h];
+            bitmap.getPixels(argb, 0, w, 0, 0, w, h);
+            keybarSnapshot(touchSession, w, h, argb);
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
     private void dismissTerminalTouch() {
         if (terminalTouch != null) {
+            keybarScroll.removeCallbacks(snapshot);
+            snapshotPending = false;
             keybar.cancelPendingInputEvents();
+            terminalTouch.getContentView().setAlpha(0f);
             terminalTouch.dismiss();
             terminalTouch = null;
             gestures = null;
@@ -360,13 +403,6 @@ public final class PaxriActivity extends GpuiInputActivity {
 
     private void updateTerminalTouch() {
         View decor = getWindow().getDecorView();
-        if (visible && decor.isAttachedToWindow() && terminalTouch != null
-                && touchSession != 0 && !terminalTouchable && touchArea.isEmpty()) {
-            // A route preview hides the surface. The IME still uses its keybar modifiers.
-            terminalTouch.setTouchable(false);
-            terminalTouch.update(0, 0, 0, 0);
-            return;
-        }
         // The settings preview uses only the keybar portion, without an active terminal.
         boolean preview = touchSession == 0 && keybarHeight > 0;
         if (!visible || keyColors == null || !decor.isAttachedToWindow() || touchArea.width() <= 0
@@ -384,6 +420,14 @@ public final class PaxriActivity extends GpuiInputActivity {
             keybarScroll = new ScrollView(this);
             keybarScroll.setVerticalScrollBarEnabled(false);
             keybarScroll.addView(keybar);
+            if (!preview) {
+                keybarScroll.addOnLayoutChangeListener((view, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+                    if (oldR == oldL || oldB == oldT) captureKeybar();
+                    else scheduleKeybarSnapshot();
+                });
+                keybarScroll.setOnScrollChangeListener((view, xPos, yPos, oldX, oldY) ->
+                        scheduleKeybarSnapshot());
+            }
             LinearLayout panel = new LinearLayout(this);
             panel.setOrientation(LinearLayout.VERTICAL);
             panel.setMotionEventSplittingEnabled(true);
@@ -392,7 +436,9 @@ public final class PaxriActivity extends GpuiInputActivity {
                 panel.addView(gestures, new LinearLayout.LayoutParams(-1, 0, 1));
             }
             panel.addView(keybarScroll, new LinearLayout.LayoutParams(-1, keybarHeight));
+            panel.setAlpha(keybarAnimating ? 0f : 1f);
             terminalTouch = new PopupWindow(panel, touchArea.width(), touchArea.height() + keybarHeight, false);
+            terminalTouch.setAnimationStyle(0);
             terminalTouch.setSplitTouchEnabled(true);
             terminalTouch.setTouchModal(false);
             terminalTouch.setTouchable(terminalTouchable);
@@ -402,6 +448,7 @@ public final class PaxriActivity extends GpuiInputActivity {
             terminalTouch.setInputMethodMode(PopupWindow.INPUT_METHOD_NEEDED);
             terminalTouch.showAtLocation(decor, Gravity.TOP | Gravity.LEFT, x, y);
         } else {
+            terminalTouch.getContentView().setAlpha(keybarAnimating ? 0f : 1f);
             if (keybarScroll.getLayoutParams().height != keybarHeight) {
                 keybarScroll.setLayoutParams(new LinearLayout.LayoutParams(-1, keybarHeight));
             }

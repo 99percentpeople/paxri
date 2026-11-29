@@ -9,43 +9,12 @@ use paxri_ui::connections::presence_detail;
 use paxri_ui::terminal::display;
 use paxri_ui::theme::{TextRole, TypographyExt};
 
-fn edge_shadow(x: f32, alpha: f32) -> Div {
-    let alpha = alpha.clamp(0., 1.);
-    // Three narrow translucent strips approximate a soft left-edge drop shadow without
-    // incurring a full-screen SDF shadow blur pass on mobile GPUs.
-    div()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left(px(x - 12.))
-        .w(px(12.))
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right_0()
-                .w(px(12.))
-                .bg(rgba(0x00000012).opacity(alpha)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right_0()
-                .w(px(6.))
-                .bg(rgba(0x0000001c).opacity(alpha)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right_0()
-                .w(px(2.))
-                .bg(rgba(0x00000028).opacity(alpha)),
-        )
+#[derive(PartialEq)]
+pub(super) enum FloatingAction {
+    Pair,
+    NewTerminal(String),
+    Sessions(Vec<paxri_ui::components::directory::DeviceOption>),
+    AddForward,
 }
 
 fn app_bar_height(window: &Window) -> f32 {
@@ -296,7 +265,7 @@ impl Mobile {
                 .aria_label(label)
         };
         let toggle_icon = if expanded { Icon::Close } else { Icon::Plus };
-        floating_corner()
+        div()
             .flex()
             .flex_col()
             .items_end()
@@ -557,7 +526,7 @@ impl Mobile {
         .into_any_element()
     }
 
-    fn peer(&self, id: &str, ui: Ui, cx: &Context<Self>) -> Div {
+    fn peer(&self, id: &str, ui: Ui, cx: &Context<Self>) -> (AnyElement, Option<FloatingAction>) {
         let peer = &self.peers[id];
         let counts = self.device_counts(id);
         let paths = self.presence.paths_for(id);
@@ -595,22 +564,23 @@ impl Mobile {
                     cx.notify();
                 }),
             ));
-        div()
+        let page = div()
             .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(paxri_ui::components::ScrollArea::new("device-page", body))
-            .when(can_connect, |page| {
-                let target = id.to_owned();
-                let button = ui.new_session_button()
-                    .on_click(cx.listener(move |this, _, w, cx| this.open(target.clone(), None, w, cx)));
-                page.child(floating_corner().child(button))
-            })
+            .child(paxri_ui::components::ScrollArea::new("device-page", body));
+        let action = can_connect.then(|| FloatingAction::NewTerminal(id.to_owned()));
+        (page.into_any_element(), action)
+    }
+
+    pub(super) fn keybar_reveal(&self, id: u64) -> f32 {
+        self.keybar_motion.items.iter().find(|item| item.control == id).map_or(0., |item| item.amount())
     }
 
     fn terminal(&mut self, id: u64, active: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let keybar_open = self.keybar_reveal(id);
         let toolbar = keybar_height(window, &self.keybar);
         let connected = self.session_connected(id);
         let s = self.sessions.get_mut(&id).expect("active terminal session");
@@ -645,9 +615,12 @@ impl Mobile {
                         this.set_touch_area(0, [0; 5], this.keybar.clone(), false);
                         return;
                     }
-                    if this.route.is_active() {
-                        // The native touch surface moves out of view, but the IME still belongs to this session.
-                        this.set_touch_area(id, [0; 5], this.keybar.clone(), false);
+                    if this.route.is_active() || keybar_open < 1. {
+                        // Keep the native layout and keyboard session at their resting position.
+                        // The page paints the visible keys in the same frame as the terminal.
+                        let mut resting_area = area;
+                        resting_area[0] = (EDGES.lock().unwrap()[0] * scale).round() as i32;
+                        this.set_touch_area(id, resting_area, this.keybar.clone(), false);
                         this.selection_handles = None;
                         return;
                     }
@@ -708,14 +681,23 @@ impl Mobile {
             .child(
                 Scrollbar::vertical(("terminal-history", id), history).color(indicator_color),
             );
-        // The Android touch surface owns the multi-pointer key row beneath the canvas.
+        let snapshot = self.keybar_snapshot.as_ref()
+            .filter(|(session, _)| *session == id && self.modal.is_none())
+            .map(|(_, image)| {
+                img(image.clone())
+                    .absolute()
+                    .left_0()
+                    .top(px(toolbar * (1. - keybar_open)))
+                    .size_full()
+                    .object_fit(ObjectFit::Fill)
+            });
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .child(grid)
-            .child(div().h(px(toolbar)).flex_none())
+            .child(div().relative().h(px(toolbar)).flex_none().overflow_hidden().bg(rgb(background)).children(snapshot))
     }
     fn modal_overlay(&self, ui: Ui, cx: &Context<Self>) -> Option<AnyElement> {
         let modal = self.modal.as_ref()?;
@@ -897,23 +879,28 @@ impl Render for Mobile {
                           active: bool,
                           window: &mut Window,
                           cx: &mut Context<Self>| {
-            let devices = matches!(page, Page::Devices | Page::PairingMenu);
             let expanded = *page == Page::PairingMenu;
-            let show_add_rule = matches!(page, Page::Forwards(_))
-                && this.can_add_rule(this.forward_filters.scope.device.as_deref());
-            let body = match page.clone() {
-                Page::Devices | Page::PairingMenu => this.devices(ui, cx).into_any_element(),
-                Page::Settings => this.settings(None, active, ui, cx),
-                Page::SettingsCategory(section) => this.settings(Some(section), active, ui, cx),
-                Page::ForwardEdit { owner, .. } => {
-                    this.rule_editor(owner.as_deref(), active, ui, cx).into_any_element()
+            let (body, floating_action) = match page.clone() {
+                Page::Devices | Page::PairingMenu => {
+                    let action = (this.client.is_some() && this.pairing.is_none())
+                        .then_some(FloatingAction::Pair);
+                    (this.devices(ui, cx).into_any_element(), action)
                 }
-                Page::Forwards(_) => this.forward_list(ui, window, cx).into_any_element(),
-                Page::Sessions(_) => this.sessions_page(ui, cx).into_any_element(),
-                Page::Peer(id) => this.peer(&id, ui, cx).into_any_element(),
-                Page::Terminal(id) => this.terminal(id, active, window, cx).into_any_element(),
+                Page::Settings => (this.settings(None, active, ui, cx), None),
+                Page::SettingsCategory(section) => (this.settings(Some(section), active, ui, cx), None),
+                Page::ForwardEdit { owner, .. } => {
+                    (this.rule_editor(owner.as_deref(), active, ui, cx).into_any_element(), None)
+                }
+                Page::Forwards(_) => {
+                    let action = this.can_add_rule(this.forward_filters.scope.device.as_deref())
+                        .then_some(FloatingAction::AddForward);
+                    (this.forward_list(ui, window, cx).into_any_element(), action)
+                }
+                Page::Sessions(_) => this.sessions_page(ui, cx),
+                Page::Peer(id) => this.peer(&id, ui, cx),
+                Page::Terminal(id) => (this.terminal(id, active, window, cx).into_any_element(), None),
             };
-            div()
+            let sheet = div()
                 .id(id)
                 .size_full()
                 .relative()
@@ -956,17 +943,9 @@ impl Render for Mobile {
                                         cx.notify();
                                     })),
                             )
-                        })
-                        .when(devices && this.client.is_some() && this.pairing.is_none(), |page| {
-                            page.child(this.pairing_actions(expanded, ui, cx))
-                        })
-                        .when(show_add_rule, |page| {
-                            page.child(floating_corner().child(
-                                ui.floating_action("add-forward", Icon::Plus, "Add forwarding rule")
-                                    .on_click(cx.listener(|this, _, _, cx| this.open_rule(None, cx))),
-                            ))
                         }),
-                )
+                );
+            (sheet, floating_action)
         };
         let viewport_width = f32::from(window.viewport_size().width);
         let drawer = self.drawer.position(window, cx);
@@ -993,7 +972,14 @@ impl Render for Mobile {
             .w_full()
             .overflow_hidden()
             .when(drawer > 0., |screen| screen.occlude());
-        if let Some(frame) = route_frame {
+        let transitioning = route_frame.is_some();
+        let preview = self.route.back_preview_target().filter(|_| transitioning);
+        let target_session = match preview.unwrap_or(&self.page) {
+            Page::Terminal(id) => Some(*id),
+            _ => None,
+        };
+        self.keybar_motion.update(target_session, window, cx);
+        let floating_action = if let Some(frame) = route_frame {
             let (under_x, under_scrim, over_x, over_opacity, slide_edge) = match frame.kind {
                 RouteKind::Push => (
                     -viewport_width * navigation::ROUTE_PARALLAX * frame.progress,
@@ -1011,8 +997,12 @@ impl Render for Mobile {
                 ),
                 RouteKind::CrossFade => (0., 0., 0., frame.progress, false),
             };
-            let under_sheet = page_sheet(self, "route-under", &frame.under, !frame.active_is_over, window, cx);
-            let over_sheet = page_sheet(self, "route-over", &frame.over, frame.active_is_over, window, cx);
+            let (under_sheet, _) = page_sheet(
+                self, "route-under", &frame.under, !frame.active_is_over, window, cx,
+            );
+            let (over_sheet, over_action) = page_sheet(
+                self, "route-over", &frame.over, frame.active_is_over, window, cx,
+            );
             let under_clip_width = if slide_edge {
                 over_x.clamp(0., viewport_width)
             } else {
@@ -1049,9 +1039,6 @@ impl Render for Mobile {
                             }),
                     )
                 })
-                .when(slide_edge && over_x > 0. && over_x < viewport_width, |screen| {
-                    screen.child(edge_shadow(over_x, 1. - frame.progress * 0.35))
-                })
                 .child(
                     div()
                         .absolute()
@@ -1063,26 +1050,49 @@ impl Render for Mobile {
                         .occlude()
                         .when(over_opacity < 1., |layer| layer.opacity(over_opacity))
                         .child(over_sheet)
-                        .when(slide_edge, |layer| {
-                            layer.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left_0()
-                                    .w(px(1.))
-                                    .bg(rgb(ui.colors.border)),
-                            )
+                        .when(slide_edge && over_x > 0. && over_x < viewport_width, |layer| {
+                            layer.child(navigation::edge_divider(ui, 1.))
                         })
                         .when(!frame.interactive_over, |layer| {
                             layer.child(div().absolute().inset_0().occlude())
                         }),
                 );
+            // Only a cancelled gesture restores the current page's action mid-transition.
+            over_action.filter(|_| self.route.is_cancelling_back())
         } else {
             let current = self.page.clone();
-            let active_sheet = page_sheet(self, "route-active", &current, true, window, cx);
+            let (active_sheet, action) = page_sheet(self, "route-active", &current, true, window, cx);
             main_screen = main_screen.child(active_sheet);
-        }
+            action
+        };
+        self.floating_motion.update(floating_action.filter(|_| !drawer_visible), window, cx);
+        let floating_layers = self.floating_motion.items.iter().filter_map(|item| {
+            let action_opacity = item.amount();
+            if action_opacity == 0. {
+                return None;
+            }
+            let ui = ui.with_floating_scale(0.72 + 0.28 * action_opacity);
+            let button = match &item.control {
+                FloatingAction::Pair => self.pairing_actions(self.page == Page::PairingMenu, ui, cx).into_any_element(),
+                FloatingAction::NewTerminal(peer) => {
+                    let target = peer.clone();
+                    ui.new_session_button()
+                        .on_click(cx.listener(move |this, _, w, cx| this.open(target.clone(), None, w, cx)))
+                        .into_any_element()
+                }
+                FloatingAction::Sessions(targets) => ui.session_launcher(targets.clone(),
+                    cx.listener(|this, id: &String, w, cx| this.open(id.clone(), None, w, cx)))?,
+                FloatingAction::AddForward => ui.floating_action("add-forward", Icon::Plus, "Add forwarding rule")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_rule(None, cx))).into_any_element(),
+            };
+            let layer = div().id(("floating-action-layer", item.id))
+                .absolute().top(px(top)).bottom(px(bottom)).left(px(left)).right(px(right))
+                .child(floating_corner().opacity(action_opacity).child(button)
+                    .when(transitioning || drawer_visible || action_opacity < 1., |corner| {
+                        corner.child(div().absolute().inset_0().occlude())
+                    }));
+            Some(layer)
+        });
         let main_screen = main_screen.when(drawer_visible, |screen| {
             screen.child(self.navigation_scrim(drawer, ui, cx))
         });
@@ -1112,10 +1122,8 @@ impl Render for Mobile {
                         )),
                 )
             })
-            .when(drawer_visible && shift > 0., |root| {
-                root.child(edge_shadow(shift, drawer))
-            })
             .child(main_screen)
+            .children(floating_layers)
             .children(self.modal_overlay(ui, cx))
             .children(Toast::overlay(window, cx))
     }

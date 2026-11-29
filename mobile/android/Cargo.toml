@@ -17,6 +17,7 @@ anyhow = "1"
 async-channel = "2"
 gpui.workspace = true
 gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "5fd54f4554263ae06753e90472c7f2e2ff5d7495", default-features = false, features = ["clipboard"] }
+image = { version = "0.25", default-features = false }
 jni = "0.22"
 iroh = "=1.4.1"
 log = "0.4"

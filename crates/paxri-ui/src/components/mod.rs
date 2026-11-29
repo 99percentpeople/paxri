@@ -41,13 +41,19 @@ pub use tooltip::{
 #[derive(Clone, Copy)]
 pub struct Ui {
     pub colors: &'static Palette,
+    floating_scale: f32,
 }
 
 impl Ui {
     pub fn new(window: &Window, cx: &App) -> Self {
         Self {
             colors: theme::palette(window, cx),
+            floating_scale: 1.,
         }
+    }
+
+    pub fn with_floating_scale(self, floating_scale: f32) -> Self {
+        Self { floating_scale: floating_scale.clamp(0., 1.), ..self }
     }
 
     pub fn section(self) -> Div {

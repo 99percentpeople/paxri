@@ -14,9 +14,8 @@ const FLING_VELOCITY_PX_PER_SEC: f32 = 380.;
 const OPEN_COMMIT_FRACTION: f32 = 0.35;
 const CLOSE_COMMIT_FRACTION: f32 = 0.65;
 const BACK_COMMIT_FRACTION: f32 = 0.35;
-/// Maximum visual slide ratio during system predictive back before release.
-const PREDICTIVE_BACK_MAX_SLIDE: f32 = 0.65;
-const PREDICTIVE_DRAWER_MAX_CLOSE: f32 = 0.75;
+/// Only a portion of back-gesture travel is shown before the return is committed.
+const BACK_PREVIEW_TRAVEL: f32 = 0.25;
 /// Underlying page parallax and scrim intensity during horizontal route slides.
 pub(super) const ROUTE_PARALLAX: f32 = 0.28;
 pub(super) const ROUTE_SCRIM_ALPHA: f32 = 0.35;
@@ -214,7 +213,7 @@ impl Drawer {
         let Some(current) = self.predictive.as_mut() else {
             return false;
         };
-        let next = (1. - progress.clamp(0., 1.) * PREDICTIVE_DRAWER_MAX_CLOSE).clamp(0., 1.);
+        let next = 1. - progress.clamp(0., 1.) * BACK_PREVIEW_TRAVEL;
         let changed = (next - *current).abs() > 1e-4;
         *current = next;
         changed
@@ -388,6 +387,61 @@ pub(super) struct Router {
     state: RouteState,
 }
 
+/// Each control has its own reversible clock, independent of the horizontal drag.
+pub(super) struct ControlMotion<T> {
+    pub(super) items: Vec<MovingControl<T>>,
+    sampled: Option<Instant>,
+    next_id: usize,
+}
+
+pub(super) struct MovingControl<T> {
+    pub(super) id: usize,
+    pub(super) control: T,
+    phase: f32,
+    opening: bool,
+}
+
+impl<T> MovingControl<T> {
+    pub(super) fn amount(&self) -> f32 {
+        self.phase * self.phase * (3. - 2. * self.phase)
+    }
+}
+
+impl<T: PartialEq> ControlMotion<T> {
+    pub(super) fn new() -> Self {
+        Self { items: Vec::new(), sampled: None, next_id: 0 }
+    }
+
+    pub(super) fn update(&mut self, target: Option<T>, window: &Window, cx: &App) {
+        let now = Instant::now();
+        let step = self.sampled.replace(now).map_or(0., |last| now.duration_since(last).as_secs_f32() / 0.18);
+        let immediate = cx.reduce_motion();
+        for item in &mut self.items {
+            // Sample the old direction first so a reversal starts at the displayed size.
+            item.phase = (item.phase + if item.opening { step } else { -step }).clamp(0., 1.);
+            item.opening = target.as_ref() == Some(&item.control);
+            if immediate {
+                item.phase = if item.opening { 1. } else { 0. };
+            }
+        }
+        self.items.retain(|item| item.opening || item.phase > 0.);
+        if let Some(control) = target
+            && !self.items.iter().any(|item| item.opening)
+        {
+            self.items.push(MovingControl {
+                id: self.next_id,
+                control,
+                phase: if immediate { 1. } else { 0. },
+                opening: true,
+            });
+            self.next_id += 1;
+        }
+        if self.items.iter().any(|item| !item.opening || item.phase < 1.) {
+            window.request_animation_frame();
+        }
+    }
+}
+
 impl Page {
     fn depth(&self) -> u8 {
         match self {
@@ -409,6 +463,13 @@ impl Page {
 }
 
 impl Router {
+    pub(super) fn back_preview_target(&self) -> Option<&Page> {
+        match &self.state {
+            RouteState::BackGesture(gesture) => Some(&gesture.target),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_active(&self) -> bool {
         !matches!(self.state, RouteState::Idle)
     }
@@ -419,6 +480,10 @@ impl Router {
 
     pub(super) fn is_predictive(&self) -> bool {
         matches!(self.state, RouteState::BackGesture(BackGesture { drag: None, .. }))
+    }
+
+    pub(super) fn is_cancelling_back(&self) -> bool {
+        matches!(self.state, RouteState::BackCancelling(_))
     }
 
     pub(super) fn references(&self, target: &Page) -> bool {
@@ -520,7 +585,7 @@ impl Router {
         if gesture.drag.is_some() {
             return false;
         }
-        let next = (progress.clamp(0., 1.) * PREDICTIVE_BACK_MAX_SLIDE).clamp(0., 1.);
+        let next = progress.clamp(0., 1.) * BACK_PREVIEW_TRAVEL;
         let changed = (next - gesture.progress).abs() > 1e-4;
         gesture.progress = next;
         changed
@@ -572,7 +637,7 @@ impl Router {
         self.state = RouteState::BackGesture(BackGesture {
             target,
             progress: start_fraction,
-            drag: Some(HorizontalDrag::new(x, start_fraction, width, now)),
+            drag: Some(HorizontalDrag::new(x, start_fraction / BACK_PREVIEW_TRAVEL, width, now)),
         });
     }
 
@@ -588,7 +653,7 @@ impl Router {
             return false;
         };
         let changed = drag.update(x, now);
-        gesture.progress = drag.fraction;
+        gesture.progress = drag.fraction * BACK_PREVIEW_TRAVEL;
         changed
     }
 
@@ -614,15 +679,15 @@ impl Router {
         let drag = gesture.drag.as_mut()?;
         let velocity = drag.release_velocity(x, now);
         drag.update(x, now);
-        gesture.progress = drag.fraction;
+        gesture.progress = drag.fraction * BACK_PREVIEW_TRAVEL;
         let width = drag.width;
         let commit = !cancelled
             && (velocity >= FLING_VELOCITY_PX_PER_SEC
                 || (velocity > -FLING_VELOCITY_PX_PER_SEC
-                    && gesture.progress >= BACK_COMMIT_FRACTION));
+                    && drag.fraction >= BACK_COMMIT_FRACTION));
         if commit {
             let target = gesture.target.clone();
-            Some(Ok((target, velocity, width)))
+            Some(Ok((target, velocity * BACK_PREVIEW_TRAVEL, width)))
         } else {
             self.cancel_back_at(now);
             Some(Err(()))
@@ -723,6 +788,16 @@ impl Router {
             }
         }
     }
+}
+
+pub(super) fn edge_divider(ui: Ui, opacity: f32) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .w(px(1.))
+        .bg(rgb(ui.colors.border).opacity(opacity))
 }
 
 impl Mobile {
@@ -856,15 +931,7 @@ impl Mobile {
             .inset_0()
             .occlude()
             .bg(rgba(ui.colors.modal_overlay).opacity(position * 0.65))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left_0()
-                    .w(px(1.))
-                    .bg(rgb(ui.colors.border).opacity(position)),
-            )
+            .child(edge_divider(ui, position))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.drawer.set_open(false);
                 this.sync_back(cx);
@@ -988,7 +1055,8 @@ impl Mobile {
 
 #[cfg(test)]
 mod tests {
-    use super::Drawer;
+    use super::{BACK_PREVIEW_TRAVEL, Drawer, RouteState, Router};
+    use crate::Page;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1035,5 +1103,37 @@ mod tests {
         drawer.update_drag_at(240., t0 + Duration::from_millis(20));
         drawer.end_drag_at(240., true, t0 + Duration::from_millis(30));
         assert!(!drawer.open);
+    }
+
+    #[test]
+    fn damped_back_drag_commits_using_finger_travel() {
+        let mut route = Router::default();
+        let start = Instant::now();
+        let release = start + Duration::from_millis(400);
+        route.begin_back_drag_at(Page::Settings, 0., 400., start);
+        route.update_back_drag_at(160., start + Duration::from_millis(200));
+        let Some(Ok((target, velocity, width))) = route.end_back_drag_at(160., false, release) else {
+            panic!("a slow swipe across 40% of the screen should commit");
+        };
+        route.transition_at(Page::Devices, &target, true, velocity, width, release);
+        let RouteState::Animating(animation) = route.state else {
+            panic!("expected the rest of the return animation");
+        };
+        assert!((animation.start_progress - 0.4 * BACK_PREVIEW_TRAVEL).abs() < 1e-4);
+    }
+
+    #[test]
+    fn grabbing_a_cancelling_back_preview_preserves_its_position() {
+        let mut route = Router::default();
+        let now = Instant::now();
+        route.begin_predictive_back(Page::Settings);
+        route.update_predictive_back(0.8);
+        route.cancel_back_at(now);
+        route.begin_back_drag_at(Page::Settings, 50., 400., now);
+        route.update_back_drag_at(90., now + Duration::from_millis(20));
+        let RouteState::BackGesture(gesture) = route.state else {
+            panic!("expected a new drag");
+        };
+        assert!((gesture.progress - 0.9 * BACK_PREVIEW_TRAVEL).abs() < 1e-4);
     }
 }
