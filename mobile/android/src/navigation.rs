@@ -1,40 +1,727 @@
 use super::*;
 use paxri_ui::components::{ButtonVariant::Ghost, Icon, heading};
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+const DRAWER_TRANSITION_SECS: f32 = 0.24;
+const ROUTE_SLIDE_SECS: f32 = 0.25;
+const ROUTE_FADE_SECS: f32 = 0.16;
+const MIN_SETTLE_SECS: f32 = 0.09;
+const MAX_SETTLE_SECS: f32 = 0.26;
+/// Horizontal release speed (logical px/s) that commits a drag in the fling direction.
+const FLING_VELOCITY_PX_PER_SEC: f32 = 380.;
+/// Hysteresis threshold for slow releases without a fling.
+const OPEN_COMMIT_FRACTION: f32 = 0.35;
+const CLOSE_COMMIT_FRACTION: f32 = 0.65;
+const BACK_COMMIT_FRACTION: f32 = 0.35;
+/// Maximum visual slide ratio during system predictive back before release.
+const PREDICTIVE_BACK_MAX_SLIDE: f32 = 0.65;
+const PREDICTIVE_DRAWER_MAX_CLOSE: f32 = 0.75;
+/// Underlying page parallax and scrim intensity during horizontal route slides.
+pub(super) const ROUTE_PARALLAX: f32 = 0.28;
+pub(super) const ROUTE_SCRIM_ALPHA: f32 = 0.35;
+/// A pause longer than this before lifting cancels release fling velocity.
+const VELOCITY_STOPPED_GAP: Duration = Duration::from_millis(50);
+const VELOCITY_WINDOW: Duration = Duration::from_millis(100);
+const MAX_VELOCITY_SAMPLES: usize = 12;
+
+struct HorizontalDrag {
+    anchor_x: f32,
+    start_fraction: f32,
+    width: f32,
+    fraction: f32,
+    samples: VecDeque<(Instant, f32)>,
+}
+
+impl HorizontalDrag {
+    fn new(x: f32, start_fraction: f32, width: f32, now: Instant) -> Self {
+        let mut samples = VecDeque::with_capacity(MAX_VELOCITY_SAMPLES);
+        samples.push_back((now, x));
+        Self {
+            anchor_x: x,
+            start_fraction,
+            width,
+            fraction: start_fraction,
+            samples,
+        }
+    }
+
+    fn update(&mut self, x: f32, now: Instant) -> bool {
+        self.record_sample(x, now);
+        let raw = self.start_fraction + (x - self.anchor_x) / self.width;
+        let next = if raw <= 0. {
+            // Re-anchor at the edge so reversing direction responds immediately.
+            self.anchor_x = x;
+            self.start_fraction = 0.;
+            0.
+        } else if raw >= 1. {
+            self.anchor_x = x;
+            self.start_fraction = 1.;
+            1.
+        } else {
+            raw
+        };
+        let changed = (next - self.fraction).abs() > 1e-4;
+        self.fraction = next;
+        changed
+    }
+
+    fn record_sample(&mut self, x: f32, now: Instant) {
+        self.samples.push_back((now, x));
+        while self.samples.len() > MAX_VELOCITY_SAMPLES {
+            self.samples.pop_front();
+        }
+        while self.samples.len() > 2
+            && self
+                .samples
+                .front()
+                .is_some_and(|(t, _)| now.saturating_duration_since(*t) > VELOCITY_WINDOW)
+        {
+            self.samples.pop_front();
+        }
+    }
+
+    fn release_velocity(&self, release_x: f32, now: Instant) -> f32 {
+        let Some(&(last_t, last_x)) = self.samples.back() else {
+            return 0.;
+        };
+        if now.saturating_duration_since(last_t) > VELOCITY_STOPPED_GAP {
+            return 0.;
+        }
+        if self.samples.len() == 1 {
+            let dt = now.saturating_duration_since(last_t).as_secs_f32();
+            return if dt >= 0.004 {
+                (release_x - last_x) / dt
+            } else {
+                0.
+            };
+        }
+        let first = self
+            .samples
+            .iter()
+            .find(|(t, _)| now.saturating_duration_since(*t) <= VELOCITY_WINDOW)
+            .copied()
+            .unwrap_or((last_t, last_x));
+        let dt = last_t.saturating_duration_since(first.0).as_secs_f32();
+        if dt < 0.004 {
+            return 0.;
+        }
+        (last_x - first.1) / dt
+    }
+}
+
+fn settle_duration(base_secs: f32, distance: f32, width: f32, toward_velocity: f32) -> f32 {
+    let base = (base_secs * distance.sqrt()).clamp(MIN_SETTLE_SECS, MAX_SETTLE_SECS);
+    if toward_velocity > 200. && width > 1. {
+        let remaining_px = distance * width;
+        (2.5 * remaining_px / toward_velocity).clamp(MIN_SETTLE_SECS, base)
+    } else {
+        base
+    }
+}
+
+struct DrawerTransition {
+    start: Option<Instant>,
+    from: f32,
+    duration: f32,
+}
 
 #[derive(Default)]
 pub(super) struct Drawer {
     pub(super) open: bool,
-    transition: Option<(Instant, f32)>,
+    transition: Option<DrawerTransition>,
+    drag: Option<HorizontalDrag>,
+    predictive: Option<f32>,
 }
 
 impl Drawer {
-    fn fraction(&self) -> f32 {
+    pub(super) fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub(super) fn is_predictive(&self) -> bool {
+        self.predictive.is_some()
+    }
+
+    pub(super) fn is_visible(&self, position: f32) -> bool {
+        self.open || self.drag.is_some() || self.predictive.is_some() || position > 0.
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        self.open
+            || self.drag.is_some()
+            || self.predictive.is_some()
+            || self.transition.is_some()
+    }
+
+    fn fraction_at(&self, now: Instant) -> f32 {
+        if let Some(drag) = &self.drag {
+            return drag.fraction;
+        }
+        if let Some(fraction) = self.predictive {
+            return fraction;
+        }
         let target = if self.open { 1. } else { 0. };
-        let Some((start, from)) = self.transition else {
+        let Some(transition) = &self.transition else {
             return target;
         };
-        let remaining = (1. - start.elapsed().as_secs_f32() / 0.20).clamp(0., 1.);
-        target + (from - target) * remaining.powi(3)
+        let Some(start) = transition.start else {
+            return transition.from;
+        };
+        let elapsed = now.saturating_duration_since(start).as_secs_f32();
+        let remaining = (1. - elapsed / transition.duration).clamp(0., 1.);
+        target + (transition.from - target) * remaining.powi(3)
     }
 
     pub(super) fn set_open(&mut self, open: bool) {
-        if self.open != open {
-            self.transition = Some((Instant::now(), self.fraction()));
-            self.open = open;
+        self.set_open_at(open, Instant::now());
+    }
+
+    fn set_open_at(&mut self, open: bool, now: Instant) {
+        let from_motion = self.drag.is_some() || self.predictive.is_some();
+        let from = self.fraction_at(now);
+        self.drag = None;
+        self.predictive = None;
+        let target = if open { 1. } else { 0. };
+        self.open = open;
+        let distance = (target - from).abs();
+        if distance <= 1e-4 {
+            self.transition = None;
+            return;
+        }
+        let duration = (DRAWER_TRANSITION_SECS * distance.sqrt())
+            .clamp(MIN_SETTLE_SECS, DRAWER_TRANSITION_SECS);
+        self.transition = Some(DrawerTransition {
+            // Defer clock start until the first painted frame when starting from rest
+            // so initial glyph/SVG uploads do not eat into the transition timeline.
+            start: from_motion.then_some(now),
+            from,
+            duration,
+        });
+    }
+
+    pub(super) fn begin_predictive_back(&mut self) -> bool {
+        if !self.open {
+            return false;
+        }
+        self.drag = None;
+        self.transition = None;
+        self.predictive = Some(1.);
+        true
+    }
+
+    pub(super) fn update_predictive_back(&mut self, progress: f32) -> bool {
+        let Some(current) = self.predictive.as_mut() else {
+            return false;
+        };
+        let next = (1. - progress.clamp(0., 1.) * PREDICTIVE_DRAWER_MAX_CLOSE).clamp(0., 1.);
+        let changed = (next - *current).abs() > 1e-4;
+        *current = next;
+        changed
+    }
+
+    pub(super) fn cancel_predictive_back(&mut self) -> bool {
+        let Some(from) = self.predictive.take() else {
+            return false;
+        };
+        let now = Instant::now();
+        let target = if self.open { 1. } else { 0. };
+        let distance = (target - from).abs();
+        if distance > 1e-4 {
+            let duration = (DRAWER_TRANSITION_SECS * distance.sqrt())
+                .clamp(MIN_SETTLE_SECS, DRAWER_TRANSITION_SECS);
+            self.transition = Some(DrawerTransition {
+                start: Some(now),
+                from,
+                duration,
+            });
+        } else {
+            self.transition = None;
+        }
+        true
+    }
+
+    pub(super) fn begin_drag(&mut self, x: f32, width: f32, reduce_motion: bool) {
+        self.begin_drag_at(x, width, reduce_motion, Instant::now());
+    }
+
+    fn begin_drag_at(&mut self, x: f32, width: f32, reduce_motion: bool, now: Instant) {
+        if width <= 1. {
+            return;
+        }
+        let start_fraction = if reduce_motion {
+            if self.open { 1. } else { 0. }
+        } else {
+            self.fraction_at(now)
+        };
+        self.transition = None;
+        self.predictive = None;
+        self.drag = Some(HorizontalDrag::new(x, start_fraction, width, now));
+    }
+
+    pub(super) fn update_drag(&mut self, x: f32) -> bool {
+        self.update_drag_at(x, Instant::now())
+    }
+
+    fn update_drag_at(&mut self, x: f32, now: Instant) -> bool {
+        self.drag
+            .as_mut()
+            .is_some_and(|drag| drag.update(x, now))
+    }
+
+    pub(super) fn end_drag(&mut self, x: f32, cancelled: bool) -> bool {
+        self.end_drag_at(x, cancelled, Instant::now())
+    }
+
+    fn end_drag_at(&mut self, x: f32, cancelled: bool, now: Instant) -> bool {
+        let Some(mut drag) = self.drag.take() else {
+            return false;
+        };
+        let velocity = drag.release_velocity(x, now);
+        drag.update(x, now);
+        let fraction = drag.fraction;
+        let target_open = if cancelled {
+            self.open
+        } else if velocity >= FLING_VELOCITY_PX_PER_SEC {
+            true
+        } else if velocity <= -FLING_VELOCITY_PX_PER_SEC {
+            false
+        } else if self.open {
+            fraction > CLOSE_COMMIT_FRACTION
+        } else {
+            fraction >= OPEN_COMMIT_FRACTION
+        };
+        self.open = target_open;
+        let target = if target_open { 1. } else { 0. };
+        let distance = (target - fraction).abs();
+        if distance <= 1e-4 {
+            self.transition = None;
+            return true;
+        }
+        let toward_velocity = if target_open { velocity } else { -velocity };
+        let duration = settle_duration(DRAWER_TRANSITION_SECS, distance, drag.width, toward_velocity);
+        self.transition = Some(DrawerTransition {
+            start: Some(now),
+            from: fraction,
+            duration,
+        });
+        true
+    }
+
+    pub(super) fn position(&mut self, window: &Window, cx: &App) -> f32 {
+        if let Some(drag) = &self.drag {
+            return drag.fraction;
+        }
+        let target = if self.open { 1. } else { 0. };
+        if cx.reduce_motion() {
+            self.transition = None;
+            return target;
+        }
+        if let Some(fraction) = self.predictive {
+            return fraction;
+        }
+        let now = Instant::now();
+        if let Some(transition) = &mut self.transition
+            && transition.start.is_none()
+        {
+            transition.start = Some(now);
+        }
+        let position = self.fraction_at(now);
+        if (position - target).abs() > 1e-4 {
+            window.request_animation_frame();
+            position
+        } else {
+            self.transition = None;
+            target
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RouteKind {
+    Push,
+    Pop,
+    CrossFade,
+}
+
+pub(super) struct RouteFrame {
+    pub(super) under: Page,
+    pub(super) over: Page,
+    pub(super) kind: RouteKind,
+    pub(super) progress: f32,
+    pub(super) active_is_over: bool,
+    pub(super) interactive_over: bool,
+}
+
+struct RouteAnimation {
+    from: Page,
+    kind: RouteKind,
+    start: Option<Instant>,
+    start_progress: f32,
+    duration: f32,
+}
+
+struct BackGesture {
+    target: Page,
+    progress: f32,
+    drag: Option<HorizontalDrag>,
+}
+
+struct BackCancel {
+    target: Page,
+    start: Instant,
+    from: f32,
+    duration: f32,
+}
+
+#[derive(Default)]
+enum RouteState {
+    #[default]
+    Idle,
+    Animating(RouteAnimation),
+    BackGesture(BackGesture),
+    BackCancelling(BackCancel),
+}
+
+#[derive(Default)]
+pub(super) struct Router {
+    state: RouteState,
+}
+
+impl Page {
+    fn depth(&self) -> u8 {
+        match self {
+            Page::Devices
+            | Page::PairingMenu
+            | Page::Sessions(None)
+            | Page::Forwards(None)
+            | Page::Settings => 0,
+            Page::Peer(_) | Page::ForwardEdit { scope: None, .. } => 1,
+            Page::SettingsCategory(
+                keybar::SECTION | paxri_ui::settings::catalog::SHORTCUTS,
+            ) => 2,
+            Page::SettingsCategory(_) => 1,
+            Page::Sessions(Some(_)) | Page::Forwards(Some(_)) => 2,
+            Page::ForwardEdit { scope: Some(_), .. } => 3,
+            Page::Terminal(_) => 4,
+        }
+    }
+}
+
+impl Router {
+    pub(super) fn is_active(&self) -> bool {
+        !matches!(self.state, RouteState::Idle)
+    }
+
+    pub(super) fn is_dragging(&self) -> bool {
+        matches!(self.state, RouteState::BackGesture(BackGesture { drag: Some(_), .. }))
+    }
+
+    pub(super) fn is_predictive(&self) -> bool {
+        matches!(self.state, RouteState::BackGesture(BackGesture { drag: None, .. }))
+    }
+
+    pub(super) fn references(&self, target: &Page) -> bool {
+        match &self.state {
+            RouteState::Idle => false,
+            RouteState::Animating(anim) => anim.from == *target,
+            RouteState::BackGesture(gesture) => gesture.target == *target,
+            RouteState::BackCancelling(cancel) => cancel.target == *target,
         }
     }
 
-    pub(super) fn position(&self, window: &Window, cx: &App) -> f32 {
-        let target = if self.open { 1. } else { 0. };
-        if cx.reduce_motion() {
-            return target;
+    pub(super) fn clear(&mut self) {
+        self.state = RouteState::Idle;
+    }
+
+    /// Starts a transition when navigating from `from` to `to`.
+    /// If an interactive back gesture was already targeting `to`, hands off smoothly from its current progress.
+    pub(super) fn transition(&mut self, from: Page, to: &Page, explicit_back: bool) {
+        self.transition_at(from, to, explicit_back, 0., 0., Instant::now());
+    }
+
+    fn transition_at(
+        &mut self,
+        from: Page,
+        to: &Page,
+        explicit_back: bool,
+        velocity: f32,
+        width: f32,
+        now: Instant,
+    ) {
+        if from == *to
+            || matches!(
+                (&from, to),
+                (Page::Devices, Page::PairingMenu) | (Page::PairingMenu, Page::Devices)
+            )
+        {
+            self.state = RouteState::Idle;
+            return;
         }
-        let position = self.fraction();
-        if position != target {
-            window.request_animation_frame();
+        let gesture_progress = match &self.state {
+            RouteState::BackGesture(gesture) if gesture.target == *to => Some(gesture.progress),
+            RouteState::BackCancelling(cancel) if cancel.target == *to => {
+                let elapsed = now.saturating_duration_since(cancel.start).as_secs_f32();
+                let t = (elapsed / cancel.duration).clamp(0., 1.);
+                Some(cancel.from * (1. - t).powi(3))
+            }
+            _ => None,
+        };
+        if let Some(start_progress) = gesture_progress {
+            let remaining = (1. - start_progress).clamp(0., 1.);
+            if remaining <= 1e-4 {
+                self.state = RouteState::Idle;
+                return;
+            }
+            let duration = settle_duration(ROUTE_SLIDE_SECS, remaining, width, velocity);
+            self.state = RouteState::Animating(RouteAnimation {
+                from,
+                kind: RouteKind::Pop,
+                start: Some(now),
+                start_progress,
+                duration,
+            });
+            return;
         }
-        position
+        let from_depth = from.depth();
+        let to_depth = to.depth();
+        let kind = if to_depth > from_depth {
+            RouteKind::Push
+        } else if to_depth < from_depth || explicit_back {
+            RouteKind::Pop
+        } else {
+            RouteKind::CrossFade
+        };
+        let duration = match kind {
+            RouteKind::CrossFade => ROUTE_FADE_SECS,
+            RouteKind::Push | RouteKind::Pop => ROUTE_SLIDE_SECS,
+        };
+        self.state = RouteState::Animating(RouteAnimation {
+            from,
+            kind,
+            start: None,
+            start_progress: 0.,
+            duration,
+        });
+    }
+
+    pub(super) fn begin_predictive_back(&mut self, target: Page) {
+        self.state = RouteState::BackGesture(BackGesture {
+            target,
+            progress: 0.,
+            drag: None,
+        });
+    }
+
+    pub(super) fn update_predictive_back(&mut self, progress: f32) -> bool {
+        let RouteState::BackGesture(gesture) = &mut self.state else {
+            return false;
+        };
+        if gesture.drag.is_some() {
+            return false;
+        }
+        let next = (progress.clamp(0., 1.) * PREDICTIVE_BACK_MAX_SLIDE).clamp(0., 1.);
+        let changed = (next - gesture.progress).abs() > 1e-4;
+        gesture.progress = next;
+        changed
+    }
+
+    pub(super) fn cancel_predictive_back(&mut self) -> bool {
+        self.cancel_back_at(Instant::now())
+    }
+
+    fn cancel_back_at(&mut self, now: Instant) -> bool {
+        let state = std::mem::replace(&mut self.state, RouteState::Idle);
+        match state {
+            RouteState::BackGesture(gesture) => {
+                if gesture.progress > 1e-4 {
+                    let duration = (ROUTE_SLIDE_SECS * gesture.progress.sqrt())
+                        .clamp(MIN_SETTLE_SECS, MAX_SETTLE_SECS);
+                    self.state = RouteState::BackCancelling(BackCancel {
+                        target: gesture.target,
+                        start: now,
+                        from: gesture.progress,
+                        duration,
+                    });
+                }
+                true
+            }
+            other => {
+                self.state = other;
+                false
+            }
+        }
+    }
+
+    pub(super) fn begin_back_drag(&mut self, target: Page, x: f32, width: f32) {
+        self.begin_back_drag_at(target, x, width, Instant::now());
+    }
+
+    fn begin_back_drag_at(&mut self, target: Page, x: f32, width: f32, now: Instant) {
+        if width <= 1. {
+            return;
+        }
+        let start_fraction = match &self.state {
+            RouteState::BackCancelling(cancel) if cancel.target == target => {
+                let elapsed = now.saturating_duration_since(cancel.start).as_secs_f32();
+                let t = (elapsed / cancel.duration).clamp(0., 1.);
+                cancel.from * (1. - t).powi(3)
+            }
+            _ => 0.,
+        };
+        self.state = RouteState::BackGesture(BackGesture {
+            target,
+            progress: start_fraction,
+            drag: Some(HorizontalDrag::new(x, start_fraction, width, now)),
+        });
+    }
+
+    pub(super) fn update_back_drag(&mut self, x: f32) -> bool {
+        self.update_back_drag_at(x, Instant::now())
+    }
+
+    fn update_back_drag_at(&mut self, x: f32, now: Instant) -> bool {
+        let RouteState::BackGesture(gesture) = &mut self.state else {
+            return false;
+        };
+        let Some(drag) = gesture.drag.as_mut() else {
+            return false;
+        };
+        let changed = drag.update(x, now);
+        gesture.progress = drag.fraction;
+        changed
+    }
+
+    /// Completes an in-page horizontal swipe-back drag.
+    /// Returns `Some((target, velocity, width))` if the swipe committed back navigation.
+    pub(super) fn end_back_drag(
+        &mut self,
+        x: f32,
+        cancelled: bool,
+    ) -> Option<Result<(Page, f32, f32), ()>> {
+        self.end_back_drag_at(x, cancelled, Instant::now())
+    }
+
+    fn end_back_drag_at(
+        &mut self,
+        x: f32,
+        cancelled: bool,
+        now: Instant,
+    ) -> Option<Result<(Page, f32, f32), ()>> {
+        let RouteState::BackGesture(gesture) = &mut self.state else {
+            return None;
+        };
+        let drag = gesture.drag.as_mut()?;
+        let velocity = drag.release_velocity(x, now);
+        drag.update(x, now);
+        gesture.progress = drag.fraction;
+        let width = drag.width;
+        let commit = !cancelled
+            && (velocity >= FLING_VELOCITY_PX_PER_SEC
+                || (velocity > -FLING_VELOCITY_PX_PER_SEC
+                    && gesture.progress >= BACK_COMMIT_FRACTION));
+        if commit {
+            let target = gesture.target.clone();
+            Some(Ok((target, velocity, width)))
+        } else {
+            self.cancel_back_at(now);
+            Some(Err(()))
+        }
+    }
+
+    pub(super) fn commit_back_drag(&mut self, from: Page, to: &Page, velocity: f32, width: f32) {
+        self.transition_at(from, to, true, velocity, width, Instant::now());
+    }
+
+    pub(super) fn frame(
+        &mut self,
+        current: &Page,
+        window: &Window,
+        cx: &App,
+    ) -> Option<RouteFrame> {
+        let reduce_motion = cx.reduce_motion();
+        let now = Instant::now();
+        match &mut self.state {
+            RouteState::Idle => None,
+            RouteState::Animating(anim) => {
+                if reduce_motion {
+                    self.state = RouteState::Idle;
+                    return None;
+                }
+                let start = *anim.start.get_or_insert(now);
+                let elapsed = now.saturating_duration_since(start).as_secs_f32();
+                let t = (elapsed / anim.duration).clamp(0., 1.);
+                if t >= 1. {
+                    self.state = RouteState::Idle;
+                    return None;
+                }
+                window.request_animation_frame();
+                let eased = 1. - (1. - t).powi(3);
+                let progress = anim.start_progress + (1. - anim.start_progress) * eased;
+                let frame = match anim.kind {
+                    RouteKind::Push => RouteFrame {
+                        under: anim.from.clone(),
+                        over: current.clone(),
+                        kind: RouteKind::Push,
+                        progress,
+                        active_is_over: true,
+                        interactive_over: true,
+                    },
+                    RouteKind::Pop => RouteFrame {
+                        under: current.clone(),
+                        over: anim.from.clone(),
+                        kind: RouteKind::Pop,
+                        progress,
+                        active_is_over: false,
+                        interactive_over: false,
+                    },
+                    RouteKind::CrossFade => RouteFrame {
+                        under: anim.from.clone(),
+                        over: current.clone(),
+                        kind: RouteKind::CrossFade,
+                        progress,
+                        active_is_over: true,
+                        interactive_over: true,
+                    },
+                };
+                Some(frame)
+            }
+            RouteState::BackGesture(gesture) => {
+                if reduce_motion {
+                    return None;
+                }
+                Some(RouteFrame {
+                    under: gesture.target.clone(),
+                    over: current.clone(),
+                    kind: RouteKind::Pop,
+                    progress: gesture.progress,
+                    active_is_over: true,
+                    interactive_over: false,
+                })
+            }
+            RouteState::BackCancelling(cancel) => {
+                if reduce_motion {
+                    self.state = RouteState::Idle;
+                    return None;
+                }
+                let elapsed = now.saturating_duration_since(cancel.start).as_secs_f32();
+                let t = (elapsed / cancel.duration).clamp(0., 1.);
+                let progress = cancel.from * (1. - t).powi(3);
+                if t >= 1. || progress <= 1e-4 {
+                    self.state = RouteState::Idle;
+                    return None;
+                }
+                window.request_animation_frame();
+                Some(RouteFrame {
+                    under: cancel.target.clone(),
+                    over: current.clone(),
+                    kind: RouteKind::Pop,
+                    progress,
+                    active_is_over: true,
+                    interactive_over: false,
+                })
+            }
+        }
     }
 }
 
@@ -43,9 +730,11 @@ impl Mobile {
         &self,
         position: f32,
         width: f32,
+        edges: [f32; 4],
         ui: Ui,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
+        let [left, top, _, bottom] = edges;
         let close = || {
             cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.drawer.set_open(false);
@@ -75,31 +764,26 @@ impl Mobile {
                 cx.notify();
             }))
         };
-        let scrim = div()
-            .id("navigation-scrim")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(rgba(ui.colors.modal_overlay).opacity(position))
-            .on_click(close());
-        let panel = div()
+        // Subtle parallax glide behind the sliding main screen.
+        let parallax_x = -width * 0.25 * (1. - position);
+        div()
             .id("navigation-drawer")
             .role(Role::Navigation)
             .aria_label("Navigation")
             .absolute()
             .top_0()
             .bottom_0()
-            .left(px(width * (position - 1.)))
+            .left(px(parallax_x))
             .w(px(width))
-            .occlude()
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
             .bg(rgb(ui.colors.card))
-            .border_r_1()
-            .border_color(rgb(ui.colors.border))
             .flex()
             .flex_col()
-            .p_3()
+            .pl(px(left + 12.))
+            .pr_3()
+            .pt(px(top + 12.))
+            .pb(px(bottom + 12.))
             .gap_2()
             .child(
                 div()
@@ -127,7 +811,12 @@ impl Mobile {
                 Icon::Monitor,
                 Page::Devices,
             ))
-            .child(destination("nav-sessions", "Sessions", Icon::Terminal, Page::Sessions(None)))
+            .child(destination(
+                "nav-sessions",
+                "Sessions",
+                Icon::Terminal,
+                Page::Sessions(None),
+            ))
             .child(destination(
                 "nav-forwards",
                 "Port forwarding",
@@ -152,12 +841,199 @@ impl Mobile {
                     GatewayStatus::Stopped => "Gateway stopped",
                     GatewayStatus::Failed(_) => "Gateway offline",
                 }),
-            )));
+            )))
+    }
+
+    pub(super) fn navigation_scrim(
+        &self,
+        position: f32,
+        ui: Ui,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         div()
+            .id("navigation-scrim")
             .absolute()
             .inset_0()
-            .overflow_hidden()
-            .child(scrim)
-            .child(panel)
+            .occlude()
+            .bg(rgba(ui.colors.modal_overlay).opacity(position * 0.65))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(1.))
+                    .bg(rgb(ui.colors.border).opacity(position)),
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.drawer.set_open(false);
+                this.sync_back(cx);
+                cx.notify();
+            }))
+    }
+
+    pub(super) fn drawer_gesture_layer(
+        &self,
+        drawer_width: f32,
+        viewport_width: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let view = cx.entity();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let x = f32::from(event.position.x);
+                    match event.phase {
+                        TouchPhase::Started => {
+                            let dx = f32::from(event.position.x - event.start_position.x);
+                            let dy = f32::from(event.position.y - event.start_position.y);
+                            // Skip touch-down offers so taps and vertical scrolls proceed untouched.
+                            if dx == 0. {
+                                return;
+                            }
+                            let claimed = view.update(cx, |this, cx| {
+                                if this.modal.is_some() || DropdownState::has_open(cx) {
+                                    return false;
+                                }
+                                let drawer_active = this.drawer.is_active();
+                                if drawer_active {
+                                    if drawer_width <= 1. || dx.abs() <= dy.abs() {
+                                        return false;
+                                    }
+                                    this.drawer.begin_drag(x, drawer_width, cx.reduce_motion());
+                                    cx.notify();
+                                    return true;
+                                }
+                                if dx <= 0. || dx < dy.abs() * 1.25 {
+                                    return false;
+                                }
+                                if this.can_open_drawer(cx) && drawer_width > 1. {
+                                    this.drawer.begin_drag(x, drawer_width, cx.reduce_motion());
+                                    cx.notify();
+                                    return true;
+                                }
+                                if this.can_swipe_back(cx)
+                                    && viewport_width > 1.
+                                    && let Some(target) = this.back_target()
+                                {
+                                    this.route.begin_back_drag(target, x, viewport_width);
+                                    cx.notify();
+                                    return true;
+                                }
+                                false
+                            });
+                            if claimed {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                        }
+                        TouchPhase::Moved => {
+                            let handled = view.update(cx, |this, cx| {
+                                if this.drawer.is_dragging() {
+                                    if this.drawer.update_drag(x) {
+                                        cx.notify();
+                                    }
+                                    return true;
+                                }
+                                if this.route.is_dragging() {
+                                    if this.route.update_back_drag(x) {
+                                        cx.notify();
+                                    }
+                                    return true;
+                                }
+                                false
+                            });
+                            if handled {
+                                cx.stop_propagation();
+                            }
+                        }
+                        TouchPhase::Ended | TouchPhase::Cancelled => {
+                            let cancelled = event.phase == TouchPhase::Cancelled;
+                            let handled = view.update(cx, |this, cx| {
+                                let was_open = this.drawer.open;
+                                if this.drawer.end_drag(x, cancelled) {
+                                    if !was_open && this.drawer.open {
+                                        this.dismiss_keyboard(Some(window), cx);
+                                    }
+                                    this.sync_back(cx);
+                                    cx.notify();
+                                    return true;
+                                }
+                                if let Some(result) = this.route.end_back_drag(x, cancelled) {
+                                    if let Ok((target, velocity, width)) = result {
+                                        this.commit_swipe_back(target, velocity, width, cx);
+                                    }
+                                    cx.notify();
+                                    return true;
+                                }
+                                false
+                            });
+                            if handled {
+                                cx.stop_propagation();
+                            }
+                        }
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Drawer;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn drag_follows_finger_and_reanchors_at_edges() {
+        let mut drawer = Drawer::default();
+        let t0 = Instant::now();
+        drawer.begin_drag_at(20., 300., false, t0);
+        assert_eq!(drawer.fraction_at(t0), 0.);
+
+        assert!(drawer.update_drag_at(170., t0 + Duration::from_millis(16)));
+        assert!((drawer.fraction_at(t0 + Duration::from_millis(16)) - 0.5).abs() < 1e-4);
+
+        // Overshoot past 1.0, then reverse: should respond on the very next pixel without dead zone.
+        assert!(drawer.update_drag_at(400., t0 + Duration::from_millis(32)));
+        assert_eq!(drawer.fraction_at(t0 + Duration::from_millis(32)), 1.);
+        assert!(drawer.update_drag_at(370., t0 + Duration::from_millis(48)));
+        assert!((drawer.fraction_at(t0 + Duration::from_millis(48)) - 0.9).abs() < 1e-4);
+    }
+
+    #[test]
+    fn slow_release_uses_hysteresis_and_fast_flick_commits() {
+        let mut drawer = Drawer::default();
+        let t0 = Instant::now();
+
+        // Slow drag to 40% from closed -> commits open.
+        drawer.begin_drag_at(0., 300., false, t0);
+        drawer.update_drag_at(120., t0 + Duration::from_millis(200));
+        drawer.end_drag_at(120., false, t0 + Duration::from_millis(300));
+        assert!(drawer.open);
+
+        // Fast short flick left from open -> commits closed despite staying above 65%.
+        let t1 = t0 + Duration::from_secs(1);
+        drawer.begin_drag_at(250., 300., false, t1);
+        drawer.update_drag_at(210., t1 + Duration::from_millis(20));
+        drawer.end_drag_at(200., false, t1 + Duration::from_millis(30));
+        assert!(!drawer.open);
+    }
+
+    #[test]
+    fn cancelled_drag_restores_previous_state() {
+        let mut drawer = Drawer::default();
+        let t0 = Instant::now();
+        drawer.begin_drag_at(0., 300., false, t0);
+        drawer.update_drag_at(240., t0 + Duration::from_millis(20));
+        drawer.end_drag_at(240., true, t0 + Duration::from_millis(30));
+        assert!(!drawer.open);
     }
 }

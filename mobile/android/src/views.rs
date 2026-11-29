@@ -9,6 +9,45 @@ use paxri_ui::connections::presence_detail;
 use paxri_ui::terminal::display;
 use paxri_ui::theme::{TextRole, TypographyExt};
 
+fn edge_shadow(x: f32, alpha: f32) -> Div {
+    let alpha = alpha.clamp(0., 1.);
+    // Three narrow translucent strips approximate a soft left-edge drop shadow without
+    // incurring a full-screen SDF shadow blur pass on mobile GPUs.
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(x - 12.))
+        .w(px(12.))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(12.))
+                .bg(rgba(0x00000012).opacity(alpha)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(6.))
+                .bg(rgba(0x0000001c).opacity(alpha)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(2.))
+                .bg(rgba(0x00000028).opacity(alpha)),
+        )
+}
+
 fn app_bar_height(window: &Window) -> f32 {
     // Keep room for both title lines when the system accessibility text size increases.
     (2.75 * f32::from(window.rem_size()) + 8.).max(56.)
@@ -63,8 +102,8 @@ impl ScrollSource for TerminalHistory {
 }
 
 impl Mobile {
-    fn app_bar(&self, ui: Ui, window: &Window, cx: &Context<Self>) -> Div {
-        let (title, subtitle, back, end) = match &self.page {
+    fn app_bar(&self, page: &Page, ui: Ui, window: &Window, cx: &Context<Self>) -> Div {
+        let (title, subtitle, back, end) = match page {
             Page::Devices | Page::PairingMenu => {
                 let total = self.peers.len();
                 let connected = self
@@ -183,7 +222,7 @@ impl Mobile {
                 )
             }
         };
-        let terminal_bell = matches!(self.page, Page::Terminal(id) if self.sessions.get(&id).is_some_and(|s| s.bell.is_ringing()));
+        let terminal_bell = matches!(page, Page::Terminal(id) if self.sessions.get(id).is_some_and(|s| s.bell.is_ringing()));
         div()
             .w_full()
             .h(px(app_bar_height(window)))
@@ -212,7 +251,8 @@ impl Mobile {
                     .role(Role::Button)
                     .aria_label("Open navigation menu")
                     .aria_expanded(self.drawer.open)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dismiss_keyboard(Some(window), cx);
                         this.drawer.set_open(true);
                         this.sync_back(cx);
                         cx.notify();
@@ -570,7 +610,7 @@ impl Mobile {
             })
     }
 
-    fn terminal(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn terminal(&mut self, id: u64, active: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let toolbar = keybar_height(window, &self.keybar);
         let connected = self.session_connected(id);
         let s = self.sessions.get_mut(&id).expect("active terminal session");
@@ -598,8 +638,17 @@ impl Mobile {
                 ]
                 .map(|v| (f32::from(v) * scale).round() as i32);
                 sizing.update(cx, |this, cx| {
+                    if !active || this.page != Page::Terminal(id) {
+                        return;
+                    }
                     if this.modal.is_some() {
                         this.set_touch_area(0, [0; 5], this.keybar.clone(), false);
+                        return;
+                    }
+                    if this.route.is_active() {
+                        // The native touch surface moves out of view, but the IME still belongs to this session.
+                        this.set_touch_area(id, [0; 5], this.keybar.clone(), false);
+                        this.selection_handles = None;
                         return;
                     }
                     let touchable = !DropdownState::has_open(cx);
@@ -842,87 +891,232 @@ impl Render for Mobile {
                 Err(error) => log::warn!("Setting system bar icon appearance: {error}"),
             }
         }
-        let devices = matches!(self.page, Page::Devices | Page::PairingMenu);
-        let expanded = self.page == Page::PairingMenu;
-        let show_add_rule = matches!(&self.page, Page::Forwards(_))
-            && self.can_add_rule(self.forward_filters.scope.device.as_deref());
+        let page_sheet = |this: &mut Mobile,
+                          id: &'static str,
+                          page: &Page,
+                          active: bool,
+                          window: &mut Window,
+                          cx: &mut Context<Self>| {
+            let devices = matches!(page, Page::Devices | Page::PairingMenu);
+            let expanded = *page == Page::PairingMenu;
+            let show_add_rule = matches!(page, Page::Forwards(_))
+                && this.can_add_rule(this.forward_filters.scope.device.as_deref());
+            let body = match page.clone() {
+                Page::Devices | Page::PairingMenu => this.devices(ui, cx).into_any_element(),
+                Page::Settings => this.settings(None, active, ui, cx),
+                Page::SettingsCategory(section) => this.settings(Some(section), active, ui, cx),
+                Page::ForwardEdit { owner, .. } => {
+                    this.rule_editor(owner.as_deref(), active, ui, cx).into_any_element()
+                }
+                Page::Forwards(_) => this.forward_list(ui, window, cx).into_any_element(),
+                Page::Sessions(_) => this.sessions_page(ui, cx).into_any_element(),
+                Page::Peer(id) => this.peer(&id, ui, cx).into_any_element(),
+                Page::Terminal(id) => this.terminal(id, active, window, cx).into_any_element(),
+            };
+            div()
+                .id(id)
+                .size_full()
+                .relative()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .pl(px(left))
+                .pr(px(right))
+                .pt(px(top))
+                .pb(px(bottom))
+                .bg(rgb(ui.colors.canvas.background))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(top + app_bar_height(window)))
+                        .bg(rgb(ui.colors.card)),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .child(this.app_bar(page, ui, window, cx))
+                        .child(body)
+                        .when(expanded, |page| {
+                            page.child(
+                                div()
+                                    .id("dismiss-pairing-menu")
+                                    .absolute()
+                                    .inset_0()
+                                    .occlude()
+                                    .bg(rgba(ui.colors.modal_overlay))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.back(cx);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(devices && this.client.is_some() && this.pairing.is_none(), |page| {
+                            page.child(this.pairing_actions(expanded, ui, cx))
+                        })
+                        .when(show_add_rule, |page| {
+                            page.child(floating_corner().child(
+                                ui.floating_action("add-forward", Icon::Plus, "Add forwarding rule")
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_rule(None, cx))),
+                            ))
+                        }),
+                )
+        };
+        let viewport_width = f32::from(window.viewport_size().width);
         let drawer = self.drawer.position(window, cx);
-        let drawer_width =
-            (f32::from(window.viewport_size().width) - left - right - 56.).clamp(0., 304.);
+        let drawer_visible = self.drawer.is_visible(drawer);
+        let drawer_width = (viewport_width - right - 56.).clamp(0., 304. + left);
+        let shift = drawer_width * drawer;
+        let route_frame = self.route.frame(&self.page, window, cx).and_then(|frame| {
+            if self.can_render_page(&frame.under) && self.can_render_page(&frame.over) {
+                Some(frame)
+            } else {
+                self.route.clear();
+                None
+            }
+        });
+        if route_frame.is_none() && self.page != Page::SettingsCategory(keybar::SECTION) {
+            self.key_editor = None;
+        }
+        let mut main_screen = div()
+            .id("main-screen")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(shift))
+            .w_full()
+            .overflow_hidden()
+            .when(drawer > 0., |screen| screen.occlude());
+        if let Some(frame) = route_frame {
+            let (under_x, under_scrim, over_x, over_opacity, slide_edge) = match frame.kind {
+                RouteKind::Push => (
+                    -viewport_width * navigation::ROUTE_PARALLAX * frame.progress,
+                    navigation::ROUTE_SCRIM_ALPHA * frame.progress,
+                    viewport_width * (1. - frame.progress),
+                    1.,
+                    true,
+                ),
+                RouteKind::Pop => (
+                    -viewport_width * navigation::ROUTE_PARALLAX * (1. - frame.progress),
+                    navigation::ROUTE_SCRIM_ALPHA * (1. - frame.progress),
+                    viewport_width * frame.progress,
+                    1.,
+                    true,
+                ),
+                RouteKind::CrossFade => (0., 0., 0., frame.progress, false),
+            };
+            let under_sheet = page_sheet(self, "route-under", &frame.under, !frame.active_is_over, window, cx);
+            let over_sheet = page_sheet(self, "route-over", &frame.over, frame.active_is_over, window, cx);
+            let under_clip_width = if slide_edge {
+                over_x.clamp(0., viewport_width)
+            } else {
+                viewport_width
+            };
+            main_screen = main_screen
+                .when(under_clip_width > 0., |screen| {
+                    screen.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w(px(under_clip_width))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(under_x))
+                                    .w(px(viewport_width))
+                                    .overflow_hidden()
+                                    .child(under_sheet),
+                            )
+                            .when(frame.active_is_over || under_scrim > 0., |layer| {
+                                layer.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .when(frame.active_is_over, |scrim| scrim.occlude())
+                                        .bg(rgba(ui.colors.modal_overlay).opacity(under_scrim)),
+                                )
+                            }),
+                    )
+                })
+                .when(slide_edge && over_x > 0. && over_x < viewport_width, |screen| {
+                    screen.child(edge_shadow(over_x, 1. - frame.progress * 0.35))
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(over_x))
+                        .w_full()
+                        .overflow_hidden()
+                        .occlude()
+                        .when(over_opacity < 1., |layer| layer.opacity(over_opacity))
+                        .child(over_sheet)
+                        .when(slide_edge, |layer| {
+                            layer.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(px(1.))
+                                    .bg(rgb(ui.colors.border)),
+                            )
+                        })
+                        .when(!frame.interactive_over, |layer| {
+                            layer.child(div().absolute().inset_0().occlude())
+                        }),
+                );
+        } else {
+            let current = self.page.clone();
+            let active_sheet = page_sheet(self, "route-active", &current, true, window, cx);
+            main_screen = main_screen.child(active_sheet);
+        }
+        let main_screen = main_screen.when(drawer_visible, |screen| {
+            screen.child(self.navigation_scrim(drawer, ui, cx))
+        });
         div()
             .size_full()
             .relative()
-            .flex()
-            .flex_col()
             .overflow_hidden()
-            .pl(px(left))
-            .pr(px(right))
-            .pt(px(top))
-            .pb(px(bottom))
-            .bg(rgb(ui.colors.canvas.background))
+            .when(drawer_visible, |root| root.bg(rgb(ui.colors.card)))
             .font(self.ui_font.clone())
             .text_color(rgb(ui.colors.canvas.foreground))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(top + app_bar_height(window)))
-                    .bg(rgb(ui.colors.card)),
-            )
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.app_bar(ui, window, cx))
-                    .child(match self.page.clone() {
-                        Page::Devices | Page::PairingMenu => {
-                            self.devices(ui, cx).into_any_element()
-                        }
-                        Page::Settings => self.settings(None, ui, cx),
-                        Page::SettingsCategory(section) => self.settings(Some(section), ui, cx),
-                        Page::ForwardEdit { owner, .. } => {
-                            self.rule_editor(owner.as_deref(), ui, cx).into_any_element()
-                        }
-                        Page::Forwards(_) => self
-                            .forward_list(ui, window, cx)
-                            .into_any_element(),
-                        Page::Sessions(_) => self.sessions_page(ui, cx).into_any_element(),
-                        Page::Peer(id) => self.peer(&id, ui, cx).into_any_element(),
-                        Page::Terminal(id) => self.terminal(id, window, cx).into_any_element(),
-                    })
-                    .when(expanded, |page| {
-                        page.child(
-                            div()
-                                .id("dismiss-pairing-menu")
-                                .absolute()
-                                .inset_0()
-                                .occlude()
-                                .bg(rgba(ui.colors.modal_overlay))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.back(cx);
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(devices && self.client.is_some() && self.pairing.is_none(), |page| {
-                        page.child(self.pairing_actions(expanded, ui, cx))
-                    })
-                    .when(show_add_rule, |page| {
-                        page.child(floating_corner().child(
-                            ui.floating_action("add-forward", Icon::Plus, "Add forwarding rule")
-                                .on_click(cx.listener(|this, _, _, cx| this.open_rule(None, cx))),
-                        ))
-                    })
-                    .when(self.drawer.open || drawer > 0., |page| {
-                        page.child(self.navigation_drawer(drawer, drawer_width, ui, cx))
-                    })
-                    .children(self.modal_overlay(ui, cx))
-                    .children(Toast::overlay(window, cx)),
-            )
+            .child(self.drawer_gesture_layer(drawer_width, viewport_width, cx))
+            .when(drawer_visible && shift > 0., |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(shift))
+                        .overflow_hidden()
+                        .child(self.navigation_drawer(
+                            drawer,
+                            drawer_width,
+                            [left, top, right, bottom],
+                            ui,
+                            cx,
+                        )),
+                )
+            })
+            .when(drawer_visible && shift > 0., |root| {
+                root.child(edge_shadow(shift, drawer))
+            })
+            .child(main_screen)
+            .children(self.modal_overlay(ui, cx))
+            .children(Toast::overlay(window, cx))
     }
 }

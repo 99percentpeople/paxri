@@ -354,6 +354,37 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_goBack(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_paxri_android_PaxriActivity_backStarted(
+    _env: EnvUnowned,
+    _class: JClass,
+    edge: i32,
+) {
+    if CAN_GO_BACK.load(Ordering::Acquire) {
+        post(Update::BackStarted(edge));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_paxri_android_PaxriActivity_backProgressed(
+    _env: EnvUnowned,
+    _class: JClass,
+    progress: f32,
+    edge: i32,
+) {
+    if CAN_GO_BACK.load(Ordering::Acquire) {
+        post(Update::BackProgressed(progress.clamp(0., 1.), edge));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_paxri_android_PaxriActivity_backCancelled(
+    _env: EnvUnowned,
+    _class: JClass,
+) {
+    post(Update::BackCancelled);
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_paxri_android_PaxriActivity_terminalKey(
     mut env: EnvUnowned,
     _class: JClass,

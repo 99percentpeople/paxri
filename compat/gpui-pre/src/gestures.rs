@@ -526,6 +526,10 @@ enum TouchGestureState {
         touch: ActiveTouch,
         axis: Axis,
     },
+    /// The touch exceeded `touch_slop` along the horizontal axis and is
+    /// waiting for a `TouchDrag` listener to claim it before falling back to
+    /// scrolling.
+    HorizontalDragPending(ActiveTouch),
     LongPressing(ActiveTouch),
     TouchDragging(ActiveTouch),
 }
@@ -649,21 +653,32 @@ impl TouchGestureRecognizer {
                     touch.velocity_tracker.push(now, event.position);
                     touch.last_position = event.position;
                     let accumulated = event.position - touch.start_position;
-                    // Vertical viewports consume every raw Y delta, including motion within tap slop.
-                    // Slop still decides whether releasing the contact should activate a control.
-                    let delta = point(Pixels::ZERO, event.position.y - touch.emitted_position.y);
-                    touch.emitted_position = event.position;
-                    if !delta.y.is_zero() {
-                        touch.last_movement = delta;
-                        recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
-                            touch.start_position,
-                            delta,
-                            TouchPhase::Moved,
-                        )));
+                    let axis = dominant_axis(accumulated);
+                    if axis == Axis::Vertical {
+                        // Vertical viewports consume every raw Y delta, including motion within tap slop.
+                        // Slop still decides whether releasing the contact should activate a control.
+                        let delta = point(Pixels::ZERO, event.position.y - touch.emitted_position.y);
+                        touch.emitted_position = event.position;
+                        if !delta.y.is_zero() {
+                            touch.last_movement = delta;
+                            recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
+                                touch.start_position,
+                                delta,
+                                TouchPhase::Moved,
+                            )));
+                        }
+                    } else {
+                        touch.emitted_position = event.position;
                     }
                     if accumulated.magnitude() > f64::from(self.tuning.touch_slop) {
-                        let axis = Axis::Vertical;
-                        self.state = TouchGestureState::Panning { touch, axis };
+                        self.state = if axis == Axis::Horizontal {
+                            TouchGestureState::HorizontalDragPending(touch)
+                        } else {
+                            TouchGestureState::Panning {
+                                touch,
+                                axis: Axis::Vertical,
+                            }
+                        };
                     } else {
                         self.state = TouchGestureState::Pending {
                             touch,
@@ -672,6 +687,15 @@ impl TouchGestureRecognizer {
                             touch_drag_offered,
                         };
                     }
+                }
+                TouchGestureState::HorizontalDragPending(mut touch) if touch.id == event.id => {
+                    touch.velocity_tracker.push(now, event.position);
+                    touch.last_position = event.position;
+                    touch.emitted_position = event.position;
+                    self.state = TouchGestureState::Panning {
+                        touch,
+                        axis: Axis::Vertical,
+                    };
                 }
                 TouchGestureState::Panning { mut touch, axis } if touch.id == event.id => {
                     let mut raw_delta = event.position - touch.last_position;
@@ -831,6 +855,7 @@ impl TouchGestureRecognizer {
                         TouchPhase::Ended,
                     )));
                 }
+                TouchGestureState::HorizontalDragPending(touch) if touch.id == event.id => {}
                 TouchGestureState::LongPressing(touch) if touch.id == event.id => {
                     recognized.push(RecognizedTouchGesture::LongPress(LongPressEvent {
                         phase: TouchPhase::Ended,
@@ -856,6 +881,7 @@ impl TouchGestureRecognizer {
                         TouchPhase::Cancelled,
                     )));
                 }
+                TouchGestureState::HorizontalDragPending(touch) if touch.id == event.id => {}
                 TouchGestureState::LongPressing(touch) if touch.id == event.id => {
                     recognized.push(RecognizedTouchGesture::LongPress(LongPressEvent {
                         phase: TouchPhase::Cancelled,
@@ -944,17 +970,38 @@ impl TouchGestureRecognizer {
         }))
     }
 
-    pub(crate) fn resolve_touch_drag(&mut self, claimed: bool) {
-        if !claimed {
-            return;
+    pub(crate) fn offer_horizontal_drag(&mut self, id: TouchId) -> Option<RecognizedTouchGesture> {
+        let TouchGestureState::HorizontalDragPending(touch) = &self.state else {
+            return None;
+        };
+        if touch.id != id {
+            return None;
         }
+        Some(RecognizedTouchGesture::TouchDrag(TouchDragEvent {
+            phase: TouchPhase::Started,
+            start_position: touch.start_position,
+            position: touch.last_position,
+        }))
+    }
+
+    pub(crate) fn resolve_touch_drag(&mut self, claimed: bool) {
         let state = mem::replace(&mut self.state, TouchGestureState::Idle);
         self.state = match state {
             TouchGestureState::Pending {
                 touch,
                 touch_drag_offered: true,
                 ..
-            } => TouchGestureState::TouchDragging(touch),
+            } if claimed => TouchGestureState::TouchDragging(touch),
+            TouchGestureState::HorizontalDragPending(touch) => {
+                if claimed {
+                    TouchGestureState::TouchDragging(touch)
+                } else {
+                    TouchGestureState::Panning {
+                        touch,
+                        axis: Axis::Vertical,
+                    }
+                }
+            }
             other => other,
         };
     }

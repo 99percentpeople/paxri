@@ -243,7 +243,7 @@ impl Mobile {
         self.apply_keybar(cx);
     }
 
-    pub(super) fn keybar_editor(&self, ui: Ui, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn keybar_editor(&self, active: bool, ui: Ui, cx: &Context<Self>) -> Stateful<Div> {
         let editor = self
             .key_editor
             .as_ref()
@@ -268,7 +268,11 @@ impl Mobile {
             move |bounds, window, cx| {
                 let scale = window.scale_factor();
                 view.update(cx, |view, cx| {
-                    if view.page == Page::SettingsCategory(SECTION) {
+                    if active && view.page == Page::SettingsCategory(SECTION) {
+                        if view.route.is_active() {
+                            view.set_touch_area(0, [0; 5], view.keybar.clone(), false);
+                            return;
+                        }
                         let visible_height = paxri_ui::components::DropdownState::active_field_popup_top(window, cx)
                             .map_or(bounds.size.height, |top| {
                                 (top - bounds.origin.y).clamp(px(0.), bounds.size.height)
@@ -380,6 +384,7 @@ impl Mobile {
                         .child(rows.render_rows(ui)),
                 )
                 .child(options.render_rows(ui)),
+            active,
         );
         div()
             .id("terminal-key-editor")

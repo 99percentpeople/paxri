@@ -5658,6 +5658,11 @@ impl Window {
         {
             self.dispatch_recognized_touch_gesture(touch_drag, cx);
         }
+        if event.phase == crate::TouchPhase::Moved
+            && let Some(touch_drag) = self.touch_gestures.offer_horizontal_drag(event.id)
+        {
+            self.dispatch_recognized_touch_gesture(touch_drag, cx);
+        }
         if event.phase == crate::TouchPhase::Started
             && self.touch_gestures.pending_long_press().is_some()
         {

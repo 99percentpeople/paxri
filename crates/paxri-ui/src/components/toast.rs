@@ -1,5 +1,5 @@
 use super::Ui;
-use crate::theme::{CONTROL_RADIUS, SPACE_2, SPACE_3, SPACE_4, TextRole, TypographyExt};
+use crate::theme::{CONTROL_RADIUS, SPACE_2, SPACE_3, SPACE_4, TextRole, TypographyExt, safe_area};
 use gpui::{prelude::*, *};
 use std::{collections::HashMap, time::Duration};
 
@@ -52,16 +52,15 @@ impl Toast {
             .visible
             .get(&window.window_handle())?;
         let colors = &Ui::new(window, cx).colors.primary;
-        let layer = div().absolute();
+        let safe = safe_area(cx);
+        let layer = div().absolute().left(safe.left).right(safe.right);
         let layer = if cfg!(target_os = "android") {
-            layer.bottom(SPACE_4)
+            layer.bottom(safe.bottom + SPACE_4)
         } else {
             layer.top(SPACE_3)
         };
         Some(
             layer
-                .left_0()
-                .right_0()
                 .px(SPACE_4)
                 .flex()
                 .justify_center()

@@ -65,14 +65,19 @@ impl Mobile {
         &self,
         id: impl Into<ElementId>,
         content: impl IntoElement,
+        with_handle: bool,
     ) -> paxri_ui::components::ScrollArea {
-        paxri_ui::components::ScrollArea::new(
+        let area = paxri_ui::components::ScrollArea::new(
             id,
             div()
                 .p_4()
                 .child(div().w_full().flex().justify_center().child(content)),
-        )
-        .with_handle(self.settings_scroll.clone())
+        );
+        if with_handle {
+            area.with_handle(self.settings_scroll.clone())
+        } else {
+            area
+        }
     }
 
     pub(super) fn commit_device_name(&mut self, cx: &mut App) {
@@ -412,11 +417,12 @@ impl Mobile {
     pub(super) fn settings(
         &self,
         selected: Option<SettingsSection>,
+        active: bool,
         ui: Ui,
         cx: &Context<Self>,
     ) -> AnyElement {
         if selected == Some(keybar::SECTION) {
-            return self.keybar_editor(ui, cx).into_any_element();
+            return self.keybar_editor(active, ui, cx).into_any_element();
         }
         if selected == Some(catalog::SHORTCUTS) {
             let view = cx.entity().downgrade();
@@ -432,6 +438,7 @@ impl Mobile {
                     Self::settings_column().child(
                         paxri_ui::settings::shortcuts::group(ui, cx, change).render_rows(ui),
                     ),
+                    active,
                 )
                 .into_any_element();
         }
@@ -578,6 +585,7 @@ impl Mobile {
                 SharedString::from(selected.map(|section| section.title).unwrap_or("categories")),
             ),
             body,
+            active,
         )
         .into_any_element()
     }

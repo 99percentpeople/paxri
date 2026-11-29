@@ -2,7 +2,7 @@
 
 This is the published `gpui-pre` 0.3.6 package (Zed `bcf6582ce3500df93a8a39366640173e6786cea6`), with its standalone examples and integration test targets omitted. Desktop and Android select this same package through the workspace patch.
 
-- `src/gestures.rs` preserves Android's immediate vertical scrolling while rejecting small movements as taps.
+- `src/gestures.rs` and `src/window.rs` preserve Android's immediate vertical scrolling while rejecting small movements as taps, and offer a horizontal `TouchDragEvent` once a pending touch crosses `touch_slop` along the horizontal axis so gestures like the mobile navigation drawer can claim horizontal drags without interfering with taps or vertical scroll containers.
 - `src/input/composition.rs` and `src/platform.rs` expose shared preedit, commit, and cancellation edits for native IME adapters. Cancellation never deletes an unrelated selection, and editors can restore their pre-composition text and selection.
 - `src/text_system.rs` and `src/text_system/line_wrapper.rs` share character widths without retaining closed windows' text systems and fonts.
 - `src/text_system/line_layout.rs` places fixed-width base glyphs on exact cell boundaries and preserves combining marks' offsets when terminal text changes weight.

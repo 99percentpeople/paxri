@@ -18,7 +18,7 @@ use bridge::*;
 use client::{Client, Peers, Presence};
 use gateway::{GATEWAY, GatewayPolicy, GatewayStatus};
 use gpui::{prelude::*, *};
-use navigation::Drawer;
+use navigation::{Drawer, RouteKind, Router};
 use paxri_config::keybar::KeybarSettings;
 use paxri_config::shortcuts::{TerminalAction, TerminalControls};
 use paxri_terminal::managed::{Key as SessionKey, Request as TerminalRequest};
@@ -85,6 +85,9 @@ enum Update {
     DeviceNameChanged,
     Gesture(u64, touch::Gesture),
     Close,
+    BackStarted(i32),
+    BackProgressed(f32, i32),
+    BackCancelled,
     BatteryStatus(bool),
     Resumed,
     NetworkRefreshed,
@@ -182,6 +185,7 @@ struct Mobile {
     session_filters: SessionFilters,
     terminal_return: Page,
     page: Page,
+    route: Router,
     drawer: Drawer,
     modal: Option<Modal>,
     name_input: Entity<paxri_ui::components::input::Input>,
@@ -330,12 +334,84 @@ impl Mobile {
 
     fn open_modal(&mut self, modal: Modal, cx: &mut Context<Self>) {
         DropdownState::dismiss_active(cx);
+        self.drawer.set_open(false);
         if matches!(self.page, Page::Terminal(_)) {
             self.set_touch_area(0, [0; 5], self.keybar.clone(), false);
         }
         self.modal = Some(modal);
         self.sync_back(cx);
         cx.notify();
+    }
+
+    fn can_open_drawer(&self, cx: &App) -> bool {
+        self.modal.is_none()
+            && !DropdownState::has_open(cx)
+            && !self.route.is_active()
+            && matches!(
+                self.page,
+                Page::Devices | Page::Sessions(None) | Page::Forwards(None) | Page::Settings
+            )
+    }
+
+    fn can_swipe_back(&self, cx: &App) -> bool {
+        self.modal.is_none()
+            && !DropdownState::has_open(cx)
+            && !matches!(
+                self.page,
+                Page::Devices
+                    | Page::PairingMenu
+                    | Page::Sessions(None)
+                    | Page::Forwards(None)
+                    | Page::Settings
+                    | Page::Terminal(_)
+            )
+    }
+
+    fn can_render_page(&self, page: &Page) -> bool {
+        match page {
+            Page::Peer(id) => self.peers.contains_key(id),
+            Page::Terminal(id) => self.sessions.contains_key(id),
+            Page::SettingsCategory(keybar::SECTION) => self.key_editor.is_some(),
+            _ => true,
+        }
+    }
+
+    fn back_target(&self) -> Option<Page> {
+        let target = match self.page {
+            Page::Devices => return None,
+            Page::SettingsCategory(keybar::SECTION | paxri_ui::settings::catalog::SHORTCUTS) => {
+                Page::SettingsCategory(paxri_ui::settings::catalog::TERMINAL_CONTROLS)
+            }
+            Page::SettingsCategory(_) => Page::Settings,
+            Page::ForwardEdit { ref scope, .. } => Page::Forwards(scope.clone()),
+            Page::Forwards(Some(ref id)) => Page::Peer(id.clone()),
+            Page::Sessions(Some(ref peer)) => Page::Peer(peer.clone()),
+            Page::Terminal(_) => self.terminal_return.clone(),
+            _ => Page::Devices,
+        };
+        Some(target)
+    }
+
+    fn dismiss_keyboard(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if let Some(input) = self.editing_input.take() {
+            if self.name_input == input {
+                self.commit_device_name(cx);
+            } else if self.relay_input == input {
+                self.commit_relay_url(cx);
+            } else if let Some(field) = self
+                .terminal_settings
+                .numbers
+                .iter()
+                .find(|f| f.read(cx).input == input)
+            {
+                field.update(cx, |field, cx| field.commit(cx));
+            }
+            gpui_mobile::set_text_input_callback(None);
+            gpui_mobile::hide_keyboard();
+            if let Some(window) = window {
+                window.blur(cx);
+            }
+        }
     }
 
     fn dismiss_modal(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
@@ -487,6 +563,27 @@ impl Mobile {
     }
 
     fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.navigate_with(page, false, None, cx);
+    }
+
+    fn commit_swipe_back(
+        &mut self,
+        target: Page,
+        velocity: f32,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_with(target, true, Some((velocity, width)), cx);
+    }
+
+    fn navigate_with(
+        &mut self,
+        page: Page,
+        explicit_back: bool,
+        swipe_handoff: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.page.clone();
         if self.page != page {
             self.modal = None;
         }
@@ -495,28 +592,12 @@ impl Mobile {
         {
             self.forward_filters.for_device(scope.clone(), cx);
         }
-        if self.page != page
-            && let Some(input) = self.editing_input.take()
-        {
-            if self.name_input == input {
-                self.commit_device_name(cx);
-            } else if self.relay_input == input {
-                self.commit_relay_url(cx);
-            } else if let Some(field) = self
-                .terminal_settings
-                .numbers
-                .iter()
-                .find(|f| f.read(cx).input == input)
-            {
-                field.update(cx, |field, cx| field.commit(cx));
-            }
-            gpui_mobile::set_text_input_callback(None);
-            gpui_mobile::hide_keyboard();
+        if self.page != page {
+            self.dismiss_keyboard(None, cx);
         }
         if self.page == Page::SettingsCategory(keybar::SECTION) && self.page != page {
             self.finish_keybar_fields(None, cx);
             self.set_touch_area(0, [0; 5], self.keybar.clone(), true);
-            self.key_editor = None;
         }
         if let Page::Terminal(id) = self.page {
             self.set_touch_area(0, [0; 5], self.keybar.clone(), true);
@@ -554,8 +635,18 @@ impl Mobile {
             };
             DropdownState::dismiss_active(cx);
             self.settings_scroll.set_offset(Point::default());
+            if let Some((velocity, width)) = swipe_handoff {
+                self.route.commit_back_drag(previous, &page, velocity, width);
+            } else {
+                self.route.transition(previous, &page, explicit_back);
+            }
         }
         self.page = page;
+        if self.page != Page::SettingsCategory(keybar::SECTION)
+            && !self.route.references(&Page::SettingsCategory(keybar::SECTION))
+        {
+            self.key_editor = None;
+        }
         if let Some((peer, id, stalled)) = focused_session {
             self.emit_lifecycle(&peer, LifecycleEvent::SessionFocused { id, stalled }, cx);
         }
@@ -586,6 +677,7 @@ impl Mobile {
 
     fn sync_back(&self, cx: &App) {
         let enabled = self.drawer.open
+            || self.drawer.is_dragging()
             || self.modal.is_some()
             || self.page != Page::Devices
             || DropdownState::has_open(cx);
@@ -597,23 +689,13 @@ impl Mobile {
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
-        if self.drawer.open {
+        if self.drawer.open || self.drawer.is_dragging() || self.drawer.is_predictive() {
             self.drawer.set_open(false);
             self.sync_back(cx);
             return;
         }
-        let page = match self.page {
-            Page::SettingsCategory(keybar::SECTION | paxri_ui::settings::catalog::SHORTCUTS) => {
-                Page::SettingsCategory(paxri_ui::settings::catalog::TERMINAL_CONTROLS)
-            }
-            Page::SettingsCategory(_) => Page::Settings,
-            Page::ForwardEdit { ref scope, .. } => Page::Forwards(scope.clone()),
-            Page::Forwards(Some(ref id)) => Page::Peer(id.clone()),
-            Page::Sessions(Some(ref peer)) => Page::Peer(peer.clone()),
-            Page::Terminal(_) => self.terminal_return.clone(),
-            _ => Page::Devices,
-        };
-        self.navigate(page, cx);
+        let page = self.back_target().unwrap_or(Page::Devices);
+        self.navigate_with(page, true, None, cx);
     }
 
     fn update(&mut self, event: Update, cx: &mut Context<Self>) {
@@ -800,6 +882,41 @@ impl Mobile {
                     return;
                 }
                 self.back(cx);
+            }
+            Update::BackStarted(_edge) => {
+                if DropdownState::has_open(cx)
+                    || self.modal.is_some()
+                    || self.page == Page::PairingMenu
+                {
+                    return;
+                }
+                if self.drawer.begin_predictive_back() {
+                    cx.notify();
+                    return;
+                }
+                if let Some(target) = self.back_target() {
+                    self.route.begin_predictive_back(target);
+                }
+            }
+            Update::BackProgressed(progress, _edge) => {
+                if self.drawer.is_predictive() {
+                    if !self.drawer.update_predictive_back(progress) {
+                        return;
+                    }
+                } else if self.route.is_predictive() {
+                    if !self.route.update_predictive_back(progress) {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
+            Update::BackCancelled => {
+                let changed = self.drawer.cancel_predictive_back()
+                    | self.route.cancel_predictive_back();
+                if !changed {
+                    return;
+                }
             }
             Update::Shortcut(id, key, action) => {
                 if self.page == Page::Terminal(id)
@@ -1352,6 +1469,7 @@ fn android_main(android: AndroidApp) {
                     forwards: Default::default(),
                     rule_form,
                     page: Page::Devices,
+                    route: Router::default(),
                     drawer: Drawer::default(),
                     modal: None,
                     settings_scroll: ScrollHandle::new(),

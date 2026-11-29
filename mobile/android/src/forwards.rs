@@ -497,6 +497,7 @@ impl Mobile {
     pub(super) fn rule_editor(
         &self,
         owner: Option<&str>,
+        active: bool,
         ui: Ui,
         cx: &Context<Self>,
     ) -> paxri_ui::components::ScrollArea {
@@ -564,6 +565,6 @@ impl Mobile {
         } else if form.existing.is_none() && !self.can_add_rule(None) {
             page = page.child(ui.muted("No connected devices can create forwarding rules."));
         }
-        self.settings_body("forward-edit-page", page)
+        self.settings_body("forward-edit-page", page, active)
     }
 }

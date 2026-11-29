@@ -1,6 +1,6 @@
 //! In-window modal overlay matching the active GPUI theme palette.
 use super::*;
-use crate::theme::PANEL_RADIUS;
+use crate::theme::{PANEL_RADIUS, safe_area};
 use std::rc::Rc;
 
 type ModalAction = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -63,6 +63,10 @@ impl ModalDialog {
 impl RenderOnce for ModalDialog {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let ui = Ui::new(window, cx);
+        let safe = safe_area(cx);
+        let margin = window.rem_size();
+        let compact = window.viewport_size().height - safe.top - safe.bottom < margin * 12.;
+        let vertical_margin = if compact { px(0.) } else { margin };
         let dismiss_scrim = self.on_cancel.clone();
         let dismiss_button = self.on_cancel.clone();
         let dismiss_key = self.on_cancel;
@@ -98,6 +102,7 @@ impl RenderOnce for ModalDialog {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .when(compact, |card| card.overflow_y_scroll())
             .rounded(PANEL_RADIUS)
             .border_1()
             .border_color(rgb(ui.colors.border))
@@ -117,6 +122,7 @@ impl RenderOnce for ModalDialog {
                     .px_4()
                     .pt_4()
                     .pb_2()
+                    .when(compact, |title| title.py_1())
                     .text_role(TextRole::Section)
                     .child(self.title),
             )
@@ -126,6 +132,7 @@ impl RenderOnce for ModalDialog {
                     .min_h_0()
                     .px_4()
                     .pb_4()
+                    .when(compact, |body| body.flex_none().pb_1())
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -141,6 +148,7 @@ impl RenderOnce for ModalDialog {
                     .gap_2()
                     .px_4()
                     .py_3()
+                    .when(compact, |actions| actions.py_1())
                     .border_t_1()
                     .border_color(rgb(ui.colors.border))
                     .child(cancel_btn)
@@ -157,7 +165,10 @@ impl RenderOnce for ModalDialog {
             .flex()
             .items_center()
             .justify_center()
-            .p_4()
+            .pt(safe.top + vertical_margin)
+            .pr(safe.right + margin)
+            .pb(safe.bottom + vertical_margin)
+            .pl(safe.left + margin)
             .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                 cx.stop_propagation();
                 dismiss_scrim(w, cx);

@@ -45,6 +45,9 @@ public final class PaxriActivity extends GpuiInputActivity {
     private static native void systemTextSizeChanged(float size);
     private static native void insetsChanged(float left, float top, float right, float bottom);
     private static native boolean goBack();
+    private static native void backStarted(int edge);
+    private static native void backProgressed(float progress, int edge);
+    private static native void backCancelled();
     private static native void terminalKey(long session, String value, boolean named, int first, int rest);
     private static native void composingTextChanged(long terminal, String text, int start, int end);
     private static native void startKeyboardSession();
@@ -357,6 +360,13 @@ public final class PaxriActivity extends GpuiInputActivity {
 
     private void updateTerminalTouch() {
         View decor = getWindow().getDecorView();
+        if (visible && decor.isAttachedToWindow() && terminalTouch != null
+                && touchSession != 0 && !terminalTouchable && touchArea.isEmpty()) {
+            // A route preview hides the surface. The IME still uses its keybar modifiers.
+            terminalTouch.setTouchable(false);
+            terminalTouch.update(0, 0, 0, 0);
+            return;
+        }
         // The settings preview uses only the keybar portion, without an active terminal.
         boolean preview = touchSession == 0 && keybarHeight > 0;
         if (!visible || keyColors == null || !decor.isAttachedToWindow() || touchArea.width() <= 0
@@ -647,7 +657,9 @@ public final class PaxriActivity extends GpuiInputActivity {
         private final android.window.OnBackInvokedCallback callback;
 
         SystemBack(PaxriActivity activity) {
-            callback = activity::backFromTerminal;
+            callback = Build.VERSION.SDK_INT >= 34
+                    ? PredictiveBack.create(activity)
+                    : activity::backFromTerminal;
             dispatcher = activity.getOnBackInvokedDispatcher();
             dispatcher.registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
@@ -655,6 +667,44 @@ public final class PaxriActivity extends GpuiInputActivity {
 
         void unregister() {
             dispatcher.unregisterOnBackInvokedCallback(callback);
+        }
+    }
+
+    @android.annotation.TargetApi(34)
+    private static final class PredictiveBack {
+        static android.window.OnBackInvokedCallback create(PaxriActivity activity) {
+            return new android.window.OnBackAnimationCallback() {
+                private boolean tracking;
+
+                @Override
+                public void onBackStarted(android.window.BackEvent event) {
+                    tracking = activity.gestures == null || !activity.gestures.hasSelection();
+                    if (tracking) {
+                        backStarted(event.getSwipeEdge());
+                    }
+                }
+
+                @Override
+                public void onBackProgressed(android.window.BackEvent event) {
+                    if (tracking) {
+                        backProgressed(event.getProgress(), event.getSwipeEdge());
+                    }
+                }
+
+                @Override
+                public void onBackCancelled() {
+                    if (tracking) {
+                        tracking = false;
+                        backCancelled();
+                    }
+                }
+
+                @Override
+                public void onBackInvoked() {
+                    tracking = false;
+                    activity.backFromTerminal();
+                }
+            };
         }
     }
 

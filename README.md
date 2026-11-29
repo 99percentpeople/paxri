@@ -90,6 +90,8 @@ Open `http://127.0.0.1:8080` on this computer to reach port 3000 on `home`. Both
 
 The ARM64 Android client uses GPUI for the device list and terminal, the Android input method for typing, and the desktop gateway's pairing and PTY protocols. It requires Android 10 or later and a Vulkan-capable GPU.
 
+Swipe right on a settings detail page to go back. Cancelling the swipe keeps the current field and keyboard open. Dialogs and in-app messages stay above the on-screen keyboard.
+
 On the **Devices** home screen, search the device list or filter by operating system. Open **Sessions** from the navigation menu for the same session search, filters, and floating terminal button as on desktop. Use the session row menu to end or rename a session. **Rename session** is also available in the terminal menu. A manual name stays with that session across app restarts. Clear the name to follow the terminal title again.
 
 Android runs an embedded background gateway decoupled from the UI activity and hosted by a silent connected-device foreground service (`ConnectionService`), mirroring the desktop gateway model. Open **Settings → Gateway** to inspect status, diagnostics and the **Device ID**, **Start** / **Stop** / **Restart** the gateway, toggle **Background service** (`gateway.background_service`, keeps the gateway alive across app switches, activity recreations, and dismissing the app from Recents), toggle **Screen-off keep-alive** (`gateway.screen_off_keep_alive`, holds CPU and low-latency Wi-Fi locks while running), or open **Battery optimization** to allow unrestricted background activity. The service monitors system network changes in the background without prompting for notification permissions on Android 13+.
