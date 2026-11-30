@@ -4372,6 +4372,19 @@ impl Window {
         });
     }
 
+    /// Scale the painted subtree around a window-space point, preserving its layout and input geometry.
+    pub fn with_paint_scale<R>(&mut self, origin: Point<Pixels>, factors: Size<f32>, paint: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_paint();
+        if factors == size(1., 1.) || !(factors.width > 0. && factors.height > 0.) {
+            return paint(self);
+        }
+        let origin = origin.scale(self.scale_factor());
+        self.next_frame.scene.push_scale(crate::scene::PaintScale { origin, factors });
+        let result = paint(self);
+        self.next_frame.scene.pop_scale();
+        result
+    }
+
     /// Creates a new painting layer for the specified bounds. A "layer" is a batch
     /// of geometry that are non-overlapping and have the same draw order. This is typically used
     /// for performance reasons.
@@ -5657,6 +5670,12 @@ impl Window {
     /// before gesture recognition, so pans track only raw touch positions.
     pub fn set_touch_prediction_enabled(&mut self, enabled: bool) {
         self.touch_prediction_enabled = enabled;
+    }
+
+    /// On the initial touch-drag offer, request an earlier horizontal drag offer for
+    /// this contact. Taps and vertical panning retain their normal thresholds.
+    pub fn limit_horizontal_drag_slop(&mut self, limit: Pixels) {
+        self.touch_gestures.limit_horizontal_drag_slop(limit);
     }
 
     /// Runs the portable gesture recognizer over a raw touch event and

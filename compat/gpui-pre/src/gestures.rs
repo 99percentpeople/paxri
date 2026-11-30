@@ -537,6 +537,7 @@ enum TouchGestureState {
 struct ActiveTouch {
     id: TouchId,
     start_position: Point<Pixels>,
+    horizontal_slop: Pixels,
     /// The latest raw position reported for this touch.
     last_position: Point<Pixels>,
     /// The position pan output has scrolled to so far. While panning this
@@ -615,6 +616,7 @@ impl TouchGestureRecognizer {
                     velocity_tracker.push(now, event.position);
                     let touch = ActiveTouch {
                         id: event.id,
+                        horizontal_slop: self.tuning.touch_slop,
                         start_position: event.position,
                         last_position: event.position,
                         emitted_position: event.position,
@@ -670,7 +672,8 @@ impl TouchGestureRecognizer {
                     } else {
                         touch.emitted_position = event.position;
                     }
-                    if accumulated.magnitude() > f64::from(self.tuning.touch_slop) {
+                    let slop = if axis == Axis::Horizontal { touch.horizontal_slop } else { self.tuning.touch_slop };
+                    if accumulated.magnitude() > f64::from(slop) {
                         self.state = if axis == Axis::Horizontal {
                             TouchGestureState::HorizontalDragPending(touch)
                         } else {
@@ -948,6 +951,12 @@ impl TouchGestureRecognizer {
             } => TouchGestureState::LongPressing(touch),
             other => other,
         };
+    }
+
+    pub(crate) fn limit_horizontal_drag_slop(&mut self, limit: Pixels) {
+        if let TouchGestureState::Pending { touch, .. } = &mut self.state {
+            touch.horizontal_slop = touch.horizontal_slop.min(limit.max(px(0.)));
+        }
     }
 
     pub(crate) fn offer_touch_drag(&mut self, id: TouchId) -> Option<RecognizedTouchGesture> {

@@ -2,7 +2,7 @@ use super::*;
 use paxri_core::connection::unix_time_ms;
 use paxri_ui::components::{
     ButtonVariant::{Destructive, Ghost, Secondary},
-    DeviceCounts, DropdownState, FLOATING_ACTION_CLEARANCE, Icon, ListState, ListView,
+    DeviceCounts, Dropdown, DropdownContent, DropdownState, DropdownTrigger, FLOATING_ACTION_CLEARANCE, Icon, ListState, ListView,
     ModalDialog, ScrollMetrics, ScrollSource, Scrollbar, floating_corner,
 };
 use paxri_ui::connections::presence_detail;
@@ -80,7 +80,7 @@ impl ScrollSource for TerminalHistory {
 impl Mobile {
     fn app_bar(&self, page: &Page, ui: Ui, window: &Window, cx: &Context<Self>) -> Div {
         let (title, subtitle, back, end) = match page {
-            Page::Devices | Page::PairingMenu => {
+            Page::Devices => {
                 let total = self.peers.len();
                 let connected = self
                     .peers
@@ -262,80 +262,25 @@ impl Mobile {
             .children(end)
     }
 
-    fn pairing_actions(&self, expanded: bool, ui: Ui, cx: &Context<Self>) -> Div {
-        let action = |id: &'static str, label: &'static str, icon| {
-            let text = div().h(px(48.)).flex().items_center().child(label);
-            ui.button(Ghost, id, text)
-                .row()
-                .icon(icon)
-                .role(Role::Button)
-                .aria_label(label)
-        };
-        let toggle_icon = if expanded { Icon::Close } else { Icon::Plus };
-        div()
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap_3()
-            .when(expanded, |stack| {
-                stack.child(
-                    div()
-                        .occlude()
-                        .w(px(192.))
-                        .p_1()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(rgb(ui.colors.border))
-                        .bg(rgb(ui.colors.card))
-                        .shadow_md()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            action("enter-code", "Enter pairing code", Icon::Pencil).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.navigate(Page::Devices, cx);
-                                    this.open_pair_code_modal(window, cx);
-                                }),
-                            ),
-                        )
-                        .child(
-                            action("scan-qr", "Scan QR code", Icon::ScanQr).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.navigate(Page::Devices, cx);
-                                    if let Err(error) =
-                                        activity_action(&this.android, ActivityAction::Scan)
-                                    {
-                                        Toast::show(error, this.window, cx);
-                                    }
-                                    cx.notify();
-                                }),
-                            ),
-                        ),
-                )
+    fn pairing_actions(ui: Ui, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let state = DropdownState::local("pair-device-menu".into(), window, cx);
+        let menu = state.read(cx);
+        let label = if menu.is_open() { "Close pairing menu" } else { "Pair device" };
+        let trigger = ui.floating_menu_toggle("pair-device", label, menu, window, cx);
+        let code_view = cx.weak_entity();
+        let scan_view = cx.weak_entity();
+        let content = DropdownContent::new()
+            .icon_item("enter-code", Icon::Pencil, "Enter pairing code", move |window, cx| {
+                let _ = code_view.update(cx, |this, cx| this.open_pair_code_modal(window, cx));
             })
-            .child(
-                ui.floating_action(
-                    "pair-device",
-                    toggle_icon,
-                    if expanded {
-                        "Close pairing menu"
-                    } else {
-                        "Pair device"
-                    },
-                )
-                .aria_expanded(expanded)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.navigate(
-                        if expanded {
-                            Page::Devices
-                        } else {
-                            Page::PairingMenu
-                        },
-                        cx,
-                    );
-                    cx.notify();
-                })),
-            )
+            .icon_item("scan-qr", Icon::ScanQr, "Scan QR code", move |_, cx| {
+                let _ = scan_view.update(cx, |this, cx| {
+                    if let Err(error) = activity_action(&this.android, ActivityAction::Scan) {
+                        Toast::show(error, this.window, cx);
+                    }
+                });
+            });
+        Dropdown::new(&state, DropdownTrigger::new(trigger), content).above_end().into_any_element()
     }
 
     fn device_counts(&self, id: &str) -> DeviceCounts {
@@ -707,7 +652,7 @@ impl Mobile {
             .child(grid)
             .child(div().relative().h(px(toolbar)).flex_none().overflow_hidden().bg(rgb(background)).children(snapshot))
     }
-    fn modal_overlay(&self, ui: Ui, cx: &Context<Self>) -> Option<AnyElement> {
+    fn modal_overlay(&self, ui: Ui, progress: f32, cx: &Context<Self>) -> Option<AnyElement> {
         let modal = self.modal.as_ref()?;
         let cancel = cx.listener(|this, _: &(), window, cx| this.dismiss_modal(Some(window), cx));
         let on_cancel = move |window: &mut Window, cx: &mut App| cancel(&(), window, cx);
@@ -720,6 +665,7 @@ impl Mobile {
                 let id = id.clone();
                 let generation = generation.clone();
                 let confirm = cx.listener(move |this, _: &(), window, cx| {
+                    if !this.modal_motion.is_open() { return; }
                     this.dismiss_modal(Some(window), cx);
                     this.unpair_device(id.clone(), generation.clone(), cx);
                 });
@@ -745,6 +691,7 @@ impl Mobile {
                 let owner = owner.clone();
                 let rule_name = name.clone();
                 let confirm = cx.listener(move |this, _: &(), window, cx| {
+                    if !this.modal_motion.is_open() { return; }
                     this.dismiss_modal(Some(window), cx);
                     this.remove_forward(&owner, rule_name.clone(), cx);
                 });
@@ -767,6 +714,7 @@ impl Mobile {
             Modal::PairCode { input } => {
                 let submit_input = input.clone();
                 let confirm = cx.listener(move |this, _: &(), window, cx| {
+                    if !this.modal_motion.is_open() { return; }
                     let code = submit_input.read(cx).text().trim().to_owned();
                     if this.submit_pair_code(code, cx) {
                         this.dismiss_modal(Some(window), cx);
@@ -786,6 +734,7 @@ impl Mobile {
                 let key = *key;
                 let submit_input = input.clone();
                 let confirm = cx.listener(move |this, _: &(), window, cx| {
+                    if !this.modal_motion.is_open() { return; }
                     let name = submit_input.read(cx).text().to_owned();
                     this.dismiss_modal(Some(window), cx);
                     this.rename_session(peer.clone(), key, name, cx);
@@ -803,6 +752,7 @@ impl Mobile {
                 let open_uri = uri.clone();
                 let copy_uri = uri.clone();
                 let confirm = cx.listener(move |this, _: &(), window, cx| {
+                    if !this.modal_motion.is_open() { return; }
                     this.dismiss_modal(Some(window), cx);
                     if let Err(error) =
                         activity_action(&this.android, ActivityAction::OpenUrl(&open_uri))
@@ -811,6 +761,7 @@ impl Mobile {
                     }
                 });
                 let copy = cx.listener(move |this, _: &(), window, cx| {
+                    if !this.modal_motion.is_open() { return; }
                     this.dismiss_modal(Some(window), cx);
                     match gpui_mobile::packages::clipboard::set_text(&copy_uri) {
                         Ok(()) => Toast::show("Link copied", this.window, cx),
@@ -838,12 +789,16 @@ impl Mobile {
                 .secondary_action("Copy", move |window, cx| copy(&(), window, cx))
             }
         };
-        Some(dialog.into_any_element())
+        Some(dialog.transition(progress, !self.modal_motion.is_open()).into_any_element())
     }
 }
 
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let modal_progress = self.modal_motion.progress(window, cx);
+        if modal_progress.is_none() && self.modal.take().is_some() {
+            self.sync_back(cx);
+        }
         window.set_rem_size(px(*SYSTEM_UI_REM.lock().unwrap()));
         let [left, top, right, bottom] = *EDGES.lock().unwrap();
         theme::set_safe_area(
@@ -887,9 +842,8 @@ impl Render for Mobile {
                           active: bool,
                           window: &mut Window,
                           cx: &mut Context<Self>| {
-            let expanded = *page == Page::PairingMenu;
             let (body, floating_action) = match page.clone() {
-                Page::Devices | Page::PairingMenu => {
+                Page::Devices => {
                     let action = (this.client.is_some() && this.pairing.is_none())
                         .then_some(FloatingAction::Pair);
                     (this.devices(ui, cx).into_any_element(), action)
@@ -937,21 +891,7 @@ impl Render for Mobile {
                         .flex_1()
                         .min_h_0()
                         .child(this.app_bar(page, ui, window, cx))
-                        .child(body)
-                        .when(expanded, |page| {
-                            page.child(
-                                div()
-                                    .id("dismiss-pairing-menu")
-                                    .absolute()
-                                    .inset_0()
-                                    .occlude()
-                                    .bg(rgba(ui.colors.modal_overlay))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.back(cx);
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
+                        .child(body),
                 );
             (sheet, floating_action)
         };
@@ -1079,9 +1019,9 @@ impl Render for Mobile {
             if action_opacity == 0. {
                 return None;
             }
-            let ui = ui.with_floating_scale(0.72 + 0.28 * action_opacity);
+            let ui = ui.with_floating_scale(paxri_ui::components::OverlayMotion::scale(action_opacity));
             let button = match &item.control {
-                FloatingAction::Pair => self.pairing_actions(self.page == Page::PairingMenu, ui, cx).into_any_element(),
+                FloatingAction::Pair => Self::pairing_actions(ui, window, cx),
                 FloatingAction::NewTerminal(peer) => {
                     let target = peer.clone();
                     ui.new_session_button()
@@ -1100,7 +1040,7 @@ impl Render for Mobile {
                         corner.child(div().absolute().inset_0().occlude())
                     }));
             Some(layer)
-        });
+        }).collect::<Vec<_>>();
         let main_screen = main_screen.when(drawer_visible, |screen| {
             screen.child(self.navigation_scrim(drawer, ui, cx))
         });
@@ -1132,7 +1072,7 @@ impl Render for Mobile {
             })
             .child(main_screen)
             .children(floating_layers)
-            .children(self.modal_overlay(ui, cx))
+            .children(modal_progress.and_then(|progress| self.modal_overlay(ui, progress, cx)))
             .children(Toast::overlay(window, cx))
     }
 }

@@ -118,7 +118,6 @@ enum Update {
 enum Page {
     Devices,
     Sessions(Option<String>),
-    PairingMenu,
     Settings,
     Forwards(Option<String>),
     ForwardEdit {
@@ -192,6 +191,7 @@ struct Mobile {
     floating_motion: ControlMotion<views::FloatingAction>,
     drawer: Drawer,
     modal: Option<Modal>,
+    modal_motion: paxri_ui::components::OverlayMotion,
     name_input: Entity<paxri_ui::components::input::Input>,
     relay_input: Entity<paxri_ui::components::input::Input>,
     saved_relay: String,
@@ -343,6 +343,7 @@ impl Mobile {
         if matches!(self.page, Page::Terminal(_)) {
             self.set_touch_area(0, [0; 5], self.keybar.clone(), false);
         }
+        self.modal_motion.set_open(true, cx);
         self.modal = Some(modal);
         self.sync_back(cx);
         cx.notify();
@@ -364,7 +365,6 @@ impl Mobile {
             && !matches!(
                 self.page,
                 Page::Devices
-                    | Page::PairingMenu
                     | Page::Sessions(None)
                     | Page::Forwards(None)
                     | Page::Settings
@@ -420,11 +420,13 @@ impl Mobile {
     }
 
     fn dismiss_modal(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let Some(modal) = self.modal.take() else {
+        if !self.modal_motion.is_open() { return; }
+        self.modal_motion.set_open(false, cx);
+        let Some(modal) = self.modal.as_ref() else {
             return;
         };
         if let Modal::PairCode { input } | Modal::RenameSession { input, .. } = modal {
-            if self.editing_input.as_ref() == Some(&input) {
+            if self.editing_input.as_ref() == Some(input) {
                 self.editing_input = None;
                 gpui_mobile::set_text_input_callback(None);
                 gpui_mobile::hide_keyboard();
@@ -591,6 +593,7 @@ impl Mobile {
         let previous = self.page.clone();
         if self.page != page {
             self.modal = None;
+            self.modal_motion = Default::default();
         }
         if let Page::Forwards(scope) = &page
             && !matches!(self.page, Page::ForwardEdit { .. })
@@ -787,7 +790,6 @@ impl Mobile {
                         .get(id)
                         .is_some_and(|s| !peers.contains_key(&s.peer)),
                     Page::Devices
-                    | Page::PairingMenu
                     | Page::Settings
                     | Page::SettingsCategory(_)
                     | Page::Sessions(None)
@@ -894,10 +896,7 @@ impl Mobile {
                 self.back(cx);
             }
             Update::BackStarted(_edge) => {
-                if DropdownState::has_open(cx)
-                    || self.modal.is_some()
-                    || self.page == Page::PairingMenu
-                {
+                if DropdownState::has_open(cx) || self.modal.is_some() {
                     return;
                 }
                 if self.drawer.begin_predictive_back() {
@@ -1485,6 +1484,7 @@ fn android_main(android: AndroidApp) {
                     floating_motion: ControlMotion::new(),
                     drawer: Drawer::default(),
                     modal: None,
+                    modal_motion: Default::default(),
                     drawer_scroll: ScrollHandle::new(),
                     settings_scroll: ScrollHandle::new(),
                     bottom_inset: 0.,

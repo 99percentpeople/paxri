@@ -42,6 +42,7 @@ pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
     primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<DrawOrder>,
+    paint_scales: Vec<PaintScale>,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
     pub paths: Vec<Path<ScaledPixels>>,
@@ -58,6 +59,7 @@ impl Scene {
         self.paint_operations.clear();
         self.primitive_bounds.clear();
         self.layer_stack.clear();
+        self.paint_scales.clear();
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
@@ -73,7 +75,8 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
-        let order = self.primitive_bounds.insert(bounds);
+        let scaled = self.paint_scales.iter().rev().fold(bounds, |b, scale| scale.bounds(b));
+        let order = self.primitive_bounds.insert(scaled);
         self.layer_stack.push(order);
         self.paint_operations
             .push(PaintOperation::StartLayer(bounds));
@@ -84,8 +87,23 @@ impl Scene {
         self.paint_operations.push(PaintOperation::EndLayer);
     }
 
+    pub(crate) fn push_scale(&mut self, scale: PaintScale) {
+        self.paint_scales.push(scale);
+        self.paint_operations.push(PaintOperation::StartScale(scale));
+    }
+
+    pub(crate) fn pop_scale(&mut self) {
+        self.paint_scales.pop();
+        self.paint_operations.push(PaintOperation::EndScale);
+    }
+
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         let mut primitive = primitive.into();
+        // Cache the original coordinates so a reused child can follow a new parent scale.
+        let original = (!self.paint_scales.is_empty()).then(|| primitive.clone());
+        for scale in self.paint_scales.iter().rev() {
+            scale.apply(&mut primitive);
+        }
         let clipped_bounds = primitive
             .bounds()
             .intersect(&primitive.content_mask().bounds);
@@ -135,7 +153,7 @@ impl Scene {
             }
         }
         self.paint_operations
-            .push(PaintOperation::Primitive(primitive));
+            .push(PaintOperation::Primitive(original.unwrap_or(primitive)));
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
@@ -144,6 +162,8 @@ impl Scene {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::StartScale(scale) => self.push_scale(*scale),
+                PaintOperation::EndScale => self.pop_scale(),
             }
         }
     }
@@ -211,7 +231,86 @@ pub(crate) enum PrimitiveKind {
     Surface,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PaintScale {
+    pub origin: Point<ScaledPixels>,
+    pub factors: Size<f32>,
+}
+
+impl PaintScale {
+    fn point(self, p: Point<ScaledPixels>) -> Point<ScaledPixels> {
+        point(self.origin.x + (p.x - self.origin.x) * self.factors.width,
+              self.origin.y + (p.y - self.origin.y) * self.factors.height)
+    }
+
+    fn bounds(self, b: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        Bounds::new(self.point(b.origin), crate::size(b.size.width * self.factors.width,
+                                                      b.size.height * self.factors.height))
+    }
+
+    fn apply(self, primitive: &mut Primitive) {
+        let (bounds, mask) = match primitive {
+            Primitive::Quad(p) => {
+                p.border_widths.left *= self.factors.width;
+                p.border_widths.right *= self.factors.width;
+                p.border_widths.top *= self.factors.height;
+                p.border_widths.bottom *= self.factors.height;
+                p.corner_radii *= self.factors.width.min(self.factors.height);
+                (&mut p.bounds, &mut p.content_mask)
+            }
+            Primitive::Shadow(p) => {
+                let radius_scale = self.factors.width.min(self.factors.height);
+                p.blur_radius *= radius_scale;
+                p.corner_radii *= radius_scale;
+                p.element_corner_radii *= radius_scale;
+                p.element_bounds = self.bounds(p.element_bounds);
+                (&mut p.bounds, &mut p.content_mask)
+            }
+            Primitive::Path(p) => {
+                for vertex in &mut p.vertices {
+                    vertex.xy_position = self.point(vertex.xy_position);
+                    vertex.content_mask.bounds = self.bounds(vertex.content_mask.bounds);
+                }
+                (&mut p.bounds, &mut p.content_mask)
+            }
+            Primitive::Underline(p) => {
+                p.thickness *= self.factors.height;
+                (&mut p.bounds, &mut p.content_mask)
+            }
+            Primitive::MonochromeSprite(p) => {
+                self.adjust_sprite_transform(&mut p.transformation);
+                (&mut p.bounds, &mut p.content_mask)
+            }
+            Primitive::SubpixelSprite(p) => {
+                self.adjust_sprite_transform(&mut p.transformation);
+                (&mut p.bounds, &mut p.content_mask)
+            }
+            Primitive::PolychromeSprite(p) => {
+                p.corner_radii *= self.factors.width.min(self.factors.height);
+                (&mut p.bounds, &mut p.content_mask)
+            }
+            Primitive::Surface(p) => (&mut p.bounds, &mut p.content_mask),
+        };
+        *bounds = self.bounds(*bounds);
+        mask.bounds = self.bounds(mask.bounds);
+    }
+
+    fn adjust_sprite_transform(self, transform: &mut TransformationMatrix) {
+        if *transform != TransformationMatrix::unit() {
+            // The sprite bounds already include our scale. Express its own transform
+            // in the new coordinates, including rotations around a local origin.
+            let scale = TransformationMatrix::unit().translate(self.origin)
+                .scale(self.factors).translate(self.origin.map(|v| ScaledPixels(-v.0)));
+            let inverse = TransformationMatrix::unit().translate(self.origin)
+                .scale(self.factors.map(f32::recip)).translate(self.origin.map(|v| ScaledPixels(-v.0)));
+            *transform = scale.compose(*transform).compose(inverse);
+        }
+    }
+}
+
 pub(crate) enum PaintOperation {
+    StartScale(PaintScale),
+    EndScale,
     Primitive(Primitive),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,

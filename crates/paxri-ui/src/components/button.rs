@@ -74,8 +74,19 @@ impl Ui {
     }
 
     pub fn floating_action(self, id: &'static str, icon: Icon, label: &'static str) -> Button {
+        self.floating_button(id, label, |size| icon.draw(size))
+    }
+
+    pub fn floating_menu_toggle(self, id: &'static str, label: &'static str, menu: &DropdownState, window: &Window, cx: &App) -> Button {
+        let angle = 45. * menu.progress(window, cx).unwrap_or(0.);
+        self.floating_button(id, label, |size| Icon::Plus.draw_rotated(size, angle))
+            .pressed(menu.is_open())
+            .aria_expanded(menu.is_open())
+    }
+
+    fn floating_button<E: IntoElement>(self, id: &'static str, label: &'static str, draw: impl FnOnce(f32) -> E) -> Button {
         let icon_size = if cfg!(target_os = "android") { 24. } else { 21. };
-        let mut button = self.button(ButtonVariant::Primary, id, icon.draw(icon_size * self.floating_scale))
+        let mut button = self.button(ButtonVariant::Primary, id, draw(icon_size * self.floating_scale))
             .occlude().tooltip(tooltip(label.into()));
         button.layout = ButtonLayout::Floating(self.floating_scale);
         #[cfg(target_os = "android")]

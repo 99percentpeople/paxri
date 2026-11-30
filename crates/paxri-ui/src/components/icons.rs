@@ -62,6 +62,10 @@ impl Icon {
 
     /// Draw a monochrome icon on a 16-point grid using the element's text color.
     pub fn draw(self, size: f32) -> impl IntoElement {
+        self.draw_rotated(size, 0.)
+    }
+
+    pub(super) fn draw_rotated(self, size: f32, degrees: f32) -> impl IntoElement {
         const FRAME: &[(f32, f32)] = &[
             (1.5, 2.5),
             (14.5, 2.5),
@@ -404,6 +408,11 @@ impl Icon {
                             path.line_to(point(px(x), px(y)));
                         }
                     }
+                }
+                if degrees != 0. {
+                    path.translate(point(px(-8.), px(-8.)));
+                    path.rotate(degrees);
+                    path.translate(point(px(8.), px(8.)));
                 }
                 path.scale(scale);
                 path.translate(bounds.origin);

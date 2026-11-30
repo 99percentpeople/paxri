@@ -14,7 +14,7 @@ impl Global for ActiveDropdown {}
 
 pub struct DropdownState {
     focus: FocusHandle,
-    open: bool,
+    motion: OverlayMotion,
     item_count: usize,
     highlighted: Option<usize>,
     parent_row: Option<usize>,
@@ -43,8 +43,9 @@ impl DropdownState {
     }
 
     pub fn dismiss_active(cx: &mut App) {
-        if let Some(menu) = Self::active(cx) {
-            menu.update(cx, Self::dismiss);
+        if let Some(menu) = cx.try_global::<ActiveDropdown>().and_then(|a| a.0.as_ref()?.upgrade()) {
+            menu.update(cx, Self::hide_immediately);
+            cx.set_global(ActiveDropdown(None));
         }
     }
 
@@ -79,7 +80,7 @@ impl DropdownState {
         .detach();
         Self {
             focus,
-            open: false,
+            motion: OverlayMotion::default(),
             item_count: 0,
             highlighted: None,
             parent_row: None,
@@ -92,24 +93,29 @@ impl DropdownState {
     }
 
     pub fn is_open(&self) -> bool {
-        self.open
+        self.motion.is_open()
+    }
+
+    pub(super) fn progress(&self, window: &Window, cx: &App) -> Option<f32> {
+        self.motion.progress(window, cx)
     }
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
-        if self.open {
-            self.open = false;
-            self.highlighted = None;
-            self.parent_row = None;
-            let current = cx.entity_id();
-            if cx
-                .try_global::<ActiveDropdown>()
-                .and_then(|active| active.0.as_ref())
-                .is_some_and(|menu| menu.entity_id() == current)
+        if self.is_open() {
+            self.motion.set_open(false, cx);
+            // Notify Android's back handler while retaining the outgoing menu for its fade.
+            if cx.try_global::<ActiveDropdown>().and_then(|active| active.0.as_ref())
+                .is_some_and(|menu| menu.entity_id() == cx.entity_id())
             {
-                cx.set_global(ActiveDropdown(None));
+                cx.set_global(ActiveDropdown(Some(cx.weak_entity())));
             }
             cx.notify();
         }
+    }
+
+    fn hide_immediately(&mut self, cx: &mut Context<Self>) {
+        self.motion = OverlayMotion::default();
+        cx.notify();
     }
 
     pub(super) fn parent_row(&self) -> Option<usize> {
@@ -146,8 +152,9 @@ impl DropdownState {
     }
 
     fn open(&mut self, selected: Option<usize>, count: usize, window: &Window, cx: &mut Context<Self>) {
-        if self.open { return; }
-        self.open = true;
+        if self.is_open() { return; }
+        self.motion.set_open(true, cx);
+        self.parent_row = None;
         self.item_count = count;
         self.opening_index = selected.unwrap_or(0);
         self.expansion_up = px(0.);
@@ -159,7 +166,7 @@ impl DropdownState {
             .filter(|menu| menu.entity_id() != current);
         cx.set_global(ActiveDropdown(Some(cx.weak_entity())));
         if let Some(previous) = previous {
-            let _ = previous.update(cx, Self::dismiss);
+            let _ = previous.update(cx, Self::hide_immediately);
         }
         if let Some(trigger) = self.trigger_bounds {
             let placement = self.field_placement(trigger, count, window, cx);
@@ -172,7 +179,7 @@ impl DropdownState {
     }
 
     fn focus_item(&mut self, index: usize, count: usize, window: &Window, cx: &mut Context<Self>) {
-        if !self.open {
+        if !self.is_open() {
             self.open(Some(index), count, window, cx);
             return;
         }
@@ -262,7 +269,7 @@ impl DropdownState {
             key.key.as_str()
         };
         let action = navigation(
-            self.open,
+            self.is_open(),
             self.highlighted,
             checked,
             count,
@@ -403,6 +410,7 @@ impl<T: InteractiveElement + IntoElement> DropdownTrigger<T> {
 struct MenuItem {
     id: ElementId,
     label: AnyElement,
+    accessible_name: Option<SharedString>,
     on_select: SelectAction,
     separator: bool,
 }
@@ -447,15 +455,28 @@ impl DropdownContent {
     }
 
     pub fn item(
-        mut self,
+        self,
         id: impl Into<ElementId>,
         label: impl IntoElement,
         on_select: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
+        self.push_item(id.into(), label.into_any_element(), None, Rc::new(on_select))
+    }
+
+    pub fn icon_item(
+        self,
+        id: impl Into<ElementId>,
+        icon: Icon,
+        label: impl Into<SharedString>,
+        on_select: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        let label = label.into();
+        self.push_item(id.into(), icon.label(label.clone()).into_any_element(), Some(label), Rc::new(on_select))
+    }
+
+    fn push_item(mut self, id: ElementId, label: AnyElement, accessible_name: Option<SharedString>, on_select: SelectAction) -> Self {
         self.items.push(MenuItem {
-            id: id.into(),
-            label: label.into_any_element(),
-            on_select: Rc::new(on_select),
+            id, label, accessible_name, on_select,
             separator: std::mem::take(&mut self.pending_separator),
         });
         self
@@ -473,10 +494,10 @@ impl DropdownContent {
         page.checked = self.checked.map(|i| i + 1);
         for item in self.items {
             let parent = state.clone();
-            page = page.item(item.id, item.label, move |w, cx| {
+            page = page.push_item(item.id, item.label, item.accessible_name, Rc::new(move |w, cx| {
                 parent.update(cx, DropdownState::back);
                 (item.on_select)(w, cx);
-            });
+            }));
         }
         page
     }
@@ -500,6 +521,7 @@ impl DropdownContent {
         state: &Entity<DropdownState>,
         highlighted: Option<usize>,
         layout: DropdownLayout,
+        progress: f32,
         window: &Window,
         cx: &App,
     ) -> Deferred {
@@ -511,11 +533,18 @@ impl DropdownContent {
         let outside = state.clone();
         let menu = state.read(cx);
         let count = self.items.len();
+        let scale = OverlayMotion::scale(progress);
+        let mut anchor = match layout {
+            DropdownLayout::End | DropdownLayout::Filters => point(1., 0.),
+            DropdownLayout::AboveEnd => point(1., 1.),
+            _ => point(0., 0.),
+        };
         let mut height = safe_height;
         let mut offset = SPACE_1;
         const MAX_MENU_WIDTH: Pixels = px(320.);
         let mut list = ui
             .popover("content")
+            .opacity(progress)
             .flex_none()
             .whitespace_nowrap()
             .max_w(MAX_MENU_WIDTH.min(safe_width));
@@ -541,6 +570,7 @@ impl DropdownContent {
                 .max_w(safe_width)
                 .w(trigger.size.width.min(safe_width));
             height = placement.height;
+            anchor.y = ((trigger.center().y - placement.top) / height).clamp(0., 1.);
             offset = placement.top - trigger.bottom();
         }
         list = list
@@ -573,6 +603,7 @@ impl DropdownContent {
             let select = state.clone();
             let row = ui
                 .menu_item(item.id, item.label, Some(index) == highlighted)
+                .when_some(item.accessible_name, |row, name| row.role(Role::MenuItem).aria_label(name))
                 .when(layout == DropdownLayout::Filters, |row| {
                     row.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 })
@@ -584,7 +615,7 @@ impl DropdownContent {
                     });
                 })
                 .on_click(move |event, window, cx| {
-                    if event.standard_click() {
+                    if event.standard_click() && select.read(cx).is_open() {
                         select.update(cx, |menu, cx| {
                             if layout == DropdownLayout::Filters {
                                 menu.highlight(Some(index), cx);
@@ -603,9 +634,17 @@ impl DropdownContent {
                 DropdownLayout::AboveEnd => PopupCorner::BottomRight,
                 _ => PopupCorner::TopLeft,
             },
-            offset: point(px(0.), offset),
+            offset: point(px(0.), offset + match layout {
+                DropdownLayout::Field => px(0.),
+                DropdownLayout::AboveEnd => px(4.) * (1. - progress),
+                _ => px(-4.) * (1. - progress),
+            }),
             insets,
-            child: list.into_any_element(),
+            child: super::overlay_motion::ScaledOverlay {
+                child: list.into_any_element(),
+                factors: size(if layout == DropdownLayout::Field { 1. } else { scale }, scale),
+                anchor,
+            }.into_any_element(),
         })
     }
 }
@@ -958,6 +997,7 @@ impl<T: InteractiveElement + IntoElement> RenderOnce for Dropdown<T> {
             .map(|(i, last)| i.min(last));
         let actions = content.items.iter().map(|i| i.on_select.clone()).collect();
         let measured = state.clone();
+        let progress = state.read(cx).progress(window, cx);
         div()
             .when(field, |root| {
                 root.on_children_prepainted(move |children, _, cx| {
@@ -988,7 +1028,7 @@ impl<T: InteractiveElement + IntoElement> RenderOnce for Dropdown<T> {
                 on_open,
                 cx,
             ))
-            .when(state.read(cx).is_open(), |root| {
+            .when_some(progress.filter(|_| count > 0), |root, progress| {
                 root.child(
                     div()
                         .absolute()
@@ -997,7 +1037,7 @@ impl<T: InteractiveElement + IntoElement> RenderOnce for Dropdown<T> {
                         .when(matches!(layout, DropdownLayout::Start | DropdownLayout::Field), |anchor| anchor.left_0())
                         .when(matches!(layout, DropdownLayout::End | DropdownLayout::Filters), |anchor| anchor.right_0())
                         .size(px(0.))
-                        .child(content.popup(&state, selected, layout, window, cx)),
+                        .child(content.popup(&state, selected, layout, progress, window, cx)),
                 )
             })
     }

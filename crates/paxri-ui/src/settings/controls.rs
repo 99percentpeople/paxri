@@ -138,13 +138,9 @@ impl Ui {
         id: &'static str,
         enabled: bool,
         editable: bool,
-        change: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        change: impl Fn(&bool, &mut Window, &mut App) + 'static,
     ) -> Div {
-        let switch = if editable {
-            self.switch(id, enabled).on_click(change)
-        } else {
-            self.switch(id, enabled).disabled(true)
-        };
+        let switch = self.switch(id, enabled, change).disabled(!editable);
         div().flex_none().flex().child(switch)
     }
 }

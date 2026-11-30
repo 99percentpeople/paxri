@@ -446,7 +446,6 @@ impl Page {
     fn depth(&self) -> u8 {
         match self {
             Page::Devices
-            | Page::PairingMenu
             | Page::Sessions(None)
             | Page::Forwards(None)
             | Page::Settings => 0,
@@ -514,12 +513,7 @@ impl Router {
         width: f32,
         now: Instant,
     ) {
-        if from == *to
-            || matches!(
-                (&from, to),
-                (Page::Devices, Page::PairingMenu) | (Page::PairingMenu, Page::Devices)
-            )
-        {
+        if from == *to {
             self.state = RouteState::Idle;
             return;
         }

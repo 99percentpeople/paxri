@@ -69,22 +69,22 @@ impl Dashboard {
             (
                 catalog::UPNP,
                 settings.upnp,
-                NativeChange::Upnp(!settings.upnp),
+                NativeChange::Upnp as fn(bool) -> NativeChange,
             ),
             (
                 catalog::LAN_MAPPING,
                 settings.lan_port_mapping,
-                NativeChange::LanPortMapping(!settings.lan_port_mapping),
+                NativeChange::LanPortMapping,
             ),
         ] {
             let control = ui.setting_toggle(
                 spec.key,
                 enabled,
                 legacy.is_none(),
-                cx.listener(move |v, _, _, cx| {
+                cx.listener(move |v, on, _, cx| {
                     v.send(
                         Command::SetNative {
-                            change: change.clone(),
+                            change: change(*on),
                         },
                         cx,
                     );

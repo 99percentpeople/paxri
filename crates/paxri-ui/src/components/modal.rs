@@ -9,6 +9,8 @@ type ModalAction = Rc<dyn Fn(&mut Window, &mut App)>;
 pub struct ModalDialog {
     id: ElementId,
     title: SharedString,
+    progress: f32,
+    closing: bool,
     body: AnyElement,
     cancel_label: &'static str,
     confirm_label: &'static str,
@@ -30,6 +32,8 @@ impl ModalDialog {
         Self {
             id: id.into(),
             title: title.into(),
+            progress: 1.,
+            closing: false,
             body: body.into_any_element(),
             cancel_label: "Cancel",
             confirm_label,
@@ -38,6 +42,12 @@ impl ModalDialog {
             on_confirm: Rc::new(on_confirm),
             on_cancel: Rc::new(on_cancel),
         }
+    }
+
+    pub fn transition(mut self, progress: f32, closing: bool) -> Self {
+        self.progress = progress;
+        self.closing = closing;
+        self
     }
 
     pub fn cancel_label(mut self, label: &'static str) -> Self {
@@ -99,6 +109,9 @@ impl RenderOnce for ModalDialog {
         });
         let card = div()
             .id(self.id)
+            .relative()
+            .top(px(8.) * (1. - self.progress))
+            .opacity(self.progress)
             .occlude()
             .w_full()
             .max_w(px(360.))
@@ -160,12 +173,13 @@ impl RenderOnce for ModalDialog {
                     .child(confirm_btn),
             );
 
+        let scale = OverlayMotion::scale(self.progress);
         div()
             .id("modal-overlay")
             .absolute()
             .inset_0()
             .occlude()
-            .bg(rgba(ui.colors.modal_overlay))
+            .bg(rgba(ui.colors.modal_overlay).opacity(self.progress))
             .flex()
             .items_center()
             .justify_center()
@@ -177,6 +191,11 @@ impl RenderOnce for ModalDialog {
                 cx.stop_propagation();
                 dismiss_scrim(w, cx);
             })
-            .child(card)
+            .child(super::overlay_motion::ScaledOverlay {
+                child: card.into_any_element(),
+                factors: size(scale, scale),
+                anchor: point(0.5, 0.5),
+            })
+            .when(self.closing, |overlay| overlay.child(div().absolute().inset_0().occlude()))
     }
 }

@@ -1,6 +1,8 @@
 mod button;
 pub mod caret;
 mod controls;
+mod switch;
+pub use switch::Switch;
 pub mod directory;
 mod dropdown;
 pub use devices::DeviceCounts;
@@ -17,6 +19,8 @@ mod icons;
 mod list_item;
 mod list_view;
 pub use list_view::ListView;
+mod overlay_motion;
+pub use overlay_motion::OverlayMotion;
 mod modal;
 pub use modal::ModalDialog;
 mod scrollbar;

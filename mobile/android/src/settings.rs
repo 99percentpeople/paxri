@@ -264,9 +264,8 @@ impl Mobile {
                 "gateway-background-service",
                 bg_enabled,
                 true,
-                cx.listener(move |view, _, _, cx| {
-                    let next = !view.gateway_policy.background_service;
-                    view.change_gateway(GatewayChange::BackgroundService(next), cx);
+                cx.listener(move |view, on, _, cx| {
+                    view.change_gateway(GatewayChange::BackgroundService(*on), cx);
                 }),
             ),
         );
@@ -278,9 +277,8 @@ impl Mobile {
                 "gateway-screen-off-keep-alive",
                 keep_alive,
                 bg_enabled,
-                cx.listener(move |view, _, _, cx| {
-                    let next = !view.gateway_policy.screen_off_keep_alive;
-                    view.change_gateway(GatewayChange::ScreenOffKeepAlive(next), cx);
+                cx.listener(move |view, on, _, cx| {
+                    view.change_gateway(GatewayChange::ScreenOffKeepAlive(*on), cx);
                 }),
             ),
         );

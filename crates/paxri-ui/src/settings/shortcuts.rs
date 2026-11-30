@@ -65,10 +65,9 @@ pub fn features_group(
             "Allow programs in the active terminal to copy text to this device.",
             "OSC 52 copy",
         ),
-        ui.switch("terminal-remote-clipboard", remote_clipboard)
-            .on_click(move |_, w, cx| {
-                on_clipboard(GuiChange::RemoteClipboard(!remote_clipboard), w, cx)
-            }),
+        ui.switch("terminal-remote-clipboard", remote_clipboard, move |on, w, cx| {
+            on_clipboard(GuiChange::RemoteClipboard(*on), w, cx)
+        }),
     );
 
     let clickable_links = controls.clickable_links;
@@ -88,10 +87,9 @@ pub fn features_group(
             link_description,
             "url hyperlink osc 8 open browser",
         ),
-        ui.switch("terminal-clickable-links", clickable_links)
-            .on_click(move |_, w, cx| {
-                on_links(GuiChange::ClickableLinks(!clickable_links), w, cx)
-            }),
+        ui.switch("terminal-clickable-links", clickable_links, move |on, w, cx| {
+            on_links(GuiChange::ClickableLinks(*on), w, cx)
+        }),
     );
 
     let terminal_bell = controls.terminal_bell;
@@ -108,8 +106,7 @@ pub fn features_group(
             bell_description,
             "bel alert sound beep icon",
         ),
-        ui.switch("terminal-bell", terminal_bell)
-            .on_click(move |_, w, cx| change(GuiChange::TerminalBell(!terminal_bell), w, cx)),
+        ui.switch("terminal-bell", terminal_bell, move |on, w, cx| change(GuiChange::TerminalBell(*on), w, cx)),
     );
 
     group

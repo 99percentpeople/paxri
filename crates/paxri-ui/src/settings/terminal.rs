@@ -300,10 +300,9 @@ impl TerminalSettings {
             "Cursor",
             catalog::CURSOR_BLINK,
             div().flex().child(
-                ui.switch("terminal-cursor-blink", style.blink_cursor)
-                    .on_click(move |_, w, cx| {
-                        change(GuiChange::BlinkCursor(!style.blink_cursor), w, cx)
-                    }),
+                ui.switch("terminal-cursor-blink", style.blink_cursor, move |on, w, cx| {
+                    change(GuiChange::BlinkCursor(*on), w, cx)
+                }),
             ),
         );
         group
