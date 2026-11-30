@@ -9,3 +9,5 @@ This is the published `gpui-pre` 0.3.6 package (Zed `bcf6582ce3500df93a8a3936664
 - `src/elements/text.rs` refits truncated single-line labels against the final layout width so tabs, menus, and lists keep their ellipsis.
 - `src/window/tooltip.rs` preserves cursor and element anchors, four preferred sides, automatic flipping, and viewport clamping for desktop tooltips. Builders that do not request placement keep the upstream behavior.
 - `src/interactive.rs` and `src/window.rs` let the desktop backends offer raw touchscreen contacts to the terminal before promoting unclaimed contacts to pointer or gesture events. Android continues to use GPUI's separate `TouchEvent` path. The terminal can also ask the native backend to hide the pointer until it moves.
+- `src/elements/div.rs` adds scroll animation to tracked views. These views can animate discrete wheel input and programmatic page steps, cancel on direct input, and honor reduced motion.
+- `src/window.rs` tracks the active pointing device across keyboard input so scrollbars can arbitrate touch and cursor hits.

@@ -1539,6 +1539,12 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Animate discrete wheel input on a tracked viewport. Pixel input remains direct.
+    fn smooth_scroll_wheel(mut self) -> Self {
+        self.interactivity().smooth_scroll_wheel = true;
+        self
+    }
+
     /// Track the scroll state of this element with the given handle.
     fn track_scroll(mut self, scroll_handle: &ScrollHandle) -> Self {
         self.interactivity().tracked_scroll_handle = Some(scroll_handle.clone());
@@ -2007,6 +2013,7 @@ impl Element for Div {
         };
 
         if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
+            scroll_handle.advance_animation(window, cx);
             scroll_handle.scroll_to_active_item();
         }
 
@@ -2137,6 +2144,7 @@ pub struct Interactivity {
     pub(crate) key_context: Option<KeyContext>,
     pub(crate) focusable: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
+    pub(crate) smooth_scroll_wheel: bool,
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
@@ -3323,6 +3331,7 @@ impl Interactivity {
         _cx: &mut App,
     ) {
         if let Some(scroll_offset) = self.scroll_offset.clone() {
+            let smooth = self.tracked_scroll_handle.as_ref().filter(|_| self.smooth_scroll_wheel).cloned();
             let ongoing_scroll = self.ongoing_scroll.clone();
             let overflow = style.overflow;
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
@@ -3332,8 +3341,6 @@ impl Interactivity {
             let current_view = window.current_view();
             window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                    let mut scroll_offset = scroll_offset.borrow_mut();
-                    let old_scroll_offset = *scroll_offset;
                     let mut delta = event.delta.pixel_delta(line_height);
 
                     if restrict_scroll_to_axis
@@ -3370,6 +3377,17 @@ impl Interactivity {
                             delta_x = Pixels::ZERO;
                         }
                     }
+                    if let Some(handle) = &smooth {
+                        if !event.delta.precise() {
+                            if handle.smooth_scroll_by(point(delta_x, delta_y), window, cx) {
+                                cx.stop_propagation();
+                            }
+                            return;
+                        }
+                        handle.cancel_scroll_animation();
+                    }
+                    let mut scroll_offset = scroll_offset.borrow_mut();
+                    let old_scroll_offset = *scroll_offset;
                     scroll_offset.y += delta_y;
                     scroll_offset.x += delta_x;
                     if *scroll_offset != old_scroll_offset {
@@ -4218,8 +4236,27 @@ impl ScrollAnchor {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ScrollAnimation {
+    start: Point<Pixels>,
+    target: Point<Pixels>,
+    started: scheduler::Instant,
+}
+
+impl ScrollAnimation {
+    fn offset_at(self, elapsed: Duration) -> Point<Pixels> {
+        let t = (elapsed.as_secs_f32() / 0.15).min(1.);
+        if t >= 1. {
+            self.target
+        } else {
+            self.start + (self.target - self.start) * (1. - (1. - t).powi(3))
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 struct ScrollHandleState {
+    animation: Option<ScrollAnimation>,
     offset: Rc<RefCell<Point<Pixels>>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
@@ -4259,6 +4296,63 @@ impl ScrollHandle {
     /// Construct a new scroll handle.
     pub fn new() -> Self {
         Self(Rc::default())
+    }
+
+    /// Scroll by a relative amount, accumulating repeated input in the same direction.
+    pub fn smooth_scroll_by(&self, delta: Point<Pixels>, window: &mut Window, cx: &App) -> bool {
+        let mut state = self.0.borrow_mut();
+        let start = *state.offset.borrow();
+        let pending = state.animation.map_or(start, |a| a.target);
+        let next = |now: Pixels, goal: Pixels, by: Pixels, max: Pixels| {
+            let reversing = f32::from(goal - now) * f32::from(by) < 0.;
+            let base = if reversing { now } else { goal };
+            (base + by).clamp(-max, px(0.))
+        };
+        let target = point(
+            next(start.x, pending.x, delta.x, state.max_offset.x),
+            next(start.y, pending.y, delta.y, state.max_offset.y),
+        );
+        if cx.reduce_motion() {
+            state.animation = None;
+            *state.offset.borrow_mut() = target;
+        } else if target == start {
+            state.animation = None;
+        } else if target != pending {
+            state.animation = Some(ScrollAnimation {
+                start,
+                target,
+                started: scheduler::Instant::now(),
+            });
+        }
+        if target != start {
+            window.refresh();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Give direct manipulation control of the current visible offset.
+    pub fn cancel_scroll_animation(&self) {
+        self.0.borrow_mut().animation = None;
+    }
+
+    fn advance_animation(&self, window: &Window, cx: &App) {
+        let mut state = self.0.borrow_mut();
+        let Some(mut animation) = state.animation else { return };
+        animation.target = animation.target.clamp(&state.max_offset.map(|n| -n), &Point::default());
+        let offset = if cx.reduce_motion() {
+            animation.target
+        } else {
+            animation.offset_at(animation.started.elapsed())
+        };
+        *state.offset.borrow_mut() = offset;
+        if offset == animation.target {
+            state.animation = None;
+        } else {
+            state.animation = Some(animation);
+            window.request_animation_frame();
+        }
     }
 
     /// Get the current scroll offset.
@@ -4322,6 +4416,7 @@ impl ScrollHandle {
     /// Update [ScrollHandleState]'s active item for scrolling to in prepaint
     pub fn scroll_to_item(&self, ix: usize) {
         let mut state = self.0.borrow_mut();
+        state.animation = None;
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::default(),
@@ -4332,6 +4427,7 @@ impl ScrollHandle {
     /// This scrolls the minimal amount to ensure that the child is the first visible element
     pub fn scroll_to_top_of_item(&self, ix: usize) {
         let mut state = self.0.borrow_mut();
+        state.animation = None;
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::Top,
@@ -4392,14 +4488,16 @@ impl ScrollHandle {
     /// Scrolls to the bottom.
     pub fn scroll_to_bottom(&self) {
         let mut state = self.0.borrow_mut();
+        state.animation = None;
         state.scroll_to_bottom = true;
     }
 
     /// Set the offset explicitly. The offset is the distance from the top left of the
     /// parent container to the top left of the first child.
     /// As you scroll further down the offset becomes more negative.
-    pub fn set_offset(&self, mut position: Point<Pixels>) {
-        let state = self.0.borrow();
+    pub fn set_offset(&self, position: Point<Pixels>) {
+        let mut state = self.0.borrow_mut();
+        state.animation = None;
         *state.offset.borrow_mut() = position;
     }
 

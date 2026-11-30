@@ -93,6 +93,10 @@ impl RenderOnce for ModalDialog {
         #[cfg(target_os = "android")]
         let confirm_btn = confirm_btn.role(Role::Button).aria_label(self.confirm_label);
 
+        let scroll = compact.then(|| {
+            window.use_keyed_state((self.id.clone(), "scroll"), cx, |_, _| ScrollHandle::new())
+                .read(cx).clone()
+        });
         let card = div()
             .id(self.id)
             .occlude()
@@ -102,7 +106,7 @@ impl RenderOnce for ModalDialog {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when(compact, |card| card.overflow_y_scroll())
+            .when_some(scroll, |card, handle| card.overflow_y_scroll().track_scroll(&handle).smooth_scroll_wheel())
             .rounded(PANEL_RADIUS)
             .border_1()
             .border_color(rgb(ui.colors.border))

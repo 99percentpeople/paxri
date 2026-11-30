@@ -1,0 +1,187 @@
+--- a/src/android/jni.rs
++++ b/src/android/jni.rs
+@@ -455,6 +455,10 @@
+                                 pointer_count,
+                             );
+ 
++                            if pointer_count == 0 {
++                                return android_activity::InputStatus::Unhandled;
++                            }
++
+                             // Check if this touch lands on a platform view.
+                             //
+                             // On Android with NativeActivity, ALL touch events go
+@@ -494,6 +498,32 @@
+                                 // the event back to the Java view hierarchy where
+                                 // the platform view's FrameLayout lives.
+                                 return android_activity::InputStatus::Unhandled;
++                            }
++
++                            if action == MotionAction::Scroll {
++                                use android_activity::input::Axis;
++                                let pointer = motion_event.pointer_at_index(0);
++                                let dx = -pointer.axis_value(Axis::Hscroll);
++                                let dy = pointer.axis_value(Axis::Vscroll);
++                                if dx == 0. && dy == 0. {
++                                    return android_activity::InputStatus::Unhandled;
++                                }
++                                let scale = win.scale_factor();
++                                win.handle_scroll(gpui::ScrollWheelEvent {
++                                    position: gpui::point(gpui::px(pointer.x() / scale), gpui::px(pointer.y() / scale)),
++                                    delta: gpui::ScrollDelta::Lines(gpui::point(dx, dy)),
++                                    modifiers: super::keyboard::android_meta_to_modifiers(motion_event.meta_state().0 as i32),
++                                    touch_phase: gpui::TouchPhase::Moved,
++                                });
++                                return android_activity::InputStatus::Handled;
++                            }
++
++                            use android_activity::input::{Source, ToolType};
++                            if motion_event.source() == Source::Mouse
++                                || motion_event.pointer_at_index(0).tool_type() == ToolType::Mouse
++                            {
++                                win.handle_mouse(motion_event);
++                                return android_activity::InputStatus::Handled;
+                             }
+ 
+                             for i in 0..pointer_count {
+--- a/src/android/window.rs
++++ b/src/android/window.rs
+@@ -315,7 +315,10 @@
+ /// system.  On a typical Android device there is exactly one window per app,
+ /// but foldable / multi-display devices may have two.
+ pub struct AndroidWindow {
++    input_callback:
++        Arc<Mutex<Box<dyn FnMut(gpui::PlatformInput) -> DispatchEventResult + Send>>>,
+     state: Arc<Mutex<WindowState>>,
++    mouse_buttons: std::sync::atomic::AtomicU32,
+     /// A stable numeric ID derived from the initial native-window pointer.
+     id: u64,
+     /// Whether the window is currently active (foregrounded).
+@@ -411,6 +414,8 @@
+ 
+         Ok(Arc::new(Self {
+             state,
++            mouse_buttons: Default::default(),
++            input_callback: Arc::new(Mutex::new(Box::new(|_| DispatchEventResult::default()))),
+             id,
+             active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+             force_render_once: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+@@ -445,6 +450,8 @@
+ 
+         Arc::new(Self {
+             state,
++            mouse_buttons: Default::default(),
++            input_callback: Arc::new(Mutex::new(Box::new(|_| DispatchEventResult::default()))),
+             id: ((width as u64) << 32) | (height as u64),
+             active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+             force_render_once: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+@@ -827,6 +834,62 @@
+         }
+     }
+ 
++    pub(super) fn handle_mouse(&self, motion: &android_activity::input::MotionEvent<'_>) {
++        use android_activity::input::{Button, MotionAction};
++        use gpui::{MouseButton, PlatformInput};
++
++        let pointer = motion.pointer_at_index(0);
++        let scale = self.scale_factor();
++        let position = gpui::point(gpui::px(pointer.x() / scale), gpui::px(pointer.y() / scale));
++        let modifiers = super::keyboard::android_meta_to_modifiers(motion.meta_state().0 as i32);
++        let action = motion.action();
++        let primary = u32::from(Button::Primary);
++        let previous = self.mouse_buttons.load(std::sync::atomic::Ordering::Relaxed);
++        let buttons = match action {
++            MotionAction::Down if motion.button_state().0 == 0 => primary,
++            MotionAction::Down | MotionAction::ButtonPress | MotionAction::ButtonRelease => motion.button_state().0,
++            MotionAction::Up | MotionAction::Cancel => 0,
++            _ => previous,
++        };
++        self.mouse_buttons.store(buttons, std::sync::atomic::Ordering::Relaxed);
++        // DOWN / UP may accompany BUTTON_PRESS / BUTTON_RELEASE. Dispatch each edge once.
++        let contact_action = if (previous ^ buttons) & primary != 0 {
++            Some(if buttons & primary != 0 { 0 } else if action == MotionAction::Cancel { 3 } else { 1 })
++        } else if buttons & primary != 0 && action == MotionAction::Move {
++            Some(2)
++        } else {
++            None
++        };
++        if let Some(action) = contact_action {
++            // Android finger IDs are nonnegative. Keep the mouse contact distinct
++            // while sending it through the same tap, drag and fling recognizer.
++            self.handle_touch(TouchPoint { id: -1, x: pointer.x(), y: pointer.y(), action });
++        }
++        let mut pressed_button = None;
++        for (native, button) in [(Button::Secondary, MouseButton::Right), (Button::Tertiary, MouseButton::Middle)] {
++            let mask = u32::from(native);
++            if buttons & mask != 0 { pressed_button = Some(button); }
++            if (buttons ^ previous) & mask == 0 { continue; }
++            let event = if buttons & mask != 0 {
++                PlatformInput::MouseDown(gpui::MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false })
++            } else {
++                PlatformInput::MouseUp(gpui::MouseUpEvent { button, position, modifiers, click_count: 1 })
++            };
++            self.input_callback.lock()(event);
++        }
++        if buttons & primary == 0 {
++            if matches!(action, MotionAction::HoverEnter | MotionAction::HoverMove | MotionAction::Move | MotionAction::Up) {
++                self.input_callback.lock()(PlatformInput::MouseMove(gpui::MouseMoveEvent { position, pressed_button, modifiers }));
++            } else if action == MotionAction::HoverExit {
++                self.input_callback.lock()(PlatformInput::MouseExited(gpui::MouseExitEvent { position, pressed_button, modifiers }));
++            }
++        }
++    }
++
++    pub(super) fn handle_scroll(&self, event: gpui::ScrollWheelEvent) {
++        self.input_callback.lock()(gpui::PlatformInput::ScrollWheel(event));
++    }
++
+     /// Deliver a key event to the registered key callback.
+     pub fn handle_key_event(&self, event: AndroidKeyEvent) {
+         let cb = {
+@@ -881,6 +944,9 @@
+     /// Called by `on_window_focus_changed` in `jni.rs`.
+     pub fn set_active(&self, active: bool) {
+         use std::sync::atomic::Ordering;
++        if !active && self.mouse_buttons.swap(0, Ordering::Relaxed) & 1 != 0 {
++            self.handle_touch(TouchPoint { id: -1, x: 0., y: 0., action: 3 });
++        }
+         let prev = self.active.swap(active, Ordering::Relaxed);
+         if prev != active {
+             log::info!(
+@@ -1191,8 +1257,6 @@
+     window: Arc<AndroidWindow>,
+     display: Option<Rc<dyn PlatformDisplay>>,
+     input_handler: Rc<RefCell<Option<PlatformInputHandler>>>,
+-    ime_input_callback:
+-        Arc<Mutex<Box<dyn FnMut(gpui::PlatformInput) -> DispatchEventResult + Send>>>,
+     title: String,
+ }
+ 
+@@ -1203,7 +1267,6 @@
+             window,
+             display,
+             input_handler: Rc::new(RefCell::new(None)),
+-            ime_input_callback: Arc::new(Mutex::new(Box::new(|_| DispatchEventResult::default()))),
+             title: String::new(),
+         }
+     }
+@@ -1392,7 +1455,7 @@
+ 
+     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
+         let input_handler = Rc::clone(&self.input_handler);
+-        let input_callback = Arc::clone(&self.ime_input_callback);
++        let input_callback = Arc::clone(&self.window.input_callback);
+         let mut callback = callback;
+         let callback: Box<dyn FnMut(RequestFrameOptions)> = Box::new(move |options| {
+             super::text_input::drain(&input_handler, &mut **input_callback.lock());
+@@ -1446,8 +1509,8 @@
+         // transmute is safe in practice.
+         let send_callback: Box<dyn FnMut(gpui::PlatformInput) -> DispatchEventResult + Send> =
+             unsafe { std::mem::transmute(callback) };
+-        *self.ime_input_callback.lock() = send_callback;
+-        let input_cb = Arc::clone(&self.ime_input_callback);
++        *self.window.input_callback.lock() = send_callback;
++        let input_cb = Arc::clone(&self.window.input_callback);
+ 
+         // Preserve raw contacts so GPUI can arbitrate long presses, claimed
+         // control drags and ordinary pans, including hover suppression and inertia.

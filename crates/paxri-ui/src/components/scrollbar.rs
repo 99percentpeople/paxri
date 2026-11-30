@@ -1,13 +1,10 @@
 //! A vertical overlay for pixel-based scroll views and line-based terminal history.
 use super::Ui;
 use gpui::{prelude::*, *};
-#[cfg(not(target_os = "android"))]
 use std::cell::Cell;
 
-#[cfg(any(target_os = "android", test))]
 mod mobile;
 
-#[cfg(not(target_os = "android"))]
 const TRACK_WIDTH: Pixels = px(12.);
 const MIN_THUMB: Pixels = px(24.);
 
@@ -30,7 +27,6 @@ impl ScrollMetrics {
         }
     }
 
-    #[cfg(any(target_os = "android", test))]
     pub(super) fn position(self) -> f32 {
         if self.max_offset > 0. {
             self.offset / self.max_offset
@@ -53,7 +49,6 @@ impl ScrollMetrics {
         })
     }
 
-    #[cfg(any(not(target_os = "android"), test))]
     fn page(self, forward: bool) -> f32 {
         let delta = if forward {
             self.viewport
@@ -67,7 +62,13 @@ impl ScrollMetrics {
 /// The view remains the owner of its scrolling position, including wheel or keyboard changes.
 pub trait ScrollSource: Clone + 'static {
     fn metrics(&self, cx: &App) -> ScrollMetrics;
+    /// Share the visible thumb hit area with native views covering this viewport.
+    fn thumb_hit_bounds(&self, _: Option<Bounds<Pixels>>) {}
     fn scroll_to(&self, offset: f32, cx: &mut App);
+    fn page_by(&self, forward: bool, _: &mut Window, cx: &mut App) {
+        self.scroll_to(self.metrics(cx).page(forward), cx);
+    }
+    fn begin_drag(&self) {}
 }
 
 impl ScrollSource for ScrollHandle {
@@ -78,6 +79,15 @@ impl ScrollSource for ScrollHandle {
             overflow.into(),
             (-self.offset().y).into(),
         )
+    }
+
+    fn page_by(&self, forward: bool, w: &mut Window, cx: &mut App) {
+        let height = self.bounds().size.height;
+        self.smooth_scroll_by(point(px(0.), if forward { -height } else { height }), w, cx);
+    }
+
+    fn begin_drag(&self) {
+        self.cancel_scroll_animation();
     }
 
     fn scroll_to(&self, offset: f32, _: &mut App) {
@@ -128,7 +138,8 @@ impl RenderOnce for ScrollArea {
             .id(id.clone())
             .size_full()
             .overflow_y_scroll()
-            .track_scroll(&handle);
+            .track_scroll(&handle)
+            .smooth_scroll_wheel();
         #[cfg(target_os = "android")]
         let viewport = viewport.restrict_scroll_to_axis();
         div()
@@ -145,11 +156,9 @@ impl RenderOnce for ScrollArea {
 struct Thumb {
     start: Pixels,
     length: Pixels,
-    #[cfg_attr(target_os = "android", allow(dead_code))]
     travel: Pixels,
 }
 
-#[cfg(any(not(target_os = "android"), test))]
 impl Thumb {
     fn grab_at(self, y: Pixels) -> Option<f32> {
         (self.start..=self.start + self.length)
@@ -186,34 +195,51 @@ impl<S: ScrollSource> Scrollbar<S> {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 impl<S: ScrollSource> RenderOnce for Scrollbar<S> {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let grab = window.use_keyed_state(self.id, cx, |_, _| Cell::new(None::<f32>));
+        let thin = cfg!(target_os = "android");
+        let indicator = thin.then(|| window.use_keyed_state((self.id.clone(), "fade"), cx, |_, _| mobile::Indicator::default()));
+        let grab = window.use_keyed_state((self.id, "grab"), cx, |_, _| Cell::new(None::<f32>));
+        let prepaint_grab = grab.clone();
         let colors = Ui::new(window, cx).colors;
         let thumb_color = self.color.unwrap_or(colors.muted_foreground);
         let source = self.source;
         let measure = source.clone();
         canvas(
             move |bounds, w, cx| {
-                let thumb = measure.metrics(cx).thumb(bounds.size.height)?;
-                let hit = w.insert_hitbox(bounds, HitboxBehavior::BlockMouseExceptScroll);
-                Some((thumb, hit))
+                let metrics = measure.metrics(cx);
+                let thumb = metrics.thumb(bounds.size.height);
+                let alpha = indicator.as_ref().map_or(1., |indicator| {
+                    indicator.update(cx, |state, cx| state.opacity(thumb.map(|_| metrics.position()), w, cx))
+                });
+                let Some(thumb) = thumb else {
+                    measure.thumb_hit_bounds(None);
+                    return None;
+                };
+                let thumb_bounds = Bounds::new(bounds.origin + point(px(0.), thumb.start),
+                    size(bounds.size.width, thumb.length));
+                let held = prepaint_grab.read(cx).get().is_some() && w.is_window_active();
+                let visible = held || alpha > 0.;
+                measure.thumb_hit_bounds(visible.then_some(thumb_bounds));
+                let hit = if thin && w.uses_touch_pointer() {
+                    if !visible { return None; }
+                    thumb_bounds
+                } else {
+                    bounds
+                };
+                Some((thumb, w.insert_hitbox(hit, HitboxBehavior::BlockMouseExceptScroll), alpha))
             },
             move |bounds, measured, w, cx| {
                 if !w.is_window_active() || measured.is_none() {
                     grab.read(cx).set(None);
                 }
-                let Some((thumb, hit)) = measured else { return };
+                let Some((thumb, hit, alpha)) = measured else { return };
                 let hovered = hit.is_hovered(w);
-                let active = hovered || grab.read(cx).get().is_some();
-                let width = if active { px(8.) } else { px(6.) };
-                let origin = bounds.origin + point((bounds.size.width - width) / 2., thumb.start);
-                let color = Hsla::from(rgb(thumb_color)).opacity(if active {
-                    1.
-                } else {
-                    0.65
-                });
+                let active = (hovered && !w.uses_touch_pointer()) || grab.read(cx).get().is_some();
+                let width = if thin { px(2.) } else if active { px(8.) } else { px(6.) };
+                let x = if thin { bounds.size.width - width - px(1.) } else { (bounds.size.width - width) / 2. };
+                let origin = bounds.origin + point(x, thumb.start);
+                let color = Hsla::from(rgb(thumb_color)).opacity(if active { 1. } else { 0.65 * alpha });
                 w.paint_quad(
                     fill(Bounds::new(origin, size(width, thumb.length)), color)
                         .corner_radii(width / 2.),
@@ -234,9 +260,10 @@ impl<S: ScrollSource> RenderOnce for Scrollbar<S> {
                     let y = event.position.y - bounds.top();
                     let anchor = thumb.grab_at(y);
                     down_grab.read(cx).set(anchor);
-                    if anchor.is_none() {
-                        let offset = down_source.metrics(cx).page(y > thumb.start);
-                        down_source.scroll_to(offset, cx);
+                    if anchor.is_some() {
+                        down_source.begin_drag();
+                    } else {
+                        down_source.page_by(y > thumb.start, w, cx);
                     }
                     w.prevent_default();
                     cx.stop_propagation();
@@ -244,6 +271,7 @@ impl<S: ScrollSource> RenderOnce for Scrollbar<S> {
                 });
 
                 // Read the current range on each event so resizes and incoming text are reflected mid-drag.
+                let contact_source = source.clone();
                 let seek = move |y: Pixels, anchor: f32, cx: &mut App| {
                     let metrics = source.metrics(cx);
                     if let Some(thumb) = metrics.thumb(bounds.size.height) {
@@ -253,6 +281,36 @@ impl<S: ScrollSource> RenderOnce for Scrollbar<S> {
                         );
                     }
                 };
+                // Claim the thumb at contact start so the same drag in the content can pan.
+                let contact_grab = grab.clone();
+                let contact_seek = seek.clone();
+                let contact_hit = hit.clone();
+                w.on_mouse_event(move |event: &TouchDragEvent, phase, w, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    match event.phase {
+                        TouchPhase::Started => {
+                            if !contact_hit.is_hovered(w) || (thin && alpha == 0. && !active) {
+                                return;
+                            }
+                            let Some(anchor) = thumb.grab_at(event.start_position.y - bounds.top()) else { return };
+                            contact_source.begin_drag();
+                            contact_grab.read(cx).set(Some(anchor));
+                        }
+                        TouchPhase::Moved | TouchPhase::Ended => {
+                            let Some(anchor) = contact_grab.read(cx).get() else { return };
+                            contact_seek(event.position.y, anchor, cx);
+                            if event.phase == TouchPhase::Ended { contact_grab.read(cx).set(None); }
+                        }
+                        TouchPhase::Cancelled => {
+                            if contact_grab.read(cx).take().is_none() { return; }
+                        }
+                    }
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    cx.notify(owner);
+                });
                 let move_grab = grab.clone();
                 let move_seek = seek.clone();
                 w.on_mouse_event(move |event: &MouseMoveEvent, phase, w, cx| {
@@ -289,7 +347,7 @@ impl<S: ScrollSource> RenderOnce for Scrollbar<S> {
         .right_0()
         .top(px(2.))
         .bottom(px(2.))
-        .w(TRACK_WIDTH)
+        .w(if thin { px(20.) } else { TRACK_WIDTH })
     }
 }
 

@@ -623,12 +623,40 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|error| panic!("failed to initialize Windows platform: {error:#}")),
     ));
     app.with_quit_mode(QuitMode::LastWindowClosed).run(move |cx: &mut App| {
+        let motion = cx.background_executor().spawn(async { system_reduces_motion() });
+        cx.spawn(async move |cx| {
+            let reduced = motion.await;
+            cx.update(|cx| cx.set_reduce_motion(reduced));
+        }).detach();
         theme::init(config.as_deref(), cx);
         let dashboard = cx.new(|cx| Dashboard::new(ipc, options.config, config, handle, cx));
         Workspace::open_home(dashboard, cx).expect("open gateway window");
         cx.activate(true);
     });
     Ok(())
+}
+
+#[cfg(windows)]
+fn system_reduces_motion() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+    let mut enabled = 1_i32;
+    // SPI_GETCLIENTAREAANIMATION writes a Win32 BOOL to the supplied pointer.
+    unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0) != 0
+            && enabled == 0
+    }
+}
+
+#[cfg(not(windows))]
+fn system_reduces_motion() -> bool {
+    #[cfg(target_os = "macos")]
+    let (program, args, reduced) = ("defaults", ["read", "com.apple.universalaccess", "reduceMotion"], "1");
+    #[cfg(not(target_os = "macos"))]
+    let (program, args, reduced) = ("gsettings", ["get", "org.gnome.desktop.interface", "enable-animations"], "false");
+
+    std::process::Command::new(program).args(args).output().is_ok_and(|result| {
+        result.status.success() && String::from_utf8_lossy(&result.stdout).trim() == reduced
+    })
 }
 
 #[cfg(windows)]

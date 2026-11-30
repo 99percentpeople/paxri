@@ -31,6 +31,13 @@ final class TerminalGestures extends View {
     private static native void scroll(long session, float dy, float x, float y, boolean fromFling);
     private static native void zoom(long session, float factor, boolean finished);
 
+    private static native boolean historyDrag(long session, int action, float startX, float startY, float x, float y);
+    private final View decor;
+    private final int[] onScreen = new int[2];
+    private final int[] decorOrigin = new int[2];
+    private int historyPointer = -1;
+    private float historyX, historyY;
+
     private final long session;
     private final float density;
     private final GestureDetector drag;
@@ -99,6 +106,7 @@ final class TerminalGestures extends View {
     TerminalGestures(Activity context, long session) {
         super(context);
         this.session = session;
+        decor = context.getWindow().getDecorView();
         density = getResources().getDisplayMetrics().density;
         TypedArray theme = context.obtainStyledAttributes(new int[]{
                 android.R.attr.textSelectHandleLeft, android.R.attr.textSelectHandleRight});
@@ -186,6 +194,35 @@ final class TerminalGestures extends View {
                 }
             } else if (selectionMode != null) selectionMode.hide(ActionMode.DEFAULT_HIDE_DURATION);
             return true;
+        }
+        if (action == MotionEvent.ACTION_DOWN || historyPointer >= 0) {
+            int index = action == MotionEvent.ACTION_DOWN ? 0 : e.findPointerIndex(historyPointer);
+            if (action == MotionEvent.ACTION_CANCEL || index < 0) {
+                historyDrag(session, MotionEvent.ACTION_CANCEL, historyX, historyY, historyX, historyY);
+                historyPointer = -1;
+                return true;
+            }
+            getLocationOnScreen(onScreen);
+            decor.getLocationOnScreen(decorOrigin);
+            float x = (onScreen[0] - decorOrigin[0] + e.getX(index)) / density;
+            float y = (onScreen[1] - decorOrigin[1] + e.getY(index)) / density;
+            if (action == MotionEvent.ACTION_DOWN) {
+                if (historyDrag(session, action, x, y, x, y)) {
+                    stopFling();
+                    historyX = x;
+                    historyY = y;
+                    historyPointer = e.getPointerId(index);
+                    return true;
+                }
+            } else {
+                if (action == MotionEvent.ACTION_UP || (action == MotionEvent.ACTION_POINTER_UP && e.getActionIndex() == index)) {
+                    historyDrag(session, MotionEvent.ACTION_UP, historyX, historyY, x, y);
+                    historyPointer = -1;
+                } else if (action == MotionEvent.ACTION_MOVE) {
+                    historyDrag(session, action, historyX, historyY, x, y);
+                }
+                return true;
+            }
         }
         if (action == MotionEvent.ACTION_DOWN) {
             consumeTap = dismissSelection() || !fling.isFinished();
@@ -360,6 +397,10 @@ final class TerminalGestures extends View {
     }
 
     @Override protected void onDetachedFromWindow() {
+        if (historyPointer >= 0) {
+            historyDrag(session, MotionEvent.ACTION_CANCEL, historyX, historyY, historyX, historyY);
+            historyPointer = -1;
+        }
         fling.forceFinished(true);
         finishAppDrag();
         cancelDragSelection();

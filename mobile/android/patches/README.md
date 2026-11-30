@@ -9,6 +9,7 @@ Each directory is named after the Cargo package it modifies. The Android build a
 | `gpui-mobile` | [ime-composition.patch](gpui-mobile/ime-composition.patch) | Let the app configure the input field and receive IME edits in order. Route the focused field's preedit, commit, and cancellation through the shared GPUI core. |
 | `gpui-mobile` | [activity-recreation.patch](gpui-mobile/activity-recreation.patch) | Bind the dispatcher and frame clock to the current NativeActivity so its window can reopen in the same process. |
 | `gpui-mobile` | [system-appearance.patch](gpui-mobile/system-appearance.patch) | Read Android night mode when opening a window so its first frame uses the current system theme. |
+| `gpui-mobile` | [pointer-input.patch](gpui-mobile/pointer-input.patch) | Route primary mouse drags through the touch recognizer and deliver mouse hover, auxiliary buttons, and wheel input to GPUI. |
 | `gpui-pre-wgpu` | [font-fallback.patch](gpui-pre-wgpu/font-fallback.patch) | Keep symbol-only fonts available, detect color emoji fonts by font tables, match closest available fallback weight, and honor the configured fallback order for each character. |
 
 When adding a patch, list it in `PATCH_SERIES` in application order. When updating a dependency, reapply its series to the new upstream source and run `python3 mobile/android/build.py` from the repository root.

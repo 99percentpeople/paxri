@@ -43,11 +43,18 @@ pub(super) fn initial_size(window: &Window, cell: CellSize, keys: &KeybarSetting
 
 #[derive(Clone)]
 struct TerminalHistory {
+    active: bool,
     mobile: Entity<Mobile>,
     id: u64,
 }
 
 impl ScrollSource for TerminalHistory {
+    fn thumb_hit_bounds(&self, bounds: Option<Bounds<Pixels>>) {
+        if self.active {
+            super::touch::set_history_thumb(self.id, bounds);
+        }
+    }
+
     fn metrics(&self, cx: &App) -> ScrollMetrics {
         self.mobile
             .read(cx)
@@ -593,6 +600,7 @@ impl Mobile {
         let view = cx.entity();
         let sizing = view.clone();
         let history = TerminalHistory {
+            active,
             mobile: view.clone(),
             id,
         };

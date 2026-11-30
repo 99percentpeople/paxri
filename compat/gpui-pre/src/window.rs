@@ -1221,6 +1221,7 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
+    touch_pointer: bool,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -2075,6 +2076,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
+            touch_pointer: cfg!(target_os = "android"),
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -3251,6 +3253,11 @@ impl Window {
     /// This is used for focus-visible styling to show focus indicators only for keyboard navigation.
     pub fn last_input_was_keyboard(&self) -> bool {
         self.last_input_modality == InputModality::Keyboard
+    }
+
+    /// Whether the current pointing device uses direct touch interaction.
+    pub fn uses_touch_pointer(&self) -> bool {
+        self.touch_pointer
     }
 
     pub(crate) fn last_input_was_touch(&self) -> bool {
@@ -5434,13 +5441,21 @@ impl Window {
         // Hover is suppressed during keyboard modality so that keyboard navigation
         // doesn't show hover highlights on the item under the mouse cursor.
         let old_modality = self.last_input_modality;
+        let previous_pointer = self.touch_pointer;
+        match &event {
+            PlatformInput::Touch(_) | PlatformInput::TouchDrag(_) | PlatformInput::DirectTouch(_) => self.touch_pointer = true,
+            PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => self.touch_pointer = false,
+            PlatformInput::ScrollWheel(wheel) if !wheel.delta.precise() => self.touch_pointer = false,
+            _ => {}
+        }
         self.last_input_modality = match &event {
             PlatformInput::KeyDown(_) => InputModality::Keyboard,
             PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
-            PlatformInput::Touch(_) => InputModality::Touch,
+            PlatformInput::ScrollWheel(wheel) if !wheel.delta.precise() => InputModality::Mouse,
+            PlatformInput::Touch(_) | PlatformInput::TouchDrag(_) => InputModality::Touch,
             _ => self.last_input_modality,
         };
-        if self.last_input_modality != old_modality {
+        if self.last_input_modality != old_modality || self.touch_pointer != previous_pointer {
             self.refresh();
         }
 

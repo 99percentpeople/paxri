@@ -253,8 +253,7 @@ impl Render for Dialog {
             .text_color(rgb(ui.colors.canvas.foreground))
             .child(crate::chrome::dialog_titlebar(self.title, ui))
             .child(div().relative().flex_1().min_h_0().flex().flex_col()
-                .child(div().id("dialog-content").w_full().flex_1().min_h_0()
-                    .overflow_y_scroll().p_4().child(parts.body))
+                .child(paxri_ui::components::ScrollArea::new("dialog-content", div().p_4().child(parts.body)))
                 .children(super::Toast::overlay(w, cx)))
             .child(footer)
             .on_key_down(|e, w, cx| {

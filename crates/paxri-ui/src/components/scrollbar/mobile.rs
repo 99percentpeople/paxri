@@ -31,73 +31,36 @@ impl Motion {
     }
 }
 
-#[cfg(target_os = "android")]
-mod indicator {
-    use super::super::{ScrollSource, Scrollbar, Ui};
-    use super::{HOLD, Motion};
-    use gpui::{prelude::*, *};
-    use std::time::Instant;
+use gpui::{Context, Task, Window};
 
-    #[derive(Default)]
-    struct Indicator {
-        motion: Motion,
-        wake: Option<Task<()>>,
-    }
+#[derive(Default)]
+pub(super) struct Indicator {
+    motion: Motion,
+    wake: Option<Task<()>>,
+}
 
-    impl<S: ScrollSource> RenderOnce for Scrollbar<S> {
-        fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-            let state = window.use_keyed_state(self.id, cx, |_, _| Indicator::default());
-            let rgb_color = self
-                .color
-                .unwrap_or_else(|| Ui::new(window, cx).colors.muted_foreground);
-            let color = Hsla::from(rgb(rgb_color));
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, cx| {
-                    let metrics = self.source.metrics(cx);
-                    let thumb = metrics.thumb(bounds.size.height);
-                    let reduce_motion = cx.reduce_motion();
-                    let alpha = state.update(cx, |indicator, cx| {
-                        let position = thumb.map(|_| metrics.position());
-                        let Some(elapsed) = indicator.motion.elapsed(position, Instant::now()) else {
-                            indicator.wake = None;
-                            return 0.;
-                        };
-                        if elapsed < HOLD && indicator.wake.is_none() {
-                            let timer = cx.background_executor().timer(HOLD - elapsed);
-                            indicator.wake = Some(cx.spawn(async move |state, cx| {
-                                timer.await;
-                                let _ = state.update(cx, |indicator, cx| {
-                                    indicator.wake = None;
-                                    cx.notify();
-                                });
-                            }));
-                        }
-                        let alpha = Motion::opacity(elapsed, reduce_motion);
-                        if elapsed >= HOLD && alpha > 0. {
-                            window.request_animation_frame();
-                        }
-                        alpha
-                    });
-                    if let Some(thumb) = thumb.filter(|_| alpha > 0.) {
-                        let width = bounds.size.width;
-                        let origin = bounds.origin + point(px(0.), thumb.start);
-                        window.paint_quad(
-                            fill(
-                                Bounds::new(origin, size(width, thumb.length)),
-                                color.opacity(0.65 * alpha),
-                            )
-                            .corner_radii(width / 2.),
-                        );
-                    }
-                },
-            )
-            .absolute()
-            .right(px(1.))
-            .top(px(2.))
-            .bottom(px(2.))
-            .w(px(2.))
+impl Indicator {
+    pub(super) fn opacity(&mut self, position: Option<f32>, window: &Window, cx: &mut Context<Self>) -> f32 {
+        let reduce_motion = cx.reduce_motion();
+        let Some(elapsed) = self.motion.elapsed(position, Instant::now()) else {
+            self.wake = None;
+            return 0.;
+        };
+        if elapsed < HOLD && self.wake.is_none() {
+            let timer = cx.background_executor().timer(HOLD - elapsed);
+            self.wake = Some(cx.spawn(async move |state, cx| {
+                timer.await;
+                let _ = state.update(cx, |indicator, cx| {
+                    indicator.wake = None;
+                    cx.notify();
+                });
+            }));
         }
+        let alpha = Motion::opacity(elapsed, reduce_motion);
+        if elapsed >= HOLD && alpha > 0. {
+            window.request_animation_frame();
+        }
+        alpha
     }
 }
 

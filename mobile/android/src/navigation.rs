@@ -851,6 +851,8 @@ impl Mobile {
             .left(px(parallax_x))
             .w(px(width))
             .overflow_y_scroll()
+            .track_scroll(&self.drawer_scroll)
+            .smooth_scroll_wheel()
             .restrict_scroll_to_axis()
             .bg(rgb(ui.colors.card))
             .flex()

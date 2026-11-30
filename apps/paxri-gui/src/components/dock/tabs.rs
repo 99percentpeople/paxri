@@ -85,6 +85,10 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
             keys.push(key);
             strip = strip.child(
                 tab.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, {
+                        let scroll = scroll.clone();
+                        move |_, _, _| scroll.cancel_scroll_animation()
+                    })
                     .when(moving, |t| t.opacity(0.))
                     .when(self.indent > px(0.), |t| match placement {
                         DockPlacement::Top => t.ml(self.indent),
@@ -128,6 +132,7 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
             })
             .id(self.id)
             .track_scroll(&layout.scroll)
+            .smooth_scroll_wheel()
             .flex()
             .gap(SPACE_1)
             .py(SPACE_1);
@@ -228,15 +233,13 @@ fn scroll_button(ui: Ui, viewport: &ScrollHandle, side: ScrollDirection, enabled
         .disabled(!enabled)
         .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
         .when(enabled, |button| {
-            button.on_click(move |_, w, _| {
-                let offset = viewport.offset();
+            button.on_click(move |_, w, cx| {
                 let step = viewport.bounds().size.width;
-                let x = match side {
-                    ScrollDirection::Left => (offset.x + step).min(px(0.)),
-                    ScrollDirection::Right => (offset.x - step).max(-viewport.max_offset().x),
+                let delta = match side {
+                    ScrollDirection::Left => step,
+                    ScrollDirection::Right => -step,
                 };
-                viewport.set_offset(point(x, offset.y));
-                w.refresh();
+                viewport.smooth_scroll_by(point(delta, px(0.)), w, cx);
             })
         })
 }

@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 
 pub(super) enum Gesture {
     Keyboard,
+    HistoryDrag(TouchDragEvent),
     Tap {
         x: f32,
         y: f32,
@@ -39,6 +40,40 @@ pub(super) enum Gesture {
         factor: f32,
         finished: bool,
     },
+}
+
+// The native terminal view covers the GPUI canvas. Only touches on the painted
+// history thumb cross that overlay and go to the shared scrollbar.
+static HISTORY_THUMB: std::sync::Mutex<Option<(u64, Bounds<Pixels>)>> = std::sync::Mutex::new(None);
+
+pub(super) fn set_history_thumb(id: u64, bounds: Option<Bounds<Pixels>>) {
+    let mut current = HISTORY_THUMB.lock().unwrap();
+    if let Some(bounds) = bounds {
+        *current = Some((id, bounds));
+    } else if current.is_some_and(|(owner, _)| owner == id) {
+        *current = None;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_paxri_android_TerminalGestures_historyDrag(
+    _env: EnvUnowned, _class: JClass, session: i64, action: i32,
+    start_x: f32, start_y: f32, x: f32, y: f32,
+) -> bool {
+    let start_position = point(px(start_x), px(start_y));
+    let phase = match action {
+        0 if HISTORY_THUMB.lock().unwrap().is_some_and(|(id, bounds)| {
+            id == session as u64 && bounds.contains(&start_position)
+        }) => TouchPhase::Started,
+        1 => TouchPhase::Ended,
+        2 => TouchPhase::Moved,
+        3 => TouchPhase::Cancelled,
+        _ => return false,
+    };
+    post(Update::Gesture(session as u64, Gesture::HistoryDrag(TouchDragEvent {
+        phase, start_position, position: point(px(x), px(y)),
+    })));
+    true
 }
 
 // A drag after long press can use the foreground TUI's own selection.
@@ -244,6 +279,12 @@ impl Mobile {
             return;
         };
         match gesture {
+            Gesture::HistoryDrag(event) => {
+                let window = self.window;
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, w, cx| w.dispatch_event(PlatformInput::TouchDrag(event), cx));
+                });
+            }
             Gesture::Tap { x, y } if theme::terminal_controls(cx).clickable_links => {
                 let (row, col) = s.screen.grid_position(x, y);
                 if let Some(link) = s.screen.link_at(row, col) {

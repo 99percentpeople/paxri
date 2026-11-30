@@ -186,7 +186,7 @@ impl DropdownState {
             } else {
                 (end - offset - placement.height).max(px(0.))
             };
-            self.scroll_field(&placement, distance, cx);
+            self.scroll_field(&placement, distance, None, cx);
         } else {
             self.scroll.scroll_to_item(index);
         }
@@ -225,14 +225,20 @@ impl DropdownState {
         &mut self,
         placement: &SelectPlacement,
         distance: Pixels,
+        smooth: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if smooth.is_none() { self.scroll.cancel_scroll_animation(); }
         let offset = -self.scroll.offset().y;
         let (grow_up, grow_down, next_offset) = placement.scroll_by(offset, distance);
         if grow_up > px(0.) || grow_down > px(0.) || next_offset != offset {
             self.expansion_up += grow_up;
             self.expansion_down += grow_down;
-            self.scroll.set_offset(point(px(0.), -next_offset));
+            if let Some(window) = smooth {
+                self.scroll.smooth_scroll_by(point(px(0.), offset - next_offset), window, cx);
+            } else {
+                self.scroll.set_offset(point(px(0.), -next_offset));
+            }
             cx.notify();
         }
     }
@@ -539,6 +545,7 @@ impl DropdownContent {
         }
         list = list
             .track_scroll(&menu.scroll)
+            .when(layout != DropdownLayout::Field, |list| list.smooth_scroll_wheel())
             .max_h(height)
             .on_mouse_down_out(move |_, _, cx| outside.update(cx, DropdownState::dismiss));
         if layout == DropdownLayout::Field {
@@ -552,7 +559,7 @@ impl DropdownContent {
                         if let Some(trigger) = menu.trigger_bounds {
                             let placement = menu.field_placement(trigger, count, window, cx);
                             let distance = -event.delta.pixel_delta(window.line_height()).y;
-                            menu.scroll_field(&placement, distance, cx);
+                            menu.scroll_field(&placement, distance, (!event.delta.precise()).then_some(window), cx);
                         }
                     });
                     cx.stop_propagation();
