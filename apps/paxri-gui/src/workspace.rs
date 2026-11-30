@@ -359,7 +359,7 @@ impl Workspace {
     }
 
     fn append_tab(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
-        self.dock.read(cx).reveal_tab(self.tabs.len());
+        self.dock.update(cx, |dock, _| dock.reveal_tab(page.clone()));
         self.tabs.push(page.clone());
         self.focus_tab(page, w, cx);
         self.refresh_title(w);

@@ -1,5 +1,5 @@
 //! Measured geometry shared by the tab strip, drag preview and docking hit tests.
-use super::{DockSettings, sidebar::SidebarResize};
+use super::{DockSettings, sidebar::SidebarResize, tabs::ScrollArrows};
 use gpui::{prelude::*, *};
 
 const DETACH_DISTANCE: Pixels = px(24.);
@@ -19,12 +19,13 @@ pub struct DockState<K> {
     pub(super) zone: Bounds<Pixels>,
     pub(super) actions_right: Pixels,
     pub(super) scroll: ScrollHandle,
-    pub(super) reveal_after_placement: Option<usize>,
+    pub(super) scroll_arrows: ScrollArrows,
+    pub(super) pending_reveal: Option<K>,
     // Resting slots in content coordinates, before the strip's own scroll offset.
     pub(super) tabs: Vec<(K, Bounds<Pixels>)>,
 }
 
-impl<K: PartialEq + 'static> DockState<K> {
+impl<K: Clone + PartialEq + 'static> DockState<K> {
     pub fn new<V: 'static>(
         settings: DockSettings,
         window: &mut Window,
@@ -43,7 +44,8 @@ impl<K: PartialEq + 'static> DockState<K> {
                 zone: Bounds::default(),
                 actions_right: px(0.),
                 scroll: ScrollHandle::new(),
-                reveal_after_placement: None,
+                scroll_arrows: Default::default(),
+                pending_reveal: None,
                 tabs: Vec::new(),
             }
         });
@@ -61,12 +63,13 @@ impl<K: PartialEq + 'static> DockState<K> {
 
     pub fn set_placement(&mut self, placement: DockPlacement, active: &K, cx: &mut Context<Self>) {
         if self.settings.placement != placement {
-            self.reveal_after_placement = self.tabs.iter().position(|(key, _)| key == active);
+            self.reveal_tab(active.clone());
             self.settings = self.settings.with_placement(placement);
             self.resizing = None;
             self.zone = Bounds::default();
             self.actions_right = px(0.);
             self.scroll = ScrollHandle::new();
+            self.scroll_arrows = Default::default();
             self.tabs.clear();
             cx.notify();
         }
@@ -76,8 +79,8 @@ impl<K: PartialEq + 'static> DockState<K> {
         self.tabs.retain(|(id, _)| id != key);
     }
 
-    pub fn reveal_tab(&self, index: usize) {
-        self.scroll.scroll_to_item(index);
+    pub fn reveal_tab(&mut self, key: K) {
+        self.pending_reveal = Some(key);
     }
 
     pub fn indent(&self, key: &K) -> Pixels {
@@ -265,7 +268,8 @@ mod tests {
         let mut layout = DockState {
             settings: DockSettings::default(),
             resizing: None,
-            reveal_after_placement: None,
+            scroll_arrows: Default::default(),
+            pending_reveal: None,
             scroll: Default::default(),
             zone: rect(0., 0., 370., 40.),
             actions_right: px(0.),
@@ -292,7 +296,8 @@ mod tests {
         let mut dock = DockState {
             settings: DockSettings::default(),
             resizing: None,
-            reveal_after_placement: None,
+            scroll_arrows: Default::default(),
+            pending_reveal: None,
             scroll: Default::default(),
             zone: rect(0., 0., 400., 40.),
             actions_right: px(0.),
@@ -342,7 +347,8 @@ mod tests {
         let mut layout = DockState {
             settings: DockSettings::default(),
             resizing: None,
-            reveal_after_placement: None,
+            scroll_arrows: Default::default(),
+            pending_reveal: None,
             scroll: Default::default(),
             zone: Bounds::new(point(px(0.), px(0.)), size(px(500.), px(40.))),
             actions_right: px(0.),
@@ -401,7 +407,8 @@ mod tests {
         let layout = DockState {
             settings: DockSettings::default().with_placement(DockPlacement::Left),
             resizing: None,
-            reveal_after_placement: None,
+            scroll_arrows: Default::default(),
+            pending_reveal: None,
             scroll: Default::default(),
             zone: Bounds::new(point(px(0.), px(40.)), size(px(142.), px(480.))),
             actions_right: px(0.),
@@ -456,7 +463,8 @@ mod tests {
         let mut layout = DockState {
             settings: DockSettings::default(),
             resizing: None,
-            reveal_after_placement: None,
+            scroll_arrows: Default::default(),
+            pending_reveal: None,
             scroll: Default::default(),
             zone: rect(0., 152.),
             actions_right: px(0.),

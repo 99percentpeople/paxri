@@ -124,6 +124,11 @@ impl Ui {
 }
 
 impl Button {
+    pub fn max_height(mut self, height: Pixels) -> Self {
+        self.root = self.root.max_h(height);
+        self
+    }
+
     pub(super) fn icon_only(mut self) -> Self {
         self.layout = ButtonLayout::Icon;
         self

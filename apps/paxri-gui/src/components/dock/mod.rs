@@ -17,7 +17,7 @@ pub use state::{DockDrag, DockPlacement, DockState};
 pub use tabs::{DockTabs, tab, tab_close, tab_close_button};
 
 const DEFAULT_SIDEBAR_WIDTH: Pixels = px(220.);
-const TOP_TAB_HEIGHT: Pixels = px(31.);
+pub(crate) const TOP_TAB_HEIGHT: Pixels = px(31.);
 const TAB_MIN_WIDTH: Pixels = px(96.);
 const TAB_MAX_WIDTH: Pixels = px(180.);
 

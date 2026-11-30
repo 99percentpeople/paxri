@@ -1,5 +1,8 @@
 use super::*;
-use crate::{components::Icon, theme::CONTROL_RADIUS};
+use crate::{
+    components::{Button, ButtonVariant, Icon},
+    theme::CONTROL_RADIUS,
+};
 
 /// Only tabs participate in scrolling, measurement and reordering.
 #[derive(IntoElement)]
@@ -65,6 +68,7 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
         let mut items = self.items;
         let layout = self.state.read(cx);
         let placement = layout.placement();
+        let arrows = layout.scroll_arrows;
         let scroll = layout.scroll.clone();
         if let Some(drag) = &self.drag {
             drag.reorder(&mut items, layout, |(key, _)| key);
@@ -88,10 +92,11 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
                     }),
             );
         }
+        let viewport = scroll.clone();
         let strip = strip
-            .when(measure, |strip| {
-                strip.on_children_prepainted(move |_, _, cx| {
-                    self.state.update(cx, |layout, cx| {
+            .on_children_prepainted(move |_, w, cx| {
+                self.state.update(cx, |layout, _| {
+                    if measure {
                         layout.tabs.clear();
                         layout
                             .tabs
@@ -100,19 +105,31 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
                                     .bounds_for_item(index)
                                     .map(|bounds| (key.clone(), bounds))
                             }));
-                        // The new scroll handle has its viewport after the first layout.
-                        if let Some(index) = layout.reveal_after_placement.take() {
-                            layout.reveal_tab(index);
-                            cx.notify();
+                    }
+                    if placement == DockPlacement::Top {
+                        let next = arrows.measure(scroll.max_offset().x, scroll.offset().x);
+                        if next != arrows {
+                            layout.scroll_arrows = next;
+                            w.request_animation_frame();
+                            if next.visible() != arrows.visible() {
+                                // Reveal against the final viewport once the buttons have been laid out.
+                                return;
+                            }
                         }
-                    });
-                })
+                    }
+                    if let Some(key) = layout.pending_reveal.take()
+                        && let Some(index) = keys.iter().position(|tab| tab == &key)
+                    {
+                        scroll.scroll_to_item(index);
+                        w.request_animation_frame();
+                    }
+                });
             })
             .id(self.id)
             .track_scroll(&layout.scroll)
             .flex()
             .gap(SPACE_1)
-            .p(SPACE_1);
+            .py(SPACE_1);
         let root = self
             .root
             .flex()
@@ -122,9 +139,17 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
         match placement {
             DockPlacement::Top => root
                 .h_full()
+                .px(SPACE_1)
+                .gap(SPACE_1)
+                .when(arrows.visible(), |row| {
+                    row.child(scroll_button(ui, &viewport, ScrollDirection::Left, arrows.left))
+                })
                 .child(strip.min_w_0().h_full().items_center().overflow_x_scroll())
-                .when_some(self.trailing, |root, action| {
-                    root.child(div().flex_none().pr(SPACE_1).child(action))
+                .when(arrows.visible(), |row| {
+                    row.child(scroll_button(ui, &viewport, ScrollDirection::Right, arrows.right))
+                })
+                .when_some(self.trailing, |row, action| {
+                    row.child(div().flex_none().child(action))
                 }),
             DockPlacement::Left => root
                 .size_full()
@@ -132,6 +157,7 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
                 .child(
                     strip
                         .w_full()
+                        .px(SPACE_1)
                         .min_h_0()
                         .flex_col()
                         .items_center()
@@ -157,6 +183,61 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
                 }),
         }
     }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub(super) struct ScrollArrows {
+    left: bool,
+    right: bool,
+}
+
+impl ScrollArrows {
+    fn visible(self) -> bool {
+        self.left || self.right
+    }
+
+    fn measure(self, overflow: Pixels, offset: Pixels) -> Self {
+        // When both buttons are present, their space is available to the tabs
+        // again as soon as the whole strip would fit without them.
+        let reserved = if self.visible() { (BUTTON_HEIGHT + SPACE_1) * 2. } else { px(0.) };
+        if overflow <= reserved {
+            return Self::default();
+        }
+        Self {
+            left: -offset > px(0.),
+            right: -offset < overflow,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScrollDirection {
+    Left,
+    Right,
+}
+
+fn scroll_button(ui: Ui, viewport: &ScrollHandle, side: ScrollDirection, enabled: bool) -> Button {
+    let (id, icon, label) = match side {
+        ScrollDirection::Left => ("scroll-tabs-left", Icon::ChevronLeft, "Scroll tabs left"),
+        ScrollDirection::Right => ("scroll-tabs-right", Icon::ChevronRight, "Scroll tabs right"),
+    };
+    let viewport = viewport.clone();
+    ui.icon_button(ButtonVariant::Ghost, id, icon, label)
+        .max_height(TOP_TAB_HEIGHT)
+        .disabled(!enabled)
+        .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+        .when(enabled, |button| {
+            button.on_click(move |_, w, _| {
+                let offset = viewport.offset();
+                let step = viewport.bounds().size.width;
+                let x = match side {
+                    ScrollDirection::Left => (offset.x + step).min(px(0.)),
+                    ScrollDirection::Right => (offset.x - step).max(-viewport.max_offset().x),
+                };
+                viewport.set_offset(point(x, offset.y));
+                w.refresh();
+            })
+        })
 }
 
 pub(super) fn preview<K: Clone + PartialEq + 'static>(
@@ -257,4 +338,25 @@ pub fn tab_close_button(
             cx.stop_propagation();
             on_close(event, w, cx);
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BUTTON_HEIGHT, SPACE_1, ScrollArrows};
+    use gpui::px;
+
+    #[test]
+    fn scroll_arrows_release_their_space_as_soon_as_the_tabs_fit() {
+        let hidden = ScrollArrows::default();
+        let at_start = ScrollArrows { left: false, right: true };
+        let at_end = ScrollArrows { left: true, right: false };
+        let buttons = (BUTTON_HEIGHT + SPACE_1) * 2.;
+        let overflow = buttons + px(1.);
+
+        assert_eq!(hidden.measure(px(1.), px(-0.)), at_start);
+        assert_eq!(at_start.measure(overflow, px(0.)), at_start);
+        assert_eq!(at_start.measure(overflow, -overflow), at_end);
+        assert_eq!(at_end.measure(buttons, -buttons), hidden);
+        assert_eq!(hidden.measure(px(0.), px(0.)), hidden);
+    }
 }
