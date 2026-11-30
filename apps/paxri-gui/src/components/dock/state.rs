@@ -446,14 +446,14 @@ mod tests {
     fn floating_tab_keeps_the_pointer_over_its_label() {
         let grab = point(px(35.), px(15.));
         assert_eq!(
-            DockSettings::default().window_grab_offset(grab, px(900.)),
-            point(px(39.), px(19.))
+            DockSettings::default().grab_offset(grab, px(900.), px(1.), px(31.)),
+            point(px(39.), px(20.))
         );
         assert_eq!(
             DockSettings::default()
                 .with_placement(DockPlacement::Left)
-                .window_grab_offset(grab, px(900.)),
-            point(px(39.), px(59.))
+                .grab_offset(grab, px(900.), px(1.), px(31.)),
+            point(px(39.), px(60.))
         );
     }
 

@@ -17,9 +17,13 @@ pub use state::{DockDrag, DockPlacement, DockState};
 pub use tabs::{DockTabs, tab, tab_close, tab_close_button};
 
 const DEFAULT_SIDEBAR_WIDTH: Pixels = px(220.);
-pub(crate) const TOP_TAB_HEIGHT: Pixels = px(31.);
 const TAB_MIN_WIDTH: Pixels = px(96.);
 const TAB_MAX_WIDTH: Pixels = px(180.);
+
+pub(crate) fn top_tab_height(w: &Window) -> Pixels {
+    // Padding and the titlebar separator each snap to device pixels during layout.
+    w.pixel_snap(px(chrome::TITLEBAR_HEIGHT)) - w.pixel_snap(px(1.)) - w.pixel_snap(SPACE_1) * 2.
+}
 
 #[derive(IntoElement)]
 pub struct DockPanel {

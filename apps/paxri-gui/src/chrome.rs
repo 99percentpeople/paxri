@@ -326,6 +326,33 @@ pub(crate) fn dialog_titlebar(title: &'static str, ui: Ui) -> Div {
         .child(Control::Close.button(false, ui))
 }
 
+#[cfg(windows)]
+pub(crate) fn native_handle(w: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    match raw_window_handle::HasWindowHandle::window_handle(w).ok()?.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as _),
+        _ => None,
+    }
+}
+
+pub(crate) fn top_frame_inset(_w: &Window) -> Pixels {
+    #[cfg(windows)]
+    if !_w.is_maximized() && !_w.is_fullscreen() && let Some(hwnd) = native_handle(_w) {
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DwmGetWindowAttribute,
+        };
+        // In a restored window DWM paints the top frame inside our client area.
+        let mut thickness = 0_u32;
+        let result = unsafe {
+            DwmGetWindowAttribute(hwnd, DWMWA_VISIBLE_FRAME_BORDER_THICKNESS as u32,
+                (&raw mut thickness).cast(), size_of::<u32>() as u32)
+        };
+        if result >= 0 {
+            return px(thickness as f32 / _w.scale_factor());
+        }
+    }
+    px(0.)
+}
+
 pub fn titlebar(
     ui: Ui,
     leading: impl IntoElement,
@@ -341,9 +368,11 @@ pub fn titlebar(
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     let custom_controls = true;
     let supported = w.window_controls();
+    let top_frame = top_frame_inset(w);
     div()
         .w_full()
-        .h(px(TITLEBAR_HEIGHT))
+        .h(w.pixel_snap(px(TITLEBAR_HEIGHT)) + top_frame)
+        .pt(top_frame)
         .flex_none()
         .flex()
         .items_center()

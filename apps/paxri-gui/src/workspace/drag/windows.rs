@@ -1,6 +1,6 @@
 //! Use the system move loop and observe its notifications for eager docking.
 use super::*;
-use raw_window_handle::RawWindowHandle;
+pub(super) use crate::chrome::native_handle;
 use std::{cell::Cell, rc::Rc};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -192,16 +192,6 @@ pub(super) fn tear_off(
         });
     })
     .detach();
-}
-
-pub(super) fn native_handle(w: &Window) -> Option<HWND> {
-    match raw_window_handle::HasWindowHandle::window_handle(w)
-        .ok()?
-        .as_raw()
-    {
-        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
-        _ => None,
-    }
 }
 
 fn set_dwm_flag(hwnd: HWND, attribute: i32, enabled: bool) {

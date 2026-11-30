@@ -26,23 +26,22 @@ impl DockSettings {
         self
     }
 
-    pub(super) fn tab_height(self) -> Pixels {
-        match self.placement {
-            DockPlacement::Top => TOP_TAB_HEIGHT,
-            DockPlacement::Left => BUTTON_HEIGHT,
-        }
+    pub fn window_grab_offset(self, grab: Point<Pixels>, w: &Window) -> Point<Pixels> {
+        self.grab_offset(grab, w.viewport_size().width, chrome::top_frame_inset(w), top_tab_height(w))
     }
 
-    pub fn window_grab_offset(self, grab: Point<Pixels>, viewport_width: Pixels) -> Point<Pixels> {
-        let (origin, tab_width) = match self.placement {
-            DockPlacement::Top => (point(SPACE_1, SPACE_1), TAB_MAX_WIDTH),
+    pub(super) fn grab_offset(
+        self, grab: Point<Pixels>, viewport_width: Pixels, top_frame: Pixels, top_height: Pixels,
+    ) -> Point<Pixels> {
+        let (origin, tab_width, tab_height) = match self.placement {
+            DockPlacement::Top => (point(SPACE_1, top_frame + SPACE_1), TAB_MAX_WIDTH, top_height),
             DockPlacement::Left => {
                 let width = self.width(viewport_width);
-                let top = px(chrome::TITLEBAR_HEIGHT) + SPACE_1;
-                (point(SPACE_1, top), (width - SPACE_1 * 2.).max(px(0.)))
+                let top = top_frame + px(chrome::TITLEBAR_HEIGHT) + SPACE_1;
+                (point(SPACE_1, top), (width - SPACE_1 * 2.).max(px(0.)), BUTTON_HEIGHT)
             }
         };
-        origin + grab.clamp(&Point::default(), &point(tab_width, self.tab_height()))
+        origin + grab.clamp(&Point::default(), &point(tab_width, tab_height))
     }
 
     pub(crate) fn page_width(self, viewport: Pixels) -> Pixels {
@@ -211,7 +210,7 @@ mod tests {
         assert_eq!(top.page_width(viewport), px(640.));
         assert_eq!(left.page_width(viewport), top.page_width(viewport));
         assert_eq!(
-            left.window_grab_offset(point(px(16.), px(16.)), viewport),
+            left.grab_offset(point(px(16.), px(16.)), viewport, px(0.), px(31.)),
             point(px(20.), px(60.))
         );
     }

@@ -93,6 +93,7 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
             );
         }
         let viewport = scroll.clone();
+        let button_height = top_tab_height(w);
         let strip = strip
             .on_children_prepainted(move |_, w, cx| {
                 self.state.update(cx, |layout, _| {
@@ -142,11 +143,11 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
                 .px(SPACE_1)
                 .gap(SPACE_1)
                 .when(arrows.visible(), |row| {
-                    row.child(scroll_button(ui, &viewport, ScrollDirection::Left, arrows.left))
+                    row.child(scroll_button(ui, &viewport, ScrollDirection::Left, arrows.left, button_height))
                 })
                 .child(strip.min_w_0().h_full().items_center().overflow_x_scroll())
                 .when(arrows.visible(), |row| {
-                    row.child(scroll_button(ui, &viewport, ScrollDirection::Right, arrows.right))
+                    row.child(scroll_button(ui, &viewport, ScrollDirection::Right, arrows.right, button_height))
                 })
                 .when_some(self.trailing, |row, action| {
                     row.child(div().flex_none().child(action))
@@ -216,14 +217,14 @@ enum ScrollDirection {
     Right,
 }
 
-fn scroll_button(ui: Ui, viewport: &ScrollHandle, side: ScrollDirection, enabled: bool) -> Button {
+fn scroll_button(ui: Ui, viewport: &ScrollHandle, side: ScrollDirection, enabled: bool, height: Pixels) -> Button {
     let (id, icon, label) = match side {
         ScrollDirection::Left => ("scroll-tabs-left", Icon::ChevronLeft, "Scroll tabs left"),
         ScrollDirection::Right => ("scroll-tabs-right", Icon::ChevronRight, "Scroll tabs right"),
     };
     let viewport = viewport.clone();
     ui.icon_button(ButtonVariant::Ghost, id, icon, label)
-        .max_height(TOP_TAB_HEIGHT)
+        .max_height(height)
         .disabled(!enabled)
         .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
         .when(enabled, |button| {
@@ -289,7 +290,6 @@ pub fn tab(
         .flex()
         .items_center()
         .rounded(CONTROL_RADIUS)
-        .h(settings.tab_height())
         .text_role(TextRole::Label)
         .border_1()
         .border_color(transparent_black())
@@ -301,8 +301,8 @@ pub fn tab(
                 .text_color(rgb(ui.colors.accent.foreground))
         });
     let tab = match settings.placement {
-        DockPlacement::Top => tab.min_w(TAB_MIN_WIDTH).max_w(TAB_MAX_WIDTH),
-        DockPlacement::Left => tab.w_full().min_w_0(),
+        DockPlacement::Top => tab.h_full().min_w(TAB_MIN_WIDTH).max_w(TAB_MAX_WIDTH),
+        DockPlacement::Left => tab.h(BUTTON_HEIGHT).w_full().min_w_0(),
     };
     tab.overflow_hidden()
         .px(SPACE_3)

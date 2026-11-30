@@ -42,7 +42,7 @@ impl RenderOnce for TabSessionLauncher {
         };
         let button = match self.placement {
             DockPlacement::Top => ui.icon_button(Ghost, "new-session-tab", Icon::Plus, hint)
-                .max_height(crate::components::dock::TOP_TAB_HEIGHT),
+                .max_height(crate::components::dock::top_tab_height(window)),
             DockPlacement::Left => ui
                 .button(Ghost, "new-session-tab", "New session")
                 .icon(Icon::Plus)

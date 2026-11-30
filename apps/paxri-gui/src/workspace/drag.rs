@@ -396,7 +396,7 @@ impl Workspace {
                 self.dock
                     .read(cx)
                     .settings()
-                    .window_grab_offset(tab.offset, w.viewport_size().width)
+                    .window_grab_offset(tab.offset, w)
             });
             let placement = DropPlacement::at(cursor, offset, w, cx);
             if !single {
@@ -518,7 +518,7 @@ impl Workspace {
                 self.dock
                     .read(cx)
                     .settings()
-                    .window_grab_offset(tab.offset, w.viewport_size().width)
+                    .window_grab_offset(tab.offset, w)
             });
             let placement = DropPlacement::at(tab.cursor, offset, w, cx);
             #[cfg(windows)]
