@@ -253,6 +253,20 @@ def check(binary, sidebar_only=False):
                         raise AssertionError("The held tab did not reach the blank titlebar space")
                     time.sleep(0.025)
 
+        def check_toolbar_drag():
+            # Settings has two toolbar actions. Sample the page underneath them
+            # long enough to catch a tooltip from a resumed native drag as well.
+            width = source_size[0] / dpi
+            with screen_region(home_point(width - 230, 40), (round(120 * dpi), round(28 * dpi))) as read:
+                panel = read()
+                for inset in (184, 152):
+                    api.SetCursorPos(home_point(width - inset, 20))
+                    until = time.monotonic() + 0.8
+                    while time.monotonic() < until:
+                        ctypes.windll.dwmapi.DwmFlush()
+                        if read() != panel or page_heading(home) != settings_heading or window("Settings — paxri"):
+                            raise AssertionError("Dragging over a toolbar action changed the page")
+
         def dock_in_trailing_space(detached, drop, drag_start):
             if trailing_x <= 250:
                 api.SetCursorPos(drop)
@@ -430,6 +444,7 @@ def check(binary, sidebar_only=False):
                 raise AssertionError("Split before the tab left the reorder threshold")
             if x == trailing_x:
                 check_trailing_preview()
+        check_toolbar_drag()
         # Cross the threshold in one movement low enough that clamping the whole
         # window onto the monitor would put its first frame above the pointer.
         split = home_point(149, round(source_size[1] * 0.8 / dpi))
@@ -518,6 +533,7 @@ def check(binary, sidebar_only=False):
                     raise AssertionError("The receiver must own both tabs before mouse-up")
                 check_held_window(home, settings_heading)
                 check_trailing_preview()
+                check_toolbar_drag()
                 # Keep the original press. Reorder to the first slot, tear it out
                 # again, then re-enter the receiver and finish the same gesture.
                 api.SetCursorPos(home_point(16, 20))

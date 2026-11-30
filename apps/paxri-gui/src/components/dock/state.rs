@@ -17,6 +17,7 @@ pub struct DockState<K> {
     pub(super) settings: DockSettings,
     pub(super) resizing: Option<SidebarResize>,
     pub(super) zone: Bounds<Pixels>,
+    pub(super) actions_right: Pixels,
     pub(super) scroll: ScrollHandle,
     pub(super) reveal_after_placement: Option<usize>,
     // Resting slots in content coordinates, before the strip's own scroll offset.
@@ -40,6 +41,7 @@ impl<K: PartialEq + 'static> DockState<K> {
                 settings,
                 resizing: None,
                 zone: Bounds::default(),
+                actions_right: px(0.),
                 scroll: ScrollHandle::new(),
                 reveal_after_placement: None,
                 tabs: Vec::new(),
@@ -63,6 +65,7 @@ impl<K: PartialEq + 'static> DockState<K> {
             self.settings = self.settings.with_placement(placement);
             self.resizing = None;
             self.zone = Bounds::default();
+            self.actions_right = px(0.);
             self.scroll = ScrollHandle::new();
             self.tabs.clear();
             cx.notify();
@@ -169,7 +172,14 @@ impl<K: Clone + PartialEq + 'static> DockDrag<K> {
         if visible.is_empty() {
             return false;
         }
-        let nearest = self.cursor.clamp(&visible.origin, &visible.bottom_right());
+        let mut nearest = self.cursor.clamp(&visible.origin, &visible.bottom_right());
+        // The toolbar changes width when the active page changes. Detaching over
+        // a terminal action could put the same pointer back over a dock target.
+        if layout.placement() == DockPlacement::Top
+            && (layout.zone.right()..layout.actions_right).contains(&self.cursor.x)
+        {
+            nearest.x = self.cursor.x;
+        }
         (self.cursor - nearest).magnitude() > f64::from(DETACH_DISTANCE)
     }
 
@@ -258,6 +268,7 @@ mod tests {
             reveal_after_placement: None,
             scroll: Default::default(),
             zone: rect(0., 0., 370., 40.),
+            actions_right: px(0.),
             tabs: vec![("one", rect(4., 4., 96., 31.))],
         };
         let at = |x, y| point(px(x), px(y));
@@ -284,6 +295,7 @@ mod tests {
             reveal_after_placement: None,
             scroll: Default::default(),
             zone: rect(0., 0., 400., 40.),
+            actions_right: px(0.),
             tabs: vec![("one", rect(4., 4., 96., 32.))],
         };
         let drag = DockDrag::pressed("one", "one", point(px(84.), px(12.)), &dock).unwrap();
@@ -304,6 +316,16 @@ mod tests {
 
         dock.zone = rect(0., 0., 60., 40.); // Only part of this wide tab can be painted.
         assert!(detaches(&dock, 85., 12.));
+        dock.zone = rect(0., 0., 400., 40.);
+        dock.actions_right = px(504.);
+        // End session, Sessions and Settings do not accept incoming tabs.
+        for x in [420., 452., 484.] {
+            assert!(!detaches(&dock, x, 20.));
+            assert!(dock.insertion(point(px(x), px(20.))).is_none());
+        }
+        assert!(!detaches(&dock, 484., 60.));
+        assert!(detaches(&dock, 484., 61.));
+        assert!(detaches(&dock, 526., 20.)); // Outside the application toolbar.
         dock.settings.placement = DockPlacement::Left;
         dock.zone = rect(0., 40., 142., 480.);
         dock.tabs[0].1 = rect(4., 44., 134., 32.);
@@ -323,6 +345,7 @@ mod tests {
             reveal_after_placement: None,
             scroll: Default::default(),
             zone: Bounds::new(point(px(0.), px(0.)), size(px(500.), px(40.))),
+            actions_right: px(0.),
             tabs: vec![
                 (
                     "one",
@@ -381,6 +404,7 @@ mod tests {
             reveal_after_placement: None,
             scroll: Default::default(),
             zone: Bounds::new(point(px(0.), px(40.)), size(px(142.), px(480.))),
+            actions_right: px(0.),
             tabs: vec![("one", home), ("two", slot(79.))],
         };
         let pages = ["one", "two"];
@@ -435,6 +459,7 @@ mod tests {
             reveal_after_placement: None,
             scroll: Default::default(),
             zone: rect(0., 152.),
+            actions_right: px(0.),
             tabs: vec![("one", rect(4., 96.)), ("two", rect(104., 140.))],
         };
         layout.scroll.set_offset(point(px(-80.), px(0.)));

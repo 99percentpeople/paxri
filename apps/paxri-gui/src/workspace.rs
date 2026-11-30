@@ -132,6 +132,8 @@ pub(super) struct Workspace {
     dashboard: Entity<Dashboard>,
     tabs: Vec<Page>,
     active: Page,
+    // Oldest to newest, independent of the tab strip's visual order.
+    recent_tabs: Vec<Page>,
     dock: Entity<DockState<Page>>,
     rename: Option<TabRename>,
     tab_focus: FocusHandle,
@@ -229,6 +231,7 @@ impl Workspace {
                 Self {
                     dashboard,
                     tabs: vec![page.clone()],
+                    recent_tabs: vec![page.clone()],
                     active: page,
                     dock: DockState::new(settings, w, cx),
                     rename: None,
@@ -277,6 +280,22 @@ impl Workspace {
         w.set_window_title(&self.window_title());
     }
 
+    fn tab_after_removal(&self, page: &Page) -> Option<&Page> {
+        self.recent_tabs
+            .iter()
+            .rev()
+            .chain(&self.tabs)
+            .find(|tab| *tab != page)
+    }
+
+    fn set_active(&mut self, page: Page) {
+        if self.recent_tabs.last() != Some(&page) {
+            self.recent_tabs.retain(|tab| tab != &page);
+            self.recent_tabs.push(page.clone());
+        }
+        self.active = page;
+    }
+
     fn select(&mut self, page: Page, cx: &mut Context<Self>) {
         if !self.tabs.contains(&page) || page.shell_exited(cx) {
             return;
@@ -285,7 +304,7 @@ impl Workspace {
         if page == Page::Settings {
             self.dashboard.update(cx, |d, cx| d.inspect_startup(cx));
         }
-        self.active = page;
+        self.set_active(page);
         cx.notify();
     }
 
@@ -361,20 +380,7 @@ impl Workspace {
                     .cloned()
             });
             if let Some(page) = page {
-                let _ = window.update(cx, |owner, w, cx| {
-                    if owner
-                        .dragged_tab
-                        .as_ref()
-                        .is_some_and(|drag| drag.page == page)
-                    {
-                        cx.stop_active_drag(w);
-                        owner.drag_watch = None;
-                        owner.dragged_tab = None;
-                        owner.tab_indent = px(0.);
-                    }
-                    owner.forget_terminal(&page, cx);
-                    owner.remove_tab(&page, w, cx);
-                });
+                let _ = window.update(cx, |owner, w, cx| owner.close_tab(&page, w, cx));
                 break;
             }
         }
@@ -386,15 +392,23 @@ impl Workspace {
         self.remove_tab(page, w, cx);
     }
 
+    #[cfg(any(windows, target_os = "linux", target_os = "freebsd"))]
+    fn put_tab_back(&mut self, index: usize, page: Page) {
+        self.tabs.insert(index.min(self.tabs.len()), page.clone());
+        // The dragged page was active just before the source selected its fallback.
+        self.recent_tabs.insert(self.recent_tabs.len().saturating_sub(1), page);
+    }
+
     fn remove_tab(&mut self, page: &Page, w: &mut Window, cx: &mut Context<Self>) {
         if self.rename.as_ref().is_some_and(|edit| edit.matches(page)) {
             self.end_rename(EndRename::Blur, cx);
         }
         self.tabs.retain(|p| p != page);
+        self.recent_tabs.retain(|tab| tab != page);
         self.dock.update(cx, |dock, _| dock.forget(page));
-        if let Some(remaining) = self.tabs.first() {
+        if let Some(remaining) = self.tab_after_removal(page) {
             if self.active == *page {
-                self.active = remaining.clone();
+                self.set_active(remaining.clone());
                 self.focus_content(w, cx);
             }
             self.refresh_title(w);
@@ -414,7 +428,13 @@ impl Workspace {
         {
             self.tabs.push(Page::Home);
         }
-        self.take_tab(page, w, cx);
+        if self.dragged_tab.as_ref().is_some_and(|drag| &drag.page == page) {
+            cx.stop_active_drag(w);
+            self.drag_watch = None;
+            self.dragged_tab = None;
+            self.tab_indent = px(0.);
+        }
+        self.remove_tab(page, w, cx);
     }
 
     #[cfg(not(windows))]

@@ -136,30 +136,13 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockLayout<K> {
         let mut body = div().flex_1().min_h_0().min_w_0().flex();
         let mut caption = div().size_full();
         let settings = state.read(cx).settings();
+        let top_strip = state.clone();
         let navigation = self.panel.navigation.take();
         let (leading, sidebar) = match settings.placement {
-            DockPlacement::Top => {
-                let zone = state.clone();
-                // The empty part of the native drag caption also accepts incoming tabs.
-                caption = caption.child(
-                    canvas(
-                        move |space, _, cx| {
-                            zone.update(cx, |dock, _| {
-                                dock.zone = Bounds::from_corners(
-                                    point(px(0.), space.top()),
-                                    space.bottom_right(),
-                                );
-                            });
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .size_full(),
-                );
-                (
-                    self.tabs.into_any_element(),
-                    navigation.map(|nav| nav.into_any_element()),
-                )
-            }
+            DockPlacement::Top => (
+                self.tabs.into_any_element(),
+                navigation.map(|nav| nav.into_any_element()),
+            ),
             DockPlacement::Left => {
                 caption = caption
                     .flex()
@@ -193,7 +176,17 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockLayout<K> {
         } else {
             body = body.child(self.panel);
         }
-        let header = chrome::titlebar(ui, leading, caption, self.actions, w, cx);
+        let header = chrome::titlebar(ui, leading, caption, self.actions, w, cx)
+            .when(settings.placement == DockPlacement::Top, |header| {
+                header.on_children_prepainted(move |children, _, cx| {
+                    if let [tabs, caption, actions, ..] = children.as_slice() {
+                        top_strip.update(cx, |dock, _| {
+                            dock.zone = tabs.union(caption);
+                            dock.actions_right = actions.right();
+                        });
+                    }
+                })
+            });
         let content = self
             .root
             .relative()

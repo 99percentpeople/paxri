@@ -59,8 +59,7 @@ impl Origin {
             return;
         }
         if !v.tabs.contains(&self.page) {
-            v.tabs
-                .insert(self.index.min(v.tabs.len()), self.page.clone());
+            v.put_tab_back(self.index, self.page.clone());
         }
         v.refresh_title(w);
         v.select(self.active.clone(), cx);

@@ -283,7 +283,7 @@ pub(super) fn tear_off(
                         let _ = dest.update(cx, |_, w, cx| start(cx.weak_entity(), w, tab, grab));
                     }
                 } else {
-                    v.tabs.insert(index.min(v.tabs.len()), tab.page);
+                    v.put_tab_back(index, tab.page);
                     v.refresh_title(w);
                     v.focus_tab(tab.previous_active, w, cx);
                 }

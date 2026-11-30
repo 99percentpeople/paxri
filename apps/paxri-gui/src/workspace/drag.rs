@@ -431,7 +431,7 @@ impl Workspace {
             .filter(|tab| **tab != page)
             .cloned()
             .collect();
-        let Some(first) = remaining.first().cloned() else {
+        let Some(active) = self.tab_after_removal(&page).cloned() else {
             return true;
         };
         let placement = w.display(cx).map(|d| DropPlacement {
@@ -441,7 +441,7 @@ impl Workspace {
         });
         match Self::open(
             self.dashboard.clone(),
-            first,
+            active,
             self.dock.read(cx).settings(),
             WorkspaceWindow::Detached {
                 placement,
@@ -455,9 +455,12 @@ impl Workspace {
                     .window_handle()
                     .downcast::<Workspace>()
                     .expect("workspace root");
-                let _ = other.update(cx, |v, window, cx| {
+                let installed = other.update(cx, |v, window, cx| {
                     v.tabs = remaining;
+                    v.recent_tabs = std::mem::take(&mut self.recent_tabs);
+                    v.recent_tabs.retain(|tab| tab != &page);
                     v.refresh_title(window);
+                    v.focus_content(window, cx);
                     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     // Let the sibling map before the compositor takes the
                     // interactive move; otherwise it can cover the moving tab.
@@ -471,6 +474,9 @@ impl Workspace {
                     });
                     cx.notify();
                 });
+                if installed.is_err() {
+                    return false;
+                }
                 self.tab_indent = self.dock.read(cx).indent(&page);
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 {
