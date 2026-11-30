@@ -96,6 +96,8 @@ Drag a list with a finger or the left mouse button to pan it. Release to coast, 
 
 The ARM64 Android client uses GPUI for the device list and terminal, the Android input method for typing, and the desktop gateway's pairing and PTY protocols. It requires Android 10 or later and a Vulkan-capable GPU.
 
+When you reopen a hosted session, the Android client restores terminal history in the background and then displays live output. Settings and terminal pages upload new glyphs in batches to shorten pauses on first open.
+
 Swipe right on a settings detail page to preview the previous page. The page moves a short distance until you release the gesture. A thin divider follows the page edge when you open the navigation drawer or slide between pages. The terminal shortcut bar slides up when you enter a session and starts sliding down as soon as you begin to leave. The floating action button shrinks to 95% and fades out as soon as you leave. The next page’s button grows and fades in once the page transition finishes. Cancelling a back gesture reverses these animations from their current position and keeps the current field and keyboard open. In-app dialogs fade, scale between 95% and full size, and slide a short distance as they open and close. Dialogs and in-app messages stay above the on-screen keyboard.
 
 On the **Devices** home screen, search the device list or filter by operating system. Open **Sessions** from the navigation menu for the same session search, filters, and floating terminal button as on desktop. Use the session row menu to end or rename a session. **Rename session** is also available in the terminal menu. A manual name stays with that session across app restarts. Clear the name to follow the terminal title again.

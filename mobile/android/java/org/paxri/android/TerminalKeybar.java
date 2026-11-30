@@ -22,7 +22,10 @@ final class TerminalKeybar extends LinearLayout {
     private static native float controlRadius();
     static final int CTRL = 1, ALT = 2, SHIFT = 4;
     private final PaxriActivity activity;
-    private final long session;
+    private long session;
+    private final String layout;
+    private final android.content.res.Configuration configuration;
+    private Colors colors;
     private int held, latched, used;
     private final ArrayList<Button> buttons = new ArrayList<>();
     private final HashMap<Button, Integer> modifiers = new HashMap<>();
@@ -34,6 +37,8 @@ final class TerminalKeybar extends LinearLayout {
         super(activity);
         this.activity = activity;
         this.session = session;
+        layout = config;
+        configuration = new android.content.res.Configuration(getResources().getConfiguration());
         cornerRadius = dp(controlRadius());
         setOrientation(VERTICAL);
         setGravity(Gravity.CENTER_VERTICAL);
@@ -265,7 +270,21 @@ final class TerminalKeybar extends LinearLayout {
         return shape;
     }
 
+    boolean reuse(long nextSession, String config, Colors nextColors) {
+        if ((session == 0) != (nextSession == 0) || !layout.equals(config)
+                || !configuration.equals(getResources().getConfiguration())) return false;
+        session = nextSession;
+        held = latched = used = 0;
+        java.util.Arrays.fill(heldCounts, 0);
+        for (Button button : buttons) button.setPressed(false);
+        for (int i = 0; i < getChildCount(); i++) getChildAt(i).scrollTo(0, 0);
+        refresh();
+        if (colors != nextColors) applyColors(nextColors);
+        return true;
+    }
+
     void applyColors(Colors colors) {
+        this.colors = colors;
         setBackgroundColor(colors.panel);
         for (Button button : buttons) {
             button.setBackground(surface(colors.fill));

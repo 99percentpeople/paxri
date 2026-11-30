@@ -62,12 +62,16 @@ public final class PaxriActivity extends GpuiInputActivity {
     private boolean terminalTouchable = true;
     private TerminalGestures gestures;
     private TerminalKeybar keybar;
+    private TerminalKeybar detachedKeybar;
     private int keybarHeight;
     private String keyLayout;
     private TerminalKeybar.Colors keyColors;
     private ScrollView keybarScroll;
     private boolean keybarAnimating;
     private boolean snapshotPending;
+    private Bitmap snapshotBitmap;
+    private int[] snapshotPixels, previousPixels;
+    private long snapshotSession;
     private final Runnable snapshot = this::captureKeybar;
     private Rect touchArea = new Rect();
     private boolean visible;
@@ -373,32 +377,43 @@ public final class PaxriActivity extends GpuiInputActivity {
         snapshotPending = false;
         int w = keybarScroll.getWidth(), h = keybarScroll.getHeight();
         if (w == 0 || h == 0) return;
-        Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        try {
-            Canvas canvas = new Canvas(bitmap);
-            canvas.translate(keybar.getLeft() - keybarScroll.getScrollX(),
-                    keybar.getTop() - keybarScroll.getScrollY());
-            keybar.draw(canvas);
-            int[] argb = new int[w * h];
-            bitmap.getPixels(argb, 0, w, 0, 0, w, h);
-            keybarSnapshot(touchSession, w, h, argb);
-        } finally {
-            bitmap.recycle();
+        if (snapshotBitmap == null || snapshotBitmap.getWidth() != w || snapshotBitmap.getHeight() != h) {
+            if (snapshotBitmap != null) snapshotBitmap.recycle();
+            snapshotBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            snapshotPixels = new int[w * h];
+            previousPixels = new int[w * h];
+            snapshotSession = 0;
         }
+        snapshotBitmap.eraseColor(android.graphics.Color.TRANSPARENT);
+        Canvas canvas = new Canvas(snapshotBitmap);
+        canvas.translate(keybar.getLeft() - keybarScroll.getScrollX(),
+                keybar.getTop() - keybarScroll.getScrollY());
+        keybar.draw(canvas);
+        snapshotBitmap.getPixels(snapshotPixels, 0, w, 0, 0, w, h);
+        // GPUI retains the last uploaded image while the native input surface is detached.
+        if (touchSession == snapshotSession && java.util.Arrays.equals(snapshotPixels, previousPixels)) return;
+        keybarSnapshot(touchSession, w, h, snapshotPixels);
+        snapshotSession = touchSession;
+        int[] scratch = previousPixels;
+        previousPixels = snapshotPixels;
+        snapshotPixels = scratch;
     }
 
     private void dismissTerminalTouch() {
+        if (keybarScroll == null) return;
+        keybarScroll.removeCallbacks(snapshot);
+        snapshotPending = false;
+        keybar.cancelPendingInputEvents();
         if (terminalTouch != null) {
-            keybarScroll.removeCallbacks(snapshot);
-            snapshotPending = false;
-            keybar.cancelPendingInputEvents();
             terminalTouch.getContentView().setAlpha(0f);
             terminalTouch.dismiss();
             terminalTouch = null;
-            gestures = null;
-            keybar = null;
-            keybarScroll = null;
         }
+        gestures = null;
+        keybarScroll.removeView(keybar);
+        detachedKeybar = keybar;
+        keybar = null;
+        keybarScroll = null;
     }
 
     private void updateTerminalTouch() {
@@ -413,10 +428,12 @@ public final class PaxriActivity extends GpuiInputActivity {
         int[] origin = new int[2];
         decor.getLocationOnScreen(origin);
         int x = origin[0] + touchArea.left, y = origin[1] + touchArea.top;
-        if (terminalTouch == null) {
-            // NativeActivity sends its main surface straight to the NDK input queue.
-            // Use an unfocusable child window over just the canvas so the IME stays with GPUI.
-            keybar = new TerminalKeybar(this, touchSession, keyLayout, keyColors);
+        if (keybarScroll == null) {
+            keybar = detachedKeybar;
+            detachedKeybar = null;
+            if (keybar == null || !keybar.reuse(touchSession, keyLayout, keyColors)) {
+                keybar = new TerminalKeybar(this, touchSession, keyLayout, keyColors);
+            }
             keybarScroll = new ScrollView(this);
             keybarScroll.setVerticalScrollBarEnabled(false);
             keybarScroll.addView(keybar);
@@ -428,6 +445,21 @@ public final class PaxriActivity extends GpuiInputActivity {
                 keybarScroll.setOnScrollChangeListener((view, xPos, yPos, oldX, oldY) ->
                         scheduleKeybarSnapshot());
             }
+        }
+        if (terminalTouch == null && !preview && keybarAnimating && !terminalTouchable) {
+            // The page paints the moving keys. Lay out their snapshot without allocating a
+            // full-screen Android window until there is a stationary input surface to show.
+            if (keybarScroll.isLayoutRequested() || keybarScroll.getWidth() != touchArea.width()
+                    || keybarScroll.getHeight() != keybarHeight) {
+                keybarScroll.measure(View.MeasureSpec.makeMeasureSpec(touchArea.width(), View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(keybarHeight, View.MeasureSpec.EXACTLY));
+                keybarScroll.layout(0, 0, touchArea.width(), keybarHeight);
+            }
+            return;
+        }
+        if (terminalTouch == null) {
+            // NativeActivity sends its main surface straight to the NDK input queue.
+            // Use an unfocusable child window over just the canvas so the IME stays with GPUI.
             LinearLayout panel = new LinearLayout(this);
             panel.setOrientation(LinearLayout.VERTICAL);
             panel.setMotionEventSplittingEnabled(true);

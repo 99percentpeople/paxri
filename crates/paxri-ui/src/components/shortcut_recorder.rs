@@ -252,7 +252,7 @@ impl RenderOnce for ShortcutRecorder {
             } else {
                 "Choose keys on screen"
             };
-            options = options.item(label, Icon::Pencil.label(label), move |_, cx| {
+            options = options.icon_item(label, Icon::Pencil, label, move |_, cx| {
                 state.update(cx, |s, cx| {
                     s.cancel(cx);
                     s.touch = (!choosing).then(touch::Choice::default);
@@ -265,7 +265,7 @@ impl RenderOnce for ShortcutRecorder {
         ] {
             let change = self.change.clone();
             let state = state.clone();
-            options = options.item(title, icon.label(title), move |w, cx| {
+            options = options.icon_item(title, icon, title, move |w, cx| {
                 let result = change(binding.clone(), w, cx);
                 state.update(cx, |s, cx| {
                     s.cancel(cx);

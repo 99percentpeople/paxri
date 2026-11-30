@@ -331,6 +331,9 @@ pub fn paint(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if !bounds.intersects(&window.content_mask().bounds) {
+        return;
+    }
     let grid = screen.term.grid();
     let overrides = screen.term.colors();
     let background = color(Color::Named(NamedColor::Background), palette, overrides);
@@ -364,6 +367,11 @@ pub fn paint(
     let mut spans: Vec<PaintSpan> = Vec::new();
     for row in 0..grid.screen_lines() as u16 {
         let line = screen.view_line(usize::from(row));
+        if selection.is_none() && hovered_link.is_none()
+            && block.is_none_or(|cursor| cursor.point.line != line) && grid[line].is_clear()
+        {
+            continue;
+        }
         let coord = |col: u16| GridPoint::new(line, Column(usize::from(col)));
         let rect =
             |start, end| grid_glyph::pixel_bounds(origin(row, start), origin(row + 1, end), scale);

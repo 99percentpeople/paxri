@@ -27,7 +27,13 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{AttachmentId, Update, gateway::UpdateSink};
+use crate::{AttachmentId, Emulator, GridSize, TerminalFont, Update, gateway::UpdateSink};
+
+pub(super) struct HistoryLayout {
+    pub size: GridSize,
+    pub font: TerminalFont,
+    pub palette: &'static paxri_ui::theme::TerminalPalette,
+}
 
 const ATTACH_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CREATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
@@ -814,6 +820,7 @@ impl Client {
         action: paxri_terminal::managed::Request,
         out: Sender<Update>,
         id: AttachmentId,
+        layout: HistoryLayout,
     ) -> (
         mpsc::UnboundedSender<Frame>,
         Arc<Notify>,
@@ -854,6 +861,7 @@ impl Client {
                         trigger,
                         out.clone(),
                         id,
+                        layout,
                     )
                     .await
                 }
@@ -914,6 +922,7 @@ impl Client {
         probe_now: Arc<Notify>,
         out: Sender<Update>,
         attachment_id: AttachmentId,
+        layout: HistoryLayout,
     ) -> Result<u32> {
         ensure!(
             self.devices
@@ -955,7 +964,15 @@ impl Client {
             bail!("Invalid interactive terminal request");
         };
         if matches!(action, Request::Attach(..)) || !history.is_empty() {
-            out.send(Update::Output(attachment_id, history, true)).await?;
+            let screen = tokio::task::spawn_blocking(move || {
+                let mut screen = Emulator::with_palette(layout.size, layout.palette, layout.font);
+                screen.process(&history);
+                screen.finish_batch();
+                screen.take_bell();
+                Box::new(screen)
+            }).await?;
+            // Publish the restored grid before consuming live output on this attachment.
+            out.send(Update::History(attachment_id, screen)).await?;
         }
 
         let out = &out;
@@ -966,7 +983,7 @@ impl Client {
                     ready_signal.notify_one();
                     Update::Connected(attachment_id)
                 }
-                AttachmentEvent::Output(bytes) => Update::Output(attachment_id, bytes, false),
+                AttachmentEvent::Output(bytes) => Update::Output(attachment_id, bytes),
             };
             out.send(update).await?;
             Ok(())

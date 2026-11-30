@@ -162,6 +162,11 @@ impl Mobile {
             action,
             self.updates.clone(),
             attachment,
+            client::HistoryLayout {
+                size: session.grid_size(),
+                font: session.screen.font.clone(),
+                palette: session.screen.palette,
+            },
         );
         session.input = input;
         session.probe_now = probe_now;

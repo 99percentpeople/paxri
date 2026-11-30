@@ -440,17 +440,15 @@ impl Mobile {
                 )
                 .into_any_element();
         }
-        let device = SettingsGroup::device(paxri_ui::settings::controls::setting_field(
-            self.name_input.clone(),
-        ));
-        let gateway = if selected == Some(catalog::GATEWAY) {
-            self.gateway_settings(ui, cx)
-        } else {
-            SettingsGroup::new(catalog::GATEWAY)
-        };
-        let mut appearance = SettingsGroup::new(catalog::APPEARANCE);
-        let mut terminal = SettingsGroup::new(catalog::TERMINAL);
-        if selected == Some(catalog::page_for(catalog::TERMINAL)) {
+        let mut groups = Vec::new();
+        if selected == Some(catalog::DEVICE) {
+            groups.push(SettingsGroup::device(paxri_ui::settings::controls::setting_field(
+                self.name_input.clone(),
+            )));
+        } else if selected == Some(catalog::GATEWAY) {
+            groups.push(self.gateway_settings(ui, cx));
+        } else if selected == Some(catalog::INTERFACE) {
+            let mut appearance = SettingsGroup::new(catalog::APPEARANCE);
             let settings = theme::current(cx);
             appearance.setting(
                 catalog::THEME,
@@ -463,13 +461,12 @@ impl Mobile {
                 ),
             );
             let view = cx.entity().downgrade();
-            terminal = self.terminal_settings.group(ui, cx, move |change, _, cx| {
+            let terminal = self.terminal_settings.group(ui, cx, move |change, _, cx| {
                 let _ = view.update(cx, |view, cx| view.change_gui(change, cx));
             });
-        }
-
-        let mut network = SettingsGroup::new(catalog::NETWORK);
-        if selected == Some(catalog::NETWORK) {
+            groups.extend([appearance, terminal]);
+        } else if selected == Some(catalog::NETWORK) {
+            let mut network = SettingsGroup::new(catalog::NETWORK);
             network.setting(
                 catalog::RELAY,
                 paxri_ui::settings::controls::setting_field(self.relay_input.clone()),
@@ -506,22 +503,18 @@ impl Mobile {
                         .into_any_element(),
                 );
             }
-        }
-        let mut groups = vec![device, gateway, network, appearance, terminal];
-        if selected == Some(catalog::TERMINAL_CONTROLS) {
+            groups.push(network);
+        } else if selected == Some(catalog::TERMINAL_CONTROLS) {
             let view = cx.entity().downgrade();
             let change = move |change, _: &mut Window, cx: &mut App| {
                 let _ = view.update(cx, |view, cx| view.change_gui(change, cx));
             };
             groups.push(paxri_ui::settings::shortcuts::features_group(ui, cx, change));
-        } else {
-            groups.push(SettingsGroup::new(catalog::TERMINAL_CONTROLS));
         }
-        let pages = SettingsPage::collect(groups);
         let mut body = Self::settings_column();
         if selected.is_none() {
-            let categories = pages.into_iter().map(|page| {
-                let section = page.section;
+            let categories = [catalog::DEVICE, catalog::GATEWAY, catalog::NETWORK,
+                catalog::INTERFACE, catalog::TERMINAL_CONTROLS].into_iter().map(|section| {
                 paxri_ui::settings::controls::category_button(
                     ui,
                     Some(section),
@@ -537,12 +530,8 @@ impl Mobile {
                 }))
             });
             body = body.child(ListView::new().divided().children(categories));
-        } else {
-            for page in pages {
-                if selected == Some(page.section) {
-                    body = body.child(page.render(ui, SettingsLayout::Mobile));
-                }
-            }
+        } else if let Some(section) = selected {
+            body = body.child(SettingsPage { section, groups }.render(ui, SettingsLayout::Mobile));
         }
         if selected == Some(catalog::TERMINAL_CONTROLS) {
             body = body.child(ui.separator()).child(

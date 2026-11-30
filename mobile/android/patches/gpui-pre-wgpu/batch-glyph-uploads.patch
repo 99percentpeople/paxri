@@ -1,0 +1,233 @@
+--- a/src/wgpu_atlas.rs
++++ b/src/wgpu_atlas.rs
+@@ -26,6 +26,37 @@
+     id: AtlasTextureId,
+     bounds: Bounds<DevicePixels>,
+     data: Vec<u8>,
++}
++
++// Keep the populated glyph rows so a combined upload also preserves older tiles
++// inside the dirty rectangle. Image textures still upload their own exact bounds.
++#[derive(Default)]
++struct GlyphPixels {
++    rows: Vec<u8>,
++    dirty: Option<Bounds<DevicePixels>>,
++}
++
++impl GlyphPixels {
++    fn update(&mut self, bounds: Bounds<DevicePixels>, bytes: &[u8], stride: usize, bpp: usize) {
++        let start = bounds.top().0 as usize * stride + bounds.left().0 as usize * bpp;
++        let width = bounds.size.width.0 as usize * bpp;
++        let required = bounds.bottom().0 as usize * stride;
++        if self.rows.len() < required {
++            self.rows.resize(required, 0);
++        }
++        for (row, pixels) in bytes[..width * bounds.size.height.0 as usize].chunks_exact(width).enumerate() {
++            let offset = start + row * stride;
++            self.rows[offset..offset + width].copy_from_slice(pixels);
++        }
++        self.dirty = Some(self.dirty.map_or(bounds, |old| old.union(&bounds)));
++    }
++
++    fn take_upload(&mut self, stride: usize, bpp: usize) -> Option<(Bounds<DevicePixels>, &[u8])> {
++        let bounds = self.dirty.take()?;
++        let start = bounds.top().0 as usize * stride + bounds.left().0 as usize * bpp;
++        let end = (bounds.bottom().0 as usize - 1) * stride + bounds.right().0 as usize * bpp;
++        Some((bounds, &self.rows[start..end]))
++    }
+ }
+ 
+ struct WgpuAtlasTextures {
+@@ -222,6 +253,8 @@
+             texture,
+             view,
+             live_atlas_keys: 0,
++            glyph_pixels: (kind != AtlasTextureKind::Polychrome && size == DEFAULT_ATLAS_SIZE)
++                .then(GlyphPixels::default),
+         };
+ 
+         if let Some(ix) = index {
+@@ -242,48 +275,69 @@
+     }
+ 
+     fn upload_texture(&mut self, id: AtlasTextureId, bounds: Bounds<DevicePixels>, bytes: &[u8]) {
+-        let data = self
+-            .storage
+-            .get(id)
+-            .map(|texture| swizzle_upload_data(bytes, texture.format))
+-            .unwrap_or_else(|| bytes.to_vec());
+-
+-        self.pending_uploads
+-            .push(PendingUpload { id, bounds, data });
++        let texture = self.storage[id.kind].textures[id.index as usize]
++            .as_mut()
++            .expect("allocated atlas texture");
++        let bpp = texture.bytes_per_pixel() as usize;
++        let data = swizzle_upload_data(bytes, texture.format);
++        if let Some(glyphs) = &mut texture.glyph_pixels {
++            glyphs.update(bounds, &data, texture.texture.width() as usize * bpp, bpp);
++        } else {
++            self.pending_uploads.push(PendingUpload { id, bounds, data: data.into_owned() });
++        }
+     }
+ 
+     fn flush_uploads(&mut self) {
++        for kind in [AtlasTextureKind::Monochrome, AtlasTextureKind::Subpixel] {
++            for texture in self.storage[kind].iter_mut() {
++                let bpp = texture.bytes_per_pixel() as usize;
++                let stride = texture.texture.width() as usize * bpp;
++                if let Some(glyphs) = &mut texture.glyph_pixels
++                    && let Some((bounds, bytes)) = glyphs.take_upload(stride, bpp)
++                {
++                    write_region(&self.queue, &texture.texture, bounds, stride as u32, bytes);
++                }
++            }
++        }
+         for upload in self.pending_uploads.drain(..) {
+-            let Some(texture) = self.storage.get(upload.id) else {
+-                continue;
+-            };
+-            let bytes_per_pixel = texture.bytes_per_pixel();
+-
+-            self.queue.write_texture(
+-                wgpu::TexelCopyTextureInfo {
+-                    texture: &texture.texture,
+-                    mip_level: 0,
+-                    origin: wgpu::Origin3d {
+-                        x: upload.bounds.origin.x.0 as u32,
+-                        y: upload.bounds.origin.y.0 as u32,
+-                        z: 0,
+-                    },
+-                    aspect: wgpu::TextureAspect::All,
+-                },
+-                &upload.data,
+-                wgpu::TexelCopyBufferLayout {
+-                    offset: 0,
+-                    bytes_per_row: Some(upload.bounds.size.width.0 as u32 * bytes_per_pixel as u32),
+-                    rows_per_image: None,
+-                },
+-                wgpu::Extent3d {
+-                    width: upload.bounds.size.width.0 as u32,
+-                    height: upload.bounds.size.height.0 as u32,
+-                    depth_or_array_layers: 1,
+-                },
+-            );
+-        }
+-    }
++            if let Some(texture) = self.storage.get(upload.id) {
++                let stride = upload.bounds.size.width.0 as u32 * u32::from(texture.bytes_per_pixel());
++                write_region(&self.queue, &texture.texture, upload.bounds, stride, &upload.data);
++            }
++        }
++    }
++}
++
++fn write_region(
++    queue: &wgpu::Queue,
++    texture: &wgpu::Texture,
++    bounds: Bounds<DevicePixels>,
++    bytes_per_row: u32,
++    bytes: &[u8],
++) {
++    queue.write_texture(
++        wgpu::TexelCopyTextureInfo {
++            texture,
++            mip_level: 0,
++            origin: wgpu::Origin3d {
++                x: bounds.left().0 as u32,
++                y: bounds.top().0 as u32,
++                z: 0,
++            },
++            aspect: wgpu::TextureAspect::All,
++        },
++        bytes,
++        wgpu::TexelCopyBufferLayout {
++            offset: 0,
++            bytes_per_row: Some(bytes_per_row),
++            rows_per_image: None,
++        },
++        wgpu::Extent3d {
++            width: bounds.size.width.0 as u32,
++            height: bounds.size.height.0 as u32,
++            depth_or_array_layers: 1,
++        },
++    );
+ }
+ 
+ #[derive(Default)]
+@@ -344,6 +398,7 @@
+     view: wgpu::TextureView,
+     format: wgpu::TextureFormat,
+     live_atlas_keys: u32,
++    glyph_pixels: Option<GlyphPixels>,
+ }
+ 
+ impl WgpuAtlasTexture {
+@@ -379,16 +434,16 @@
+     }
+ }
+ 
+-fn swizzle_upload_data(bytes: &[u8], format: wgpu::TextureFormat) -> Vec<u8> {
++fn swizzle_upload_data(bytes: &[u8], format: wgpu::TextureFormat) -> Cow<'_, [u8]> {
+     match format {
+         wgpu::TextureFormat::Rgba8Unorm => {
+             let mut data = bytes.to_vec();
+             for pixel in data.chunks_exact_mut(4) {
+                 pixel.swap(0, 2);
+             }
+-            data
+-        }
+-        _ => bytes.to_vec(),
++            Cow::Owned(data)
++        }
++        _ => Cow::Borrowed(bytes),
+     }
+ }
+ 
+@@ -398,6 +453,28 @@
+     use gpui::block_on;
+     use gpui::{ImageId, RenderImageParams};
+     use std::sync::Arc;
++
++    #[test]
++    fn glyph_upload_preserves_cached_tiles_between_writes() {
++        let bounds = |x, y, w, h| Bounds::new(
++            gpui::point(DevicePixels(x), DevicePixels(y)),
++            gpui::size(DevicePixels(w), DevicePixels(h)),
++        );
++        for bpp in [1, 4] {
++            let mut glyphs = GlyphPixels::default();
++            let stride = 8 * bpp;
++            glyphs.update(bounds(3, 1, 1, 2), &vec![7; 2 * bpp], stride, bpp);
++            glyphs.take_upload(stride, bpp).unwrap();
++            glyphs.update(bounds(2, 1, 1, 1), &vec![2; bpp], stride, bpp);
++            glyphs.update(bounds(4, 2, 1, 1), &vec![4; bpp], stride, bpp);
++            let (rect, data) = glyphs.take_upload(stride, bpp).unwrap();
++            assert_eq!(rect, bounds(2, 1, 3, 2));
++            assert_eq!(data.len(), stride + 3 * bpp);
++            assert_eq!(&data[..2 * bpp], &[vec![2; bpp], vec![7; bpp]].concat());
++            assert_eq!(&data[stride + bpp..], &[vec![7; bpp], vec![4; bpp]].concat());
++            assert!(glyphs.take_upload(stride, bpp).is_none());
++        }
++    }
+ 
+     fn test_device_and_queue() -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+         block_on(async {
+@@ -505,7 +582,7 @@
+     fn swizzle_upload_data_preserves_bgra_uploads() {
+         let input = vec![0x10, 0x20, 0x30, 0x40];
+         assert_eq!(
+-            swizzle_upload_data(&input, wgpu::TextureFormat::Bgra8Unorm),
++            swizzle_upload_data(&input, wgpu::TextureFormat::Bgra8Unorm).as_ref(),
+             input
+         );
+     }
+@@ -514,7 +591,7 @@
+     fn swizzle_upload_data_converts_bgra_to_rgba() {
+         let input = vec![0x10, 0x20, 0x30, 0x40, 0xAA, 0xBB, 0xCC, 0xDD];
+         assert_eq!(
+-            swizzle_upload_data(&input, wgpu::TextureFormat::Rgba8Unorm),
++            swizzle_upload_data(&input, wgpu::TextureFormat::Rgba8Unorm).as_ref(),
+             vec![0x30, 0x20, 0x10, 0x40, 0xCC, 0xBB, 0xAA, 0xDD]
+         );
+     }

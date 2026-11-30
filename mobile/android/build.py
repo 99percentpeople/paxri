@@ -23,7 +23,7 @@ JVM_DEPENDENCIES = APP / "jvm-dependencies.json"
 PATCH_SERIES = {
     "gpui-mobile": ("hardware-shortcuts.patch", "frame-pacing.patch", "ime-composition.patch",
                     "activity-recreation.patch", "system-appearance.patch", "pointer-input.patch"),
-    "gpui-pre-wgpu": ("font-fallback.patch",),
+    "gpui-pre-wgpu": ("font-fallback.patch", "batch-glyph-uploads.patch"),
 }
 
 

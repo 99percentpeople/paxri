@@ -415,6 +415,15 @@ struct MenuItem {
     separator: bool,
 }
 
+#[derive(IntoElement)]
+struct IconLabel(Icon, SharedString);
+
+impl RenderOnce for IconLabel {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.0.label(self.1)
+    }
+}
+
 // The collapsed field only needs its selected label. Construct the other option
 // elements when the popup actually lays them out.
 #[derive(IntoElement)]
@@ -471,7 +480,7 @@ impl DropdownContent {
         on_select: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         let label = label.into();
-        self.push_item(id.into(), icon.label(label.clone()).into_any_element(), Some(label), Rc::new(on_select))
+        self.push_item(id.into(), IconLabel(icon, label.clone()).into_any_element(), Some(label), Rc::new(on_select))
     }
 
     fn push_item(mut self, id: ElementId, label: AnyElement, accessible_name: Option<SharedString>, on_select: SelectAction) -> Self {

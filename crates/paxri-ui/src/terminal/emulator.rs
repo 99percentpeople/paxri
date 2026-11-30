@@ -12,7 +12,7 @@ use alacritty_terminal::{
     },
     vte::ansi::{Color, CursorStyle, NamedColor, Processor, Rgb},
 };
-use std::{cell::RefCell, rc::Rc};
+use std::sync::{Arc, Mutex};
 mod redraw;
 use redraw::{Boundary, Redraw};
 
@@ -186,19 +186,19 @@ struct PendingEvents {
 }
 
 #[derive(Clone, Default)]
-pub struct TerminalEvents(Rc<RefCell<PendingEvents>>);
+pub struct TerminalEvents(Arc<Mutex<PendingEvents>>);
 
 impl EventListener for TerminalEvents {
     fn send_event(&self, event: Event) {
         match event {
-            Event::Title(title) => self.0.borrow_mut().title = Some(title),
-            Event::ResetTitle => self.0.borrow_mut().title = Some(String::new()),
-            Event::Bell => self.0.borrow_mut().bell = true,
+            Event::Title(title) => self.0.lock().unwrap().title = Some(title),
+            Event::ResetTitle => self.0.lock().unwrap().title = Some(String::new()),
+            Event::Bell => self.0.lock().unwrap().bell = true,
             Event::PtyWrite(_)
             | Event::TextAreaSizeRequest(_)
             | Event::ColorRequest(_, _)
             | Event::ClipboardStore(_, _) => {
-                self.0.borrow_mut().queue.push(event);
+                self.0.lock().unwrap().queue.push(event);
             }
             _ => {}
         }
@@ -278,10 +278,10 @@ impl Emulator {
             };
             if matches!(event, Boundary::ColorQuery) {
                 // Resolve at the query, even if a later OSC in this same read resets the slot.
-                let first = self.events.0.borrow().queue.len();
+                let first = self.events.0.lock().unwrap().queue.len();
                 self.parser.advance(&mut self.term, chunk);
                 self.flush_sync();
-                for event in &mut self.events.0.borrow_mut().queue[first..] {
+                for event in &mut self.events.0.lock().unwrap().queue[first..] {
                     if let Event::ColorRequest(index, format) = event {
                         let name = match *index {
                             i if i == NamedColor::Foreground as usize => NamedColor::Foreground,
@@ -357,7 +357,7 @@ impl Emulator {
             self.last_primary_top = Some(RowAnchor::at(self.term.grid(), Line(0)));
         }
         let mut bytes = Vec::new();
-        for event in self.events.0.borrow_mut().queue.drain(..) {
+        for event in self.events.0.lock().unwrap().queue.drain(..) {
             let reply = match event {
                 Event::ClipboardStore(target, text) => {
                     copy(target, text);
@@ -378,13 +378,13 @@ impl Emulator {
     }
 
     pub fn take_title_update(&self) -> Option<String> {
-        let mut title = self.events.0.borrow_mut().title.take()?;
+        let mut title = self.events.0.lock().unwrap().title.take()?;
         title.retain(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'));
         Some(title)
     }
 
     pub fn take_bell(&self) -> bool {
-        std::mem::take(&mut self.events.0.borrow_mut().bell)
+        std::mem::take(&mut self.events.0.lock().unwrap().bell)
     }
 
     pub fn resize(&mut self, size: GridSize) -> bool {

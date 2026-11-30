@@ -77,6 +77,25 @@ impl ScrollSource for TerminalHistory {
     }
 }
 
+impl Page {
+    // Controls keep their keyed state when a moving sheet becomes the resting page.
+    fn sheet_id(&self) -> ElementId {
+        match self {
+            Self::Devices => "devices-page".into(),
+            Self::Settings => "settings-page".into(),
+            Self::SettingsCategory(section) => (ElementId::from("settings-page"), section.title).into(),
+            Self::Terminal(id) => ("terminal-page", *id).into(),
+            Self::Peer(peer) => (ElementId::from("peer-page"), peer.clone()).into(),
+            Self::Sessions(peer) => (ElementId::from("sessions-page"), peer.clone().unwrap_or_default()).into(),
+            Self::Forwards(peer) => (ElementId::from("forwards-page"), peer.clone().unwrap_or_default()).into(),
+            Self::ForwardEdit { owner, scope } => {
+                let scope = ElementId::from((ElementId::from("forward-editor"), scope.clone().unwrap_or_default()));
+                (scope, owner.clone().unwrap_or_default()).into()
+            }
+        }
+    }
+}
+
 impl Mobile {
     fn app_bar(&self, page: &Page, ui: Ui, window: &Window, cx: &Context<Self>) -> Div {
         let (title, subtitle, back, end) = match page {
@@ -837,7 +856,6 @@ impl Render for Mobile {
             }
         }
         let page_sheet = |this: &mut Mobile,
-                          id: &'static str,
                           page: &Page,
                           active: bool,
                           window: &mut Window,
@@ -863,7 +881,7 @@ impl Render for Mobile {
                 Page::Terminal(id) => (this.terminal(id, active, window, cx).into_any_element(), None),
             };
             let sheet = div()
-                .id(id)
+                .id(page.sheet_id())
                 .size_full()
                 .relative()
                 .overflow_hidden()
@@ -945,11 +963,8 @@ impl Render for Mobile {
                 ),
                 RouteKind::CrossFade => (0., 0., 0., frame.progress, false),
             };
-            let (under_sheet, _) = page_sheet(
-                self, "route-under", &frame.under, !frame.active_is_over, window, cx,
-            );
             let (over_sheet, over_action) = page_sheet(
-                self, "route-over", &frame.over, frame.active_is_over, window, cx,
+                self, &frame.over, frame.active_is_over, window, cx,
             );
             let under_clip_width = if slide_edge {
                 over_x.clamp(0., viewport_width)
@@ -958,6 +973,7 @@ impl Render for Mobile {
             };
             main_screen = main_screen
                 .when(under_clip_width > 0., |screen| {
+                    let (under_sheet, _) = page_sheet(self, &frame.under, !frame.active_is_over, window, cx);
                     screen.child(
                         div()
                             .absolute()
@@ -1009,7 +1025,7 @@ impl Render for Mobile {
             over_action.filter(|_| self.route.is_cancelling_back())
         } else {
             let current = self.page.clone();
-            let (active_sheet, action) = page_sheet(self, "route-active", &current, true, window, cx);
+            let (active_sheet, action) = page_sheet(self, &current, true, window, cx);
             main_screen = main_screen.child(active_sheet);
             action
         };

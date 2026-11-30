@@ -95,7 +95,8 @@ enum Update {
     HostConfirmed(AttachmentId),
     Connected(AttachmentId),
     RetrySession(String, u64),
-    Output(AttachmentId, Vec<u8>, bool),
+    History(AttachmentId, Box<Emulator>),
+    Output(AttachmentId, Vec<u8>),
     Hosted(String, Option<Vec<SessionKey>>),
     EndedHosted(String, SessionKey, Result<(), String>),
     Presence(Presence),
@@ -706,10 +707,29 @@ impl Mobile {
         self.navigate_with(page, true, None, cx);
     }
 
+    fn confirm_terminal_output(&mut self, attachment: AttachmentId, cx: &mut Context<Self>) {
+        let AttachmentId { session: id, generation } = attachment;
+        if let Some(peer) = self.sessions.get(&id).map(|s| s.peer.clone()) {
+            self.emit_lifecycle(&peer, LifecycleEvent::HostConfirmed { id, generation }, cx);
+        }
+    }
+
+    fn refresh_terminal_title(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        if let Some(session) = self.sessions.get(&id)
+            && let Some(title) = session.screen.take_title_update()
+            && session.title.update(cx, |tab, _| tab.set_pty(title))
+        {
+            self.assign_terminal_defaults(cx);
+            return true;
+        }
+        false
+    }
+
     fn update(&mut self, event: Update, cx: &mut Context<Self>) {
         if let Update::HostConfirmed(id)
         | Update::Connected(id)
-        | Update::Output(id, ..)
+        | Update::History(id, _)
+        | Update::Output(id, _)
         | Update::End(id, _)
         | Update::SessionGone(id) = &event
             && !self.session_generation_matches(*id)
@@ -1089,34 +1109,14 @@ impl Mobile {
                     return;
                 }
             }
-            Update::Output(
-                AttachmentId {
-                    session: id,
-                    generation,
-                },
-                bytes,
-                replay,
-            ) => {
-                if let Some(peer) = self.sessions.get(&id).map(|s| s.peer.clone()) {
-                    self.emit_lifecycle(
-                        &peer,
-                        LifecycleEvent::HostConfirmed { id, generation },
-                        cx,
-                    );
-                }
+            Update::Output(attachment, bytes) => {
+                let id = attachment.session;
+                self.confirm_terminal_output(attachment, cx);
                 if let Some(s) = self.sessions.get_mut(&id) {
-                    if replay {
-                        s.screen = Emulator::with_palette(
-                            s.grid_size(),
-                            s.screen.palette,
-                            s.screen.font.clone(),
-                        );
-                    }
                     s.screen.process(&bytes);
                     let visible = self.page == Page::Terminal(id) && *ACTIVITY_VISIBLE.borrow();
                     let reply = s.screen.finish_batch_with_clipboard(|_, text| {
-                        if !replay
-                            && visible
+                        if visible
                             && theme::terminal_controls(cx).remote_clipboard
                             && let Err(error) = gpui_mobile::packages::clipboard::set_text(&text)
                         {
@@ -1124,7 +1124,7 @@ impl Mobile {
                         }
                     });
                     let belled = s.screen.take_bell();
-                    if !replay && belled && visible && theme::terminal_controls(cx).terminal_bell {
+                    if belled && visible && theme::terminal_controls(cx).terminal_bell {
                         if s.bell.ring_in(
                             move |this: &mut Mobile| {
                                 this.sessions.get_mut(&id).map(|s| &mut s.bell)
@@ -1134,16 +1134,26 @@ impl Mobile {
                             let _ = activity_action(&self.android, ActivityAction::TerminalBell);
                         }
                     }
-                    if !replay && !reply.is_empty() {
+                    if !reply.is_empty() {
                         let _ = s.input.send(Frame::Data(reply));
                     }
-                    if let Some(title) = s.screen.take_title_update()
-                        && s.title.update(cx, |tab, _| tab.set_pty(title))
-                    {
-                        self.assign_terminal_defaults(cx);
-                    } else if self.page != Page::Terminal(id) {
-                        return;
-                    }
+                }
+                if !self.refresh_terminal_title(id, cx) && self.page != Page::Terminal(id) {
+                    return;
+                }
+            }
+            Update::History(attachment, mut screen) => {
+                let id = attachment.session;
+                self.confirm_terminal_output(attachment, cx);
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    screen.font = session.screen.font.clone();
+                    screen.palette = session.screen.palette;
+                    screen.resize(session.grid_size());
+                    let old = std::mem::replace(&mut session.screen, *screen);
+                    self.rt.spawn_blocking(move || drop(old));
+                }
+                if !self.refresh_terminal_title(id, cx) && self.page != Page::Terminal(id) {
+                    return;
                 }
             }
             Update::ForwardChanged(owner, result) => {

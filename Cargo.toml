@@ -46,6 +46,22 @@ opt-level = 2
 [profile.android-dev.package.slotmap]
 opt-level = 2
 
+# Cold terminal and settings frames shape and rasterize newly visible glyphs.
+[profile.android-dev.package.cosmic-text]
+opt-level = 2
+
+[profile.android-dev.package.harfrust]
+opt-level = 2
+
+[profile.android-dev.package.swash]
+opt-level = 2
+
+[profile.android-dev.package.skrifa]
+opt-level = 2
+
+[profile.android-dev.package.zeno]
+opt-level = 2
+
 [profile.android-dev.package.paxri-ui]
 opt-level = 2
 
