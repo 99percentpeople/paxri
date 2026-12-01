@@ -165,6 +165,7 @@ impl Client {
         let (addresses, mut changes) = mpsc::channel(16);
         let (transport, router, mapping) = gateway::start(
             key,
+            &file,
             Arc::new(profile::for_transport(config)),
             false,
             paxri_config::DeviceCapabilities {

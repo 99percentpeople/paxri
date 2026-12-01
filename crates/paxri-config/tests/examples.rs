@@ -1,17 +1,5 @@
 use paxri_config::parse;
 
-#[test]
-fn a_saved_pairing_code_requires_its_deadline() {
-    let code = "pairing_code = 'invitation'\n";
-    let deadline = "pairing_code_expires_at_ms = 12345\n";
-    for field in [code, deadline] {
-        let error = parse(&format!("version=1\n{field}")).unwrap_err();
-        assert!(error.contains("pairing_code and pairing_code_expires_at_ms must be set together"));
-    }
-    assert!(parse("version=1\n").is_ok());
-    assert!(parse(&format!("version=1\n{code}{deadline}")).is_ok());
-}
-
 const HOME: &str = include_str!("../../../examples/home.toml");
 const LAPTOP: &str = include_str!("../../../examples/laptop.toml");
 
@@ -44,6 +32,10 @@ fn both_directions_validate_tcp_addresses() {
 
 #[test]
 fn retired_node_and_peer_fields_are_rejected() {
+    for field in ["pairing_code", "pairing_code_expires_at_ms"] {
+        let error = parse(&format!("version=1\n{field}=12345")).unwrap_err();
+        assert!(error.contains(&format!("unknown field `{field}`")), "{error}");
+    }
     for (field, table) in [
         ("services", "[services.web]\ntarget='8080'"),
         ("port_access", "[port_access]"),

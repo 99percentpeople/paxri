@@ -17,9 +17,6 @@ pub mod startup;
 pub struct Config {
     pub version: u32,
     pub device_name: Option<String>,
-    pub pairing_code: Option<String>,
-    #[serde(default)]
-    pub pairing_code_expires_at_ms: Option<i64>,
     #[serde(default)]
     pub pending_unpairs: BTreeMap<String, PendingUnpair>,
     #[serde(default)]
@@ -86,18 +83,23 @@ pub struct PendingUnpair {
     pub expires_at_ms: i64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Peer {
     pub endpoint_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pairing_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ticket: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<DevicePlatform>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<DeviceCapabilities>,
     /// Last name advertised by the paired endpoint, including while it is offline.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
     /// Unix milliseconds of the last pairing or connection state transition observed locally.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_status_change_ms: Option<i64>,
 }
 
@@ -245,9 +247,6 @@ pub fn parse(input: &str) -> Result<Config, String> {
             "unsupported configuration version {}",
             config.version
         ));
-    }
-    if config.pairing_code.is_some() != config.pairing_code_expires_at_ms.is_some() {
-        return Err("pairing_code and pairing_code_expires_at_ms must be set together".into());
     }
     if let Some(name) = &config.device_name
         && (name.trim().is_empty() || name.chars().any(char::is_control))

@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, protocol::Router};
 use std::{
     collections::BTreeMap,
+    path::Path,
     sync::{Arc, RwLock},
 };
 use tokio::sync::{mpsc, watch};
@@ -271,6 +272,7 @@ pub fn peer_ticket(name: &str, peer: &paxri_config::Peer) -> Result<EndpointTick
 
 pub async fn start(
     key: SecretKey,
+    profile: &Path,
     config: Arc<Config>,
     no_relay: bool,
     capabilities: DeviceCapabilities,
@@ -294,14 +296,16 @@ pub async fn start(
         peers.insert(name.clone(), address);
     }
     // Reusing the LAN socket port also keeps a router mapping useful across gateway restarts.
-    let saved = config
-        .pairing_code
-        .as_deref()
-        .and_then(|code| pairing::Invitation::parse(code).ok())
-        .filter(|invite| {
-            (no_relay || config.native.lan_port_mapping)
-                && invite.ticket.endpoint_addr().id == key.public()
-        });
+    let reuse_ports = no_relay || config.native.lan_port_mapping;
+    let saved = if reuse_ports {
+        let path = profile.to_owned();
+        tokio::task::spawn_blocking(move || paxri_config::file::local_address_hint(&path))
+            .await??
+            .and_then(|text| text.parse::<EndpointTicket>().ok())
+            .filter(|ticket| ticket.endpoint_addr().id == key.public())
+    } else {
+        None
+    };
     let public = crate::deferred_public_relays(&config.native, no_relay);
     let bind = |reuse_saved: bool| -> Result<_> {
         let mut builder =
@@ -313,7 +317,7 @@ pub async fn start(
         let saved = saved
             .as_ref()
             .filter(|_| reuse_saved)
-            .map(|i| i.ticket.endpoint_addr());
+            .map(EndpointTicket::endpoint_addr);
         if let Some(v4) = saved.and_then(|a| a.ip_addrs().find(|s| s.is_ipv4())) {
             builder = builder.bind_addr((std::net::Ipv4Addr::UNSPECIFIED, v4.port()))?;
         }
@@ -330,6 +334,15 @@ pub async fn start(
         Err(_) if saved.is_some() => bind(false)?.bind().await?,
         Err(e) => return Err(e.into()),
     };
+    if reuse_ports {
+        let path = profile.to_owned();
+        let bound = endpoint.bound_sockets().into_iter()
+            .fold(EndpointAddr::new(endpoint.id()), |addr, socket| addr.with_ip_addr(socket));
+        let hint = EndpointTicket::new(bound).to_string();
+        if let Err(err) = tokio::task::spawn_blocking(move || paxri_config::file::save_local_address_hint(&path, hint)).await? {
+            eprintln!("Could not save UDP port hint: {err:#}");
+        }
+    }
     if let Some(public) = public {
         public.monitor(endpoint.clone());
     }

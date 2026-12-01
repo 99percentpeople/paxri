@@ -10,10 +10,7 @@ Each computer owns one version 1 TOML file. For a working pair of device configu
 | --- | --- |
 | `version` | Integer `1` |
 | `device_name` | Display name, defaulting to the computer name |
-| `pairing_code` | Latest invitation issued by the gateway |
-| `pairing_code_expires_at_ms` | Gateway-local Unix deadline in milliseconds for starting a pairing with that invitation |
 | `peers.<alias>.pairing_id` | Approval request ID for pairings established by two gateways with unpair support |
-| `pending_unpairs.<device-id>` | Temporary outgoing notice with its request ID, peer ticket, pairing generation and local Unix deadline `expires_at_ms` in milliseconds |
 | `gateway.startup` | `manual`, `gui`, `login`, or `system`. Use the GUI or CLI to also update OS registration |
 | `gateway.session_keep_alive` | How long hosted terminal sessions survive after their device disconnects: `5m` (default), `30m`, `1h`, `6h`, `24h`, or `forever`. Changes apply to running sessions |
 | `gateway.background_service` | Keep the embedded mobile gateway running in a background foreground service when switching apps or closing the window (default `true`) |
@@ -34,15 +31,15 @@ Each computer owns one version 1 TOML file. For a working pair of device configu
 | `native.relay_url` | Optional HTTP(S) relay. Use HTTPS for a public deployment |
 | `native.upnp` | Allow UPnP discovery and UDP mappings on the default router (desktop default `true`, Android default `false`). PCP and NAT-PMP remain enabled |
 | `native.lan_port_mapping` | Opt in to physical IPv4 interface selection and NAT-PMP lease renewal |
-| `peers.<alias>.endpoint_id`, `ticket` | 64 hex digits identifying the device and its optional addressing ticket |
-| `peers.<alias>.platform` | Reported OS, including `android`, `windows`, `linux`, `macos`, or `web`. Unrecognized values display as unknown |
-| `peers.<alias>.capabilities` | Optional last advertised capabilities for offline display |
-| `peers.<alias>.last_status_change_ms` | Last recorded pairing or connection transition, used by the device list |
-| `peers.<alias>.device_name` | Last display name advertised by the paired device, retained for offline display |
+| `peers.<alias>.endpoint_id`, `ticket` | 64 hex digits identifying the device and an optional user-supplied bootstrap ticket |
 | `forwards.<id>.name` | Optional display label (duplicates allowed; omitted when unnamed) |
 | `forwards.<id>.listen`, `direction` | Listen address and `local` (default) or `remote` |
 | `forwards.<id>.peer` | Paired device that owns the other end |
 | `forwards.<id>.target` | Destination TCP host and port, or a loopback port |
+
+The gateway stores learned addresses, device details and last connection changes in `peer_state`, local UDP port hints in `local_transport`, and queued notifications in `pending_unpairs`. These tables live in the SQLite database `state.db` beside the profile. Profiles in the same directory have separate rows keyed by their TOML filenames. Each cached peer must match a configured endpoint and its pairing generation. Only the TOML configuration grants access.
+
+Desktop and Android use the same database format. On first open, an existing profile moves its observations and pending notices out of TOML and discards its saved invitation token. Previous JSON state files are removed after their data is committed to SQLite. Recovery checks the grants before importing an interrupted edit. Explicit bootstrap tickets remain in the profile.
 
 A listener can bind to loopback, a particular interface, `0.0.0.0` or `[::]`. Port zero asks the OS for an available port. A bare port in the GUI or CLI uses IPv4 loopback. Each receiving (listening) host enforces unique non-zero listen ports, while the same source/target port can be forwarded to any number of receiving devices (or distinct listen ports) in either direction.
 
@@ -54,7 +51,7 @@ The configuration reader rejects the retired `[services]` and `[port_access]` ta
 
 Pairing uses the separate ALPN `paxri/pair/1`. The code `paxri1.<endpoint ticket>.<token>` contains only the issuer’s addressing ticket and a random 128-bit invitation, without disclosing the receiver’s device information before approval. Requests use a tagged JSON envelope (`"type": "join"` or `"type": "unpair"`) of up to 16 KiB followed by FIN. Each new join carries a fresh random request ID and the initiator’s `contact` (`name`, `ticket`, `platform`, and `capabilities`). The receiver verifies the ticket’s key against the authenticated peer before asking the local user to approve.
 
-The issuer accepts new requests with an invitation for 60 seconds. After expiry, the next local status read issues a fresh random token. The desktop pairing dialog polls this status and uses `pairing.code_expires_at_ms` to show the time left. Local status includes this Unix timestamp in milliseconds only while an invitation is available. The issuer checks expiry on every new join, including while its UI is closed. A fresh profile can omit both invitation fields. A saved invitation requires both `pairing_code` and `pairing_code_expires_at_ms`. If your profile contains only `pairing_code`, remove that entry to let the gateway issue a new invitation. The requesting device needs only the invitation and can use its own clock settings.
+The issuer accepts new requests with an invitation for 60 seconds. After expiry, the next local status read issues a fresh random token. The desktop pairing dialog polls this status and uses `pairing.code_expires_at_ms` to show the time left. Local status includes this Unix timestamp in milliseconds only while an invitation is available. The issuer checks expiry on every new join, including while its UI is closed. The invitation and deadline live in process memory. Restarting the issuer invalidates every previously displayed code. Automatic rotation and manual refresh require no disk writes. The requesting device needs only the invitation and can use its own clock settings.
 
 The issuer saves the pairing before answering with `Accepted(contact)`. Rejected or pending requests do not disclose the receiver’s device information. The requester verifies the responder’s key before persisting it. Existing keys retain their aliases. Name collisions get a numeric suffix. Automatic code rotation keeps pending approvals and their cached replies for the original authenticated device and request ID. Manually refreshing the code dismisses pending approvals and clears cached replies. Android uses `device_name` for pairing when set, falling back to the system device name, the model and then `Android`. The Android client advertises `shell: false` and `exec: false`. Gateways report shell hosting and command execution for their own account.
 
@@ -64,9 +61,9 @@ If a submitted request is canceled, times out, or loses its final reply, the req
 
 On an established connection, each peer can open a unidirectional stream to announce updated addressing tickets. Version byte `1` precedes the sequence of UTF-8 tickets, each with a big-endian `u16` length of at most 8192 bytes. The receiver verifies the device ID before updating its cache.
 
-Unpairing commits local revocation and its notification in one settings write, closes the shared session, releases the affected listeners and returns local success. Desktop and Android send `{"type":"unpair","pairing_id":"…"}` in the background on the independent pairing protocol. The recipient can revoke only the authenticated caller and acknowledges after its settings are saved. Already-absent peers acknowledge idempotently. The recipient checks the pairing generation in the same serialized update that removes the identity. A delayed notice for an earlier generation leaves a newer pairing intact.
+Unpairing revokes the grant in `node.toml` and queues its notification in `state.db` as one recoverable transaction. The gateway closes the shared session, releases the affected listeners and returns local success. Desktop and Android send `{"type":"unpair","pairing_id":"…"}` in the background on the independent pairing protocol. The recipient can revoke only the authenticated caller and acknowledges after its settings are saved. Already-absent peers acknowledge idempotently. The recipient checks the pairing generation in the same serialized update that removes the identity. A delayed notice for an earlier generation leaves a newer pairing intact.
 
-The sender attempts delivery immediately, waits 45 seconds after a failed attempt and allows each exchange up to eight seconds. The absolute two-minute deadline also bounds time spent waiting for a delivery slot or reply. Each saved notice requires `expires_at_ms`. Restarting either gateway leaves the sender’s original deadline intact. To finish an old local unpair whose notice has no deadline, remove that notice’s table from `node.toml`. Acknowledgement, superseding local approval or expiry clears the corresponding notice. Expiry completes local cleanup even if the peer never reconnects. A peer that first returns after expiry can still display its old pairing entry, and the sender continues to deny it access.
+The sender attempts delivery immediately, waits 45 seconds after a failed attempt and allows each exchange up to eight seconds. The absolute two-minute deadline also bounds time spent waiting for a delivery slot or reply. Each saved notice requires `expires_at_ms`. Restarting either gateway leaves the sender’s original deadline intact. If upgrading a profile with a notice that predates deadlines, remove that notice’s table from the old `node.toml` before starting the gateway. Acknowledgement, superseding local approval or expiry clears the corresponding notice. Expiry completes local cleanup even if the peer never reconnects. A peer that first returns after expiry can still display its old pairing entry, and the sender continues to deny it access.
 
 A gateway announces its availability to paired peers by establishing the shared session when it starts, learns a new pairing or address, or regains local network or relay connectivity. Each side observes admission and closure on the same connection. Losing a live connection triggers an immediate dial followed by up to three retries, with delays of two, five and fifteen seconds. The gateway then waits for the peer or a new network event. Announcements use at most four concurrent dials and open no terminal or application stream.
 

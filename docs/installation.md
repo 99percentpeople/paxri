@@ -37,7 +37,7 @@ Extract the complete archive. On Windows double-click `paxri-gui.exe`. On macOS 
 
 For a headless per-user installation, run `paxri gateway start`. Use `gateway status`, `stop`, or `restart` to manage it. Commands below assume the directory containing the binaries is on PATH. In PowerShell you can use `.\paxri.exe` in the extracted directory. In a Unix archive you can use `./bin/paxri`.
 
-The CLI and GUI share `node.toml` and a sibling `device.key`. The default directory is `$XDG_CONFIG_HOME/paxri` (usually `~/.config/paxri`) on Linux, `~/Library/Application Support/paxri` on macOS, and `%LOCALAPPDATA%\paxri` on Windows. To inspect or change startup policy use **Settings → Gateway → Startup behavior** or the CLI:
+The CLI and GUI share `node.toml` and a sibling `device.key`. Stop the gateways using the directory before copying the profiles and `state.db` together. Keep the TOML filenames to retain learned peer addresses and pending unpair deliveries. The default directory is `$XDG_CONFIG_HOME/paxri` (usually `~/.config/paxri`) on Linux, `~/Library/Application Support/paxri` on macOS, and `%LOCALAPPDATA%\paxri` on Windows. To inspect or change startup policy use **Settings → Gateway → Startup behavior** or the CLI:
 
 ```sh
 paxri gateway startup

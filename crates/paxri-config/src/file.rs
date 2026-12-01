@@ -1,4 +1,7 @@
-//! Serialized, atomic edits to a node TOML shared by the desktop and embedded gateways and their clients.
+//! Locked edits to a node profile and its runtime state for desktop and embedded gateways.
+mod state;
+pub use state::{local_address_hint, save_local_address_hint};
+
 use crate::gui::{GuiChange, GuiSettings};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -21,7 +24,7 @@ pub struct LocalSettings {
 pub fn read_local(path: &Path) -> Result<LocalSettings> {
     match fs::read_to_string(path) {
         Ok(text) => {
-            let config = crate::parse(&text).map_err(anyhow::Error::msg)?;
+            let config = state::parse_settings(&text)?;
             Ok(LocalSettings {
                 device_name: config.device_name,
                 native: config.native,
@@ -47,55 +50,79 @@ fn edit_with<T>(
     create: bool,
     update: impl FnOnce(&str) -> Result<(String, T)>,
 ) -> Result<(String, T)> {
+    with_lock(path, create, |path| {
+        let disk = read_optional(path)?;
+        ensure!(create || disk.is_some(), "Configuration does not exist: {}", path.display());
+        let mut profile = state::Profile::load(path, disk.as_deref().unwrap_or("version = 1\n"))?;
+        let (next, result) = update(&profile.text)?;
+        let saved = profile.save(path, disk.as_deref(), &next)?;
+        Ok((saved, result))
+    })
+}
+
+fn with_lock<T>(path: &Path, create: bool, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let path = match path.canonicalize() {
         Ok(path) => path,
         Err(e) if create && e.kind() == ErrorKind::NotFound => std::path::absolute(path)?,
         Err(e) => return Err(e.into()),
     };
-    let parent = path.parent().context("missing configuration directory")?;
     if create {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(path.parent().context("missing configuration directory")?)?;
     }
-    // The lock must survive replacement of the TOML inode.
-    let mut lock_name = path.as_os_str().to_owned();
-    lock_name.push(".lock");
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock_name)?;
+    // All profile writers use the same lock, including the Android activity and service.
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(path.with_added_extension("lock"))?;
     lock.lock()?;
-    let (current, missing) = match fs::read_to_string(&path) {
-        Ok(text) => (text, false),
-        Err(e) if create && e.kind() == ErrorKind::NotFound => {
-            (String::from("version = 1\n"), true)
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let (next, result) = update(&current)?;
-    if missing || next != current {
-        let mut temp = NamedTempFile::new_in(parent)?;
-        temp.write_all(next.as_bytes())?;
-        match fs::metadata(&path) {
-            Ok(meta) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::{MetadataExt, fchown};
-                    // A privileged startup-policy edit must leave the user's TOML writable.
-                    if temp.as_file().metadata()?.uid() == 0 && meta.uid() != 0 {
-                        fchown(temp.as_file(), Some(meta.uid()), Some(meta.gid()))?;
-                    }
-                }
-                temp.as_file().set_permissions(meta.permissions())?;
-            }
-            Err(err) if create && err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
-        temp.as_file().sync_all()?;
-        temp.persist(&path)
-            .with_context(|| format!("save {}", path.display()))?;
+    work(&path)
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
-    Ok((next, result))
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path.parent().context("missing profile directory")?)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn inherit_profile_owner(file: &fs::File, owner: Option<&fs::Metadata>) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, fchown};
+        if file.metadata()?.uid() == 0
+            && let Some(owner) = owner
+            && owner.uid() != 0
+        {
+            fchown(file, Some(owner.uid()), Some(owner.gid()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (file, owner);
+    Ok(())
+}
+
+fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut temp = NamedTempFile::new_in(path.parent().context("missing profile directory")?)?;
+    temp.write_all(bytes)?;
+    let existing = match fs::metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    inherit_profile_owner(temp.as_file(), existing.as_ref())?;
+    if let Some(meta) = existing {
+        temp.as_file().set_permissions(meta.permissions())?;
+    }
+    temp.as_file().sync_all()?;
+    temp.persist(path).with_context(|| format!("save {}", path.display()))?;
+    Ok(())
 }
 
 pub fn user_config() -> Option<PathBuf> {
@@ -142,14 +169,15 @@ pub fn edit_node(
 }
 
 pub fn init(path: &Path) -> Result<()> {
-    edit(path, true, |current| Ok(current.to_owned()))?;
+    edit_settings(path, true, |_| Ok(()))?;
     Ok(())
 }
 
 pub fn read_gateway(path: &Path) -> Result<(String, crate::Config)> {
-    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let config = crate::parse(&text).map_err(anyhow::Error::msg)?;
-    Ok((text, config))
+    edit_with(path, false, |text| {
+        let config = crate::parse(text).map_err(anyhow::Error::msg)?;
+        Ok((text.to_owned(), config))
+    })
 }
 
 pub fn remove_peers<'a>(
@@ -164,18 +192,6 @@ pub fn remove_peers<'a>(
         subtable(doc.as_table_mut(), "forwards")?.remove(name);
     }
     Ok(())
-}
-
-pub fn edit_pairing_code(doc: &mut DocumentMut, code: &str, expires_at_ms: i64) {
-    for (key, mut value) in [
-        ("pairing_code", toml_edit::Value::from(code)),
-        ("pairing_code_expires_at_ms", toml_edit::Value::from(expires_at_ms)),
-    ] {
-        if let Some(old) = doc.get(key).and_then(Item::as_value) {
-            *value.decor_mut() = old.decor().clone();
-        }
-        doc[key] = Item::Value(value);
-    }
 }
 
 pub fn clear_pending(doc: &mut DocumentMut, id: &str) {
@@ -364,14 +380,21 @@ fn edit_settings(
     create: bool,
     update: impl FnOnce(&mut DocumentMut) -> Result<()>,
 ) -> Result<crate::Config> {
-    let (_, config) = edit_with(path, create, |current| {
-        let mut doc = current.parse()?;
+    // Settings can be edited with the gateway stopped, independently of the state database.
+    with_lock(path, create, |path| {
+        let disk = read_optional(path)?;
+        ensure!(create || disk.is_some(), "Configuration does not exist: {}", path.display());
+        let mut doc: DocumentMut = disk.as_deref().unwrap_or("version = 1\n").parse()?;
+        let before = doc.to_string();
         update(&mut doc)?;
         let text = doc.to_string();
-        let config = crate::parse(&text).map_err(anyhow::Error::msg)?;
-        Ok((text, config))
-    })?;
-    Ok(config)
+        let config = state::parse_settings(&text)?;
+        if disk.is_none() || text != before {
+            replace(path, text.as_bytes())?;
+            sync_directory(path)?;
+        }
+        Ok(config)
+    })
 }
 
 pub fn set_native(path: &Path, change: crate::NativeChange, create: bool) -> Result<crate::Native> {
@@ -417,9 +440,10 @@ pub fn save_gateway(path: &Path, expected: &str, proposed: String) -> Result<Str
         let mut next: DocumentMut = proposed.parse()?;
         for key in ["gui", "gateway", "native"] {
             old.remove(key);
-            next.remove(key);
-            if let Some(settings) = disk.remove(key) {
-                next.insert(key, settings);
+            if let Some((key, settings)) = disk.as_table_mut().remove_entry(key) {
+                next.as_table_mut().insert_formatted(&key, settings);
+            } else {
+                next.remove(key);
             }
         }
         ensure!(
@@ -451,8 +475,11 @@ mod network_tests {
         fs::write(&path, &valid)?;
         let (text, config) = read_gateway(&path)?;
         assert_eq!(config.pending_unpairs["desk"].expires_at_ms, 90);
-        assert_eq!(text, valid);
-        assert_eq!(fs::read_to_string(&path)?, valid);
+        assert_eq!(read_gateway(&path)?.0, text);
+        assert_eq!(fs::read_to_string(&path)?, "version = 1 # keep\n");
+        let db = rusqlite::Connection::open(dir.path().join("state.db"))?;
+        let deadline: i64 = db.query_row("SELECT expires_at_ms FROM pending_unpairs WHERE endpoint_id='desk'", [], |row| row.get(0))?;
+        assert_eq!(deadline, 90);
         Ok(())
     }
 

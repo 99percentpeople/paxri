@@ -11,11 +11,28 @@ import shutil
 import signal
 import socket
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+
+
+def file_snapshot(path):
+    return path.read_bytes(), path.stat().st_mtime_ns
+
+
+@contextlib.contextmanager
+def state_database(root):
+    with contextlib.closing(sqlite3.connect(root / "state.db")) as db, db:
+        yield db
+
+
+def state_value(root, query, parameters):
+    with state_database(root) as db:
+        row = db.execute(query, parameters).fetchone()
+        return row[0] if row else None
 
 
 class Target(socketserver.BaseRequestHandler):
@@ -397,7 +414,11 @@ def check_pairing(root, keys, call, start, target_port, wait):
     for node, text in configs.items():
         (root / (node + ".toml")).write_text(text)
     processes = {node: start(node)[0] for node in configs}
+    state_path = root / "state.db"
+    idle_state = file_snapshot(state_path)
     code = call("host", "pair", "refresh")
+    assert file_snapshot(state_path) == idle_state
+    assert all((root / (node + ".toml")).read_text() == text for node, text in configs.items())
     originals = {node: (root / (node + ".toml")).read_bytes() for node in configs}
     assert code and status("host")["pairing"]["code"] == code
     rejected("host", "pair", "join", code)
@@ -420,12 +441,13 @@ def check_pairing(root, keys, call, start, target_port, wait):
     wait("host", lambda s: len(s["pairing"]["incoming"]) == 2)
     old_code = code
     config_path = root / "host.toml"
-    # A failed write must leave the old code and its pending confirmations intact.
-    config_path.write_bytes(originals["host"] + b"# external edit\n")
-    rejected("host", "pair", "refresh")
-    assert call("host", "pair", "code") == old_code and len(status("host")["pairing"]["incoming"]) == 2
-    config_path.write_bytes(originals["host"])
+    # Editing settings independently cannot prevent an in-memory refresh or lose the edit.
+    edited = originals["host"] + b"# external edit\n"
+    config_path.write_bytes(edited)
+    before_refresh = file_snapshot(config_path)
     code = call("host", "pair", "refresh")
+    assert file_snapshot(config_path) == before_refresh
+    config_path.write_bytes(originals["host"])
     assert old_code != code and not status("host")["pairing"]["incoming"]
     for node in ["client", "spare"]:
         wait(node, lambda s: not s["pairing"]["outgoing"] and "refreshed" in s["pairing"]["message"])
@@ -499,6 +521,7 @@ def check_pairing(root, keys, call, start, target_port, wait):
     for node, peer in directions:
         assert status(node)["peer_last_status_change_ms"][peer] == connected_at[node]
     code = call("host", "pair", "refresh")
+    stable = file_snapshot(config_path)
     for node in ["client", "host"]:
         processes[node].terminate()
         processes[node].wait(timeout=12)
@@ -506,19 +529,25 @@ def check_pairing(root, keys, call, start, target_port, wait):
             if os.name != "nt":  # SIGTERM allows the client gateway to close QUIC before exiting.
                 wait("host", lambda s: not s["peer_connections"]["Laptop"]
                      and s["peer_last_status_change_ms"]["Laptop"] > connected_at["host"])
-            # Simulate a pairing saved before platform exchange existed.
-            path = root / "client.toml"
-            lines = path.read_text().splitlines(keepends=True)
-            assert sum(line.startswith("platform =") for line in lines) == 1
-            path.write_text("".join(line for line in lines if not line.startswith("platform =")))
+                assert file_snapshot(config_path) == stable
+            # Simulate missing observed platform information in a paired profile.
+            peer_key = (b"client.toml", "Studio-2")
+            platform_query = "SELECT platform FROM peer_state WHERE profile=? AND alias=?"
+            assert state_value(root, platform_query, peer_key) == platform
+            with state_database(root) as db:
+                db.execute("UPDATE peer_state SET platform=NULL WHERE profile=? AND alias=?", peer_key)
         processes[node] = start(node)[0]
         if node == "client":
-            wait(node, lambda s: s["peer_platforms"].get("Studio-2") == platform)
-            assert f'platform = "{platform}"' in path.read_text()
+            wait(node, lambda s: s["peer_platforms"].get("Studio-2") == platform
+                 and state_value(root, platform_query, peer_key) == platform)
+            assert "platform" not in (root / "client.toml").read_text()
     assert status("client")["peers"] == {"Studio": spare, "Studio-2": keys["host"]}
     assert status("client")["forwards"]["echo"]["peer"] == "Studio-2"
-    assert call("host", "pair", "code") == code
-    # A direct-only issuer retains an unexpired code across restart.
+    assert call("host", "pair", "code") != code
+    call("spare", "pair", "join", code)
+    wait("spare", lambda s: "expired" in (s["pairing"]["message"] or "").lower())
+    code = call("host", "pair", "code")
+    # Direct-only reconnection still works with its saved port and a fresh invitation.
     call("spare", "pair", "join", code)
     wait("host", lambda s: any(p["device_id"] == spare for p in s["pairing"]["incoming"]))
     call("spare", "pair", "cancel")
@@ -587,30 +616,26 @@ def check_pairing(root, keys, call, start, target_port, wait):
     started_ms = time.time_ns() // 1_000_000
     old = call("host", "pair", "refresh")
     old_qr = call("host", "pair", "qr", "--svg")
-    expiry_key = "pairing_code_expires_at_ms = "
-    saved = config_path.read_text()
-    expires_ms = int(next(line.removeprefix(expiry_key) for line in saved.splitlines() if line.startswith(expiry_key)))
+    expires_ms = status("host")["pairing"]["code_expires_at_ms"]
     assert started_ms + 60_000 <= expires_ms <= time.time_ns() // 1_000_000 + 60_000
-    assert status("host")["pairing"]["code_expires_at_ms"] == expires_ms
+    assert "pairing_code" not in config_path.read_text()
+    assert old.rsplit(".", 1)[-1].encode() not in state_path.read_bytes()
+    original = file_snapshot(config_path)
     call("spare", "pair", "join", old)
     wait("host", lambda s: any(p["device_id"] == spare for p in s["pairing"]["incoming"]))
     # No host status reader is needed to invalidate a captured invitation.
     time.sleep(max(0, (expires_ms - time.time_ns() // 1_000_000) / 1000 + .05))
     call("client", "pair", "join", old)
     wait("client", lambda s: "expired" in (s["pairing"]["message"] or "").lower())
-    original = config_path.read_bytes()
-    config_path.write_bytes(original + b"# external edit blocks renewal\n")
-    try:
-        unavailable = status("host")["pairing"]
-        assert unavailable["code"] is None and "Configuration changed on disk" in unavailable["message"]
-        assert unavailable.get("code_expires_at_ms") is None
-        assert any(p["device_id"] == spare for p in unavailable["incoming"])
-    finally:
-        config_path.write_bytes(original)
+    # The very first reader after expiry gets the new invitation and its matching deadline.
+    renewed_status = status("host")["pairing"]
+    assert renewed_status["code"] != old and renewed_status["code_expires_at_ms"] > expires_ms
+    assert any(p["device_id"] == spare for p in renewed_status["incoming"])
+    assert file_snapshot(config_path) == original
     with ThreadPoolExecutor(4) as pool:
         renewed = list(pool.map(lambda _: call("host", "pair", "code"), range(4)))
     fresh = renewed[0]
-    assert len(set(renewed)) == 1 and fresh != old
+    assert set(renewed) == {renewed_status["code"]} and fresh != old
     assert status("host")["pairing"]["code_expires_at_ms"] > expires_ms
     assert call("host", "pair", "qr", "--svg") != old_qr
     call("host", "pair", "accept", spare)
@@ -709,10 +734,13 @@ def check_lifecycle(client):
                                              env=env, stderr=subprocess.PIPE, timeout=45, encoding="utf-8")
             assert ipc in reused and "Running executable" in reused
             manage("startup", "manual")
+            settings = file_snapshot(Path(config))
             manage("restart")
             again = json.loads(call("status", "--json"))
             assert again["startup"] == "manual" and again["device_id"] == initial["device_id"]
-            assert again["pairing"]["code"] == initial["pairing"]["code"]
+            assert initial["pairing"]["code"] and again["pairing"]["code"]
+            assert again["pairing"]["code"] != initial["pairing"]["code"]
+            assert file_snapshot(Path(config)) == settings
             assert "Gateway stopped" in manage("stop")
             assert "Gateway stopped" in manage("status")
             if os.name == "nt":
@@ -989,7 +1017,15 @@ def check_unpair(root, keys, call, start, wait, echo_port):
     assert state["pairing"]["pending_unpairs"] == ["Host"] and "Host" not in state["peers"]
     assert call("client", "pair", "status") == "No pairing in progress."
     # Keep the old notice to simulate a late retry after another approved pairing.
-    saved_notice = (root / "client.toml").read_bytes()
+    path = root / "client.toml"
+    saved_profile = path.read_bytes()
+    client_scope = b"client.toml"
+    notice_fields = "profile, endpoint_id, name, ticket, request_id, pairing_id, expires_at_ms"
+    save_notice = f"INSERT OR REPLACE INTO pending_unpairs({notice_fields}) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    with state_database(root) as db:
+        saved_notice = db.execute(f"SELECT {notice_fields} FROM pending_unpairs WHERE profile=? AND endpoint_id=?",
+                                  (client_scope, keys["host"])).fetchone()
+    assert saved_notice is not None
     _, host = start("host")
 
     wait_confirmation()
@@ -997,7 +1033,9 @@ def check_unpair(root, keys, call, start, wait, echo_port):
     generation = pair_again()
     client.terminate()
     client.wait(timeout=10)
-    (root / "client.toml").write_bytes(saved_notice)
+    path.write_bytes(saved_profile)
+    with state_database(root) as db:
+        db.execute(save_notice, saved_notice)
     client, _ = start("client")
     wait_confirmation()
     assert json.loads(call("host", "status", "--json"))["peers"] == {"Client": keys["client"]}
@@ -1008,17 +1046,21 @@ def check_unpair(root, keys, call, start, wait, echo_port):
     assert status["pairing"]["pending_unpairs"] == ["spare"]
     client.terminate()
     client.wait(timeout=10)
-    path = root / "client.toml"
-    saved = path.read_text()
-    deadline, = [line for line in saved.splitlines() if line.startswith("expires_at_ms")]
     now = int(time.time() * 1000)
-    assert now < int(deadline.split("=")[1]) <= now + 120_000
-    # Restart near expiry. The second notice is already expired and would revoke a real pairing if sent.
-    path.write_text(saved.replace(deadline, f"expires_at_ms = {now + 3000}") +
-                    f'\n[pending_unpairs."{keys["host"]}"]\nname="Host"\nticket="{host["ticket"]}"\n'
-                    f'request_id="expired"\npairing_id="{generation}"\nexpires_at_ms=1\n')
+    deadline = state_value(root, "SELECT expires_at_ms FROM pending_unpairs WHERE profile=? AND endpoint_id=?",
+                           (client_scope, spare))
+    assert now < deadline <= now + 120_000
+    assert "pending_unpairs" not in path.read_text()
+    stable = file_snapshot(path)
+    # Restart near expiry. The second notice would revoke a real pairing if sent.
+    with state_database(root) as db:
+        db.execute("UPDATE pending_unpairs SET expires_at_ms=? WHERE profile=? AND endpoint_id=?",
+                   (now + 3000, client_scope, spare))
+        db.execute(save_notice, (client_scope, keys["host"], "Host", host["ticket"], "expired", generation, 1))
     start("client")
-    wait("client", lambda s: not s["pairing"].get("pending_unpairs") and "pending_unpairs" not in path.read_text())
+    wait("client", lambda s: not s["pairing"].get("pending_unpairs")
+         and state_value(root, "SELECT count(*) FROM pending_unpairs WHERE profile=?", (client_scope,)) == 0)
+    assert file_snapshot(path) == stable
     assert json.loads(call("host", "status", "--json"))["peers"] == {"Client": keys["client"]}
     print("PASS: unpair closes live TCP in both directions, releases listeners, removes all identity aliases, "
           "returns locally on disconnect, retries only to the saved deadline, deletes expired notices on disk "

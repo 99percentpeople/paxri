@@ -129,11 +129,14 @@ fn aliases_round_trip_through_updates_and_unpair() -> Result<()> {
     assert_eq!(expected.peers[&id].name, "lab");
     assert_eq!(expected.peers[&id].generation.as_deref(), Some("new"));
     assert_eq!(profile::for_transport(cfg).forwards["web"].peer, id);
+    let before = (fs::read(&path)?, fs::metadata(&path)?.modified()?);
     let mut next = expected.clone();
     next.peers.get_mut(&id).unwrap().last_status_change_ms = Some(7);
     let cfg = profile::save(&path, &expected, &next)?;
     assert_eq!(cfg.peers["lab"].last_status_change_ms, Some(7));
     assert_eq!(cfg.peers["lab"].ticket, None);
+    assert_eq!((fs::read(&path)?, fs::metadata(&path)?.modified()?), before);
+    assert_eq!(profile::load(dir)?.peers["lab"].last_status_change_ms, Some(7));
     assert!(fs::read_to_string(&path)?.contains("# identity"));
     let removed = profile::save(&path, &next, &SavedDevices::default())?;
     assert!(removed.peers.is_empty() && removed.forwards.is_empty());

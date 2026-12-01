@@ -197,7 +197,7 @@ impl Gateway {
             .context("config persistence task panicked")?
     }
 
-    /// Serialize a `node.toml` mutation on `config_io` and run blocking file I/O on Tokio's
+    /// Serialize a profile mutation on `config_io` and run blocking file I/O on Tokio's
     /// blocking pool while keeping `gateway` unlocked.
     pub(crate) async fn update_config<T, R>(
         gateway: &Mutex<Self>,
@@ -571,7 +571,13 @@ impl Gateway {
             .await
             .ok()
             .flatten();
-        gateway.lock().await.status_with_local(local)
+        let mut gateway = gateway.lock().await;
+        let renewal = gateway.renew_pairing_code();
+        let mut status = gateway.status_with_local(local);
+        if let Err(error) = renewal {
+            status.pairing.message = Some(format!("Pairing code unavailable: {error:#}"));
+        }
+        status
     }
 
     fn status_with_local(&mut self, local: Option<paxri_config::file::LocalSettings>) -> Status {
@@ -761,14 +767,7 @@ async fn handle_client(
             }
         }
         Command::Status => {
-            let mut status = Gateway::status_snapshot(&gateway).await;
-            if status.pairing.code.is_none() {
-                match Gateway::renew_expired_pairing_code(&gateway).await {
-                    Ok(code) => status.pairing.code = code,
-                    Err(error) => status.pairing.message = Some(format!("Pairing code unavailable: {error:#}")),
-                }
-            }
-            paxri_control::respond(&mut socket, Ok(status)).await
+            paxri_control::respond(&mut socket, Ok(Gateway::status_snapshot(&gateway).await)).await
         }
         Command::PeerStatus { peer, check } => {
             let snapshot = if check {
@@ -868,8 +867,11 @@ async fn handle_client(
         | Command::AnswerPairing { .. } => {
             let outcome = match command {
                 Command::RefreshPairingCode => {
-                    let ticket = gateway.lock().await.transport.current_ticket();
-                    Gateway::issue_pairing_code(&gateway, &ticket, true).await
+                    // Order a refresh that dismisses requests against a concurrent approval write.
+                    let _io = lock_config_io(&gateway).await;
+                    let mut g = gateway.lock().await;
+                    let ticket = g.transport.current_ticket();
+                    g.issue_pairing_code(ticket, true)
                 }
                 Command::CancelPairing => async {
                     let finished = gateway.lock().await.pairing.cancel()?;
@@ -1105,6 +1107,7 @@ async fn run(
     let (address_tx, mut peer_addresses) = tokio::sync::mpsc::channel(32);
     let (transport, router, mapping) = paxri_native::gateway::start(
         key,
+        &profile,
         config.clone(),
         options.no_relay,
         terminal::capabilities(),

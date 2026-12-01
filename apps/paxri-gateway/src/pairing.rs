@@ -6,7 +6,7 @@ use paxri_native::{
     EndpointTicket,
     gateway::pairing::{APPROVAL_TIMEOUT, Contact, Decision, Invitation, JoinRequest},
 };
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc};
 use tokio::{
     sync::{Mutex, oneshot},
     time::Instant,
@@ -19,30 +19,20 @@ pub(super) fn random_id() -> Result<String> {
 }
 
 struct PairingCode {
+    ticket: EndpointTicket,
     token: String,
     expires_at_ms: i64,
     expires_at: Instant,
 }
 
 impl PairingCode {
-    fn new(token: String) -> Self {
+    fn new(ticket: EndpointTicket, token: String) -> Self {
         Self {
+            ticket,
             token,
             expires_at_ms: unix_time_ms().saturating_add(PAIRING_CODE_LIFETIME.as_millis() as i64),
             expires_at: Instant::now() + PAIRING_CODE_LIFETIME,
         }
-    }
-
-    fn restore(token: String, expires_at_ms: i64) -> Option<Self> {
-        let remaining = expires_at_ms.saturating_sub(unix_time_ms());
-        if !(1..=PAIRING_CODE_LIFETIME.as_millis() as i64).contains(&remaining) {
-            return None;
-        }
-        Some(Self {
-            token,
-            expires_at_ms,
-            expires_at: Instant::now() + Duration::from_millis(remaining as u64),
-        })
     }
 
     fn valid(&self) -> bool {
@@ -103,12 +93,6 @@ impl Pairings {
         });
     }
 
-    fn current_invitation(&self, config: &paxri_config::Config) -> Option<String> {
-        config.pairing_code.as_ref()
-            .filter(|_| self.code.as_ref().is_some_and(PairingCode::valid))
-            .cloned()
-    }
-
     fn visible_requests(&self) -> impl Iterator<Item = (&String, &Pending)> {
         self.pending.iter().filter(|(_, request)| !request.replies.is_empty())
     }
@@ -116,7 +100,7 @@ impl Pairings {
     pub(super) fn status(&mut self, config: &paxri_config::Config) -> PairingStatus {
         self.prune();
         let now = unix_time_ms();
-        let code = self.current_invitation(config);
+        let code = self.code.as_ref().filter(|code| code.valid());
         PairingStatus {
             pending_unpairs: config
                 .pending_unpairs
@@ -124,8 +108,8 @@ impl Pairings {
                 .filter(|notice| notice.expires_at_ms > now)
                 .map(|p| p.name.clone())
                 .collect(),
-            code_expires_at_ms: code.as_ref().and(config.pairing_code_expires_at_ms),
-            code,
+            code_expires_at_ms: code.map(|code| code.expires_at_ms),
+            code: code.map(|code| Invitation::encode(&code.ticket.to_string(), &code.token)),
             incoming: self
                 .visible_requests()
                 .map(|(id, p)| PairingPeer {
@@ -262,84 +246,39 @@ impl Pairings {
 
 impl Gateway {
     pub(super) async fn init_pairing(gateway: &Mutex<Self>) -> Result<()> {
-        let (saved_code, transport, direct_only) = {
+        let (transport, direct_only) = {
             let g = gateway.lock().await;
-            (
-                g.config.pairing_code.clone().zip(g.config.pairing_code_expires_at_ms),
-                g.transport.clone(),
-                g.direct_only,
-            )
+            (g.transport.clone(), g.direct_only)
         };
-        if let Some((code, expires_at_ms)) = saved_code {
-            let saved = Invitation::parse(&code)?;
-            ensure!(
-                saved.ticket.endpoint_addr().id.to_string() == transport.id(),
-                "Saved pairing code belongs to another device. Refresh the code."
-            );
-            if let Some(code) = PairingCode::restore(saved.token, expires_at_ms) {
-                gateway.lock().await.pairing.code = Some(code);
-                return Ok(());
-            }
-            let current = transport.current_ticket();
-            let ticket = if current.endpoint_addr().is_empty() { &saved.ticket } else { &current };
-            return Self::issue_pairing_code(gateway, ticket, false).await;
-        }
         let ticket = transport.initial_pairing_ticket(direct_only).await?;
-        Self::issue_pairing_code(gateway, &ticket, false).await
+        gateway.lock().await.issue_pairing_code(ticket, false)
     }
 
-    pub(super) async fn renew_expired_pairing_code(gateway: &Mutex<Self>) -> Result<Option<String>> {
-        let ticket = {
-            let g = gateway.lock().await;
-            if g.pairing.code.as_ref().is_none_or(PairingCode::valid) {
-                return Ok(g.pairing.current_invitation(&g.config));
-            }
-            let current = g.transport.current_ticket();
-            if current.endpoint_addr().is_empty() {
-                let saved = g.config.pairing_code.as_deref().context("Missing saved pairing code")?;
-                Invitation::parse(saved)?.ticket
-            } else {
-                current
-            }
-        };
-        Self::issue_pairing_code(gateway, &ticket, false).await?;
-        let g = gateway.lock().await;
-        Ok(g.pairing.current_invitation(&g.config))
+    pub(super) fn renew_pairing_code(&mut self) -> Result<()> {
+        if self.pairing.code.as_ref().is_some_and(PairingCode::valid) {
+            return Ok(());
+        }
+        let mut ticket = self.transport.current_ticket();
+        if ticket.endpoint_addr().is_empty() && let Some(previous) = &self.pairing.code {
+            ticket = previous.ticket.clone();
+        }
+        self.issue_pairing_code(ticket, false)
     }
 
-    pub(super) async fn issue_pairing_code(
-        gateway: &Mutex<Self>,
-        ticket: &EndpointTicket,
-        revoke_pending: bool,
-    ) -> Result<()> {
-        Self::update_config(
-            gateway,
-            |g| {
-                // Several local status calls can observe the same expired code.
-                if !revoke_pending && g.pairing.code.as_ref().is_some_and(PairingCode::valid) {
-                    return Ok(None);
-                }
-                ensure!(
-                    !g.direct_only || !ticket.endpoint_addr().is_empty(),
-                    "No address available for the pairing code"
-                );
-                let code = PairingCode::new(random_id()?);
-                let invitation = Invitation::encode(&ticket.to_string(), &code.token);
-                let (text, config) = g.file.prepare_pairing_code(&invitation, code.expires_at_ms)?;
-                Ok(Some((text, config, code)))
-            },
-            |g, code| {
-                if revoke_pending {
-                    for (_, mut p) in std::mem::take(&mut g.pairing.pending) {
-                        p.reply(&Decision::Rejected("The pairing code was refreshed".into()));
-                    }
-                    g.pairing.replies.clear();
-                    g.pairing.message = None;
-                }
-                g.pairing.code = Some(code);
-            },
-        )
-        .await?;
+    pub(super) fn issue_pairing_code(&mut self, ticket: EndpointTicket, revoke_pending: bool) -> Result<()> {
+        ensure!(
+            !self.direct_only || !ticket.endpoint_addr().is_empty(),
+            "No address available for the pairing code"
+        );
+        let code = PairingCode::new(ticket, random_id()?);
+        if revoke_pending {
+            for (_, mut p) in std::mem::take(&mut self.pairing.pending) {
+                p.reply(&Decision::Rejected("The pairing code was refreshed".into()));
+            }
+            self.pairing.replies.clear();
+            self.pairing.message = None;
+        }
+        self.pairing.code = Some(code);
         Ok(())
     }
 
@@ -559,7 +498,7 @@ mod tests {
     async fn expired_code_rejects_new_requests_and_preserves_authenticated_retries() -> Result<()> {
         let (id, phone) = pending("Phone", "first")?;
         let (_, other) = pending("Laptop", "first")?;
-        let mut pairings = Pairings { code: Some(PairingCode::new("old".into())), ..Default::default() };
+        let mut pairings = Pairings { code: Some(PairingCode::new(phone.peer.ticket.clone(), "old".into())), ..Default::default() };
         let first = submit(&mut pairings, &phone.peer, "first", "old");
         tokio::time::advance(PAIRING_CODE_LIFETIME).await;
         assert!(matches!(submit(&mut pairings, &other.peer, "first", "old").try_recv()?, Decision::Rejected(_)));
@@ -567,7 +506,7 @@ mod tests {
         drop(first);
         pairings.prune();
         assert!(pairings.resolve_pending(&id, Some("first")).is_err());
-        pairings.code = Some(PairingCode::new("new".into()));
+        pairings.code = Some(PairingCode::new(phone.peer.ticket.clone(), "new".into()));
         let mut retry = submit(&mut pairings, &phone.peer, "first", "old");
         assert!(pairings.resolve_pending(&id, Some("first")).is_ok());
         pairings.answer(&id, "first", Decision::Accepted(phone.peer.clone()));
@@ -577,18 +516,6 @@ mod tests {
         let _new = submit(&mut pairings, &other.peer, "fresh", "new");
         assert!(pairings.resolve_pending(&other.peer.id().to_string(), Some("fresh")).is_ok());
         Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn restart_keeps_only_the_remaining_invitation_lifetime() {
-        let now = unix_time_ms();
-        for deadline in [now - 1, i64::MAX] {
-            assert!(PairingCode::restore("old".into(), deadline).is_none());
-        }
-        let restored = PairingCode::restore("live".into(), now + 5_000).unwrap();
-        assert!(restored.valid());
-        tokio::time::advance(Duration::from_secs(5)).await;
-        assert!(!restored.valid());
     }
 
     #[test]
@@ -622,7 +549,7 @@ mod tests {
     async fn late_retry_recovers_decision_for_the_full_approval_window() -> Result<()> {
         let (id, pending) = pending("Phone", "request")?;
         let token = String::from("code");
-        let mut pairings = Pairings { code: Some(PairingCode::new(token.clone())), ..Default::default() };
+        let mut pairings = Pairings { code: Some(PairingCode::new(pending.peer.ticket.clone(), token.clone())), ..Default::default() };
         pairings.answer(&id, "request", Decision::Rejected("declined".into()));
         tokio::time::advance(APPROVAL_TIMEOUT - std::time::Duration::from_secs(1)).await;
         let (reply, response) = oneshot::channel();
@@ -641,7 +568,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn silent_request_and_its_duplicate_expire_at_the_first_deadline() -> Result<()> {
         let (id, pending) = pending("Phone", "request")?;
-        let mut pairings = Pairings { code: Some(PairingCode::new("code".into())), ..Default::default() };
+        let mut pairings = Pairings { code: Some(PairingCode::new(pending.peer.ticket.clone(), "code".into())), ..Default::default() };
         let first = submit(&mut pairings, &pending.peer, "request", "code");
         let second = std::time::Duration::from_secs(1);
         tokio::time::advance(APPROVAL_TIMEOUT - second).await;
@@ -653,7 +580,7 @@ mod tests {
         for mut response in [first, duplicate, late] {
             assert_eq!(response.try_recv().unwrap_err(), oneshot::error::TryRecvError::Closed);
         }
-        pairings.code = Some(PairingCode::new("new".into()));
+        pairings.code = Some(PairingCode::new(pending.peer.ticket.clone(), "new".into()));
         let _fresh = submit(&mut pairings, &pending.peer, "fresh", "new");
         assert!(pairings.resolve_pending(&id, Some("fresh")).is_ok());
         Ok(())
@@ -680,7 +607,7 @@ mod tests {
     #[test]
     fn receive_caps_pending_pairing_requests() -> Result<()> {
         let mut pairings = Pairings {
-            code: Some(PairingCode::new("0".repeat(32))),
+            code: Some(PairingCode::new(pending("Issuer", "local")?.1.peer.ticket, "0".repeat(32))),
             ..Default::default()
         };
         let mut receivers = Vec::new();

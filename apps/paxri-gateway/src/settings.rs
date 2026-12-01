@@ -37,12 +37,6 @@ fn checked_document(doc: DocumentMut) -> Result<(String, Config)> {
 }
 
 impl SettingsFile {
-    pub fn prepare_pairing_code(&self, code: &str, expires_at_ms: i64) -> Result<(String, Config)> {
-        let mut doc: DocumentMut = self.text.parse()?;
-        paxri_config::file::edit_pairing_code(&mut doc, code, expires_at_ms);
-        checked_document(doc)
-    }
-
     pub fn prepare_peer(
         &self,
         alias: &str,
@@ -62,12 +56,12 @@ impl SettingsFile {
                 "Device name already belongs to a different identity"
             );
         } else {
+            peer.insert("endpoint_id", value(id));
             peer.insert(
                 "last_status_change_ms",
                 value(paxri_core::connection::unix_time_ms()),
             );
         }
-        peer.insert("endpoint_id", value(id));
         peer.insert("ticket", value(ticket));
         if let Some(platform) = platform {
             if platform != DevicePlatform::Unknown || !peer.contains_key("platform") {
@@ -287,10 +281,11 @@ mod tests {
     #[test]
     fn updating_a_peer_address_keeps_its_last_known_platform() -> Result<()> {
         let id = "ab".repeat(32);
+        let grant = format!("\"endpoint_id\"='{}' # hand written", id.to_ascii_uppercase());
         let file = SettingsFile {
             path: PathBuf::new(),
             text: format!(
-                "version=1\n[peers.lab]\nendpoint_id='{id}'\nplatform='macos'\n"
+                "version=1\n[peers.lab]\n{grant}\nplatform='macos'\n"
             ),
         };
         for reported in [
@@ -298,8 +293,9 @@ mod tests {
             Some(DevicePlatform::Unknown),
             Some(DevicePlatform::Web),
         ] {
-            let (_, cfg) =
+            let (text, cfg) =
                 file.prepare_peer("lab", &id, "updated-ticket", reported, PeerUpdate::Address)?;
+            assert!(text.contains(&grant));
             let peer = &cfg.peers["lab"];
             let expected = if reported == Some(DevicePlatform::Web) {
                 DevicePlatform::Web
