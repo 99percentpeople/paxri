@@ -761,7 +761,13 @@ async fn handle_client(
             }
         }
         Command::Status => {
-            let status = Gateway::status_snapshot(&gateway).await;
+            let mut status = Gateway::status_snapshot(&gateway).await;
+            if status.pairing.code.is_none() {
+                match Gateway::renew_expired_pairing_code(&gateway).await {
+                    Ok(code) => status.pairing.code = code,
+                    Err(error) => status.pairing.message = Some(format!("Pairing code unavailable: {error:#}")),
+                }
+            }
             paxri_control::respond(&mut socket, Ok(status)).await
         }
         Command::PeerStatus { peer, check } => {
@@ -863,7 +869,7 @@ async fn handle_client(
             let outcome = match command {
                 Command::RefreshPairingCode => {
                     let ticket = gateway.lock().await.transport.current_ticket();
-                    Gateway::refresh_pairing(&gateway, &ticket).await
+                    Gateway::issue_pairing_code(&gateway, &ticket, true).await
                 }
                 Command::CancelPairing => async {
                     let finished = gateway.lock().await.pairing.cancel()?;
@@ -1087,9 +1093,7 @@ async fn run(
     } else {
         None
     };
-    let (text, config) = paxri_config::file::read_gateway(
-        &options.config, paxri_native::gateway::unpair::new_deadline_ms(),
-    )?;
+    let (text, config) = paxri_config::file::read_gateway(&options.config)?;
     let config = Arc::new(config);
     let key = if options.user_managed {
         paxri_native::identity::init(&options.key)?

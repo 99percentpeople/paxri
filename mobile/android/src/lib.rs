@@ -1327,7 +1327,7 @@ fn android_main(android: AndroidApp) {
     gpui_mobile::android::jni::install_panic_hook();
     gpui_mobile::android::jni::init_platform(&android);
     let loaded = disk.as_deref().ok_or_else(|| anyhow::anyhow!("App storage unavailable"))
-        .and_then(|dir| load_activity_profile(&android, dir))
+        .and_then(profile::load)
         .and_then(|config| Ok((profile::SavedDevices::read(&config)?.peers, config)));
     let (initial_peers, preferences, gateway_policy, initial_relay, settings_error) = match loaded {
         Ok((peers, config)) => {

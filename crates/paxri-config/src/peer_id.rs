@@ -62,8 +62,8 @@ pub fn resolve<'a, T>(
 }
 
 /// Resolve a full device ID or unique hexadecimal prefix against an ID-keyed map.
-pub fn resolve_id<'a, T>(
-    items: &'a BTreeMap<String, T>,
+pub fn resolve_id<'a, T: 'a>(
+    items: impl IntoIterator<Item = (&'a String, &'a T)>,
     selector: &str,
     label: impl Fn(&T) -> &str,
 ) -> Result<(&'a String, &'a T)> {
@@ -77,7 +77,7 @@ pub fn resolve_id<'a, T>(
         selector.len() >= MIN_PREFIX,
         "Device ID prefixes need at least {MIN_PREFIX} hex digits"
     );
-    let mut matches = items.iter().filter(|(id, _)| {
+    let mut matches = items.into_iter().filter(|(id, _)| {
         is_device_id(id)
             && id
                 .as_bytes()

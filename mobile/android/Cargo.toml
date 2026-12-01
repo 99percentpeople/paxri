@@ -28,7 +28,7 @@ paxri-core = { path = "../../crates/paxri-core" }
 paxri-native = { path = "../../crates/paxri-native" }
 paxri-terminal = { path = "../../crates/paxri-terminal" }
 rustls-platform-verifier = "=0.7.1"
-serde = { version = "1", features = ["derive"] }
+serde = "1"
 serde_json = "1"
 toml_edit = { version = "0.25", features = ["serde"] }
 ttf-parser = "0.25"

@@ -224,9 +224,6 @@ pub struct TerminalControls {
     pub clickable_links: bool,
     pub terminal_bell: bool,
     pub shortcuts: BTreeMap<TerminalAction, Shortcut>,
-    // Older profiles and gateway responses can still contain the retired switch.
-    #[serde(rename = "copy_selection_on_ctrl_c", skip_serializing)]
-    legacy_copy_switch: serde::de::IgnoredAny,
 }
 
 impl Default for TerminalControls {
@@ -236,7 +233,6 @@ impl Default for TerminalControls {
             clickable_links: true,
             terminal_bell: true,
             shortcuts: BTreeMap::new(),
-            legacy_copy_switch: serde::de::IgnoredAny,
         }
     }
 }

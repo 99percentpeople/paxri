@@ -16,7 +16,7 @@ pub fn new_deadline_ms() -> i64 {
 }
 
 fn deadline(notice: &PendingUnpair) -> Instant {
-    let remaining_ms = notice.expires_at_ms.unwrap_or(0).saturating_sub(unix_time_ms()).max(0);
+    let remaining_ms = notice.expires_at_ms.saturating_sub(unix_time_ms()).max(0);
     Instant::now() + Duration::from_millis(remaining_ms as u64).min(CONFIRMATION_WINDOW)
 }
 
@@ -133,7 +133,7 @@ mod tests {
             name: "Desk".into(),
             ticket: "address".into(),
             pairing_id: Some("approval".into()),
-            expires_at_ms: Some(i64::MAX),
+            expires_at_ms: i64::MAX,
         }
     }
 

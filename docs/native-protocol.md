@@ -10,7 +10,8 @@ Each computer owns one version 1 TOML file. For a working pair of device configu
 | --- | --- |
 | `version` | Integer `1` |
 | `device_name` | Display name, defaulting to the computer name |
-| `pairing_code` | Persistent invitation maintained by the gateway |
+| `pairing_code` | Latest invitation issued by the gateway |
+| `pairing_code_expires_at_ms` | Gateway-local Unix deadline in milliseconds for starting a pairing with that invitation |
 | `peers.<alias>.pairing_id` | Approval request ID for pairings established by two gateways with unpair support |
 | `pending_unpairs.<device-id>` | Temporary outgoing notice with its request ID, peer ticket, pairing generation and local Unix deadline `expires_at_ms` in milliseconds |
 | `gateway.startup` | `manual`, `gui`, `login`, or `system`. Use the GUI or CLI to also update OS registration |
@@ -23,6 +24,7 @@ Each computer owns one version 1 TOML file. For a working pair of device configu
 | `gateway.limits.max_forwards_per_peer` | Maximum forwarding rules a paired peer can create via type 7 rule management, capped by `max_forwards` (default `32`, range `1`–`256`) |
 | `gateway.limits.max_reverse_listeners` | Maximum active peer-requested TCP listeners accepted on type 4 streams (default `64`, range `1`–`256`; takes effect on gateway restart) |
 | `gateway.limits.max_concurrent_streams` | Maximum concurrent application streams per direction (default `256`, range `1`–`1024`; takes effect on gateway restart) |
+| `gui.controls.shortcuts.copy` | Custom copy shortcut, for example `"Ctrl+K"` |
 | `gui.controls.remote_clipboard`, `clickable_links`, `terminal_bell` | Allow OSC 52 clipboard writes, open terminal links, and play the terminal bell. All default to `true` |
 | `gui.appearance` | `system` (default), `light`, or `dark` |
 | `gui.tab_placement` | Position of the workspace tab bar in all windows, `top` (default) or `left` |
@@ -44,13 +46,17 @@ Each computer owns one version 1 TOML file. For a working pair of device configu
 
 A listener can bind to loopback, a particular interface, `0.0.0.0` or `[::]`. Port zero asks the OS for an available port. A bare port in the GUI or CLI uses IPv4 loopback. Each receiving (listening) host enforces unique non-zero listen ports, while the same source/target port can be forwarded to any number of receiving devices (or distinct listen ports) in either direction.
 
-Both endpoints can manage a forwarding rule. The creating gateway stores each rule under a unique key in `[forwards.<id>]` (auto-generated as 8 hex digits when created from the GUI or Android) with an optional, non-unique `name` display label. Use `paxri forward list` to see the rule ID, display name, storage owner, direction from this device, actual bound port, target and state. For an older named forwarding rule, replace its `service` key with the target TCP address before starting the gateway. The retired `[services]` and `[port_access]` tables are ignored.
+Both endpoints can manage a forwarding rule. The creating gateway stores each rule under a unique key in `[forwards.<id>]` (auto-generated as 8 hex digits when created from the GUI or Android) with an optional, non-unique `name` display label. Use `paxri forward list` to see the rule ID, display name, storage owner, direction from this device, actual bound port, target and state.
+
+The configuration reader rejects the retired `[services]` and `[port_access]` tables, the peer fields `ssh`, `allow_terminal` and `ports`, and `gui.controls.copy_selection_on_ctrl_c`. Remove these entries before starting the gateway. Forwarding rules use `target` for the destination address. Terminal copy bindings belong in `[gui.controls.shortcuts]`.
 
 ## Pairing and addressing
 
 Pairing uses the separate ALPN `paxri/pair/1`. The code `paxri1.<endpoint ticket>.<token>` contains only the issuer’s addressing ticket and a random 128-bit invitation, without disclosing the receiver’s device information before approval. Requests use a tagged JSON envelope (`"type": "join"` or `"type": "unpair"`) of up to 16 KiB followed by FIN. Each new join carries a fresh random request ID and the initiator’s `contact` (`name`, `ticket`, `platform`, and `capabilities`). The receiver verifies the ticket’s key against the authenticated peer before asking the local user to approve.
 
-The issuer saves the pairing before answering with `Accepted(contact)`. Rejected or pending requests do not disclose the receiver’s device information. The requester verifies the responder’s key before persisting it. Existing keys retain their aliases. Name collisions get a numeric suffix. Refreshing a code invalidates requests made with its old value. Android uses `device_name` for pairing when set, falling back to the system device name, the model and then `Android`. The Android client advertises `shell: false` and `exec: false`. Gateways report shell hosting and command execution for their own account.
+The issuer accepts new requests with an invitation for 60 seconds. After expiry, the next local status read issues a fresh random token. The desktop pairing dialog polls this status. The issuer checks expiry on every new join, including while its UI is closed. A fresh profile can omit both invitation fields. A saved invitation requires both `pairing_code` and `pairing_code_expires_at_ms`. If your profile contains only `pairing_code`, remove that entry to let the gateway issue a new invitation. The requesting device needs only the invitation and can use its own clock settings.
+
+The issuer saves the pairing before answering with `Accepted(contact)`. Rejected or pending requests do not disclose the receiver’s device information. The requester verifies the responder’s key before persisting it. Existing keys retain their aliases. Name collisions get a numeric suffix. Automatic code rotation keeps pending approvals and their cached replies for the original authenticated device and request ID. Manually refreshing the code dismisses pending approvals and clears cached replies. Android uses `device_name` for pairing when set, falling back to the system device name, the model and then `Android`. The Android client advertises `shell: false` and `exec: false`. Gateways report shell hosting and command execution for their own account.
 
 The requester retries a failed exchange once with the same request ID, within a single two-minute deadline. The issuer gives a pending approval two minutes from receipt. A duplicate shares the pending approval's deadline. The issuer keeps its decision for two minutes so a retry can recover the reply. If the approval wait expires during a settings write, the issuer closes the exchange and the requester withdraws the uncertain grant.
 
@@ -60,7 +66,7 @@ On an established connection, each peer can open a unidirectional stream to anno
 
 Unpairing commits local revocation and its notification in one settings write, closes the shared session, releases the affected listeners and returns local success. Desktop and Android send `{"type":"unpair","pairing_id":"…"}` in the background on the independent pairing protocol. The recipient can revoke only the authenticated caller and acknowledges after its settings are saved. Already-absent peers acknowledge idempotently. The recipient checks the pairing generation in the same serialized update that removes the identity. A delayed notice for an earlier generation leaves a newer pairing intact.
 
-The sender attempts delivery immediately, waits 45 seconds after a failed attempt and allows each exchange up to eight seconds. The absolute two-minute deadline also bounds time spent waiting for a delivery slot or reply. Restarting either gateway leaves the sender’s original deadline intact. On startup, older notices missing `expires_at_ms` receive one persisted two-minute window. Acknowledgement, superseding local approval or expiry clears the corresponding notice. Expiry completes local cleanup even if the peer never reconnects. A peer that first returns after expiry can still display its old pairing entry, and the sender continues to deny it access.
+The sender attempts delivery immediately, waits 45 seconds after a failed attempt and allows each exchange up to eight seconds. The absolute two-minute deadline also bounds time spent waiting for a delivery slot or reply. Each saved notice requires `expires_at_ms`. Restarting either gateway leaves the sender’s original deadline intact. To finish an old local unpair whose notice has no deadline, remove that notice’s table from `node.toml`. Acknowledgement, superseding local approval or expiry clears the corresponding notice. Expiry completes local cleanup even if the peer never reconnects. A peer that first returns after expiry can still display its old pairing entry, and the sender continues to deny it access.
 
 A gateway announces its availability to paired peers by establishing the shared session when it starts, learns a new pairing or address, or regains local network or relay connectivity. Each side observes admission and closure on the same connection. Losing a live connection triggers an immediate dial followed by up to three retries, with delays of two, five and fifteen seconds. The gateway then waits for the peer or a new network event. Announcements use at most four concurrent dials and open no terminal or application stream.
 

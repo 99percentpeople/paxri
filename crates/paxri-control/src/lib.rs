@@ -234,7 +234,7 @@ pub struct Status {
     pub session_keep_alive: paxri_config::startup::SessionKeepAlive,
     #[serde(default)]
     pub config_path: Option<PathBuf>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_status_gui")]
     pub gui: GuiSettings,
     #[serde(default)]
     pub pairing: PairingStatus,
@@ -272,6 +272,17 @@ pub use paxri_core::{
         TrafficRates, format_bytes, unix_time_ms,
     },
 };
+
+// Earlier local gateways include the retired copy switch in status replies.
+fn read_status_gui<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<GuiSettings, D::Error> {
+    let mut gui = serde_json::Value::deserialize(deserializer)?;
+    if let Some(controls) = gui.get_mut("controls").and_then(serde_json::Value::as_object_mut) {
+        controls.remove("copy_selection_on_ctrl_c");
+    }
+    serde_json::from_value(gui).map_err(serde::de::Error::custom)
+}
 
 impl Status {
     pub fn resolve_peer(&self, selector: &str) -> Result<(&str, &str)> {
@@ -733,5 +744,26 @@ async fn receive_data(
         incoming.read_exact(&mut buf[..size]).await?;
         destination.write_all(&buf[..size]).await?;
         destination.flush().await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_gateway_status_preserves_current_terminal_controls() -> Result<()> {
+        let status: Status = serde_json::from_value(serde_json::json!({
+            "device_id": "desk", "ticket": "addr", "peers": {}, "forwards": {},
+            "gui": {"controls": {
+                "copy_selection_on_ctrl_c": false,
+                "remote_clipboard": false,
+                "shortcuts": {"copy": "Ctrl+K"}
+            }}
+        }))?;
+        assert!(!status.gui.controls.remote_clipboard);
+        let copy = paxri_config::shortcuts::TerminalAction::Copy;
+        assert_eq!(status.gui.controls.shortcut(copy).to_string(), "Ctrl+K");
+        Ok(())
     }
 }

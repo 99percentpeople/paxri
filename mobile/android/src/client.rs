@@ -625,7 +625,7 @@ impl Client {
                             ticket: self.transport.peer_ticket(id)?.to_string(),
                             request_id: uuid::Uuid::new_v4().simple().to_string(),
                             pairing_id: peer.generation.clone(),
-                            expires_at_ms: Some(gateway::unpair::new_deadline_ms()),
+                            expires_at_ms: gateway::unpair::new_deadline_ms(),
                         });
                     }
                     Ok(Some((next, endpoint)))

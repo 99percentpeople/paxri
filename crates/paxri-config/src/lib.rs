@@ -19,6 +19,8 @@ pub struct Config {
     pub device_name: Option<String>,
     pub pairing_code: Option<String>,
     #[serde(default)]
+    pub pairing_code_expires_at_ms: Option<i64>,
+    #[serde(default)]
     pub pending_unpairs: BTreeMap<String, PendingUnpair>,
     #[serde(default)]
     pub gui: gui::GuiSettings,
@@ -26,12 +28,8 @@ pub struct Config {
     pub gateway: startup::GatewaySettings,
     #[serde(default)]
     pub native: Native,
-    #[serde(default, rename = "port_access")]
-    _retired_port_access: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub peers: BTreeMap<String, Peer>,
-    #[serde(default, rename = "services")]
-    _retired_services: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub forwards: BTreeMap<String, Forward>,
 }
@@ -84,9 +82,8 @@ pub struct PendingUnpair {
     pub ticket: String,
     pub request_id: String,
     pub pairing_id: Option<String>,
-    /// Absolute local deadline. Older profiles acquire one on their first upgrade.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at_ms: Option<i64>,
+    /// Absolute local deadline in Unix milliseconds.
+    pub expires_at_ms: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,15 +99,6 @@ pub struct Peer {
     pub device_name: Option<String>,
     /// Unix milliseconds of the last pairing or connection state transition observed locally.
     pub last_status_change_ms: Option<i64>,
-    // Accept profiles written by versions with the OpenSSH client.
-    #[serde(rename = "ssh", default)]
-    _legacy_ssh: Option<serde::de::IgnoredAny>,
-    // Stored by earlier gateways. The paired identity now grants terminal access.
-    #[serde(rename = "allow_terminal", default)]
-    _legacy_terminal: Option<serde::de::IgnoredAny>,
-    // Read development profiles without promoting grants made to individual peers.
-    #[serde(default, rename = "ports")]
-    _legacy_ports: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -258,6 +246,9 @@ pub fn parse(input: &str) -> Result<Config, String> {
             config.version
         ));
     }
+    if config.pairing_code.is_some() != config.pairing_code_expires_at_ms.is_some() {
+        return Err("pairing_code and pairing_code_expires_at_ms must be set together".into());
+    }
     if let Some(name) = &config.device_name
         && (name.trim().is_empty() || name.chars().any(char::is_control))
     {
@@ -326,7 +317,7 @@ pub fn validate_relay_url(url: &str) -> Result<Url, String> {
     Ok(relay)
 }
 
-pub(crate) fn check_relay_url(relay: &Url) -> Result<(), String> {
+fn check_relay_url(relay: &Url) -> Result<(), String> {
     if !matches!(relay.scheme(), "http" | "https") || relay.host().is_none() {
         return Err("requires an HTTP(S) URL with a host".into());
     }

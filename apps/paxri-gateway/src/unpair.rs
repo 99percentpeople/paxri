@@ -197,7 +197,7 @@ pub(super) async fn remove(
                 .filter(|p| p.endpoint_id.eq_ignore_ascii_case(&id))
                 .find_map(|p| p.pairing_id.clone()),
             request_id: random_id()?,
-            expires_at_ms: Some(unpair::new_deadline_ms()),
+            expires_at_ms: unpair::new_deadline_ms(),
         };
         let name = notice.name.clone();
         let revocation = Revocation {

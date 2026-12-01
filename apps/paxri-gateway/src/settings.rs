@@ -37,9 +37,9 @@ fn checked_document(doc: DocumentMut) -> Result<(String, Config)> {
 }
 
 impl SettingsFile {
-    pub fn prepare_pairing_code(&self, code: &str) -> Result<(String, Config)> {
+    pub fn prepare_pairing_code(&self, code: &str, expires_at_ms: i64) -> Result<(String, Config)> {
         let mut doc: DocumentMut = self.text.parse()?;
-        doc["pairing_code"] = value(code);
+        paxri_config::file::edit_pairing_code(&mut doc, code, expires_at_ms);
         checked_document(doc)
     }
 
@@ -285,12 +285,12 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn pairing_with_older_peers_preserves_platform_without_promoting_legacy_grants() -> Result<()> {
+    fn updating_a_peer_address_keeps_its_last_known_platform() -> Result<()> {
         let id = "ab".repeat(32);
         let file = SettingsFile {
             path: PathBuf::new(),
             text: format!(
-                "version=1\n[peers.lab]\nendpoint_id='{id}'\nplatform='macos'\nports.connect=['127.0.0.1:8080']\n"
+                "version=1\n[peers.lab]\nendpoint_id='{id}'\nplatform='macos'\n"
             ),
         };
         for reported in [

@@ -292,7 +292,7 @@ impl NativeTransport {
                 ticket: invite.ticket.to_string(),
                 request_id: request_id.to_owned(),
                 pairing_id: Some(request_id.to_owned()),
-                expires_at_ms: Some(super::unpair::new_deadline_ms()),
+                expires_at_ms: super::unpair::new_deadline_ms(),
             };
             match queue_withdrawal(notice.clone()).await {
                 Ok(true) => {}

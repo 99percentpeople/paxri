@@ -4,7 +4,7 @@ Guidance for coding agents working in this repository. Read [README.md](README.m
 
 ## Project at a glance
 
-paxri pairs computers and opens shells, copies files, and forwards TCP ports between them over authenticated iroh connections. On desktop and servers, every device runs one **gateway** (`paxri-gateway`), and the CLI (`paxri`) and GPUI desktop app (`paxri-gui`) talk to it over local IPC (a Unix domain socket, or a named pipe on Windows); settings live in one TOML file (`node.toml`) and the private key in a separate file. The Android client embeds the iroh transport in-process without a separate gateway daemon and stores its settings in its private `files/node.toml` (migrated automatically from legacy `files/gui.toml`).
+paxri pairs computers and opens shells, copies files, and forwards TCP ports between them over authenticated iroh connections. On desktop and servers, every device runs one **gateway** (`paxri-gateway`), and the CLI (`paxri`) and GPUI desktop app (`paxri-gui`) talk to it over local IPC (a Unix domain socket, or a named pipe on Windows); settings live in one TOML file (`node.toml`) and the private key in a separate file. The Android client embeds the iroh transport in-process without a separate gateway daemon and stores its settings in its private `files/node.toml`.
 
 ## Repository layout
 

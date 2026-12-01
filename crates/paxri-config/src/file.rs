@@ -1,7 +1,7 @@
 //! Serialized, atomic edits to a node TOML shared by the desktop and embedded gateways and their clients.
 use crate::gui::{GuiChange, GuiSettings};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     fs,
     io::{ErrorKind, Write},
@@ -10,28 +10,24 @@ use std::{
 use tempfile::NamedTempFile;
 use toml_edit::{DocumentMut, Item, Table, TableLike, ser::ValueSerializer};
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 pub struct LocalSettings {
     pub device_name: Option<String>,
-    #[serde(default)]
     pub native: crate::Native,
-    #[serde(default)]
     pub gateway: crate::startup::GatewaySettings,
-    #[serde(default)]
     pub gui: GuiSettings,
 }
 
 pub fn read_local(path: &Path) -> Result<LocalSettings> {
     match fs::read_to_string(path) {
         Ok(text) => {
-            let settings: LocalSettings = toml::from_str(&text)?;
-            settings.gui.validate().map_err(anyhow::Error::msg)?;
-            settings.gateway.limits.validate().map_err(anyhow::Error::msg)?;
-            if let Some(relay) = &settings.native.relay_url {
-                crate::check_relay_url(relay)
-                    .map_err(|error| anyhow::anyhow!("native.relay_url {error}"))?;
-            }
-            Ok(settings)
+            let config = crate::parse(&text).map_err(anyhow::Error::msg)?;
+            Ok(LocalSettings {
+                device_name: config.device_name,
+                native: config.native,
+                gateway: config.gateway,
+                gui: config.gui,
+            })
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(LocalSettings::default()),
         Err(e) => Err(e.into()),
@@ -150,32 +146,10 @@ pub fn init(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Give unacknowledged notices from older versions one final delivery window.
-pub fn initialize_unpair_deadlines(doc: &mut DocumentMut, deadline_ms: i64) -> Result<()> {
-    if let Some(pending) = doc.get_mut("pending_unpairs").and_then(Item::as_table_like_mut) {
-        for (_, entry) in pending.iter_mut() {
-            let table = entry.as_table_like_mut().context("Invalid pending unpair notice")?;
-            if !table.contains_key("expires_at_ms") {
-                table.insert("expires_at_ms", toml_edit::value(deadline_ms));
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn read_gateway(path: &Path, legacy_deadline_ms: i64) -> Result<(String, crate::Config)> {
+pub fn read_gateway(path: &Path) -> Result<(String, crate::Config)> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let config = crate::parse(&text).map_err(anyhow::Error::msg)?;
-    if config.pending_unpairs.values().all(|n| n.expires_at_ms.is_some()) {
-        return Ok((text, config));
-    }
-    edit_with(path, false, |current| {
-        let mut doc: DocumentMut = current.parse()?;
-        initialize_unpair_deadlines(&mut doc, legacy_deadline_ms)?;
-        let text = doc.to_string();
-        let config = crate::parse(&text).map_err(anyhow::Error::msg)?;
-        Ok((text, config))
-    })
+    Ok((text, config))
 }
 
 pub fn remove_peers<'a>(
@@ -190,6 +164,18 @@ pub fn remove_peers<'a>(
         subtable(doc.as_table_mut(), "forwards")?.remove(name);
     }
     Ok(())
+}
+
+pub fn edit_pairing_code(doc: &mut DocumentMut, code: &str, expires_at_ms: i64) {
+    for (key, mut value) in [
+        ("pairing_code", toml_edit::Value::from(code)),
+        ("pairing_code_expires_at_ms", toml_edit::Value::from(expires_at_ms)),
+    ] {
+        if let Some(old) = doc.get(key).and_then(Item::as_value) {
+            *value.decor_mut() = old.decor().clone();
+        }
+        doc[key] = Item::Value(value);
+    }
 }
 
 pub fn clear_pending(doc: &mut DocumentMut, id: &str) {
@@ -216,11 +202,7 @@ pub fn edit_pending(doc: &mut DocumentMut, id: &str, notice: &crate::PendingUnpa
     } else {
         entry.remove("pairing_id");
     }
-    if let Some(deadline) = notice.expires_at_ms {
-        entry.insert("expires_at_ms", value(deadline));
-    } else {
-        entry.remove("expires_at_ms");
-    }
+    entry.insert("expires_at_ms", value(notice.expires_at_ms));
     Ok(())
 }
 
@@ -237,12 +219,9 @@ pub fn edit_device_name(doc: &mut DocumentMut, name: Option<&str>) {
 }
 
 pub fn set_device_name(path: &Path, name: Option<&str>) -> Result<()> {
-    edit(path, true, |current| {
-        let mut doc: DocumentMut = current.parse()?;
-        edit_device_name(&mut doc, name);
-        let text = doc.to_string();
-        crate::parse(&text).map_err(anyhow::Error::msg)?;
-        Ok(text)
+    edit_settings(path, true, |doc| {
+        edit_device_name(doc, name);
+        Ok(())
     })?;
     Ok(())
 }
@@ -252,12 +231,9 @@ pub fn startup(path: &Path) -> Result<crate::startup::Startup> {
 }
 
 pub fn set_startup(path: &Path, mode: crate::startup::Startup) -> Result<()> {
-    edit(path, true, |current| {
-        let mut doc: DocumentMut = current.parse()?;
+    edit_settings(path, true, |doc| {
         subtable(doc.as_table_mut(), "gateway")?.insert("startup", toml_edit::value(mode.as_str()));
-        let text = doc.to_string();
-        crate::parse(&text).map_err(anyhow::Error::msg)?;
-        Ok(text)
+        Ok(())
     })?;
     Ok(())
 }
@@ -267,8 +243,7 @@ pub fn set_gateway(
     change: crate::startup::GatewayChange,
     create: bool,
 ) -> Result<crate::startup::GatewaySettings> {
-    let text = edit(path, create, |current| {
-        let mut doc: DocumentMut = current.parse()?;
+    let config = edit_settings(path, create, |doc| {
         let gateway = subtable(doc.as_table_mut(), "gateway")?;
         let (key, mut value) = match change {
             crate::startup::GatewayChange::SessionKeepAlive(mode) => (
@@ -286,11 +261,9 @@ pub fn set_gateway(
             *value.decor_mut() = old.decor().clone();
         }
         gateway.insert(key, Item::Value(value));
-        let text = doc.to_string();
-        crate::parse(&text).map_err(anyhow::Error::msg)?;
-        Ok(text)
+        Ok(())
     })?;
-    Ok(toml::from_str::<LocalSettings>(&text)?.gateway)
+    Ok(config.gateway)
 }
 
 pub fn subtable<'a>(table: &'a mut dyn TableLike, key: &str) -> Result<&'a mut dyn TableLike> {
@@ -303,12 +276,9 @@ pub fn subtable<'a>(table: &'a mut dyn TableLike, key: &str) -> Result<&'a mut d
         .context("expected a settings table")
 }
 
-/// Edit GUI keys within a node transaction, including a first-run migration.
+/// Edit GUI keys within a node transaction.
 pub fn edit_gui(doc: &mut DocumentMut, change: GuiChange) -> Result<()> {
     let gui = subtable(doc.as_table_mut(), "gui")?;
-    if let Some(controls) = gui.get_mut("controls").and_then(Item::as_table_like_mut) {
-        controls.remove("copy_selection_on_ctrl_c");
-    }
     let ser = ValueSerializer::new();
     let (table, key, value) = match change {
         GuiChange::Shortcut(action, shortcut) => (
@@ -386,20 +356,27 @@ pub fn edit_gui(doc: &mut DocumentMut, change: GuiChange) -> Result<()> {
 
 /// Each edit changes one key and reads its siblings from the latest revision.
 pub fn set_gui(path: &Path, change: GuiChange, create: bool) -> Result<GuiSettings> {
-    let text = edit(path, create, |current| {
-        let mut doc: DocumentMut = current.parse()?;
-        edit_gui(&mut doc, change)?;
+    Ok(edit_settings(path, create, |doc| edit_gui(doc, change))?.gui)
+}
+
+fn edit_settings(
+    path: &Path,
+    create: bool,
+    update: impl FnOnce(&mut DocumentMut) -> Result<()>,
+) -> Result<crate::Config> {
+    let (_, config) = edit_with(path, create, |current| {
+        let mut doc = current.parse()?;
+        update(&mut doc)?;
         let text = doc.to_string();
-        crate::parse(&text).map_err(anyhow::Error::msg)?;
-        Ok(text)
+        let config = crate::parse(&text).map_err(anyhow::Error::msg)?;
+        Ok((text, config))
     })?;
-    Ok(toml::from_str::<LocalSettings>(&text)?.gui)
+    Ok(config)
 }
 
 pub fn set_native(path: &Path, change: crate::NativeChange, create: bool) -> Result<crate::Native> {
     use crate::NativeChange;
-    let text = edit(path, create, |current| {
-        let mut doc: DocumentMut = current.parse()?;
+    let config = edit_settings(path, create, |doc| {
         let native = subtable(doc.as_table_mut(), "native")?;
         let (key, value) = match change {
             NativeChange::Upnp(enabled) => ("upnp", Some(toml_edit::Value::from(enabled))),
@@ -423,11 +400,9 @@ pub fn set_native(path: &Path, change: crate::NativeChange, create: bool) -> Res
         } else {
             native.remove(key);
         }
-        let text = doc.to_string();
-        crate::parse(&text).map_err(anyhow::Error::msg)?;
-        Ok(text)
+        Ok(())
     })?;
-    Ok(toml::from_str::<LocalSettings>(&text)?.native)
+    Ok(config.native)
 }
 
 /// Preserve concurrent desktop and startup-policy edits while retaining the gateway's existing
@@ -463,18 +438,21 @@ mod network_tests {
     use crate::NativeChange;
 
     #[test]
-    fn gateway_upgrade_gives_legacy_unpair_notices_one_persisted_deadline() -> Result<()> {
+    fn unpair_notices_require_a_deadline_and_reading_never_extends_it() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("node.toml");
-        fs::write(&path, "version = 1 # keep\n\
-            [pending_unpairs.old]\nname='Old'\nticket='old'\nrequest_id='one' # request\n\
-            [pending_unpairs.recent]\nname='Recent'\nticket='recent'\nrequest_id='two'\nexpires_at_ms=90\n")?;
-        let (saved, config) = read_gateway(&path, 120)?;
-        assert_eq!(config.pending_unpairs["old"].expires_at_ms, Some(120));
-        assert_eq!(config.pending_unpairs["recent"].expires_at_ms, Some(90));
-        assert!(saved.contains("# keep") && saved.contains("# request"));
-        assert_eq!(fs::read_to_string(&path)?, saved);
-        assert_eq!(read_gateway(&path, 240)?.0, saved);
+        let notice = "version = 1 # keep\n[pending_unpairs.desk]\nname='Desk'\nticket='addr'\nrequest_id='one'\n";
+        fs::write(&path, notice)?;
+        assert!(read_gateway(&path).unwrap_err().to_string().contains("expires_at_ms"));
+        assert!(read_local(&path).is_err());
+        assert_eq!(fs::read_to_string(&path)?, notice);
+
+        let valid = format!("{notice}expires_at_ms=90 # saved before shutdown\n");
+        fs::write(&path, &valid)?;
+        let (text, config) = read_gateway(&path)?;
+        assert_eq!(config.pending_unpairs["desk"].expires_at_ms, 90);
+        assert_eq!(text, valid);
+        assert_eq!(fs::read_to_string(&path)?, valid);
         Ok(())
     }
 

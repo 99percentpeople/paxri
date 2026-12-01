@@ -74,7 +74,7 @@ def check_native_terminal(root, keys, call, start, cli, ipc, wait):
     host_process, host = start("host")
     (root / "client.toml").write_text(
         f'version=1\ndevice_name="client"\n[peers.host]\nendpoint_id="{keys["host"]}"\n'
-        f'ticket="{host["ticket"]}"\nallow_terminal=false\n')
+        f'ticket="{host["ticket"]}"\n')
     client_process, _ = start("client")
 
     @contextlib.contextmanager
@@ -397,8 +397,8 @@ def check_pairing(root, keys, call, start, target_port, wait):
     for node, text in configs.items():
         (root / (node + ".toml")).write_text(text)
     processes = {node: start(node)[0] for node in configs}
+    code = call("host", "pair", "refresh")
     originals = {node: (root / (node + ".toml")).read_bytes() for node in configs}
-    code = call("host", "pair", "code")
     assert code and status("host")["pairing"]["code"] == code
     rejected("host", "pair", "join", code)
     rejected("client", "pair", "join", "incomplete")
@@ -498,6 +498,7 @@ def check_pairing(root, keys, call, start, target_port, wait):
     wait("client", lambda s: not s["pairing"]["outgoing"])
     for node, peer in directions:
         assert status(node)["peer_last_status_change_ms"][peer] == connected_at[node]
+    code = call("host", "pair", "refresh")
     for node in ["client", "host"]:
         processes[node].terminate()
         processes[node].wait(timeout=12)
@@ -517,7 +518,7 @@ def check_pairing(root, keys, call, start, target_port, wait):
     assert status("client")["peers"] == {"Studio": spare, "Studio-2": keys["host"]}
     assert status("client")["forwards"]["echo"]["peer"] == "Studio-2"
     assert call("host", "pair", "code") == code
-    # Even direct-only devices can use the previously copied code after the issuer restarts.
+    # A direct-only issuer retains an unexpired code across restart.
     call("spare", "pair", "join", code)
     wait("host", lambda s: any(p["device_id"] == spare for p in s["pairing"]["incoming"]))
     call("spare", "pair", "cancel")
@@ -582,6 +583,40 @@ def check_pairing(root, keys, call, start, target_port, wait):
     finally:
         path.write_bytes(original)
     print("PASS: failure to save an approved pairing withdraws the remote grant")
+
+    started_ms = time.time_ns() // 1_000_000
+    old = call("host", "pair", "refresh")
+    old_qr = call("host", "pair", "qr", "--svg")
+    expiry_key = "pairing_code_expires_at_ms = "
+    saved = config_path.read_text()
+    expires_ms = int(next(line.removeprefix(expiry_key) for line in saved.splitlines() if line.startswith(expiry_key)))
+    assert started_ms + 60_000 <= expires_ms <= time.time_ns() // 1_000_000 + 60_000
+    call("spare", "pair", "join", old)
+    wait("host", lambda s: any(p["device_id"] == spare for p in s["pairing"]["incoming"]))
+    # No host status reader is needed to invalidate a captured invitation.
+    time.sleep(max(0, (expires_ms - time.time_ns() // 1_000_000) / 1000 + .05))
+    call("client", "pair", "join", old)
+    wait("client", lambda s: "expired" in (s["pairing"]["message"] or "").lower())
+    original = config_path.read_bytes()
+    config_path.write_bytes(original + b"# external edit blocks renewal\n")
+    try:
+        unavailable = status("host")["pairing"]
+        assert unavailable["code"] is None and "Configuration changed on disk" in unavailable["message"]
+        assert any(p["device_id"] == spare for p in unavailable["incoming"])
+    finally:
+        config_path.write_bytes(original)
+    with ThreadPoolExecutor(4) as pool:
+        renewed = list(pool.map(lambda _: call("host", "pair", "code"), range(4)))
+    fresh = renewed[0]
+    assert len(set(renewed)) == 1 and fresh != old
+    assert call("host", "pair", "qr", "--svg") != old_qr
+    call("host", "pair", "accept", spare)
+    wait("spare", lambda s: keys["host"] in s["peers"].values())
+    join_and_wait(fresh)
+    call("host", "pair", "decline", keys["client"])
+    wait("client", lambda s: not s["pairing"]["outgoing"])
+    print("PASS: after 60s a captured QR is rejected, a fresh QR works and an admitted request can finish")
+
     print("Pairing, peer platform exchange and backfill, live forwarding and shared settings passed.")
 
 
@@ -887,8 +922,9 @@ def check_unpair(root, keys, call, start, wait, echo_port):
         f'[peers.spare]\nendpoint_id="{spare}"\n'
         f'[forwards.pull]\npeer="host"\nlisten="127.0.0.1:0"\ntarget="{address}"\n'
         f'[forwards.push]\npeer="other-name"\ndirection="remote"\nlisten="127.0.0.1:0"\ntarget="{address}"\n'
-        # Sending this legacy notice would revoke the restored pairing on the host.
-        f'[pending_unpairs."{keys["host"]}"]\nname="Host"\nticket="{host["ticket"]}"\nrequest_id="restored"\n')
+        # A restored local pairing supersedes a notice that still has time for delivery.
+        f'[pending_unpairs."{keys["host"]}"]\nname="Host"\nticket="{host["ticket"]}"\nrequest_id="restored"\n'
+        f'expires_at_ms={int(time.time() * 1000) + 120_000}\n')
     client, _ = start("client")
     wait_confirmation()
     assert json.loads(call("host", "status", "--json"))["peers"] == {"client": keys["client"]}
@@ -920,10 +956,9 @@ def check_unpair(root, keys, call, start, wait, echo_port):
     cleaned(restarted)
     remote = json.loads(call("host", "status", "--json"))
     assert not remote["peers"]
-    code = remote["pairing"]["code"]
 
     def pair_again():
-        call("client", "pair", "join", code)
+        call("client", "pair", "join", call("host", "pair", "code"))
         incoming = wait("host", lambda s: s["pairing"]["incoming"])["pairing"]["incoming"][0]
         call("host", "pair", "accept", keys["client"])
         wait("client", lambda s: s["peers"].get("Host") == keys["host"])
@@ -993,7 +1028,7 @@ def main():
     parser.add_argument("--client", choices=("paxri", "paxri-gui"), default="paxri",
                         help="client executable to use for gateway commands")
     parser.add_argument("--unpair", action="store_true", help="revoke an online or offline device and its active forwards")
-    parser.add_argument("--pairing-only", action="store_true", help="exercise persistent pairing codes, rotation and bilateral approval")
+    parser.add_argument("--pairing-only", action="store_true", help="exercise expiring pairing codes, rotation and bilateral approval")
     parser.add_argument("--native-terminal", action="store_true", help="exercise a native PTY between two local Linux gateways")
     parser.add_argument("--session-tools", action="store_true", help="check the tool environment between two unprivileged gateways")
     parser.add_argument("--pipe-exec", action="store_true", help="check binary command I/O between two unprivileged gateways")

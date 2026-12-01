@@ -51,17 +51,16 @@ fn terminal_shortcuts_round_trip_and_conflicting_edits_preserve_the_file() {
 }
 
 #[test]
-fn retired_copy_switch_preserves_shortcuts_when_opening_an_older_profile() {
+fn retired_copy_switch_is_rejected_without_rewriting_shortcuts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("node.toml");
     let old = "version=1\n[gui.controls]\ncopy_selection_on_ctrl_c=true\n[gui.controls.shortcuts]\ncopy='Ctrl+K'\n";
     fs::write(&path, old).unwrap();
-    let controls = read_gui(&path).unwrap().controls;
-    assert_eq!(controls.resolve(CTRL, "k"), Some(TerminalAction::Copy));
-    assert_eq!(controls.resolve(CTRL, "c"), None);
-    let edited = set_gui(&path, GuiChange::RemoteClipboard(false), false).unwrap();
-    assert_eq!(edited.controls.shortcuts, controls.shortcuts);
-    assert!(!fs::read_to_string(path).unwrap().contains("copy_selection_on_ctrl_c"));
+    assert!(read_gui(&path).unwrap_err().to_string().contains("copy_selection_on_ctrl_c"));
+    assert!(set_gui(&path, GuiChange::RemoteClipboard(false), false).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), old);
+    fs::write(&path, old.replace("copy_selection_on_ctrl_c=true\n", "")).unwrap();
+    assert_eq!(read_gui(&path).unwrap().controls.resolve(CTRL, "k"), Some(TerminalAction::Copy));
 }
 
 #[test]
@@ -195,7 +194,7 @@ fn fresh_and_partial_nodes_use_defaults_and_offline_edits_target_the_selected_fi
 fn terminal_key_rows_keep_order_and_validate_before_saving() {
     use paxri_config::keybar::KeybarSettings;
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gui.toml");
+    let path = dir.path().join("node.toml");
     let original = "version = 1\n[gui]\nappearance = 'dark' # keep\n";
     fs::write(&path, original).unwrap();
     assert!(read_gui(&path).unwrap().keybar.is_none());

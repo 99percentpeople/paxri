@@ -31,7 +31,6 @@ import java.util.List;
  */
 public final class ConnectionService extends Service {
     private static final String CHANNEL = "gateway_service_silent";
-    private static final String LEGACY_CHANNEL = "device_connections";
     private static final String ACTION_STOP = "org.paxri.android.action.STOP_GATEWAY";
     private static final int NOTIFICATION_ID = 1;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -144,7 +143,6 @@ public final class ConnectionService extends Service {
         super.onCreate();
         notifications = getSystemService(NotificationManager.class);
         if (notifications != null) {
-            notifications.deleteNotificationChannel(LEGACY_CHANNEL);
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL, "Gateway service", NotificationManager.IMPORTANCE_MIN);
             channel.setShowBadge(false);

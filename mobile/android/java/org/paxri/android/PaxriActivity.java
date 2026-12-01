@@ -36,7 +36,6 @@ import dev.gpui.mobile.GpuiInputActivity;
 
 public final class PaxriActivity extends GpuiInputActivity {
     private static final int SCAN_PAIRING = 71;
-    private static final String DEVICE_NAME_OVERRIDE = "device_name";
     private static native void initVerifier(Context application);
     private static native void initGatewayBridge(Class<?> serviceClass);
     private static native void activityVisibilityChanged(boolean visible);
@@ -98,22 +97,6 @@ public final class PaxriActivity extends GpuiInputActivity {
 
     private native boolean terminalShortcut(long session, int modifiers, String key, boolean hasSelection);
     private final android.util.SparseBooleanArray shortcutKeys = new android.util.SparseBooleanArray();
-
-    public String legacyPreferences() throws org.json.JSONException {
-        android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
-        org.json.JSONObject values = new org.json.JSONObject();
-        if (prefs.contains(DEVICE_NAME_OVERRIDE)) {
-            values.put("device_name", prefs.getString(DEVICE_NAME_OVERRIDE, ""));
-        }
-        String zoom = prefs.contains("terminal_zoom") ? "terminal_zoom" : "window_zoom";
-        if (prefs.contains(zoom)) values.put("zoom", (double)prefs.getFloat(zoom, 1f));
-        return values.toString();
-    }
-
-    public boolean clearLegacyPreferences() {
-        return getPreferences(MODE_PRIVATE).edit()
-                .remove(DEVICE_NAME_OVERRIDE).remove("terminal_zoom").remove("window_zoom").commit();
-    }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         int code = event.getKeyCode();

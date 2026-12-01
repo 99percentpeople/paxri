@@ -394,7 +394,7 @@ impl MobileGateway {
     async fn start_client(&self, dir: Option<PathBuf>, sink: UpdateSink) {
         let result = async {
             let dir = dir.ok_or_else(|| anyhow::anyhow!("App storage unavailable"))?;
-            let profile = crate::profile::load(&dir, None)?;
+            let profile = crate::profile::load(&dir)?;
             self.inner.lock().unwrap().policy = GatewayPolicy::from(&profile.gateway);
             crate::DEVICE_NAME.send_modify(|names| names.custom = profile.device_name.clone().unwrap_or_default());
             let relay_url = profile.native.relay_url.as_ref().map(ToString::to_string);

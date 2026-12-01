@@ -472,26 +472,6 @@ pub(crate) fn system_locales() -> Option<String> {
     .filter(|tags| !tags.is_empty())
 }
 
-pub(crate) fn load_activity_profile(app: &AndroidApp, dir: &std::path::Path) -> anyhow::Result<paxri_config::Config> {
-    gpui_mobile::android::jni::with_env(|env| {
-        let raw = app.activity_as_ptr().cast();
-        let activity =
-            unsafe { env.as_cast_raw::<Global<JObject>>(&raw) }.map_err(|e| e.to_string())?;
-        let json = env.call_method(&activity, jni_str!("legacyPreferences"), jni_sig!("()Ljava/lang/String;"), &[])
-            .and_then(|value| value.l()).map_err(|e| e.to_string())?;
-        let mut legacy: profile::LegacyPreferences = serde_json::from_str(&gpui_mobile::android::jni::get_string(env, &json))
-            .map_err(|e| e.to_string())?;
-        if let Some(name) = &mut legacy.device_name { *name = clean_device_name(name); }
-        let config = profile::load(dir, Some(&legacy)).map_err(|e| format!("{e:#}"))?;
-        if legacy.device_name.is_some() || legacy.zoom.is_some() {
-            let cleared = env.call_method(activity, jni_str!("clearLegacyPreferences"), jni_sig!("()Z"), &[])
-                .and_then(|value| value.z()).map_err(|e| e.to_string())?;
-            if !cleared { return Err("Could not retire legacy Android preferences".into()); }
-        }
-        Ok(config)
-    }).map_err(anyhow::Error::msg)
-}
-
 pub(crate) fn load_battery_unrestricted(app: &AndroidApp) -> bool {
     gpui_mobile::android::jni::with_env(|env| {
         let raw = app.activity_as_ptr().cast();

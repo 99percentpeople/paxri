@@ -1,26 +1,24 @@
 //! Android addresses peers by endpoint ID. The on-disk profile retains desktop aliases.
-use std::{collections::BTreeMap, fs, path::Path, sync::Mutex};
+use std::{collections::BTreeMap, path::Path};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use paxri_config::{
     Config, DeviceCapabilities, DevicePlatform, PendingUnpair, file, gui::GuiChange,
 };
 use paxri_native::{EndpointTicket, gateway::{pairing::matches_pairing_generation, peer_ticket}};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use toml_edit::{DocumentMut, Item, TableLike, ser::ValueSerializer};
 
 pub(crate) const CONFIG_FILE: &str = "node.toml";
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Peer {
     pub name: String,
-    #[serde(default)]
     pub platform: DevicePlatform,
     pub capabilities: Option<DeviceCapabilities>,
     pub last_status_change_ms: Option<i64>,
     pub(crate) ticket: EndpointTicket,
     pub(crate) generation: Option<String>,
-    #[serde(skip)]
     pub(crate) conflicting_generations: bool,
 }
 
@@ -33,12 +31,9 @@ impl Peer {
 
 pub type Peers = BTreeMap<String, Peer>;
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SavedDevices {
-    #[serde(default)]
     pub pending_unpairs: BTreeMap<String, PendingUnpair>,
-    // Earlier Android releases used endpoint IDs as top-level JSON keys.
-    #[serde(flatten)]
     pub peers: Peers,
 }
 
@@ -224,56 +219,8 @@ pub(crate) fn save(path: &Path, expected: &SavedDevices, next: &SavedDevices) ->
     })
 }
 
-#[derive(Default, Deserialize)]
-pub(crate) struct LegacyPreferences {
-    pub device_name: Option<String>,
-    pub zoom: Option<f32>,
-}
-
-pub(crate) fn load(dir: &Path, preferences: Option<&LegacyPreferences>) -> Result<Config> {
-    // UI attachment and service startup may overlap in a single Android process.
-    static MIGRATION: Mutex<()> = Mutex::new(());
-    let _guard = MIGRATION.lock().unwrap();
-    let path = dir.join(CONFIG_FILE);
-    let legacy_gui = dir.join("gui.toml");
-    if !path.try_exists()? && legacy_gui.try_exists()? {
-        fs::rename(legacy_gui, &path)?;
-    }
-    let font_path = dir.join("terminal-font-size");
-    let font_size = match fs::read_to_string(&font_path) {
-        Ok(text) => text
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| paxri_config::gui::TerminalAppearance::FONT_SIZES.contains(v)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    let legacy_path = dir.join("peers.json");
-    let legacy = match fs::read(&legacy_path) {
-        Ok(bytes) => Some(
-            serde_json::from_slice::<SavedDevices>(&bytes).context("Reading legacy peers.json")?,
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    let config = file::edit_node(&path, |doc, config| {
-        if config.device_name.is_none()
-            && let Some(name) = preferences
-                .and_then(|p| p.device_name.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            file::edit_device_name(doc, Some(name));
-        }
-        if config.gui.terminal.font_size.is_none() && font_size.is_some() {
-            file::edit_gui(doc, GuiChange::FontSize(font_size))?;
-        }
-        if config.gui.terminal.zoom.is_none()
-            && let Some(zoom) = preferences.and_then(|p| p.zoom)
-        {
-            file::edit_gui(doc, GuiChange::Zoom(Some(zoom)))?;
-        }
+pub(crate) fn load(dir: &Path) -> Result<Config> {
+    file::edit_node(&dir.join(CONFIG_FILE), |doc, config| {
         if config.gui.keybar.is_none() {
             file::edit_gui(doc, GuiChange::Keybar(Default::default()))?;
         }
@@ -281,44 +228,6 @@ pub(crate) fn load(dir: &Path, preferences: Option<&LegacyPreferences>) -> Resul
         if !native.contains_key("upnp") {
             native.insert("upnp", toml_edit::value(false));
         }
-        let deadline_ms = paxri_native::gateway::unpair::new_deadline_ms();
-        file::initialize_unpair_deadlines(doc, deadline_ms)?;
-        let Some(legacy) = &legacy else {
-            return Ok(());
-        };
-        let old = SavedDevices::read(config)?;
-        let mut next = old.clone();
-        for (id, peer) in &legacy.peers {
-            ensure!(
-                peer.ticket.endpoint_addr().id.to_string() == *id,
-                "Legacy ticket does not match {id}"
-            );
-            if !old.peers.contains_key(id) && !old.pending_unpairs.contains_key(id) {
-                next.peers.insert(id.clone(), peer.clone());
-            }
-        }
-        for (id, notice) in &legacy.pending_unpairs {
-            let ticket: EndpointTicket = notice
-                .ticket
-                .parse()
-                .context("Invalid pending unpair ticket")?;
-            ensure!(
-                ticket.endpoint_addr().id.to_string() == *id,
-                "Legacy unpair ticket does not match {id}"
-            );
-            if !old.peers.contains_key(id) && !old.pending_unpairs.contains_key(id) {
-                let mut notice = notice.clone();
-                notice.expires_at_ms.get_or_insert(deadline_ms);
-                next.pending_unpairs.insert(id.clone(), notice);
-            }
-        }
-        edit_devices(doc, config, &old, &next)
-    })?;
-    if font_path.try_exists()? {
-        fs::remove_file(font_path)?;
-    }
-    if legacy.is_some() {
-        fs::remove_file(legacy_path).context("Removing migrated peers.json")?;
-    }
-    Ok(config)
+        Ok(())
+    })
 }
