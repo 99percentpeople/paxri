@@ -180,11 +180,16 @@ impl ForwardStatus {
     }
 }
 
+pub const PAIRING_CODE_LIFETIME: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PairingStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_unpairs: Vec<String>,
     pub code: Option<String>,
+    /// Local gateway clock, in Unix milliseconds. Present with a time-limited invitation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_expires_at_ms: Option<i64>,
     pub incoming: Vec<PairingPeer>,
     pub outgoing: Option<String>,
     pub message: Option<String>,

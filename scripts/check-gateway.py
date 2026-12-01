@@ -591,6 +591,7 @@ def check_pairing(root, keys, call, start, target_port, wait):
     saved = config_path.read_text()
     expires_ms = int(next(line.removeprefix(expiry_key) for line in saved.splitlines() if line.startswith(expiry_key)))
     assert started_ms + 60_000 <= expires_ms <= time.time_ns() // 1_000_000 + 60_000
+    assert status("host")["pairing"]["code_expires_at_ms"] == expires_ms
     call("spare", "pair", "join", old)
     wait("host", lambda s: any(p["device_id"] == spare for p in s["pairing"]["incoming"]))
     # No host status reader is needed to invalidate a captured invitation.
@@ -602,6 +603,7 @@ def check_pairing(root, keys, call, start, target_port, wait):
     try:
         unavailable = status("host")["pairing"]
         assert unavailable["code"] is None and "Configuration changed on disk" in unavailable["message"]
+        assert unavailable.get("code_expires_at_ms") is None
         assert any(p["device_id"] == spare for p in unavailable["incoming"])
     finally:
         config_path.write_bytes(original)
@@ -609,6 +611,7 @@ def check_pairing(root, keys, call, start, target_port, wait):
         renewed = list(pool.map(lambda _: call("host", "pair", "code"), range(4)))
     fresh = renewed[0]
     assert len(set(renewed)) == 1 and fresh != old
+    assert status("host")["pairing"]["code_expires_at_ms"] > expires_ms
     assert call("host", "pair", "qr", "--svg") != old_qr
     call("host", "pair", "accept", spare)
     wait("spare", lambda s: keys["host"] in s["peers"].values())

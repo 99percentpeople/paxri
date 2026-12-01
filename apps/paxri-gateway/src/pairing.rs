@@ -1,6 +1,6 @@
 use super::{Gateway, settings::PeerUpdate};
 use anyhow::{Context, Result, ensure};
-use paxri_control::{PairingPeer, PairingStatus};
+use paxri_control::{PAIRING_CODE_LIFETIME, PairingPeer, PairingStatus};
 use paxri_core::connection::unix_time_ms;
 use paxri_native::{
     EndpointTicket,
@@ -18,8 +18,6 @@ pub(super) fn random_id() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-const CODE_LIFETIME: Duration = Duration::from_secs(60);
-
 struct PairingCode {
     token: String,
     expires_at_ms: i64,
@@ -30,14 +28,14 @@ impl PairingCode {
     fn new(token: String) -> Self {
         Self {
             token,
-            expires_at_ms: unix_time_ms().saturating_add(CODE_LIFETIME.as_millis() as i64),
-            expires_at: Instant::now() + CODE_LIFETIME,
+            expires_at_ms: unix_time_ms().saturating_add(PAIRING_CODE_LIFETIME.as_millis() as i64),
+            expires_at: Instant::now() + PAIRING_CODE_LIFETIME,
         }
     }
 
     fn restore(token: String, expires_at_ms: i64) -> Option<Self> {
         let remaining = expires_at_ms.saturating_sub(unix_time_ms());
-        if !(1..=CODE_LIFETIME.as_millis() as i64).contains(&remaining) {
+        if !(1..=PAIRING_CODE_LIFETIME.as_millis() as i64).contains(&remaining) {
             return None;
         }
         Some(Self {
@@ -117,7 +115,8 @@ impl Pairings {
 
     pub(super) fn status(&mut self, config: &paxri_config::Config) -> PairingStatus {
         self.prune();
-        let now = paxri_core::connection::unix_time_ms();
+        let now = unix_time_ms();
+        let code = self.current_invitation(config);
         PairingStatus {
             pending_unpairs: config
                 .pending_unpairs
@@ -125,7 +124,8 @@ impl Pairings {
                 .filter(|notice| notice.expires_at_ms > now)
                 .map(|p| p.name.clone())
                 .collect(),
-            code: self.current_invitation(config),
+            code_expires_at_ms: code.as_ref().and(config.pairing_code_expires_at_ms),
+            code,
             incoming: self
                 .visible_requests()
                 .map(|(id, p)| PairingPeer {
@@ -561,7 +561,7 @@ mod tests {
         let (_, other) = pending("Laptop", "first")?;
         let mut pairings = Pairings { code: Some(PairingCode::new("old".into())), ..Default::default() };
         let first = submit(&mut pairings, &phone.peer, "first", "old");
-        tokio::time::advance(CODE_LIFETIME).await;
+        tokio::time::advance(PAIRING_CODE_LIFETIME).await;
         assert!(matches!(submit(&mut pairings, &other.peer, "first", "old").try_recv()?, Decision::Rejected(_)));
 
         drop(first);

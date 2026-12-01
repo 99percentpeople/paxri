@@ -5,12 +5,14 @@ use crate::{
     components::{
         Button,
         ButtonVariant::{Ghost, Primary, Secondary},
-        Dialog, DialogContent, DialogMode, DialogSuccess, Icon, ListItem, Ui, actions, heading,
+        Dialog, DialogContent, DialogMode, DialogSuccess, Icon, ListItem, Ui, actions, heading, tooltip,
     },
+    theme::{TextRole, TypographyExt},
 };
 use gpui::{prelude::*, *};
-use paxri_control::{Command, DevicePlatform, PairingPeer, PairingStatus, Status};
-use paxri_ui::components::{ListState, ListView};
+use paxri_control::{Command, DevicePlatform, PAIRING_CODE_LIFETIME, PairingPeer, PairingStatus, Status};
+use paxri_ui::components::{ListState, ListView, single_line};
+use std::time::Duration;
 
 #[derive(PartialEq, Eq)]
 pub(crate) enum DevicesPane {
@@ -206,8 +208,12 @@ impl Dashboard {
             .border_color(rgb(ui.colors.border))
             .bg(rgb(ui.colors.card))
             .child(
-                ListItem::new(self.local_name.clone())
-                    .leading(ui.device_icon(DevicePlatform::current())),
+                div().min_w_0().flex().items_center().gap_2().py_2()
+                    .child(ui.device_icon(DevicePlatform::current()))
+                    .child(single_line(div()).text_role(TextRole::Subtitle).child(self.local_name.clone()))
+                    .when_some(pairing.code_expires_at_ms, |row, expires_at_ms| {
+                        row.child(PairingCountdown { expires_at_ms })
+                    }),
             )
             .when_some(self.pairing_qr.clone(), |column, qr| {
                 column.child(div().w_full().flex().justify_center().child(pairing_qr(qr)))
@@ -360,6 +366,51 @@ impl Dashboard {
                 })),
         );
         ui.labeled("Your pairing code", code).min_w_0().flex_none()
+    }
+}
+
+#[derive(IntoElement)]
+struct PairingCountdown {
+    expires_at_ms: i64,
+}
+
+impl RenderOnce for PairingCountdown {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Drop the ticking task with the invitation view when the dialog closes.
+        window.use_keyed_state("pairing-code-clock", cx, |_, cx: &mut Context<Task<()>>| {
+            cx.spawn(async move |clock, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if clock.update(cx, |_, cx| cx.notify()).is_err() { break; }
+                }
+            })
+        });
+        let lifetime_ms = PAIRING_CODE_LIFETIME.as_millis() as i64;
+        let remaining_ms = self.expires_at_ms.saturating_sub(paxri_control::unix_time_ms()).clamp(0, lifetime_ms);
+        let fraction = remaining_ms as f32 / lifetime_ms as f32;
+        let seconds = (remaining_ms + 999) / 1000;
+        let ui = Ui::new(window, cx);
+        let fill = rgb(ui.colors.primary.background);
+        div().id("pairing-code-countdown").size(px(18.)).flex_none().rounded_full()
+            .role(Role::Timer)
+            .aria_label(format!("Pairing code expires in {seconds} seconds"))
+            .tooltip(tooltip("Time remaining on this pairing code".into()))
+            .bg(if remaining_ms == lifetime_ms { fill } else { rgb(ui.colors.border) })
+            .when(remaining_ms > 0 && remaining_ms < lifetime_ms, |circle| {
+                circle.child(canvas(|_, _, _| (), move |bounds, _, window, _| {
+                    let center = bounds.center();
+                    let radius = bounds.size.width / 2.;
+                    let angle = (1. - fraction) * std::f32::consts::TAU;
+                    let mut sector = PathBuilder::fill();
+                    sector.move_to(center);
+                    sector.line_to(point(center.x + radius * angle.sin(), center.y - radius * angle.cos()));
+                    sector.arc_to(point(radius, radius), px(0.), fraction > 0.5, true, point(center.x, center.y - radius));
+                    sector.close();
+                    if let Ok(path) = sector.build() {
+                        window.paint_path(path, fill);
+                    }
+                }).size_full())
+            })
     }
 }
 
