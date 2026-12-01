@@ -2,7 +2,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use terminal::Terminal;
 use paxri_ui::{
-    components::directory::{SessionLocation, named_session_entries},
+    components::directory::{SessionEntries, SessionListRequest, named_session_entries},
     terminal::title::next_session_number,
 };
 
@@ -11,7 +11,7 @@ pub(crate) struct PeerSessions {
     pub(crate) title_scope: String,
     last_number: usize,
     pub(crate) hosted: Vec<SessionKey>,
-    pub(crate) listing: bool,
+    pub(crate) listing: SessionListRequest<u64>,
     pub(crate) list_failed: bool,
     pub(crate) listed: bool,
     pub(crate) list_revision: u64,
@@ -184,9 +184,9 @@ impl Dashboard {
         &self,
         peer: &SharedString,
         cx: &App,
-    ) -> Vec<(SessionKey, SharedString, SessionLocation)> {
+    ) -> SessionEntries<()> {
         let Some(sessions) = self.terminal_sessions.get(peer) else {
-            return Vec::new();
+            return BTreeMap::new();
         };
         let hosted = sessions.hosted.iter().filter(|_| self.can_open_shell(peer)).copied();
         let name: SharedString = self.status.as_ref().map_or(peer.as_ref(), |s| s.peer_display_name(peer)).to_owned().into();
@@ -202,9 +202,6 @@ impl Dashboard {
             hosted,
             local,
         )
-            .into_iter()
-            .map(|(key, (title, state, _))| (key, title, state))
-            .collect()
     }
 
     fn register_terminal(

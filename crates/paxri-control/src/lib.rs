@@ -497,13 +497,21 @@ async fn read<T: DeserializeOwned>(socket: &mut (impl AsyncRead + Unpin)) -> Res
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-async fn write<T: Serialize>(socket: &mut (impl AsyncWrite + Unpin), value: &T) -> Result<()> {
+fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value)?;
     ensure!(bytes.len() <= MAX_FRAME, "management response too large");
+    Ok(bytes)
+}
+
+async fn write_bytes(socket: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()> {
     socket.write_u32(bytes.len() as u32).await?;
-    socket.write_all(&bytes).await?;
+    socket.write_all(bytes).await?;
     socket.flush().await?;
     Ok(())
+}
+
+async fn write<T: Serialize>(socket: &mut (impl AsyncWrite + Unpin), value: &T) -> Result<()> {
+    write_bytes(socket, &encode(value)?).await
 }
 
 pub async fn receive(socket: &mut Stream) -> Result<Command> {
@@ -566,16 +574,14 @@ pub async fn peer_status(path: &Path, peer: &str, check: bool) -> Result<PeerSta
 }
 
 pub async fn request(path: &Path, command: Command) -> Result<Status> {
-    let deadline = if matches!(
-        command,
+    let deadline = match &command {
+        Command::ListForwards | Command::ManagePeerForward { action: PeerForward::List, .. } =>
+            paxri_core::request::QUERY_TIMEOUT + DEADLINE,
         Command::ReconnectPeer { .. }
-            | Command::Unpair { .. }
-            | Command::ListForwards
-            | Command::ManagePeerForward { .. }
-    ) {
-        Duration::from_secs(30)
-    } else {
-        DEADLINE
+        | Command::CancelPairing
+        | Command::Unpair { .. }
+        | Command::ManagePeerForward { .. } => Duration::from_secs(30),
+        _ => DEADLINE,
     };
     let (_stream, mut status) = begin::<Status>(path, command, deadline).await?;
     status.ipc_path = Some(path.to_owned());
@@ -627,7 +633,12 @@ pub async fn copy_files(
 }
 
 pub async fn managed_terminal(path: &Path, peer: String, action: terminal::managed::Request) -> Result<(Stream, Vec<terminal::managed::Key>)> {
-    begin(path, Command::ManagedTerminal { peer, action }, Duration::from_secs(25)).await
+    let deadline = if matches!(action, terminal::managed::Request::List) {
+        paxri_core::request::QUERY_TIMEOUT + DEADLINE
+    } else {
+        Duration::from_secs(25)
+    };
+    begin(path, Command::ManagedTerminal { peer, action }, deadline).await
 }
 
 /// Open a native interactive terminal. After the reply, IPC carries terminal frames directly.

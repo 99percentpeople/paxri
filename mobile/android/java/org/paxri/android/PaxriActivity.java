@@ -42,7 +42,7 @@ public final class PaxriActivity extends GpuiInputActivity {
     private static native void activityVisibilityChanged(boolean visible);
     private static native void activityFinishing();
     private static native void batteryStatusChanged(boolean unrestricted);
-    private static native void deviceNameChanged(String name, String model);
+    private static native void deviceNameChanged(String systemName);
     private static native void submitCode(String code);
     private static native void systemTextSizeChanged(float size);
     private static native void insetsChanged(float left, float top, float right, float bottom);
@@ -99,13 +99,20 @@ public final class PaxriActivity extends GpuiInputActivity {
     private native boolean terminalShortcut(long session, int modifiers, String key, boolean hasSelection);
     private final android.util.SparseBooleanArray shortcutKeys = new android.util.SparseBooleanArray();
 
-    public float terminalZoom() {
+    public String legacyPreferences() throws org.json.JSONException {
         android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
-        return prefs.getFloat("terminal_zoom", prefs.getFloat("window_zoom", 1f));
+        org.json.JSONObject values = new org.json.JSONObject();
+        if (prefs.contains(DEVICE_NAME_OVERRIDE)) {
+            values.put("device_name", prefs.getString(DEVICE_NAME_OVERRIDE, ""));
+        }
+        String zoom = prefs.contains("terminal_zoom") ? "terminal_zoom" : "window_zoom";
+        if (prefs.contains(zoom)) values.put("zoom", (double)prefs.getFloat(zoom, 1f));
+        return values.toString();
     }
 
-    public void saveTerminalZoom(float scale) {
-        getPreferences(MODE_PRIVATE).edit().putFloat("terminal_zoom", scale).apply();
+    public boolean clearLegacyPreferences() {
+        return getPreferences(MODE_PRIVATE).edit()
+                .remove(DEVICE_NAME_OVERRIDE).remove("terminal_zoom").remove("window_zoom").commit();
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
@@ -171,16 +178,7 @@ public final class PaxriActivity extends GpuiInputActivity {
     }
 
     private void publishDeviceName() {
-        String name = getPreferences(MODE_PRIVATE).getString(DEVICE_NAME_OVERRIDE, "");
-        deviceNameChanged(name, systemDeviceName());
-    }
-
-    public void saveDeviceName(String name) {
-        android.content.SharedPreferences.Editor editor = getPreferences(MODE_PRIVATE).edit();
-        if (name.isEmpty()) editor.remove(DEVICE_NAME_OVERRIDE);
-        else editor.putString(DEVICE_NAME_OVERRIDE, name);
-        editor.apply();
-        publishDeviceName();
+        deviceNameChanged(systemDeviceName());
     }
 
     public boolean isBatteryUnrestricted() {

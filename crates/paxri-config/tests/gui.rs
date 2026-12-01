@@ -83,6 +83,7 @@ fn editing_one_gui_key_preserves_siblings_comments_and_gateway_data() {
         GuiChange::CursorShape(CursorShape::Bar),
         GuiChange::FontFamily("Cascadia Mono".to_owned()),
         GuiChange::FontSize(Some(12.5)),
+        GuiChange::Zoom(Some(1.5)),
         GuiChange::LineHeight(Some(24)),
         GuiChange::LetterSpacing(-1),
         GuiChange::BlinkCursor(true),
@@ -100,12 +101,14 @@ fn editing_one_gui_key_preserves_siblings_comments_and_gateway_data() {
     assert!(gui.terminal.blink_cursor);
     assert_eq!(gui.terminal.font_family, "Cascadia Mono");
     assert_eq!(gui.terminal.font_size, Some(12.5));
+    assert_eq!(gui.terminal.zoom, Some(1.5));
     assert_eq!(gui.terminal.line_height, Some(24));
     assert_eq!(gui.terminal.letter_spacing, -1);
-    for invalid in [GuiChange::FontSize(Some(31.)), GuiChange::FontSize(Some(f32::NAN)), GuiChange::LineHeight(Some(0)), GuiChange::LetterSpacing(5)] {
+    for invalid in [GuiChange::Zoom(Some(0.)), GuiChange::Zoom(Some(f32::NAN)), GuiChange::FontSize(Some(31.)), GuiChange::FontSize(Some(f32::NAN)), GuiChange::LineHeight(Some(0)), GuiChange::LetterSpacing(5)] {
         assert!(set_gui(&file, invalid, false).is_err());
     }
     assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    assert_eq!(set_gui(&file, GuiChange::Zoom(None), false).unwrap().terminal.zoom, None);
     let automatic = set_gui(&file, GuiChange::LineHeight(None), false).unwrap();
     assert!((automatic.terminal.row_height(12.5) - 15.).abs() < 0.001);
     let reset = set_gui(&file, GuiChange::FontSize(None), false).unwrap();

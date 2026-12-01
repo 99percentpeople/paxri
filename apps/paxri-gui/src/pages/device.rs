@@ -137,7 +137,7 @@ impl Dashboard {
                 let expected = id.clone();
                 let body = div().flex().flex_col().gap_2()
                     .child(format!("Unpair this device and {display_name}?"))
-                    .child(ui.muted("Active connections close immediately. Both gateways remove forwarding rules for this pairing. Offline peers sync when reachable."));
+                    .child(ui.muted("This device closes its connections and removes the pairing and its forwarding rules. It tries to notify the other device for up to two minutes."));
                 DialogContent::new(body, "Cancel").action(
                     ui.button(Destructive, "confirm-unpair", "Unpair device")
                         .on_click(cx.listener(move |v, _, w, cx| {

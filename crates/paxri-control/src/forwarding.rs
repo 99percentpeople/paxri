@@ -1,7 +1,7 @@
 //! Only forwarding operations are accepted on a peer management stream.
-use super::{Direction, ForwardStatus, read, write};
+use super::{Direction, ForwardStatus, encode, read, write, write_bytes};
 use anyhow::{Context, Result};
-use paxri_core::{PeerSession, StreamKind};
+use paxri_core::{PeerSession, StreamKind, request::{self, QueryTransport}};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -61,17 +61,34 @@ pub async fn exchange(
 }
 
 /// Query the peer over its authenticated session and express returned routes from the caller's side.
-pub async fn query(owner: &str, session: impl PeerSession, op: PeerForward) -> Result<Rules> {
-    let mut rules = tokio::time::timeout(Duration::from_secs(8), async {
-        let mut stream = session.open(StreamKind::ForwardRules).await?;
-        exchange(&mut stream, &op).await
-    })
-    .await
-    .context("Peer forwarding request timed out")?
-    .with_context(|| format!("Could not manage forwards on {owner}"))?;
+pub async fn query<T: QueryTransport>(
+    transport: &T, owner: &str, session: T::Session, op: PeerForward,
+) -> Result<Rules> {
+    let mut rules = if matches!(op, PeerForward::List) {
+        request::read_only(transport, &session.peer_id(), StreamKind::ForwardRules, |mut stream| async move {
+            exchange(&mut stream, &PeerForward::List).await
+        }).await
+    } else {
+        change_once(session, &op).await
+    }.with_context(|| format!("Could not manage forwards on {owner}"))?;
     for rule in rules.values_mut() {
         rule.direction = rule.direction.opposite();
         rule.peer = owner.to_owned();
     }
     Ok(rules)
+}
+
+async fn change_once(session: impl PeerSession, op: &PeerForward) -> Result<Rules> {
+    use tokio::time::{Instant, timeout_at};
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let bytes = encode(op)?;
+    let mut stream = timeout_at(deadline, session.open(StreamKind::ForwardRules))
+        .await.context("Peer forwarding request timed out before sending")??;
+    let reply: Result<Rules, String> = timeout_at(deadline, async {
+        write_bytes(&mut stream, &bytes).await?;
+        read(&mut stream).await
+    }).await.context("Peer forwarding request timed out").and_then(|r| r)
+        .context("Remote forwarding outcome unknown. Refresh the rules before retrying")?;
+    reply.map_err(anyhow::Error::msg)
 }

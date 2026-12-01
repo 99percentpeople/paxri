@@ -728,11 +728,20 @@ async fn handle_client(
     }
     match command {
         Command::ListForwards => {
-            let status = forward_management::list(&gateway).await;
+            use tokio::io::AsyncReadExt;
+            let status = tokio::select! {
+                status = forward_management::list(&gateway) => status,
+                _ = socket.read_u8() => return Ok(()),
+            };
             paxri_control::respond(&mut socket, Ok(status)).await
         }
         Command::ManagePeerForward { owner, action } => {
-            let result = forward_management::change(&gateway, &owner, action).await;
+            use tokio::io::AsyncReadExt;
+            let listing = matches!(action, paxri_control::PeerForward::List);
+            let result = tokio::select! {
+                result = forward_management::change(&gateway, &owner, action) => result,
+                _ = socket.read_u8(), if listing => return Ok(()),
+            };
             paxri_control::respond(&mut socket, result).await
         }
         Command::Shutdown => {
@@ -856,7 +865,10 @@ async fn handle_client(
                     let ticket = gateway.lock().await.transport.current_ticket();
                     Gateway::refresh_pairing(&gateway, &ticket).await
                 }
-                Command::CancelPairing => gateway.lock().await.pairing.cancel(),
+                Command::CancelPairing => async {
+                    let finished = gateway.lock().await.pairing.cancel()?;
+                    finished.await.context("Pairing task stopped")?.map_err(anyhow::Error::msg)
+                }.await,
                 Command::JoinPairing { code } => {
                     gateway.lock().await.join_pairing(&code, &gateway)
                 }
@@ -894,50 +906,42 @@ async fn handle_client(
             paxri_control::respond(&mut socket, result).await
         }
         Command::ManagedTerminal { peer, action } => {
-            use paxri_terminal::managed::{Request, request, request_with_timeout};
-            let (transport, session, permit) = {
+            use paxri_core::PeerSession;
+            use paxri_terminal::managed::{self, Request};
+            let (transport, access) = {
                 let state = gateway.lock().await;
-                let session = state.transport.online_session(&peer).and_then(|session| {
+                let access = state.transport.online_session(&peer).and_then(|session| {
                     if state.config.peers.get(&peer).and_then(|p| state.device_info_for(p))
                         .is_some_and(|info| !info.capabilities.managed_terminals) {
                         anyhow::bail!("Update the remote gateway to use managed terminal sessions");
                     }
-                    Ok(session)
+                    let permit = state.streams.clone().try_acquire_owned().context("gateway stream limit reached")?;
+                    Ok((session, permit))
                 });
-                (
-                    state.transport.clone(),
-                    session,
-                    state.streams.clone().try_acquire_owned(),
-                )
+                (state.transport.clone(), access)
             };
             drop(management_slot);
-            let opened = async {
-                let permit = permit.context("gateway stream limit reached")?;
-                let session = session?;
-                match request(session.clone(), action).await {
-                    Ok((stream, keys)) => anyhow::Ok((permit, stream, keys)),
-                    Err(error) => {
-                        if error.is::<tokio::time::error::Elapsed>() {
-                            let peer = peer.clone();
-                            tokio::spawn(async move {
-                                let probe = request_with_timeout(
-                                    session.clone(),
-                                    Request::List,
-                                    std::time::Duration::from_secs(3),
-                                )
-                                .await;
-                                if probe.is_err() && transport.retire_session(&peer, &session) {
-                                    transport.refresh_presence();
-                                }
-                            });
-                        }
-                        Err(error)
-                    }
-                }
-            }.await;
-            let (_permit, mut stream, keys) = match opened {
+            let (session, _permit) = match access {
                 Ok(result) => result,
                 Err(e) => return paxri_control::respond::<()>(&mut socket, Err(e)).await,
+            };
+            if matches!(action, Request::List) {
+                use tokio::io::AsyncReadExt;
+                let id = session.peer_id();
+                let result = tokio::select! {
+                    keys = managed::list(transport.as_ref(), &id) => keys,
+                    _ = socket.read_u8() => return Ok(()),
+                };
+                return paxri_control::respond(&mut socket, result).await;
+            }
+            let (mut stream, keys) = match managed::request(session.clone(), action).await {
+                Ok(result) => result,
+                Err(error) => {
+                    if error.is::<tokio::time::error::Elapsed>() {
+                        transport.start_connection_probe(&session);
+                    }
+                    return paxri_control::respond::<()>(&mut socket, Err(error)).await;
+                }
             };
             paxri_control::respond(&mut socket, Ok(keys)).await?;
             if matches!(action, Request::Create(..) | Request::Attach(..)) {
@@ -1009,7 +1013,7 @@ async fn handle_client(
                 let session = transport.session(&peer).await?;
                 let result = match open {
                     Command::OpenTerminal { size, .. } => {
-                        terminal::open_shell(session.clone(), size).await
+                        terminal::open_shell(transport.as_ref(), &session.peer_id(), size).await
                     }
                     Command::Exec {
                         size, invocation, ..
@@ -1023,19 +1027,7 @@ async fn handle_client(
                 if let Err(ref error) = result
                     && error.is::<tokio::time::error::Elapsed>()
                 {
-                    let transport = transport.clone();
-                    let session = session.clone();
-                    tokio::spawn(async move {
-                        let probe = paxri_terminal::managed::request_with_timeout(
-                            session.clone(),
-                            paxri_terminal::managed::Request::List,
-                            std::time::Duration::from_secs(3),
-                        )
-                        .await;
-                        if probe.is_err() && transport.retire_session(&peer, &session) {
-                            transport.refresh_presence();
-                        }
-                    });
+                    transport.start_connection_probe(&session);
                 }
                 result
             };
@@ -1095,9 +1087,10 @@ async fn run(
     } else {
         None
     };
-    let text = std::fs::read_to_string(&options.config)
-        .with_context(|| format!("read {}", options.config.display()))?;
-    let config = Arc::new(paxri_config::parse(&text).map_err(anyhow::Error::msg)?);
+    let (text, config) = paxri_config::file::read_gateway(
+        &options.config, paxri_native::gateway::unpair::new_deadline_ms(),
+    )?;
+    let config = Arc::new(config);
     let key = if options.user_managed {
         paxri_native::identity::init(&options.key)?
     } else {

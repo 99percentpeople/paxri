@@ -56,11 +56,14 @@ pub struct TerminalAppearance {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_size: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub line_height: Option<u8>,
     pub letter_spacing: i8,
 }
 
 impl TerminalAppearance {
+    pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.5..=2.;
     pub const FONT_SIZES: std::ops::RangeInclusive<f32> = 8.0..=30.0;
     pub const DEFAULT_FONT_SIZE: f32 = if cfg!(target_os = "android") {
         12.
@@ -87,6 +90,9 @@ impl TerminalAppearance {
     pub const LETTER_SPACINGS: std::ops::RangeInclusive<i8> = -1..=4;
 
     pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.zoom.is_some_and(|v| !Self::ZOOM_RANGE.contains(&v)) {
+            return Err("gui.terminal.zoom must be between 0.5 and 2".into());
+        }
         if self
             .font_size
             .is_some_and(|v| !Self::FONT_SIZES.contains(&v))
@@ -117,6 +123,7 @@ impl Default for TerminalAppearance {
             blink_cursor: false,
             font_family: String::new(),
             font_size: None,
+            zoom: None,
             line_height: None,
             letter_spacing: 0,
         }
@@ -155,6 +162,7 @@ pub enum GuiChange {
     BlinkCursor(bool),
     FontFamily(String),
     FontSize(Option<f32>),
+    Zoom(Option<f32>),
     LineHeight(Option<u8>),
     LetterSpacing(i8),
     Keybar(KeybarSettings),

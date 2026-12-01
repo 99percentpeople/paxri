@@ -18,18 +18,6 @@ pub(super) enum PeerUpdate<'a> {
     Pair(Option<&'a str>),
 }
 
-fn clear_pending(doc: &mut DocumentMut, id: &str) {
-    if let Some(table) = doc
-        .get_mut("pending_unpairs")
-        .and_then(|v| v.as_table_like_mut())
-    {
-        table.remove(id);
-        if table.is_empty() {
-            doc.remove("pending_unpairs");
-        }
-    }
-}
-
 pub struct SettingsFile {
     pub path: PathBuf,
     pub text: String,
@@ -95,7 +83,7 @@ impl SettingsFile {
                     peer.remove("pairing_id");
                 }
             }
-            clear_pending(&mut doc, &id.to_ascii_lowercase());
+            paxri_config::file::clear_pending(&mut doc, &id.to_ascii_lowercase());
         }
         checked_document(doc)
     }
@@ -107,37 +95,16 @@ impl SettingsFile {
         pending: Option<(&str, &paxri_config::PendingUnpair)>,
     ) -> Result<(String, Config)> {
         let mut doc: DocumentMut = self.text.parse()?;
-        let peers = subtable(doc.as_table_mut(), "peers")?;
-        for alias in aliases {
-            ensure!(
-                peers.remove(alias).is_some(),
-                "Unknown paired device {alias}"
-            );
-        }
-        if !forwards.is_empty() {
-            let rules = subtable(doc.as_table_mut(), "forwards")?;
-            for name in forwards {
-                rules.remove(name);
-            }
-        }
+        paxri_config::file::remove_peers(&mut doc, aliases.iter().copied(), forwards.iter().map(String::as_str))?;
         if let Some((id, notice)) = pending {
-            let queue = subtable(doc.as_table_mut(), "pending_unpairs")?;
-            let entry = subtable(queue, id)?;
-            entry.insert("request_id", value(&notice.request_id));
-            entry.insert("ticket", value(&notice.ticket));
-            entry.insert("name", value(&notice.name));
-            if let Some(generation) = &notice.pairing_id {
-                entry.insert("pairing_id", value(generation));
-            } else {
-                entry.remove("pairing_id");
-            }
+            paxri_config::file::edit_pending(&mut doc, id, notice)?;
         }
         checked_document(doc)
     }
 
     pub fn confirm_unpair(&self, id: &str) -> Result<(String, Config)> {
         let mut doc: DocumentMut = self.text.parse()?;
-        clear_pending(&mut doc, id);
+        paxri_config::file::clear_pending(&mut doc, id);
         checked_document(doc)
     }
 

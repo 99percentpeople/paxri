@@ -388,40 +388,23 @@ impl MobileGateway {
             let guard = self.inner.lock().unwrap();
             (guard.data_dir.clone(), guard.sink.clone())
         };
-        let Some(dir) = dir else {
-            let err = "App storage unavailable".to_owned();
-            self.publish_status(GatewayStatus::Failed(err.clone()));
-            sink.send(Update::Error(err)).await;
-            return;
-        };
+        self.start_client(dir, sink).await;
+    }
 
-        let relay_url = match crate::settings::load_dir(&dir) {
-            Ok(local) => {
-                self.inner.lock().unwrap().policy = GatewayPolicy::from(&local.gateway);
-                local
-                    .native
-                    .relay_url
-                    .as_ref()
-                    .map(|url| url.as_str().to_owned())
-            }
-            Err(error) => {
-                log::warn!("Reading node.toml before gateway start: {error:#}");
-                None
-            }
-        };
-
-        let start_result = Client::start(
-            &dir,
-            relay_url.clone(),
-            sink.clone(),
-            |paired_count, connected_count| {
-                GATEWAY.on_connections_changed(paired_count, connected_count);
-            },
-        )
-        .await;
-
-        match start_result {
-            Ok(client) => {
+    async fn start_client(&self, dir: Option<PathBuf>, sink: UpdateSink) {
+        let result = async {
+            let dir = dir.ok_or_else(|| anyhow::anyhow!("App storage unavailable"))?;
+            let profile = crate::profile::load(&dir, None)?;
+            self.inner.lock().unwrap().policy = GatewayPolicy::from(&profile.gateway);
+            crate::DEVICE_NAME.send_modify(|names| names.custom = profile.device_name.clone().unwrap_or_default());
+            let relay_url = profile.native.relay_url.as_ref().map(ToString::to_string);
+            let client = Client::start(&dir, profile, sink.clone(), |paired, connected| {
+                GATEWAY.on_connections_changed(paired, connected);
+            }).await?;
+            Ok::<_, anyhow::Error>((client, relay_url))
+        }.await;
+        match result {
+            Ok((client, relay_url)) => {
                 let peers = client.list().await;
                 let status = GatewayStatus::Running {
                     device_id: client.device_id().to_owned(),
@@ -429,10 +412,7 @@ impl MobileGateway {
                     connected_count: 0,
                     paired_count: peers.len(),
                 };
-                {
-                    let mut guard = self.inner.lock().unwrap();
-                    guard.client = Some(client.clone());
-                }
+                self.inner.lock().unwrap().client = Some(client.clone());
                 self.publish_status(status);
                 sink.send(Update::Ready(client, peers)).await;
             }
@@ -476,59 +456,7 @@ impl MobileGateway {
             client.shutdown().await;
         }
 
-        let Some(dir) = dir else {
-            let err = "App storage unavailable".to_owned();
-            self.publish_status(GatewayStatus::Failed(err.clone()));
-            sink.send(Update::Error(err)).await;
-            return;
-        };
-
-        let relay_url = match crate::settings::load_dir(&dir) {
-            Ok(local) => {
-                self.inner.lock().unwrap().policy = GatewayPolicy::from(&local.gateway);
-                local
-                    .native
-                    .relay_url
-                    .as_ref()
-                    .map(|url| url.as_str().to_owned())
-            }
-            Err(error) => {
-                log::warn!("Reading node.toml before gateway restart: {error:#}");
-                None
-            }
-        };
-
-        match Client::start(
-            &dir,
-            relay_url.clone(),
-            sink.clone(),
-            |paired_count, connected_count| {
-                GATEWAY.on_connections_changed(paired_count, connected_count);
-            },
-        )
-        .await
-        {
-            Ok(client) => {
-                let peers = client.list().await;
-                let status = GatewayStatus::Running {
-                    device_id: client.device_id().to_owned(),
-                    relay_url,
-                    connected_count: 0,
-                    paired_count: peers.len(),
-                };
-                {
-                    let mut guard = self.inner.lock().unwrap();
-                    guard.client = Some(client.clone());
-                }
-                self.publish_status(status);
-                sink.send(Update::Ready(client, peers)).await;
-            }
-            Err(error) => {
-                let message = format!("{error:#}");
-                self.publish_status(GatewayStatus::Failed(message.clone()));
-                sink.send(Update::Error(message)).await;
-            }
-        }
+        self.start_client(dir, sink).await;
     }
 
     fn on_connections_changed(&self, paired_count: usize, connected_count: usize) {

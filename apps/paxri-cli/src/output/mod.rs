@@ -177,9 +177,6 @@ pub(super) fn pairing(pairing: &PairingStatus) -> String {
             rows,
         );
     }
-    if !pairing.pending_unpairs.is_empty() {
-        report.line(&format!("Awaiting unpair confirmation: {}", pairing.pending_unpairs.join(", ")));
-    }
     if let Some(id) = &pairing.outgoing {
         report.line(&format!(
             "Waiting for approval from {}",

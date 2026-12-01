@@ -8,46 +8,9 @@ use paxri_ui::{
 };
 use std::path::{Path, PathBuf};
 
-const CONFIG_FILE: &str = "node.toml";
-const LEGACY_GUI_FILE: &str = "gui.toml";
-
-fn config_path(dir: Option<&Path>) -> anyhow::Result<PathBuf> {
-    dir.map(|dir| dir.join(CONFIG_FILE))
+pub(super) fn config_path(dir: Option<&Path>) -> anyhow::Result<PathBuf> {
+    dir.map(|dir| dir.join(profile::CONFIG_FILE))
         .ok_or_else(|| anyhow::anyhow!("App storage unavailable"))
-}
-
-pub(super) fn load_dir(dir: &Path) -> anyhow::Result<file::LocalSettings> {
-    let path = dir.join(CONFIG_FILE);
-    let legacy_gui = path.with_file_name(LEGACY_GUI_FILE);
-    if !path.try_exists()? && legacy_gui.try_exists()? {
-        std::fs::rename(&legacy_gui, &path)?;
-    }
-    let mut settings = if path.try_exists()? {
-        file::read_local(&path)?
-    } else {
-        file::LocalSettings::default()
-    };
-    // Import the previous pinch/stepper preference once. The shared config owns subsequent edits.
-    let legacy = path.with_file_name("terminal-font-size");
-    if settings.gui.terminal.font_size.is_none()
-        && let Ok(text) = std::fs::read_to_string(&legacy)
-        && let Some(size) = text
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| theme::TerminalAppearance::FONT_SIZES.contains(v))
-    {
-        settings.gui = file::set_gui(&path, GuiChange::FontSize(Some(size)), true)?;
-    }
-    if legacy.exists()
-        && let Err(error) = std::fs::remove_file(legacy)
-    {
-        log::warn!("Retiring old font size preference: {error}");
-    }
-    if settings.gui.keybar.is_none() {
-        settings.gui = file::set_gui(&path, GuiChange::Keybar(KeybarSettings::default()), true)?;
-    }
-    Ok(settings)
 }
 
 impl Mobile {
@@ -88,11 +51,12 @@ impl Mobile {
         let value = input.text().trim().to_owned();
         if value != DEVICE_NAME.borrow().custom {
             if let Err(error) =
-                activity_action(&self.android, ActivityAction::SaveDeviceName(&value))
+                config_path(self.data_dir.as_deref()).and_then(|path| file::set_device_name(&path, (!value.is_empty()).then_some(&value)))
             {
-                Toast::show(error, self.window, cx);
+                Toast::show(format!("{error:#}"), self.window, cx);
                 return;
             }
+            DEVICE_NAME.send_modify(|names| names.custom = value.clone());
             Toast::show("Device name saved", self.window, cx);
         }
         self.name_input

@@ -5,6 +5,7 @@ mod forwards;
 mod gateway;
 mod keybar;
 mod navigation;
+mod profile;
 mod sessions;
 mod settings;
 mod touch;
@@ -26,7 +27,7 @@ use paxri_terminal::{Frame, Size as PtySize};
 use paxri_ui::{
     components::{
         ActiveDropdown, DropdownState, Toast, Ui,
-        directory::{DeviceFilters, SessionFilters},
+        directory::{DeviceFilters, SessionFilters, SessionListRequest},
         forwarding::ForwardFilters,
     },
     connections::ConnectionHistory,
@@ -97,7 +98,7 @@ enum Update {
     RetrySession(String, u64),
     History(AttachmentId, Box<Emulator>),
     Output(AttachmentId, Vec<u8>),
-    Hosted(String, Option<Vec<SessionKey>>),
+    Hosted(String, u64, Option<Vec<SessionKey>>),
     EndedHosted(String, SessionKey, Result<(), String>),
     Presence(Presence),
     Reconnected {
@@ -180,7 +181,7 @@ struct Mobile {
     last_session_number: BTreeMap<String, usize>,
     hosted: BTreeMap<String, Vec<SessionKey>>,
     // Each in-flight list tracks sessions that ended after the request started.
-    listing_peers: BTreeMap<String, Vec<SessionKey>>,
+    listing_peers: BTreeMap<String, SessionListRequest<Vec<SessionKey>>>,
     session_list_errors: BTreeSet<String>,
     forward_filters: ForwardFilters,
     device_filters: DeviceFilters,
@@ -222,7 +223,9 @@ impl Mobile {
             self.update_session_fonts();
             cx.notify();
         }
-        if save && let Err(error) = activity_action(&self.android, ActivityAction::SaveZoom(scale))
+        if save && let Err(error) = settings::config_path(self.data_dir.as_deref()).and_then(|path| {
+            paxri_config::file::set_gui(&path, paxri_config::gui::GuiChange::Zoom((scale != 1.).then_some(scale)), true)
+        })
         {
             log::warn!("Saving terminal zoom: {error}");
         }
@@ -828,6 +831,7 @@ impl Mobile {
                     Toast::show("Device unpaired", self.window, cx);
                 }
                 for removed in &removed_peers {
+                    self.listing_peers.remove(removed);
                     self.emit_lifecycle(removed, LifecycleEvent::PeerRemoved, cx);
                     self.lifecycles.remove(removed);
                     if let Err(e) = self.session_names.retain(removed, |_| false) {
@@ -1079,8 +1083,11 @@ impl Mobile {
                 }
                 self.refresh_sessions();
             }
-            Update::Hosted(peer, keys) => {
-                let ended = self.listing_peers.remove(&peer).unwrap_or_default();
+            Update::Hosted(peer, request, keys) => {
+                let Some(ended) = self.listing_peers.get_mut(&peer).and_then(|list| list.finish(request)) else {
+                    return;
+                };
+                self.listing_peers.remove(&peer);
                 if !self.peers.contains_key(&peer) || !self.peer_connection(&peer).is_connected() {
                     return;
                 }
@@ -1317,32 +1324,22 @@ fn android_main(android: AndroidApp) {
     // Load local settings/peers and attach to the process-wide embedded gateway
     // immediately so network bootstrap runs in parallel with Vulkan/GPUI init and
     // survives Activity recreation or closing the window.
-    let (local_settings, settings_error) = match disk.as_deref() {
-        Some(dir) => match settings::load_dir(dir) {
-            Ok(settings) => (settings, None),
-            Err(error) => (
-                paxri_config::file::LocalSettings::default(),
-                Some(format!("Loading settings: {error:#}")),
-            ),
-        },
-        None => (
-            paxri_config::file::LocalSettings::default(),
-            Some("App storage unavailable".to_owned()),
-        ),
+    gpui_mobile::android::jni::install_panic_hook();
+    gpui_mobile::android::jni::init_platform(&android);
+    let loaded = disk.as_deref().ok_or_else(|| anyhow::anyhow!("App storage unavailable"))
+        .and_then(|dir| load_activity_profile(&android, dir))
+        .and_then(|config| Ok((profile::SavedDevices::read(&config)?.peers, config)));
+    let (initial_peers, preferences, gateway_policy, initial_relay, settings_error) = match loaded {
+        Ok((peers, config)) => {
+            DEVICE_NAME.send_modify(|names| names.custom = config.device_name.unwrap_or_default());
+            (peers, config.gui, GatewayPolicy::from(&config.gateway),
+                config.native.relay_url.map(|url| url.to_string()).unwrap_or_default(), None)
+        }
+        Err(error) => (Peers::new(), Default::default(), GatewayPolicy::default(), String::new(),
+            Some(format!("Loading settings: {error:#}"))),
     };
-    let preferences = local_settings.gui;
-    let gateway_policy = GatewayPolicy::from(&local_settings.gateway);
-    let initial_relay = local_settings
-        .native
-        .relay_url
-        .as_ref()
-        .map(|url| url.as_str().to_owned())
-        .unwrap_or_default();
+    let terminal_zoom = preferences.terminal.zoom.unwrap_or(1.);
     *HARDWARE_CONTROLS.lock().unwrap() = preferences.controls.clone();
-    let initial_peers = disk
-        .as_deref()
-        .map(client::load_saved_peers)
-        .unwrap_or_default();
     let (tx, rx) = async_channel::bounded(128);
     let cleanup_tx = tx.clone();
     GATEWAY.attach_ui(
@@ -1356,8 +1353,6 @@ fn android_main(android: AndroidApp) {
         .relay_url()
         .map(str::to_owned)
         .unwrap_or_else(|| initial_relay.clone());
-    gpui_mobile::android::jni::install_panic_hook();
-    gpui_mobile::android::jni::init_platform(&android);
     let platform = gpui_mobile::android::jni::shared_platform().unwrap();
     // A busy PTY must not crowd out Back, pairing or window-inset events.
     let (controls, platform_events) = async_channel::unbounded();
@@ -1454,7 +1449,7 @@ fn android_main(android: AndroidApp) {
                     gateway_details: false,
                     data_dir: disk,
                     battery_unrestricted: load_battery_unrestricted(&android),
-                    terminal_zoom: load_terminal_zoom(&android),
+                    terminal_zoom,
                     session_names: paxri_ui::terminal::title::SessionTitles::open(
                         android
                             .internal_data_path()

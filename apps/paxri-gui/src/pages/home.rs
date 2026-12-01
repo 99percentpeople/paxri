@@ -104,12 +104,6 @@ impl Dashboard {
                     .gap_2()
                     .when_some(status.filter(|s| !s.peers.is_empty()), |d, s| {
                         d.child(self.paired_devices(ui, s, cx))
-                    })
-                    .when_some(status.filter(|s| !s.pairing.pending_unpairs.is_empty()), |d, s| {
-                        d.child(ui.caption(format!(
-                            "Awaiting unpair confirmation: {}",
-                            s.pairing.pending_unpairs.join(", ")
-                        )))
                     }),
             )
             .when(status.is_some() && (self.devices_pane.is_some() || requests > 0), |sidebar| {

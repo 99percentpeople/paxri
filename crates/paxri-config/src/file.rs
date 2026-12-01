@@ -1,4 +1,4 @@
-//! Serialized, atomic edits to a node TOML shared by the gateway and its desktop client.
+//! Serialized, atomic edits to a node TOML shared by the desktop and embedded gateways and their clients.
 use crate::gui::{GuiChange, GuiSettings};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,14 @@ pub fn read_gui(path: &Path) -> Result<GuiSettings> {
 }
 
 fn edit(path: &Path, create: bool, update: impl FnOnce(&str) -> Result<String>) -> Result<String> {
+    Ok(edit_with(path, create, |current| Ok((update(current)?, ())))?.0)
+}
+
+fn edit_with<T>(
+    path: &Path,
+    create: bool,
+    update: impl FnOnce(&str) -> Result<(String, T)>,
+) -> Result<(String, T)> {
     let path = match path.canonicalize() {
         Ok(path) => path,
         Err(e) if create && e.kind() == ErrorKind::NotFound => std::path::absolute(path)?,
@@ -68,7 +76,7 @@ fn edit(path: &Path, create: bool, update: impl FnOnce(&str) -> Result<String>) 
         }
         Err(e) => return Err(e.into()),
     };
-    let next = update(&current)?;
+    let (next, result) = update(&current)?;
     if missing || next != current {
         let mut temp = NamedTempFile::new_in(parent)?;
         temp.write_all(next.as_bytes())?;
@@ -91,7 +99,7 @@ fn edit(path: &Path, create: bool, update: impl FnOnce(&str) -> Result<String>) 
         temp.persist(&path)
             .with_context(|| format!("save {}", path.display()))?;
     }
-    Ok(next)
+    Ok((next, result))
 }
 
 pub fn user_config() -> Option<PathBuf> {
@@ -119,8 +127,100 @@ pub fn record_gateway_address(config: &Path, ipc: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Apply a validated edit to the latest revision under the same lock as GUI and gateway writes.
+pub fn edit_node(
+    path: &Path,
+    update: impl FnOnce(&mut DocumentMut, &crate::Config) -> Result<()>,
+) -> Result<crate::Config> {
+    let (_, config) = edit_with(path, true, |current| {
+        let mut config = crate::parse(current).map_err(anyhow::Error::msg)?;
+        let mut doc = current.parse()?;
+        update(&mut doc, &config)?;
+        let text = doc.to_string();
+        if text != current {
+            config = crate::parse(&text).map_err(anyhow::Error::msg)?;
+        }
+        Ok((text, config))
+    })?;
+    Ok(config)
+}
+
 pub fn init(path: &Path) -> Result<()> {
     edit(path, true, |current| Ok(current.to_owned()))?;
+    Ok(())
+}
+
+/// Give unacknowledged notices from older versions one final delivery window.
+pub fn initialize_unpair_deadlines(doc: &mut DocumentMut, deadline_ms: i64) -> Result<()> {
+    if let Some(pending) = doc.get_mut("pending_unpairs").and_then(Item::as_table_like_mut) {
+        for (_, entry) in pending.iter_mut() {
+            let table = entry.as_table_like_mut().context("Invalid pending unpair notice")?;
+            if !table.contains_key("expires_at_ms") {
+                table.insert("expires_at_ms", toml_edit::value(deadline_ms));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn read_gateway(path: &Path, legacy_deadline_ms: i64) -> Result<(String, crate::Config)> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let config = crate::parse(&text).map_err(anyhow::Error::msg)?;
+    if config.pending_unpairs.values().all(|n| n.expires_at_ms.is_some()) {
+        return Ok((text, config));
+    }
+    edit_with(path, false, |current| {
+        let mut doc: DocumentMut = current.parse()?;
+        initialize_unpair_deadlines(&mut doc, legacy_deadline_ms)?;
+        let text = doc.to_string();
+        let config = crate::parse(&text).map_err(anyhow::Error::msg)?;
+        Ok((text, config))
+    })
+}
+
+pub fn remove_peers<'a>(
+    doc: &mut DocumentMut,
+    aliases: impl IntoIterator<Item = &'a str>,
+    forwards: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    for alias in aliases {
+        ensure!(subtable(doc.as_table_mut(), "peers")?.remove(alias).is_some(), "Unknown paired device {alias}");
+    }
+    for name in forwards {
+        subtable(doc.as_table_mut(), "forwards")?.remove(name);
+    }
+    Ok(())
+}
+
+pub fn clear_pending(doc: &mut DocumentMut, id: &str) {
+    if let Some(table) = doc
+        .get_mut("pending_unpairs")
+        .and_then(|v| v.as_table_like_mut())
+    {
+        table.remove(id);
+        if table.is_empty() {
+            doc.remove("pending_unpairs");
+        }
+    }
+}
+
+pub fn edit_pending(doc: &mut DocumentMut, id: &str, notice: &crate::PendingUnpair) -> Result<()> {
+    use toml_edit::value;
+    let queue = subtable(doc.as_table_mut(), "pending_unpairs")?;
+    let entry = subtable(queue, id)?;
+    entry.insert("request_id", value(&notice.request_id));
+    entry.insert("ticket", value(&notice.ticket));
+    entry.insert("name", value(&notice.name));
+    if let Some(generation) = &notice.pairing_id {
+        entry.insert("pairing_id", value(generation));
+    } else {
+        entry.remove("pairing_id");
+    }
+    if let Some(deadline) = notice.expires_at_ms {
+        entry.insert("expires_at_ms", value(deadline));
+    } else {
+        entry.remove("expires_at_ms");
+    }
     Ok(())
 }
 
@@ -203,85 +303,92 @@ pub fn subtable<'a>(table: &'a mut dyn TableLike, key: &str) -> Result<&'a mut d
         .context("expected a settings table")
 }
 
+/// Edit GUI keys within a node transaction, including a first-run migration.
+pub fn edit_gui(doc: &mut DocumentMut, change: GuiChange) -> Result<()> {
+    let gui = subtable(doc.as_table_mut(), "gui")?;
+    if let Some(controls) = gui.get_mut("controls").and_then(Item::as_table_like_mut) {
+        controls.remove("copy_selection_on_ctrl_c");
+    }
+    let ser = ValueSerializer::new();
+    let (table, key, value) = match change {
+        GuiChange::Shortcut(action, shortcut) => (
+            subtable(subtable(gui, "controls")?, "shortcuts")?,
+            action.key(),
+            shortcut.map(|chord| chord.serialize(ser)).transpose()?,
+        ),
+        GuiChange::RemoteClipboard(enabled) => (
+            subtable(gui, "controls")?,
+            "remote_clipboard",
+            Some(enabled.serialize(ser)?),
+        ),
+        GuiChange::ClickableLinks(enabled) => (
+            subtable(gui, "controls")?,
+            "clickable_links",
+            Some(enabled.serialize(ser)?),
+        ),
+        GuiChange::TerminalBell(enabled) => (
+            subtable(gui, "controls")?,
+            "terminal_bell",
+            Some(enabled.serialize(ser)?),
+        ),
+        GuiChange::Keybar(v) => {
+            let keys = subtable(gui, "keybar")?;
+            for (name, mut value) in [
+                ("row_height", v.row_height.serialize(ValueSerializer::new())?),
+                ("haptics", v.haptics.serialize(ValueSerializer::new())?),
+            ] {
+                if let Some(old) = keys.get(name).and_then(Item::as_value) {
+                    *value.decor_mut() = old.decor().clone();
+                }
+                keys.insert(name, Item::Value(value));
+            }
+            let mut rows = toml_edit::Array::new();
+            for row in v.rows {
+                let mut value = row.serialize(ValueSerializer::new())?;
+                value.decor_mut().set_prefix("\n  ");
+                rows.push_formatted(value);
+            }
+            if !rows.is_empty() {
+                rows.set_trailing_comma(true);
+                rows.set_trailing("\n");
+            }
+            (keys, "rows", Some(toml_edit::Value::Array(rows)))
+        }
+        GuiChange::Appearance(v) => (gui, "appearance", Some(v.serialize(ser)?)),
+        GuiChange::TabPlacement(v) => (gui, "tab_placement", Some(v.serialize(ser)?)),
+        GuiChange::Scheme(v) => (subtable(gui, "terminal")?, "scheme", Some(v.serialize(ser)?)),
+        GuiChange::CursorShape(v) => (
+            subtable(gui, "terminal")?,
+            "cursor_shape",
+            Some(v.serialize(ser)?),
+        ),
+        GuiChange::FontFamily(v) => (subtable(gui, "terminal")?, "font_family", Some(v.serialize(ser)?)),
+        GuiChange::FontSize(v) => (subtable(gui, "terminal")?, "font_size", v.map(|v| v.serialize(ser)).transpose()?),
+        GuiChange::Zoom(v) => (subtable(gui, "terminal")?, "zoom", v.map(|v| v.serialize(ser)).transpose()?),
+        GuiChange::LineHeight(v) => (subtable(gui, "terminal")?, "line_height", v.map(|v| v.serialize(ser)).transpose()?),
+        GuiChange::LetterSpacing(v) => (subtable(gui, "terminal")?, "letter_spacing", Some(v.serialize(ser)?)),
+        GuiChange::BlinkCursor(v) => (
+            subtable(gui, "terminal")?,
+            "blink_cursor",
+            Some(v.serialize(ser)?),
+        ),
+    };
+    if let Some(mut value) = value {
+        if let Some(old) = table.get(key).and_then(Item::as_value) {
+            *value.decor_mut() = old.decor().clone();
+        }
+        table.insert(key, Item::Value(value));
+    } else {
+        table.remove(key);
+    }
+    Ok(())
+}
+
 /// Each edit changes one key and reads its siblings from the latest revision.
 pub fn set_gui(path: &Path, change: GuiChange, create: bool) -> Result<GuiSettings> {
     let text = edit(path, create, |current| {
         let mut doc: DocumentMut = current.parse()?;
-        let gui = subtable(doc.as_table_mut(), "gui")?;
-        if let Some(controls) = gui.get_mut("controls").and_then(Item::as_table_like_mut) {
-            controls.remove("copy_selection_on_ctrl_c");
-        }
-        let ser = ValueSerializer::new();
-        let (table, key, value) = match change {
-            GuiChange::Shortcut(action, shortcut) => (
-                subtable(subtable(gui, "controls")?, "shortcuts")?,
-                action.key(),
-                shortcut.map(|chord| chord.serialize(ser)).transpose()?,
-            ),
-            GuiChange::RemoteClipboard(enabled) => (
-                subtable(gui, "controls")?,
-                "remote_clipboard",
-                Some(enabled.serialize(ser)?),
-            ),
-            GuiChange::ClickableLinks(enabled) => (
-                subtable(gui, "controls")?,
-                "clickable_links",
-                Some(enabled.serialize(ser)?),
-            ),
-            GuiChange::TerminalBell(enabled) => (
-                subtable(gui, "controls")?,
-                "terminal_bell",
-                Some(enabled.serialize(ser)?),
-            ),
-            GuiChange::Keybar(v) => {
-                let keys = subtable(gui, "keybar")?;
-                for (name, mut value) in [
-                    ("row_height", v.row_height.serialize(ValueSerializer::new())?),
-                    ("haptics", v.haptics.serialize(ValueSerializer::new())?),
-                ] {
-                    if let Some(old) = keys.get(name).and_then(Item::as_value) {
-                        *value.decor_mut() = old.decor().clone();
-                    }
-                    keys.insert(name, Item::Value(value));
-                }
-                let mut rows = toml_edit::Array::new();
-                for row in v.rows {
-                    let mut value = row.serialize(ValueSerializer::new())?;
-                    value.decor_mut().set_prefix("\n  ");
-                    rows.push_formatted(value);
-                }
-                if !rows.is_empty() {
-                    rows.set_trailing_comma(true);
-                    rows.set_trailing("\n");
-                }
-                (keys, "rows", Some(toml_edit::Value::Array(rows)))
-            }
-            GuiChange::Appearance(v) => (gui, "appearance", Some(v.serialize(ser)?)),
-            GuiChange::TabPlacement(v) => (gui, "tab_placement", Some(v.serialize(ser)?)),
-            GuiChange::Scheme(v) => (subtable(gui, "terminal")?, "scheme", Some(v.serialize(ser)?)),
-            GuiChange::CursorShape(v) => (
-                subtable(gui, "terminal")?,
-                "cursor_shape",
-                Some(v.serialize(ser)?),
-            ),
-            GuiChange::FontFamily(v) => (subtable(gui, "terminal")?, "font_family", Some(v.serialize(ser)?)),
-            GuiChange::FontSize(v) => (subtable(gui, "terminal")?, "font_size", v.map(|v| v.serialize(ser)).transpose()?),
-            GuiChange::LineHeight(v) => (subtable(gui, "terminal")?, "line_height", v.map(|v| v.serialize(ser)).transpose()?),
-            GuiChange::LetterSpacing(v) => (subtable(gui, "terminal")?, "letter_spacing", Some(v.serialize(ser)?)),
-            GuiChange::BlinkCursor(v) => (
-                subtable(gui, "terminal")?,
-                "blink_cursor",
-                Some(v.serialize(ser)?),
-            ),
-        };
-        if let Some(mut value) = value {
-            if let Some(old) = table.get(key).and_then(Item::as_value) {
-                *value.decor_mut() = old.decor().clone();
-            }
-            table.insert(key, Item::Value(value));
-        } else {
-            table.remove(key);
-        }
+        edit_gui(&mut doc, change)?;
         let text = doc.to_string();
         crate::parse(&text).map_err(anyhow::Error::msg)?;
         Ok(text)
@@ -354,6 +461,22 @@ pub fn save_gateway(path: &Path, expected: &str, proposed: String) -> Result<Str
 mod network_tests {
     use super::*;
     use crate::NativeChange;
+
+    #[test]
+    fn gateway_upgrade_gives_legacy_unpair_notices_one_persisted_deadline() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("node.toml");
+        fs::write(&path, "version = 1 # keep\n\
+            [pending_unpairs.old]\nname='Old'\nticket='old'\nrequest_id='one' # request\n\
+            [pending_unpairs.recent]\nname='Recent'\nticket='recent'\nrequest_id='two'\nexpires_at_ms=90\n")?;
+        let (saved, config) = read_gateway(&path, 120)?;
+        assert_eq!(config.pending_unpairs["old"].expires_at_ms, Some(120));
+        assert_eq!(config.pending_unpairs["recent"].expires_at_ms, Some(90));
+        assert!(saved.contains("# keep") && saved.contains("# request"));
+        assert_eq!(fs::read_to_string(&path)?, saved);
+        assert_eq!(read_gateway(&path, 240)?.0, saved);
+        Ok(())
+    }
 
     #[test]
     fn offline_device_name_round_trips_without_rewriting_other_settings() -> Result<()> {

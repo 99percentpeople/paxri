@@ -49,6 +49,10 @@ pub fn current(cx: &App) -> GuiSettings {
     cx.global::<Preferences>().0.clone()
 }
 
+pub fn terminal_zoom(cx: &App) -> f32 {
+    cx.global::<Preferences>().0.terminal.zoom.unwrap_or(1.)
+}
+
 pub fn terminal_controls(cx: &App) -> &paxri_config::shortcuts::TerminalControls {
     &cx.global::<Preferences>().0.controls
 }

@@ -151,8 +151,9 @@ pub(super) async fn list(gateway: &Mutex<Gateway>) -> Status {
             {
                 let owner = name.clone();
                 let id = peer.endpoint_id.clone();
+                let transport = state.transport.clone();
                 jobs.spawn(async move {
-                    let result = forwarding::query(&owner, session, PeerForward::List).await;
+                    let result = forwarding::query(transport.as_ref(), &owner, session, PeerForward::List).await;
                     (owner, id, result)
                 });
             }
@@ -193,8 +194,9 @@ pub(super) async fn change(
     owner: &str,
     action: PeerForward,
 ) -> Result<Status> {
-    let session = gateway.lock().await.transport.online_session(owner)?;
-    forwarding::query(owner, session, action).await?;
+    let transport = gateway.lock().await.transport.clone();
+    let session = transport.online_session(owner)?;
+    forwarding::query(transport.as_ref(), owner, session, action).await?;
     Ok(Gateway::status_snapshot(gateway).await)
 }
 

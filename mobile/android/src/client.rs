@@ -13,7 +13,6 @@ use paxri_core::{
     connection::{PeerConnection, unix_time_ms},
 };
 use paxri_native::{
-    EndpointTicket,
     gateway::{
         self, NativeTransport,
         pairing::{Decision, Incoming, Invitation, UnpairAck},
@@ -21,7 +20,8 @@ use paxri_native::{
 };
 use paxri_terminal::Frame;
 use paxri_ui::terminal::lifecycle::PeerConnectionState;
-use serde::{Deserialize, Serialize};
+use crate::profile::{self, SavedDevices};
+pub use crate::profile::{Peer, Peers};
 use tokio::{
     sync::{Mutex, Notify, mpsc, oneshot, watch},
     time::timeout,
@@ -37,8 +37,6 @@ pub(super) struct HistoryLayout {
 
 const ATTACH_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CREATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
-const HISTORY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
-const CONNECTION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const SLOW_ATTACH_PROBE_DELAY: Duration = Duration::from_secs(3);
 
 /// Raised when the underlying peer connection is closed or superseded by a newer one.
@@ -59,39 +57,6 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Peer {
-    pub name: String,
-    #[serde(default)]
-    pub platform: paxri_config::DevicePlatform,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<paxri_config::DeviceCapabilities>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_status_change_ms: Option<i64>,
-    ticket: EndpointTicket,
-    pub(super) generation: Option<String>,
-}
-
-pub type Peers = BTreeMap<String, Peer>;
-
-pub fn load_saved_peers(dir: &Path) -> Peers {
-    match std::fs::read(dir.join("peers.json")) {
-        Ok(bytes) => serde_json::from_slice::<SavedDevices>(&bytes)
-            .map(|devices| devices.peers)
-            .unwrap_or_default(),
-        Err(_) => Peers::new(),
-    }
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct SavedDevices {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pending_unpairs: BTreeMap<String, PendingUnpair>,
-    // Device IDs are the top-level keys in existing peers.json files.
-    #[serde(flatten)]
-    peers: Peers,
 }
 
 #[derive(Default)]
@@ -127,10 +92,11 @@ pub struct Client {
     device_id: String,
     tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     router: iroh::protocol::Router,
+    mapping: Mutex<Option<gateway::LanMapping>>,
     devices_io: Mutex<()>,
     devices: Mutex<SavedDevices>,
-    probing: std::sync::Mutex<BTreeMap<usize, watch::Receiver<Option<bool>>>>,
-    relay_url: Option<String>,
+    native: paxri_config::Native,
+    limits: paxri_config::limits::Limits,
     file: PathBuf,
 }
 
@@ -158,30 +124,6 @@ impl Peer {
     }
 }
 
-fn config(devices: &SavedDevices, relay_url: Option<&str>) -> Result<Arc<Config>> {
-    let entries: BTreeMap<_, _> = devices.peers
-        .iter()
-        .map(|(id, peer)| {
-            let entry = serde_json::json!({
-                "endpoint_id": id, "ticket": peer.ticket.to_string(), "pairing_id": peer.generation
-            });
-            (id, entry)
-        })
-        .collect();
-    Ok(Arc::new(serde_json::from_value(serde_json::json!({
-        "version": 1, "native": {"upnp": false, "relay_url": relay_url},
-        "peers": entries, "pending_unpairs": devices.pending_unpairs
-    }))?))
-}
-
-fn write_devices_file(file: &Path, devices: &SavedDevices) -> Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
-    serde_json::to_writer(temp.as_file_mut(), devices)?;
-    temp.as_file().sync_all()?;
-    temp.persist(file)?;
-    Ok(())
-}
-
 impl Client {
     pub async fn manage_forward(
         &self,
@@ -190,7 +132,7 @@ impl Client {
         action: paxri_control::PeerForward,
     ) -> Result<paxri_control::forwarding::Rules> {
         let session = self.transport.online_session(peer_id)?;
-        paxri_control::forwarding::query(name, session, action).await
+        paxri_control::forwarding::query(self.transport.as_ref(), name, session, action).await
     }
 
     pub fn device_id(&self) -> &str {
@@ -202,29 +144,28 @@ impl Client {
         for handle in handles {
             handle.abort();
         }
+        if let Some(mapping) = self.mapping.lock().await.take() { mapping.stop().await; }
         let _ = timeout(Duration::from_secs(3), self.router.shutdown()).await;
     }
 
     pub async fn start(
         dir: &Path,
-        relay_url: Option<String>,
+        config: Config,
         updates: UpdateSink,
         connection_state: impl Fn(usize, usize) + Send + 'static,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(dir)?;
         let key = paxri_native::identity::init(&dir.join("device.key"))?;
-        let file = dir.join("peers.json");
-        let devices = match std::fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("Reading saved devices")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SavedDevices::default(),
-            Err(e) => return Err(e.into()),
-        };
+        let file = dir.join(profile::CONFIG_FILE);
+        let devices = SavedDevices::read(&config)?;
+        let native = config.native.clone();
+        let limits = config.gateway.limits;
         let (incoming, mut requests) = mpsc::channel(16);
         let (streams, mut unsolicited) = mpsc::channel(16);
         let (addresses, mut changes) = mpsc::channel(16);
-        let (transport, router, _) = gateway::start(
+        let (transport, router, mapping) = gateway::start(
             key,
-            config(&devices, relay_url.as_deref())?,
+            Arc::new(profile::for_transport(config)),
             false,
             paxri_config::DeviceCapabilities {
                 forward_rules: Some(false),
@@ -248,10 +189,11 @@ impl Client {
             device_id,
             tasks: std::sync::Mutex::new(vec![presence]),
             router,
+            mapping: Mutex::new(mapping),
             devices_io: Mutex::new(()),
             devices: Mutex::new(devices),
-            probing: Default::default(),
-            relay_url,
+            native,
+            limits,
             file,
         });
         let watch_task = tokio::spawn(Self::watch_connections(
@@ -260,21 +202,30 @@ impl Client {
             updates.clone(),
             connection_state,
         ));
-        let unpair_task = tokio::spawn(Self::deliver_unpairs(
-            Arc::downgrade(&client),
+        let weak = Arc::downgrade(&client);
+        let unpair_task = tokio::spawn(gateway::unpair::retry_pending(
             client.transport.subscribe_config(),
+            move |id, notice, expires| {
+                let client = weak.upgrade();
+                async move {
+                    if let Some(client) = client {
+                        client.deliver_unpair(&id, &notice, expires).await;
+                    }
+                }
+            },
         ));
         let weak = Arc::downgrade(&client);
         let event_task = tokio::spawn(async move {
             let mut flows = tokio::task::JoinSet::new();
             let slots = Arc::new(tokio::sync::Semaphore::new(
-                paxri_config::limits::DEFAULT_MAX_CONCURRENT_STREAMS,
+                limits.max_concurrent_streams,
             ));
             let Some(client) = weak.upgrade() else { return };
             let config = client.transport.subscribe_config();
-            let listeners = Arc::new(paxri_core::reverse::Listeners::new(
+            let listeners = Arc::new(paxri_core::reverse::Listeners::with_limit(
                 config.clone(),
                 slots.clone(),
+                limits.max_reverse_listeners,
             ));
             drop(client);
             loop {
@@ -397,42 +348,8 @@ impl Client {
         self.transport.refresh_presence();
     }
 
-    /// Run a single-flight round-trip health check on `connection`. Retires the connection
-    /// immediately if it does not respond within [`CONNECTION_PROBE_TIMEOUT`].
-    pub async fn verify_connection(
-        self: &Arc<Self>,
-        peer: &str,
-        connection: &gateway::NativeSession,
-    ) -> bool {
-        let conn_id = connection.id();
-        let mut rx = {
-            let mut probing = self.probing.lock().expect("probing map");
-            if let Some(existing) = probing.get(&conn_id) {
-                existing.clone()
-            } else {
-                let (tx, rx) = watch::channel(None);
-                probing.insert(conn_id, rx.clone());
-                let client = self.clone();
-                let peer = peer.to_owned();
-                let connection = connection.clone();
-                tokio::spawn(async move {
-                    let probe = paxri_terminal::managed::request_with_timeout(
-                        connection.clone(),
-                        paxri_terminal::managed::Request::List,
-                        CONNECTION_PROBE_TIMEOUT,
-                    )
-                    .await;
-                    let alive = probe.is_ok();
-                    if !alive && client.transport.retire_session(&peer, &connection) {
-                        log::warn!("Retiring unresponsive connection to {peer}");
-                        client.transport.refresh_presence();
-                    }
-                    let _ = tx.send(Some(alive));
-                    client.probing.lock().expect("probing map").remove(&conn_id);
-                });
-                rx
-            }
-        };
+    async fn verify_connection(&self, connection: &gateway::NativeSession) -> bool {
+        let mut rx = self.transport.start_connection_probe(connection);
         rx.wait_for(Option::is_some)
             .await
             .ok()
@@ -445,10 +362,10 @@ impl Client {
         self.transport.refresh_presence();
         let live = self.transport.live_sessions();
         let mut checks = tokio::task::JoinSet::new();
-        for (peer, session) in live {
+        for (_, session) in live {
             let client = self.clone();
             checks.spawn(async move {
-                client.verify_connection(&peer, &session).await;
+                client.verify_connection(&session).await;
             });
         }
         while checks.join_next().await.is_some() {}
@@ -560,9 +477,9 @@ impl Client {
         }
     }
 
-    async fn persist_devices(&self, snapshot: SavedDevices) -> Result<()> {
+    async fn persist_devices(&self, previous: SavedDevices, next: SavedDevices) -> Result<Config> {
         let file = self.file.clone();
-        tokio::task::spawn_blocking(move || write_devices_file(&file, &snapshot))
+        tokio::task::spawn_blocking(move || profile::save(&file, &previous, &next))
             .await
             .context("Device state writer task failed")?
     }
@@ -573,15 +490,15 @@ impl Client {
         mutate: impl FnOnce(&mut SavedDevices) -> bool,
     ) -> Result<bool> {
         let _io = self.devices_io.lock().await;
-        let next = {
+        let (previous, next) = {
             let devices = self.devices.lock().await;
             let mut next = devices.clone();
             if !mutate(&mut next) {
                 return Ok(false);
             }
-            next
+            (devices.clone(), next)
         };
-        self.persist_devices(next.clone()).await?;
+        self.persist_devices(previous, next.clone()).await?;
         *self.devices.lock().await = next;
         Ok(true)
     }
@@ -592,21 +509,24 @@ impl Client {
         on_commit: impl FnOnce(&SavedDevices, &R),
     ) -> Result<Option<(Peers, R)>> {
         let _io = self.devices_io.lock().await;
-        let (next, settings, output) = {
+        let (previous, next, output) = {
             let devices = self.devices.lock().await;
             let Some((next, output)) = prepare(&devices)? else {
                 return Ok(None);
             };
-            let settings = config(&next, self.relay_url.as_deref())?;
-            (next, settings, output)
+            (devices.clone(), next, output)
         };
-        self.persist_devices(next.clone()).await?;
+        let mut config = self.persist_devices(previous, next.clone()).await?;
+        config.native = self.native.clone();
+        config.gateway.limits = self.limits;
         let mut devices = self.devices.lock().await;
         // Presence reacts to the configuration event and must see the new address immediately.
         for (id, peer) in &next.peers {
-            self.transport.set_peer(id.clone(), peer.ticket.clone());
+            if devices.peers.get(id).is_none_or(|old| old.ticket != peer.ticket) {
+                self.transport.set_peer(id.clone(), peer.ticket.clone());
+            }
         }
-        self.transport.update_config(settings);
+        self.transport.update_config(Arc::new(profile::for_transport(config)));
         on_commit(&next, &output);
         let snapshot = next.peers.clone();
         *devices = next;
@@ -617,99 +537,65 @@ impl Client {
         self.devices.lock().await.peers.clone()
     }
 
-    pub async fn pair(&self, invite: Invitation, mut cancel: oneshot::Receiver<()>) -> Result<Option<Peers>> {
+    pub async fn pair(&self, invite: Invitation, cancel: oneshot::Receiver<()>) -> Result<Option<Peers>> {
         let id = invite.ticket.endpoint_addr().id.to_string();
         ensure!(id != self.transport.id(), "Choose another device’s invitation");
         {
             let devices = self.devices.lock().await;
             ensure!(!devices.peers.contains_key(&id), "Device already paired");
             ensure!(
-                devices.peers.len() < paxri_config::limits::DEFAULT_MAX_PEERS,
+                devices.peers.len() < self.limits.max_peers,
                 "Paired device limit reached ({}). Remove an existing device first.",
-                paxri_config::limits::DEFAULT_MAX_PEERS
+                self.limits.max_peers
             );
         }
         let attempt = uuid::Uuid::new_v4().simple().to_string();
         let local = self
             .transport
             .contact(crate::DEVICE_NAME.borrow().effective());
-        let mut pending = tokio::select! {
-            biased;
-            _ = &mut cancel => return Ok(None),
-            result = self.transport.start_pairing(&invite, &local, &attempt) => result?,
-        };
-        let answer = tokio::select! {
-            biased;
-            _ = &mut cancel => None,
-            result = timeout(Duration::from_secs(120), pending.decision()) => Some(result),
-        };
-        let decision = match answer {
-            Some(Ok(decision)) => decision?,
-            withdrawn => {
-                pending.withdraw();
-                // Approval may already have been written by the gateway. Revoke only this attempt.
-                let notice = PendingUnpair {
-                    name: format!("Device {}", paxri_config::peer_id::default_prefix(&id)),
-                    ticket: invite.ticket.to_string(),
-                    request_id: uuid::Uuid::new_v4().simple().to_string(),
-                    pairing_id: Some(attempt),
-                };
-                let saved = self
-                    .update_devices(
-                        |devices| {
-                            if devices.pending_unpairs.contains_key(&id) {
-                                // Keep an older local unpair until the remote has acknowledged it.
-                                return Ok(None);
-                            }
-                            let mut next = devices.clone();
-                            next.pending_unpairs.insert(id.clone(), notice.clone());
-                            Ok(Some((next, ())))
-                        },
-                        |_, _| {},
-                    )
-                    .await?;
-                if saved.is_none() {
-                    self.transport.notify_unpair(&id, &notice).await?;
-                }
-                if withdrawn.is_some() { bail!("Pairing approval timed out"); }
-                return Ok(None);
-            }
-        };
-        let peer = match decision {
-            Decision::Accepted(contact) => contact,
-            Decision::Rejected(reason) => bail!("{reason}"),
-        };
-        let id = peer.id().to_string();
-        let (snapshot, ()) = self
-            .update_devices(
-                |devices| {
-                    if !devices.peers.contains_key(&id) {
-                        ensure!(
-                            devices.peers.len() < paxri_config::limits::DEFAULT_MAX_PEERS,
-                            "Paired device limit reached ({}). Remove an existing device first.",
-                            paxri_config::limits::DEFAULT_MAX_PEERS
-                        );
-                    }
-                    let mut next = devices.clone();
-                    next.pending_unpairs.remove(&id);
-                    next.peers.insert(
-                        id.clone(),
-                        Peer {
+        self.transport.join_pairing(&invite, &local, &attempt, cancel,
+            async |peer| {
+                let (snapshot, ()) = self.update_devices(
+                    |devices| {
+                        if !devices.peers.contains_key(&id) {
+                            ensure!(
+                                devices.peers.len() < self.limits.max_peers,
+                                "Paired device limit reached ({}). Remove an existing device first.",
+                                self.limits.max_peers
+                            );
+                        }
+                        let mut next = devices.clone();
+                        next.pending_unpairs.remove(&id);
+                        next.peers.insert(id.clone(), Peer {
                             name: peer.name.clone(),
                             last_status_change_ms: Some(unix_time_ms()),
                             capabilities: Some(peer.capabilities),
                             platform: peer.platform,
                             ticket: peer.ticket.clone(),
                             generation: Some(attempt.clone()),
-                        },
-                    );
-                    Ok(Some((next, ())))
-                },
-                |_, _| self.transport.remember_contact(&peer),
-            )
-            .await?
-            .expect("accepted pairing always updates devices");
-        Ok(Some(snapshot))
+                            conflicting_generations: false,
+                        });
+                        Ok(Some((next, ())))
+                    },
+                    |_, _| self.transport.remember_contact(&peer),
+                ).await?.expect("accepted pairing always updates devices");
+                Ok(snapshot)
+            },
+            async |notice| {
+                let queued = self.update_devices(
+                    |devices| {
+                        if devices.peers.contains_key(&id) || devices.pending_unpairs.contains_key(&id) {
+                            return Ok(None);
+                        }
+                        let mut next = devices.clone();
+                        next.pending_unpairs.insert(id.clone(), notice);
+                        Ok(Some((next, ())))
+                    },
+                    |_, _| {},
+                ).await?;
+                Ok(queued.is_some())
+            },
+        ).await
     }
 
     pub async fn unpair(&self, id: &str, generation: Option<&str>) -> Result<Peers> {
@@ -720,13 +606,13 @@ impl Client {
 
     async fn remove(&self, id: &str, generation: Option<&str>, notify_peer: bool) -> Result<UnpairAck> {
         let mut rejected = false;
-        let removed = self
+        self
             .update_devices(
                 |devices| {
                     let Some(peer) = devices.peers.get(id) else {
                         return Ok(None);
                     };
-                    if generation != peer.generation.as_deref() {
+                    if !peer.can_unpair(generation, notify_peer) {
                         rejected = true;
                         return Ok(None);
                     }
@@ -736,9 +622,10 @@ impl Client {
                     if notify_peer {
                         next.pending_unpairs.insert(id.to_owned(), PendingUnpair {
                             name: peer.name.clone(),
-                            ticket: peer.ticket.to_string(),
+                            ticket: self.transport.peer_ticket(id)?.to_string(),
                             request_id: uuid::Uuid::new_v4().simple().to_string(),
                             pairing_id: peer.generation.clone(),
+                            expires_at_ms: Some(gateway::unpair::new_deadline_ms()),
                         });
                     }
                     Ok(Some((next, endpoint)))
@@ -749,45 +636,26 @@ impl Client {
         if rejected {
             return Ok(UnpairAck::NewerPairing);
         }
-        let _ = removed;
         Ok(UnpairAck::Cleared)
     }
 
-    async fn deliver_unpairs(weak: Weak<Self>, mut config: watch::Receiver<Arc<Config>>) {
-        loop {
-            let pending = match config.wait_for(|cfg| !cfg.pending_unpairs.is_empty()).await {
-                Ok(cfg) => cfg.pending_unpairs.clone(),
-                Err(_) => return,
-            };
-            for (id, notice) in &pending {
-                let Some(client) = weak.upgrade() else { return };
-                if config.borrow().pending_unpairs.get(id) != Some(notice) { continue; }
-                if client.transport.notify_unpair(id, notice).await.is_ok() {
-                    if let Err(error) = client
-                        .update_devices(
-                            |devices| {
-                                if devices.pending_unpairs.get(id) != Some(notice) {
-                                    return Ok(None);
-                                }
-                                let mut next = devices.clone();
-                                next.pending_unpairs.remove(id);
-                                Ok(Some((next, ())))
-                            },
-                            |_, _| {},
-                        )
-                        .await
-                    {
-                        log::warn!("Saving unpair confirmation: {error}");
-                    }
+    async fn deliver_unpair(&self, id: &str, notice: &PendingUnpair, expires: tokio::time::Instant) {
+        let Ok(Some(delivery)) = self.transport.deliver_pending_unpair(id, notice, expires).await else {
+            return;
+        };
+        let saved = self.update_devices(
+            |devices| {
+                if !delivery.can_clear(notice, devices.pending_unpairs.get(id), devices.peers.contains_key(id)) {
+                    return Ok(None);
                 }
-            }
-            // New notices wake immediately. An unreachable device is retried on a timer.
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(45)) => {}
-                changed = config.wait_for(|cfg| cfg.pending_unpairs.iter().any(|(id, notice)| pending.get(id) != Some(notice))) => {
-                    if changed.is_err() { return; }
-                }
-            }
+                let mut next = devices.clone();
+                next.pending_unpairs.remove(id);
+                Ok(Some((next, ())))
+            },
+            |_, _| {},
+        ).await;
+        if let Err(error) = saved {
+            log::warn!("Saving unpair confirmation: {error:#}");
         }
     }
 
@@ -796,6 +664,9 @@ impl Client {
         peer: &str,
         request: paxri_terminal::managed::Request,
     ) -> Result<Vec<paxri_terminal::managed::Key>> {
+        if matches!(request, paxri_terminal::managed::Request::List) {
+            return paxri_terminal::managed::list(self.transport.as_ref(), peer).await;
+        }
         let session = self.transport.online_session(peer)?;
         let limit = match request {
             paxri_terminal::managed::Request::End(_) => ATTACH_REQUEST_TIMEOUT,
@@ -807,7 +678,7 @@ impl Client {
             .as_ref()
             .is_err_and(|e| e.is::<tokio::time::error::Elapsed>())
         {
-            self.verify_connection(peer, &session).await;
+            self.verify_connection(&session).await;
         }
         result.map(|(_, keys)| keys)
     }
@@ -891,7 +762,7 @@ impl Client {
                 // A single stalled viewer should not tear down working port forwards.
                 // Wait for the single-flight connection probe to finish before reporting End
                 // so the UI never retries against a dead connection that is about to be retired.
-                if !self.verify_connection(&peer, &connection).await {
+                if !self.verify_connection(&connection).await {
                     result = Err(ConnectionReplaced.into());
                 }
             }
@@ -939,14 +810,13 @@ impl Client {
         // in parallel so a half-open connection is retired without waiting for serial timeouts.
         let _watchdog = AbortOnDrop(tokio::spawn({
             let client = self.clone();
-            let peer = id.to_owned();
             let session = session.clone();
             let ready = ready.clone();
             async move {
                 tokio::select! {
                     _ = ready.notified() => {}
                     _ = tokio::time::sleep(SLOW_ATTACH_PROBE_DELAY) => {
-                        client.verify_connection(&peer, &session).await;
+                        client.verify_connection(&session).await;
                     }
                 }
             }
@@ -959,7 +829,7 @@ impl Client {
         if matches!(action, Request::Create(..)) {
             out.send(Update::HostConfirmed(attachment_id)).await?;
         }
-        let history = managed::read_history_with_timeout(&mut stream, HISTORY_IDLE_TIMEOUT).await?;
+        let history = managed::read_history(&mut stream).await?;
         let (Request::Attach(..) | Request::Create(..)) = action else {
             bail!("Invalid interactive terminal request");
         };

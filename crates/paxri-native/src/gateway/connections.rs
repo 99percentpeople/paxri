@@ -35,6 +35,33 @@ pub struct NativeSession {
     token: [u8; 16],
     connected_at_ms: i64,
     activity: Arc<Mutex<BTreeMap<StreamKind, usize>>>,
+    probe: Arc<Mutex<Option<watch::Receiver<Option<bool>>>>>,
+}
+
+impl super::NativeTransport {
+    /// All observers of this connection share one round trip, even if a caller stops waiting.
+    pub fn start_connection_probe(self: &Arc<Self>, session: &NativeSession) -> watch::Receiver<Option<bool>> {
+        let mut active = session.probe.lock().expect("connection probe");
+        if let Some(probe) = &*active {
+            return probe.clone();
+        }
+        let (done, result) = watch::channel(None);
+        *active = Some(result.clone());
+        let transport = self.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            let alive = paxri_core::probe_connection(&session).await;
+            let peer = session.conn.remote_id();
+            if !alive && transport.connections.retire(peer, &session) {
+                log::warn!("Retiring unresponsive connection to {peer}");
+                transport.refresh_presence();
+            }
+            let mut active = session.probe.lock().expect("connection probe");
+            done.send_replace(Some(alive));
+            *active = None;
+        });
+        result
+    }
 }
 
 /// The usage counter lives as long as the stream, including through a TCP half-close.
@@ -167,7 +194,12 @@ impl PeerSession for NativeSession {
     }
     async fn open(&self, kind: StreamKind) -> Result<NativeStream> {
         timeout(CONNECT_TIMEOUT, async {
-            let (mut tx, rx) = self.conn.open_bi().await?;
+            let (mut tx, rx) = self.conn.open_bi().await.map_err(|error| match error {
+                // A local retirement can race the lookup of the current connection.
+                iroh::endpoint::ConnectionError::LocallyClosed =>
+                    std::io::Error::new(std::io::ErrorKind::NotConnected, error),
+                other => std::io::Error::from(other),
+            })?;
             kind.write(&mut tx).await?;
             Ok(self.stream(kind, rx, tx))
         })
@@ -668,6 +700,7 @@ impl Connections {
             token,
             connected_at_ms: unix_time_ms(),
             activity: Default::default(),
+            probe: Default::default(),
         };
         let old = slot.state.send_replace(SlotState::Connected(session.clone()));
         if old.live().is_none() {
@@ -788,21 +821,53 @@ mod tests {
         )
     }
 
+    fn transport_for_peer(local: &Endpoint, remote: &Endpoint, connections: Arc<Connections>,
+        config: watch::Sender<Arc<Config>>) -> Arc<super::super::NativeTransport> {
+        Arc::new(super::super::NativeTransport {
+            endpoint: local.clone(),
+            connections,
+            config,
+            peers: std::sync::RwLock::new(BTreeMap::from([("peer".into(), remote.addr())])),
+            presence_refresh: Default::default(),
+            query_limits: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn concurrent_health_checks_share_one_device_info_stream() -> Result<()> {
+        let a = endpoint().await?;
+        let b = endpoint().await?;
+        let (pa, _at_a, config_a) = pool(&a, &b);
+        let (pb, mut at_b, config_b) = pool(&b, &a);
+        let ra = Router::builder(a.clone()).accept(PROTOCOL, pa.clone()).spawn();
+        let rb = Router::builder(b.clone()).accept(PROTOCOL, pb).spawn();
+        let transport = transport_for_peer(&a, &b, pa.clone(), config_a);
+        timeout(Duration::from_secs(10), async {
+            let session = pa.get(&a, b.addr()).await?;
+            let first = transport.start_connection_probe(&session);
+            let mut second = transport.start_connection_probe(&session);
+            assert!(first.same_channel(&second));
+            drop(first);
+            let request = at_b.recv().await.context("Missing probe")?;
+            assert_eq!(request.kind, StreamKind::Services);
+            paxri_core::serve_device_info(|| config_b.borrow().clone(), &request.session.peer_id(), request.stream).await?;
+            assert_eq!(*second.wait_for(Option::is_some).await?, Some(true));
+            assert!(at_b.try_recv().is_err());
+            anyhow::Ok(())
+        }).await??;
+        ra.shutdown().await?;
+        rb.shutdown().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn device_recovers_after_failed_dials_without_reopening_terminal_streams() -> Result<()> {
-        use super::super::NativeTransport;
         let a = endpoint().await?;
         let b = endpoint().await?;
         let (pa, _streams_a, grants) = pool(&a, &b);
         let (pb, mut streams_b, _grants_b) = pool(&b, &a);
         b.set_alpns(vec![PROTOCOL.to_vec()]);
-        let client = Arc::new(NativeTransport {
-            endpoint: a.clone(),
-            connections: pa.clone(),
-            config: grants,
-            peers: std::sync::RwLock::new(BTreeMap::from([("peer".into(), b.addr())])),
-            presence_refresh: Default::default(),
-        });
+        let client = transport_for_peer(&a, &b, pa.clone(), grants);
         let announce = tokio::spawn(client.clone().announce_presence());
         let next = || async {
             b.accept()
@@ -993,7 +1058,6 @@ mod tests {
 
     #[tokio::test]
     async fn offline_peer_stops_background_polling_and_stays_disconnected_until_peer_connects() -> Result<()> {
-        use super::super::NativeTransport;
         let a = endpoint().await?;
         let b = endpoint().await?;
         let (pa, _streams_a, grants_a) = pool(&a, &b);
@@ -1002,13 +1066,7 @@ mod tests {
         let ra = Router::builder(a.clone())
             .accept(PROTOCOL, pa.clone())
             .spawn();
-        let client = Arc::new(NativeTransport {
-            endpoint: a.clone(),
-            connections: pa.clone(),
-            config: grants_a,
-            peers: std::sync::RwLock::new(BTreeMap::from([("peer".into(), b.addr())])),
-            presence_refresh: Default::default(),
-        });
+        let client = transport_for_peer(&a, &b, pa.clone(), grants_a);
         let announce = tokio::spawn(client.clone().announce_presence());
         timeout(Duration::from_secs(12), async {
             // B rejects A's single initial startup probe; A must not flash `Initializing`.

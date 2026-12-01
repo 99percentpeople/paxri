@@ -97,7 +97,7 @@ impl Page {
 }
 
 impl Mobile {
-    fn app_bar(&self, page: &Page, ui: Ui, window: &Window, cx: &Context<Self>) -> Div {
+    fn app_bar(&self, page: &Page, session_subtitle: Option<String>, ui: Ui, window: &Window, cx: &Context<Self>) -> Div {
         let (title, subtitle, back, end) = match page {
             Page::Devices => {
                 let total = self.peers.len();
@@ -121,7 +121,7 @@ impl Mobile {
             }
             Page::Sessions(origin) => (
                 "Sessions".into(),
-                self.sessions_subtitle(cx),
+                session_subtitle,
                 origin.as_ref().map(|_| "Back to device details"),
                 None,
             ),
@@ -315,7 +315,7 @@ impl Mobile {
         DeviceCounts { sessions, forwards }
     }
 
-    fn devices(&self, ui: Ui, cx: &Context<Self>) -> Div {
+    fn devices(&self, ui: Ui, can_pair: bool, cx: &Context<Self>) -> Div {
         let now = unix_time_ms();
         let filters = &self.device_filters;
         let query = filters.query(cx);
@@ -343,7 +343,8 @@ impl Mobile {
             })
             .collect();
         peers.sort_by_key(|(_, peer, changed)| (std::cmp::Reverse(*changed), &peer.name));
-        let notice = if !peers.is_empty() || self.pairing.is_some() {
+        let awaiting_approval = self.pairing.as_ref().filter(|p| p.cancel.is_some());
+        let notice = if !peers.is_empty() || awaiting_approval.is_some() {
             None
         } else if self.gateway_status.is_transitioning() {
             Some(ListState::loading(match &self.gateway_status {
@@ -361,7 +362,12 @@ impl Mobile {
         } else if self.client.is_none() {
             Some(ListState::empty(Icon::Server, "Gateway unavailable"))
         } else if self.peers.is_empty() {
-            Some(ListState::empty(Icon::Monitor, "No paired devices").detail("Tap + to pair a computer."))
+            let empty = ListState::empty(Icon::Monitor, "No paired devices");
+            Some(if can_pair {
+                empty.detail("Tap + to pair a computer.")
+            } else {
+                empty
+            })
         } else {
             Some(ListState::filtered("No matching devices"))
         };
@@ -434,32 +440,25 @@ impl Mobile {
             .when_some(notice, |page, state| page.child(state.render(ui)))
             .when(show_list, |page| page.child(
                 ListView::scrollable("paired-devices")
-                    .with_floating_action(self.client.is_some() && self.pairing.is_none())
-                    .when_some(self.pairing.as_ref(), |list, pending| {
+                    .with_floating_action(can_pair)
+                    .when_some(awaiting_approval, |list, pending| {
                         let short_id = paxri_config::peer_id::default_prefix(&pending.peer_id);
-                        let waiting = pending.cancel.is_some();
                         let row = ui.device_item(
                             paxri_config::DevicePlatform::Unknown,
                             format!("Device {short_id}").into(),
                             false,
-                            if waiting { "Waiting for approval" } else { "Canceling…" }.into(),
+                            "Waiting for approval".into(),
                         );
-                        let row = if waiting {
-                            row.trailing(
-                                ui.button(Secondary, "cancel-pairing", "Cancel")
-                                    .role(Role::Button)
-                                    .aria_label("Cancel pairing request")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(cancel) = this.pairing.as_mut().and_then(|p| p.cancel.take()) {
-                                            let _ = cancel.send(());
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                        } else {
-                            row
-                        };
-                        list.child(row.inset_row())
+                        let cancel = ui.button(Secondary, "cancel-pairing", "Cancel")
+                            .role(Role::Button)
+                            .aria_label("Cancel pairing request")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(cancel) = this.pairing.as_mut().and_then(|p| p.cancel.take()) {
+                                    let _ = cancel.send(());
+                                    cx.notify();
+                                }
+                            }));
+                        list.child(row.trailing(cancel).inset_row())
                     })
                     .children(rows),
             ))
@@ -694,7 +693,7 @@ impl Mobile {
                     .gap_2()
                     .child(format!("Unpair this device and {name}?"))
                     .child(ui.muted(
-                        "Active connections will close. If the device is offline, it will be notified when reachable.",
+                        "Active connections will close. This device tries to notify the other device for up to two minutes.",
                     ));
                 ModalDialog::new(
                     "unpair-modal",
@@ -860,11 +859,14 @@ impl Render for Mobile {
                           active: bool,
                           window: &mut Window,
                           cx: &mut Context<Self>| {
+            let mut session_subtitle = None;
             let (body, floating_action) = match page.clone() {
                 Page::Devices => {
-                    let action = (this.client.is_some() && this.pairing.is_none())
-                        .then_some(FloatingAction::Pair);
-                    (this.devices(ui, cx).into_any_element(), action)
+                    let can_pair = this.client.is_some() && this.pairing.is_none();
+                    (
+                        this.devices(ui, can_pair, cx).into_any_element(),
+                        can_pair.then_some(FloatingAction::Pair),
+                    )
                 }
                 Page::Settings => (this.settings(None, active, ui, cx), None),
                 Page::SettingsCategory(section) => (this.settings(Some(section), active, ui, cx), None),
@@ -876,7 +878,11 @@ impl Render for Mobile {
                         .then_some(FloatingAction::AddForward);
                     (this.forward_list(ui, window, cx).into_any_element(), action)
                 }
-                Page::Sessions(_) => this.sessions_page(ui, cx),
+                Page::Sessions(_) => {
+                    let (body, action, subtitle) = this.sessions_page(ui, cx);
+                    session_subtitle = Some(subtitle);
+                    (body, action)
+                }
                 Page::Peer(id) => this.peer(&id, ui, cx),
                 Page::Terminal(id) => (this.terminal(id, active, window, cx).into_any_element(), None),
             };
@@ -908,7 +914,7 @@ impl Render for Mobile {
                         .flex_col()
                         .flex_1()
                         .min_h_0()
-                        .child(this.app_bar(page, ui, window, cx))
+                        .child(this.app_bar(page, session_subtitle, ui, window, cx))
                         .child(body),
                 );
             (sheet, floating_action)

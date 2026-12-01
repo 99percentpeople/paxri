@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 futures-util = { version = "0.3", features = ["sink"] }
+log = "0.4"
 iroh-relay = "1.4.1"
 getrandom = "0.4"
 crab_nat = "0.8.1"
@@ -20,8 +21,9 @@ tokio = { version = "1", features = ["time", "io-util"] }
 paxri-config = { path = "../paxri-config" }
 
 [dev-dependencies]
+toml_edit = { version = "0.25", features = ["serde"] }
 iroh-relay = { version = "1.4.1", features = ["server", "test-utils"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 
 [dependencies.paxri-core]
 path = "../paxri-core"

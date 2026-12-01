@@ -183,8 +183,8 @@ pub enum PairAction {
     Status,
     /// Unpair a device by name, full ID or unique ID prefix
     ///
-    /// Close its connections and remove its forwarding rules
-    /// on both gateways. An offline gateway receives the notice on a later retry.
+    /// Revoke local access, close connections and remove forwarding rules.
+    /// The gateway tries to notify the peer in the background for up to two minutes.
     Remove { peer: String },
     /// Withdraw this device's outgoing request
     Cancel,

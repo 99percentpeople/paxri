@@ -3,16 +3,12 @@ use anyhow::{Context, Result, ensure};
 use paxri_control::{PairingPeer, PairingStatus};
 use paxri_native::{
     EndpointTicket,
-    gateway::pairing::{Contact, Decision, Invitation, JoinRequest},
+    gateway::pairing::{APPROVAL_TIMEOUT, Contact, Decision, Invitation, JoinRequest},
 };
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, sync::Arc};
 use tokio::{
     sync::{Mutex, oneshot},
-    task::AbortHandle,
+    time::Instant,
 };
 
 pub(super) fn random_id() -> Result<String> {
@@ -24,13 +20,26 @@ pub(super) fn random_id() -> Result<String> {
 struct Pending {
     request_id: String,
     peer: Contact,
+    expires_at: Instant,
     replies: Vec<oneshot::Sender<Decision>>,
+}
+
+impl Pending {
+    fn reply(&mut self, decision: &Decision) {
+        for reply in self.replies.drain(..) {
+            let _ = reply.send(decision.clone());
+        }
+    }
 }
 
 struct Outgoing {
     id: String,
-    request_id: String,
-    task: AbortHandle,
+    cancellation: Option<Cancellation>,
+}
+
+struct Cancellation {
+    signal: oneshot::Sender<()>,
+    finished: oneshot::Receiver<Result<(), String>>,
 }
 
 #[derive(Default)]
@@ -38,26 +47,36 @@ pub(super) struct Pairings {
     token: Option<String>,
     pending: BTreeMap<String, Pending>,
     // A reconnect of the same request can recover its reply without another prompt.
-    replies: BTreeMap<(String, String), (Instant, Decision)>,
+    // None marks an expired wait. An approval write could still be finishing.
+    replies: BTreeMap<(String, String), (Instant, Option<Decision>)>,
     outgoing: Option<Outgoing>,
     pub(super) message: Option<String>,
 }
 
 impl Pairings {
     fn prune(&mut self) {
-        self.pending.retain(|_, p| {
+        let now = Instant::now();
+        self.replies.retain(|_, (until, _)| *until > now);
+        self.pending.retain(|id, p| {
+            if p.expires_at <= now {
+                self.replies.insert(
+                    (id.clone(), p.request_id.clone()), (now + APPROVAL_TIMEOUT, None),
+                );
+                return false;
+            }
             p.replies.retain(|r| !r.is_closed());
             !p.replies.is_empty()
         });
-        self.replies.retain(|_, (until, _)| *until > Instant::now());
     }
 
     pub(super) fn status(&mut self, config: &paxri_config::Config) -> PairingStatus {
         self.prune();
+        let now = paxri_core::connection::unix_time_ms();
         PairingStatus {
             pending_unpairs: config
                 .pending_unpairs
                 .values()
+                .filter(|notice| notice.expires_at_ms.is_some_and(|deadline| deadline > now))
                 .map(|p| p.name.clone())
                 .collect(),
             code: config
@@ -85,6 +104,7 @@ impl Pairings {
         let JoinRequest {
             token,
             peer,
+            expires_at,
             reply,
             request_id,
         } = incoming;
@@ -96,7 +116,12 @@ impl Pairings {
         }
         let id = peer.id().to_string();
         if let Some((_, decision)) = self.replies.get(&(id.clone(), request_id.clone())) {
-            let _ = reply.send(decision.clone());
+            if let Some(decision) = decision {
+                let _ = reply.send(decision.clone());
+            }
+            return;
+        }
+        if expires_at <= Instant::now() {
             return;
         }
         if !self.pending.contains_key(&id)
@@ -110,6 +135,7 @@ impl Pairings {
         let pending = self.pending.entry(id).or_insert_with(|| Pending {
             request_id: request_id.clone(),
             peer,
+            expires_at,
             replies: Vec::new(),
         });
         if pending.request_id == request_id {
@@ -122,10 +148,8 @@ impl Pairings {
     }
 
     pub(super) fn forget(&mut self, id: &str) {
-        if let Some(request) = self.pending.remove(id) {
-            for reply in request.replies {
-                let _ = reply.send(Decision::Rejected("Device unpaired".into()));
-            }
+        if let Some(mut request) = self.pending.remove(id) {
+            request.reply(&Decision::Rejected("Device unpaired".into()));
         }
         self.replies.retain(|(peer, _), _| peer != id);
         if self
@@ -137,14 +161,31 @@ impl Pairings {
         }
     }
 
-    pub(super) fn cancel(&mut self) -> Result<()> {
-        self.outgoing
-            .take()
-            .context("No outgoing pairing request")?
-            .task
-            .abort();
-        self.message = Some("Pairing request canceled.".into());
-        Ok(())
+    pub(super) fn cancel(&mut self) -> Result<oneshot::Receiver<Result<(), String>>> {
+        let outgoing = self.outgoing.as_mut().context("No outgoing pairing request")?;
+        let cancellation = outgoing.cancellation.take().context("Pairing cancellation already requested")?;
+        cancellation.signal.send(()).map_err(|_| anyhow::anyhow!("The pairing decision has already been received"))?;
+        Ok(cancellation.finished)
+    }
+
+    pub(super) fn withdraw(&mut self, id: &str, generation: Option<&str>) {
+        let Some(generation) = generation else { return };
+        if self.pending.get(id).is_some_and(|p| p.request_id == generation) {
+            self.pending.remove(id);
+        }
+        self.replies.remove(&(id.to_owned(), generation.to_owned()));
+    }
+
+    fn answer(&mut self, id: &str, generation: &str, decision: Decision) {
+        if self.pending.get(id).is_some_and(|p| p.request_id == generation)
+            && let Some(mut pending) = self.pending.remove(id)
+        {
+            pending.reply(&decision);
+        }
+        self.replies.insert(
+            (id.to_owned(), generation.to_owned()),
+            (Instant::now() + APPROVAL_TIMEOUT, Some(decision)),
+        );
     }
 
     fn resolve_pending(
@@ -204,11 +245,8 @@ impl Gateway {
                 Ok(Some((text, config, token)))
             },
             |g, token| {
-                for (_, p) in std::mem::take(&mut g.pairing.pending) {
-                    for reply in p.replies {
-                        let _ =
-                            reply.send(Decision::Rejected("The pairing code was refreshed".into()));
-                    }
+                for (_, mut p) in std::mem::take(&mut g.pairing.pending) {
+                    p.reply(&Decision::Rejected("The pairing code was refreshed".into()));
                 }
                 g.pairing.replies.clear();
                 g.pairing.token = Some(token);
@@ -259,15 +297,19 @@ impl Gateway {
 
     async fn save_peer(
         gateway: &Mutex<Self>,
-        peer: &Contact,
+        peer: Contact,
         request_id: &str,
+        incoming: bool,
     ) -> Result<String> {
         let id = peer.id().to_string();
         let ticket_text = peer.ticket.to_string();
-        let peer_clone = peer.clone();
         let display = Self::update_config(
             gateway,
             |g| {
+                if incoming {
+                    g.pairing.prune();
+                    g.pairing.resolve_pending(&id, Some(request_id))?;
+                }
                 ensure!(id != g.transport.id(), "Cannot pair with this device");
                 let peers = &g.config.peers;
                 let alias = if let Some((name, _)) = peers
@@ -281,7 +323,7 @@ impl Gateway {
                         peers.len() < max_peers,
                         "Paired device limit reached ({max_peers}). Unpair an existing device first."
                     );
-                    let name = peer_clone.name.trim();
+                    let name = peer.name.trim();
                     let mut alias = name.to_owned();
                     for suffix in 2.. {
                         if !peers.contains_key(&alias) {
@@ -295,16 +337,21 @@ impl Gateway {
                     &alias,
                     &id,
                     &ticket_text,
-                    Some(peer_clone.platform),
+                    Some(peer.platform),
                     PeerUpdate::Pair(Some(request_id)),
                 )?;
-                Ok(Some((text, config, (alias, peer_clone))))
+                Ok(Some((text, config, (alias, peer))))
             },
             |g, (alias, peer)| {
                 g.transport.set_peer(alias.clone(), peer.ticket.clone());
                 g.transport.remember_contact(&peer);
-                g.peer_device_name(&g.config.peers[&alias])
-                    .unwrap_or(alias)
+                let name = g.peer_device_name(&g.config.peers[&alias]).unwrap_or(alias);
+                if incoming {
+                    let contact = g.contact();
+                    g.pairing.answer(&id, request_id, Decision::Accepted(contact));
+                    g.pairing.message = Some(format!("Paired with {name}."));
+                }
+                name
             },
         )
         .await?
@@ -318,40 +365,24 @@ impl Gateway {
         request_id: Option<&str>,
         accept: bool,
     ) -> Result<()> {
-        let (resolved_id, peer, generation, local_contact) = {
+        if !accept {
+            let _io = super::lock_config_io(gateway).await;
             let mut g = gateway.lock().await;
             g.pairing.prune();
             let (resolved_id, pending) = g.pairing.resolve_pending(id, request_id)?;
-            (
-                resolved_id.to_owned(),
-                pending.peer.clone(),
-                pending.request_id.clone(),
-                g.contact(),
-            )
-        };
-        let (decision, message) = if accept {
-            let name = Self::save_peer(gateway, &peer, &generation).await?;
-            (
-                Decision::Accepted(local_contact),
-                format!("Paired with {name}."),
-            )
-        } else {
-            (
-                Decision::Rejected("Pairing request declined".into()),
-                format!("Declined pairing with {}.", peer.name),
-            )
-        };
-        let mut g = gateway.lock().await;
-        if let Some(pending) = g.pairing.pending.remove(&resolved_id) {
-            for reply in pending.replies {
-                let _ = reply.send(decision.clone());
-            }
-            g.pairing.replies.insert(
-                (resolved_id, pending.request_id),
-                (Instant::now() + Duration::from_secs(90), decision),
-            );
+            let (id, generation) = (resolved_id.to_owned(), pending.request_id.clone());
+            let message = format!("Declined pairing with {}.", pending.peer.name);
+            g.pairing.answer(&id, &generation, Decision::Rejected("Pairing request declined".into()));
+            g.pairing.message = Some(message);
+            return Ok(());
         }
-        g.pairing.message = Some(message);
+        let (peer, generation) = {
+            let mut g = gateway.lock().await;
+            g.pairing.prune();
+            let (_, pending) = g.pairing.resolve_pending(id, request_id)?;
+            (pending.peer.clone(), pending.request_id.clone())
+        };
+        Self::save_peer(gateway, peer, &generation, true).await?;
         Ok(())
     }
 
@@ -372,53 +403,30 @@ impl Gateway {
         }
         let local = self.contact();
         let transport = self.transport.clone();
-        let gateway = Arc::downgrade(gateway);
+        let gateway = gateway.clone();
         let request_id = random_id()?;
-        let attempt = request_id.clone();
-        let task = tokio::spawn(async move {
-            let mut result = transport.request_pairing(&invite, &local, &attempt).await;
-            if result.is_err() {
-                result = transport.request_pairing(&invite, &local, &attempt).await;
-            }
-            let Some(gateway) = gateway.upgrade() else {
-                return;
-            };
-            let still_current = gateway
-                .lock()
-                .await
-                .pairing
-                .outgoing
-                .as_ref()
-                .is_some_and(|o| o.request_id == attempt);
-            if !still_current {
-                return;
-            }
-            let saved = match result {
-                Ok(Decision::Accepted(peer)) => Self::save_peer(&gateway, &peer, &attempt).await,
-                Ok(Decision::Rejected(reason)) => Err(anyhow::anyhow!("{reason}")),
-                Err(e) => Err(e),
-            };
-            let mut g = gateway.lock().await;
-            if !g
-                .pairing
-                .outgoing
-                .as_ref()
-                .is_some_and(|o| o.request_id == attempt)
-            {
-                return;
-            }
-            g.pairing.outgoing = None;
-            g.pairing.message = Some(match saved {
-                Ok(name) => format!("Paired with {name}."),
-                Err(e) => format!("Pairing failed: {e:#}"),
-            });
-        });
+        let (cancel, canceled) = oneshot::channel();
+        let (done, finished) = oneshot::channel();
         self.pairing.outgoing = Some(Outgoing {
-            id,
-            request_id,
-            task: task.abort_handle(),
+            id: id.clone(),
+            cancellation: Some(Cancellation { signal: cancel, finished }),
         });
         self.pairing.message = None;
+        tokio::spawn(async move {
+            let saved = transport.join_pairing(
+                &invite, &local, &request_id, canceled,
+                |peer| Self::save_peer(&gateway, peer, &request_id, false),
+                |notice| super::unpair::queue_withdrawal(&gateway, &id, notice),
+            ).await;
+            let mut g = gateway.lock().await;
+            g.pairing.outgoing = None;
+            g.pairing.message = Some(match &saved {
+                Ok(Some(name)) => format!("Paired with {name}."),
+                Ok(None) => "Pairing request canceled.".into(),
+                Err(e) => format!("Pairing failed: {e:#}"),
+            });
+            let _ = done.send(saved.map(|_| ()).map_err(|e| format!("{e:#}")));
+        });
         Ok(())
     }
 }
@@ -437,6 +445,7 @@ mod tests {
             id,
             Pending {
                 request_id: request_id.into(),
+                expires_at: Instant::now() + APPROVAL_TIMEOUT,
                 peer: Contact {
                     name: name.into(),
                     ticket: EndpointTicket::new(key.public().into()),
@@ -475,6 +484,75 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn late_retry_recovers_decision_for_the_full_approval_window() -> Result<()> {
+        let (id, pending) = pending("Phone", "request")?;
+        let token = String::from("code");
+        let mut pairings = Pairings { token: Some(token.clone()), ..Default::default() };
+        pairings.answer(&id, "request", Decision::Rejected("declined".into()));
+        tokio::time::advance(APPROVAL_TIMEOUT - std::time::Duration::from_secs(1)).await;
+        let (reply, response) = oneshot::channel();
+        pairings.receive(JoinRequest {
+            request_id: "request".into(), token, peer: pending.peer, reply,
+            expires_at: Instant::now() + APPROVAL_TIMEOUT,
+        });
+        assert!(pairings.pending.is_empty());
+        assert!(matches!(response.await?, Decision::Rejected(reason) if reason == "declined"));
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        pairings.prune();
+        assert!(pairings.replies.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_request_and_its_duplicate_expire_at_the_first_deadline() -> Result<()> {
+        let (id, pending) = pending("Phone", "request")?;
+        let mut pairings = Pairings { token: Some("code".into()), ..Default::default() };
+        let submit = |pairings: &mut Pairings, request_id: &str| {
+            let (reply, response) = oneshot::channel();
+            pairings.receive(JoinRequest {
+                request_id: request_id.into(),
+                token: "code".into(),
+                peer: pending.peer.clone(),
+                expires_at: Instant::now() + APPROVAL_TIMEOUT,
+                reply,
+            });
+            response
+        };
+        let first = submit(&mut pairings, "request");
+        let second = std::time::Duration::from_secs(1);
+        tokio::time::advance(APPROVAL_TIMEOUT - second).await;
+        let duplicate = submit(&mut pairings, "request");
+        assert!(pairings.resolve_pending(&id, Some("request")).is_ok());
+        tokio::time::advance(second).await;
+        let late = submit(&mut pairings, "request");
+        assert!(pairings.resolve_pending(&id, Some("request")).is_err());
+        for mut response in [first, duplicate, late] {
+            assert_eq!(response.try_recv().unwrap_err(), oneshot::error::TryRecvError::Closed);
+        }
+        let _fresh = submit(&mut pairings, "fresh");
+        assert!(pairings.resolve_pending(&id, Some("fresh")).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn withdrawal_only_dismisses_the_matching_request() -> Result<()> {
+        let mut pairings = Pairings::default();
+        let (id, newer) = pending("Phone", "new")?;
+        pairings.pending.insert(id.clone(), newer);
+        pairings.replies.insert((id.clone(), "old".into()), (
+            Instant::now() + APPROVAL_TIMEOUT, Some(Decision::Rejected("declined".into())),
+        ));
+        pairings.withdraw(&id, Some("old"));
+        assert!(pairings.replies.is_empty());
+        assert!(pairings.resolve_pending(&id, Some("new")).is_ok());
+        pairings.withdraw(&id, None);
+        assert!(pairings.resolve_pending(&id, Some("new")).is_ok());
+        pairings.withdraw(&id, Some("new"));
+        assert!(pairings.pending.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn receive_caps_pending_pairing_requests() -> Result<()> {
         let mut pairings = Pairings {
@@ -490,6 +568,7 @@ mod tests {
             pairings.receive(JoinRequest {
                 token: "0".repeat(32),
                 request_id: format!("req-{i}"),
+                expires_at: Instant::now() + APPROVAL_TIMEOUT,
                 peer: Contact {
                     name: format!("Dev-{i}"),
                     ticket: EndpointTicket::new(key.public().into()),
@@ -509,6 +588,7 @@ mod tests {
         pairings.receive(JoinRequest {
             token: "0".repeat(32),
             request_id: "overflow".into(),
+            expires_at: Instant::now() + APPROVAL_TIMEOUT,
             peer: Contact {
                 name: "Extra".into(),
                 ticket: EndpointTicket::new(key.public().into()),

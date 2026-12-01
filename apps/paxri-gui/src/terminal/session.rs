@@ -117,10 +117,7 @@ impl Session {
                         let _ = paxri_control::managed_terminal(&address, peer, Request::End(key)).await;
                         return Ok(0);
                     }
-                    res = wire::managed::read_history_with_timeout(
-                        &mut stream,
-                        std::time::Duration::from_secs(5),
-                    ) => res?,
+                    res = wire::managed::read_history(&mut stream) => res?,
                 };
                 if !history.is_empty() {
                     output

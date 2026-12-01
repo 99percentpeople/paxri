@@ -165,7 +165,7 @@ impl Workspace {
                 let restorable = dashboard
                     .open_sessions(&peer_key, cx)
                     .into_iter()
-                    .filter_map(|(key, title, location)| {
+                    .filter_map(|(key, (title, location, _))| {
                         (location == SessionLocation::Gateway)
                             .then_some(RestorableSession { key, title })
                     })

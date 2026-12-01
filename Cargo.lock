@@ -5722,8 +5722,8 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
+ "toml_edit 0.25.19+spec-1.1.0",
  "ttf-parser",
  "uuid",
 ]
@@ -5787,6 +5787,7 @@ name = "paxri-core"
 version = "0.0.0-dev"
 dependencies = [
  "anyhow",
+ "fastrand",
  "paxri-config",
  "serde",
  "serde_json",
@@ -5871,6 +5872,7 @@ dependencies = [
  "iroh",
  "iroh-relay",
  "iroh-tickets",
+ "log",
  "netdev 0.45.1",
  "netdev 0.46.3",
  "paxri-config",
@@ -5880,6 +5882,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml_edit 0.25.19+spec-1.1.0",
 ]
 
 [[package]]

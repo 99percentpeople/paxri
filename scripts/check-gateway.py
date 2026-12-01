@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import socketserver
 import subprocess
@@ -509,7 +510,7 @@ def check_pairing(root, keys, call, start, target_port, wait):
             lines = path.read_text().splitlines(keepends=True)
             assert sum(line.startswith("platform =") for line in lines) == 1
             path.write_text("".join(line for line in lines if not line.startswith("platform =")))
-        start(node)
+        processes[node] = start(node)[0]
         if node == "client":
             wait(node, lambda s: s["peer_platforms"].get("Studio-2") == platform)
             assert f'platform = "{platform}"' in path.read_text()
@@ -522,6 +523,65 @@ def check_pairing(root, keys, call, start, target_port, wait):
     call("spare", "pair", "cancel")
     wait("host", lambda s: not s["pairing"]["incoming"])
     assert status("host")["peers"] == {"Laptop": keys["client"]}
+    if sys.platform == "linux":
+        import fcntl
+
+        # Stop the issuer inside its approval write, after it has checked this request.
+        # The initiator can now cancel before the issuer can return Accepted.
+        wait("spare", lambda s: not s["pairing"].get("pending_unpairs"), timeout=35)
+        call("spare", "pair", "join", code)
+        wait("host", lambda s: any(p["device_id"] == spare for p in s["pairing"]["incoming"]))
+        with ThreadPoolExecutor(1) as pool:
+            with (root / "host.toml.lock").open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                approval = pool.submit(call, "host", "pair", "accept", spare)
+                inode = os.fstat(lock.fileno()).st_ino
+                deadline = time.monotonic() + 8
+                while not any(" -> " in line and f":{inode} " in line
+                              for line in Path("/proc/locks").read_text().splitlines()):
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("Issuer did not reach the approval write")
+                    time.sleep(.02)
+                call("spare", "pair", "cancel")
+                canceled = status("spare")
+                assert not canceled["peers"] and canceled["pairing"]["pending_unpairs"]
+            approval.result(timeout=8)
+        confirmed = wait("spare", lambda s: not s["pairing"].get("pending_unpairs"), timeout=35)
+        assert confirmed["pairing"]["message"] == "Pairing request canceled."
+        assert status("host")["peers"] == {"Laptop": keys["client"]}
+        assert not status("spare")["peers"]
+        print("PASS: cancellation during the issuer's approval write removes only that pairing")
+    # The same external edit blocks both the local grant and a queued withdrawal.
+    # The live issuer should still receive a direct withdrawal for this request.
+    wait("spare", lambda s: not s["pairing"].get("pending_unpairs"), timeout=35)
+    path = root / "spare.toml"
+    original = path.read_bytes()
+    path.write_bytes(original + b"# external edit\n")
+    try:
+        if sys.platform == "linux":
+            call("spare", "pair", "join", code)
+            wait("host", lambda s: any(p["device_id"] == spare for p in s["pairing"]["incoming"]))
+            processes["host"].send_signal(signal.SIGSTOP)
+            try:
+                call("spare", "pair", "cancel")
+            except subprocess.CalledProcessError as error:
+                assert "Peer unpair confirmation timed out" in error.stderr, error.stderr
+            else:
+                raise AssertionError("The silent issuer unexpectedly confirmed the withdrawal")
+            finally:
+                processes["host"].send_signal(signal.SIGCONT)
+            assert not status("spare")["pairing"]["outgoing"]
+            wait("host", lambda s: not s["pairing"]["incoming"])
+            print("PASS: cancel reports the gateway's withdrawal timeout when the issuer is silent")
+        call("spare", "pair", "join", code)
+        wait("host", lambda s: any(p["device_id"] == spare for p in s["pairing"]["incoming"]))
+        call("host", "pair", "accept", spare)
+        failed = wait("spare", lambda s: "Configuration changed on disk" in (s["pairing"]["message"] or ""))
+        assert not failed["peers"]
+        assert status("host")["peers"] == {"Laptop": keys["client"]}
+    finally:
+        path.write_bytes(original)
+    print("PASS: failure to save an approved pairing withdraws the remote grant")
     print("Pairing, peer platform exchange and backfill, live forwarding and shared settings passed.")
 
 
@@ -629,6 +689,70 @@ def check_lifecycle(client):
     print("Background gateway lifecycle passed.")
 
 
+def check_peer_queries(root, call, host):
+    def send_terminal_query(sock):
+        # Use the same length-prefixed local management request as the desktop Sessions page.
+        frame = json.dumps({"version": 1, "command": "managed_terminal", "peer": "host", "action": "List"}).encode()
+        sock.settimeout(12)
+        sock.connect(str(root / "first.sock"))
+        sock.sendall(len(frame).to_bytes(4, "big") + frame)
+
+    def terminals():
+        with socket.socket(socket.AF_UNIX) as sock:
+            send_terminal_query(sock)
+            with sock.makefile("rb") as reply:
+                size = int.from_bytes(reply.read(4), "big")
+                return json.loads(reply.read(size))["result"]
+
+    def forwards():
+        return json.loads(call("first", "forward", "list", "--json"))["peers"]
+
+    def wait_activity(matches):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            state = json.loads(call("first", "status", "--json"))
+            if any(matches(c["streams"]) for c in state["peer_connections"].get("host", [])):
+                return
+            time.sleep(.05)
+        raise AssertionError("Peer streams did not reach the expected state")
+
+    assert terminals() == {"Ok": []}
+    host.send_signal(signal.SIGSTOP)
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            send_terminal_query(sock)
+            wait_activity(lambda streams: streams.get("terminal"))
+        wait_activity(lambda streams: not streams.get("terminal"))
+    finally:
+        host.send_signal(signal.SIGCONT)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for resume in [False, True]:
+            assert terminals() == {"Ok": []} and "host" in forwards()["rules"]
+            host.send_signal(signal.SIGSTOP)
+            started = time.monotonic()
+            try:
+                sessions = pool.submit(terminals)
+                rules = pool.submit(forwards)
+                if resume:
+                    # Both first attempts must reach the silent connection before timing out.
+                    wait_activity(lambda streams: streams.get("terminal") and streams.get("forward_rules"))
+                    time.sleep(3.5)
+                    host.send_signal(signal.SIGCONT)
+                terminal_result = sessions.result(timeout=10)
+                forward_result = rules.result(timeout=10)
+            finally:
+                host.send_signal(signal.SIGCONT)
+            elapsed = time.monotonic() - started
+            if resume:
+                assert terminal_result == {"Ok": []} and "host" in forward_result["rules"], (terminal_result, forward_result)
+                print(f"PASS: both directories recovered after a silent first attempt in {elapsed:.2f}s")
+            else:
+                assert "timed out" in terminal_result["Err"] and "timed out" in forward_result["errors"]["host"]
+                assert 6 <= elapsed < 9, elapsed
+                print(f"PASS: both directories returned bounded errors for a silent peer in {elapsed:.2f}s")
+
+
 def check_shared_forwards(root, call, start, rule_state, target_port):
     peers = ("first", "second", "unpaired")
     ids = {name: call(name, "identity", str(root / (name + ".key"))) for name in peers}
@@ -637,7 +761,7 @@ def check_shared_forwards(root, call, start, rule_state, target_port):
     host_file.write_text(
         f'version=1\n[peers.first]\nendpoint_id="{ids["first"]}"\n'
         f'[peers.second]\nendpoint_id="{ids["second"]}"\n')
-    _, host = start("host")
+    host_process, host = start("host")
 
     def greeting(bound):
         ip, port = bound.rsplit(":", 1)
@@ -737,10 +861,21 @@ def check_shared_forwards(root, call, start, rule_state, target_port):
     call("host", "forward", "remove", "web-first")
     call("host", "forward", "remove", "web-second")
 
+    if hasattr(signal, "SIGSTOP"):
+        check_peer_queries(root, call, host_process)
+
     print("PASS: forward and reverse TCP, same-name rules on different owners, shared targets across receiving peers, per-receiver duplicate port block, bilateral list/edit/rename/pause/resume/remove, same-port rebind, third-party and unpaired isolation")
 
 
 def check_unpair(root, keys, call, start, wait, echo_port):
+    def wait_confirmation():
+        deadline = time.monotonic() + 70
+        while time.monotonic() < deadline:
+            if not json.loads(call("client", "status", "--json"))["pairing"].get("pending_unpairs"):
+                return
+            time.sleep(.4)
+        raise AssertionError("Peer did not confirm the saved unpair notice")
+
     address = f"127.0.0.1:{echo_port}"
     spare = call("spare", "identity", str(root / "spare.key"))
     (root / "host.toml").write_text(
@@ -751,8 +886,12 @@ def check_unpair(root, keys, call, start, wait, echo_port):
         f'version=1\ndevice_name="Client"\n[peers.host]\n{peer}[peers.other-name]\n{peer}'
         f'[peers.spare]\nendpoint_id="{spare}"\n'
         f'[forwards.pull]\npeer="host"\nlisten="127.0.0.1:0"\ntarget="{address}"\n'
-        f'[forwards.push]\npeer="other-name"\ndirection="remote"\nlisten="127.0.0.1:0"\ntarget="{address}"\n')
+        f'[forwards.push]\npeer="other-name"\ndirection="remote"\nlisten="127.0.0.1:0"\ntarget="{address}"\n'
+        # Sending this legacy notice would revoke the restored pairing on the host.
+        f'[pending_unpairs."{keys["host"]}"]\nname="Host"\nticket="{host["ticket"]}"\nrequest_id="restored"\n')
     client, _ = start("client")
+    wait_confirmation()
+    assert json.loads(call("host", "status", "--json"))["peers"] == {"client": keys["client"]}
     rules = wait("client", lambda s: all(r["bound"] for r in s["forwards"].values()))["forwards"]
     addresses = [(ip, int(port)) for ip, port in (r["bound"].rsplit(":", 1) for r in rules.values())]
     with contextlib.ExitStack() as stack:
@@ -760,7 +899,7 @@ def check_unpair(root, keys, call, start, wait, echo_port):
         for flow in flows:
             flow.sendall(b"x")
             assert flow.recv(1) == b"x"
-        assert "both devices" in call("client", "pair", "remove", "other-name")
+        assert "locally" in call("client", "pair", "remove", "other-name")
         for flow in flows:
             try:
                 assert flow.recv(1) == b"", "An unpaired connection still carries data"
@@ -769,6 +908,8 @@ def check_unpair(root, keys, call, start, wait, echo_port):
     def cleaned(state):
         assert state["peers"] == {"spare": spare} and state["forwards"] == {}
     cleaned(json.loads(call("client", "status", "--json")))
+    wait("host", lambda s: not s["peers"])
+    wait_confirmation()
     for addr in addresses:
         with socket.socket() as probe:
             probe.settimeout(2)
@@ -783,49 +924,67 @@ def check_unpair(root, keys, call, start, wait, echo_port):
 
     def pair_again():
         call("client", "pair", "join", code)
-        wait("host", lambda s: s["pairing"]["incoming"])
+        incoming = wait("host", lambda s: s["pairing"]["incoming"])["pairing"]["incoming"][0]
         call("host", "pair", "accept", keys["client"])
         wait("client", lambda s: s["peers"].get("Host") == keys["host"])
+        return incoming["request_id"]
 
     pair_again()
-    host_process.terminate()
-    host_process.wait(timeout=10)
-    # A cold client knows the peer is offline without waiting for QUIC idle expiry.
-    client.terminate()
-    client.wait(timeout=10)
-    client, _ = start("client")
-    assert "locally" in call("client", "pair", "remove", keys["host"][:8])
+    if hasattr(signal, "SIGSTOP"):
+        wait("client", lambda s: s["peer_connections"].get("Host"))
+        # The host sends neither a reply nor a disconnect. Local revocation must still return.
+        host_process.send_signal(signal.SIGSTOP)
+        try:
+            started = time.monotonic()
+            assert "locally" in call("client", "pair", "remove", keys["host"][:8])
+            assert time.monotonic() - started < 4, "Local unpair waited for a network reply"
+        finally:
+            host_process.kill()
+            host_process.wait(timeout=10)
+    else:
+        host_process.terminate()
+        host_process.wait(timeout=10)
+        assert "locally" in call("client", "pair", "remove", keys["host"][:8])
     client.terminate()
     client.wait(timeout=10)
     client, state = start("client")
     assert state["pairing"]["pending_unpairs"] == ["Host"] and "Host" not in state["peers"]
+    assert call("client", "pair", "status") == "No pairing in progress."
     # Keep the old notice to simulate a late retry after another approved pairing.
     saved_notice = (root / "client.toml").read_bytes()
-    start("host")
-
-    def wait_confirmation():
-        deadline = time.monotonic() + 70
-        while time.monotonic() < deadline:
-            if not json.loads(call("client", "status", "--json"))["pairing"].get("pending_unpairs"):
-                return
-            time.sleep(.4)
-        raise AssertionError("Peer did not confirm the saved unpair notice")
+    _, host = start("host")
 
     wait_confirmation()
     assert not json.loads(call("host", "status", "--json"))["peers"]
-    pair_again()
+    generation = pair_again()
     client.terminate()
     client.wait(timeout=10)
     (root / "client.toml").write_bytes(saved_notice)
-    start("client")
+    client, _ = start("client")
     wait_confirmation()
     assert json.loads(call("host", "status", "--json"))["peers"] == {"Client": keys["client"]}
     # This peer is offline and has no ticket.
     call("client", "pair", "remove", spare[:8])
     status = json.loads(call("client", "status", "--json"))
     assert not status["peers"]
+    assert status["pairing"]["pending_unpairs"] == ["spare"]
+    client.terminate()
+    client.wait(timeout=10)
+    path = root / "client.toml"
+    saved = path.read_text()
+    deadline, = [line for line in saved.splitlines() if line.startswith("expires_at_ms")]
+    now = int(time.time() * 1000)
+    assert now < int(deadline.split("=")[1]) <= now + 120_000
+    # Restart near expiry. The second notice is already expired and would revoke a real pairing if sent.
+    path.write_text(saved.replace(deadline, f"expires_at_ms = {now + 3000}") +
+                    f'\n[pending_unpairs."{keys["host"]}"]\nname="Host"\nticket="{host["ticket"]}"\n'
+                    f'request_id="expired"\npairing_id="{generation}"\nexpires_at_ms=1\n')
+    start("client")
+    wait("client", lambda s: not s["pairing"].get("pending_unpairs") and "pending_unpairs" not in path.read_text())
+    assert json.loads(call("host", "status", "--json"))["peers"] == {"Client": keys["client"]}
     print("PASS: unpair closes live TCP in both directions, releases listeners, removes all identity aliases, "
-          "syncs both gateways, retries offline across restart, preserves a newer pairing and accepts a short ID")
+          "returns locally on disconnect, retries only to the saved deadline, deletes expired notices on disk "
+          "and preserves restored and newer pairings")
 
 
 def main():
@@ -870,8 +1029,8 @@ def main():
         def call(node, *args):
             return subprocess.check_output([cli, "--ipc", ipc(node), *args], encoding="utf-8", stderr=subprocess.PIPE).strip()
 
-        def wait(node, condition):
-            deadline = time.monotonic() + 14
+        def wait(node, condition, timeout=14):
+            deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 state = json.loads(call(node, "status", "--json"))
                 if condition(state):

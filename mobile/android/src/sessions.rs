@@ -1,7 +1,7 @@
 use super::*;
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use paxri_ui::components::directory::{
-    DeviceOption, named_session_entries, session_list_notice,
+    DeviceOption, DeviceSessions, SessionRow, named_session_entries,
 };
 use paxri_ui::components::{DropdownContent, Icon, ListView};
 use paxri_ui::terminal::title::next_session_number;
@@ -108,6 +108,11 @@ impl Mobile {
         event: LifecycleEvent,
         cx: &mut Context<Self>,
     ) {
+        if let LifecycleEvent::ConnectionChanged(state) = &event
+            && self.peer_connection(peer).connection_id() != state.connection_id()
+        {
+            self.listing_peers.remove(peer);
+        }
         let effects = self
             .lifecycles
             .entry(peer.to_owned())
@@ -367,23 +372,18 @@ impl Mobile {
             }
             if !self.peer_connection(peer).is_connected()
                 || !saved.capabilities.is_some_and(|c| c.managed_terminals)
-                || self.listing_peers.contains_key(peer)
             {
                 continue;
             }
-            self.listing_peers.insert(peer.clone(), Vec::new());
+            let Some(request) = self.listing_peers.entry(peer.clone()).or_default().begin(Vec::new()) else {
+                continue;
+            };
             let peer = peer.clone();
             let client = client.clone();
             let updates = self.updates.clone();
             self.rt.spawn(async move {
-                let keys = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    client.manage_terminal(&peer, TerminalRequest::List),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok);
-                let _ = updates.send(Update::Hosted(peer, keys)).await;
+                let keys = client.manage_terminal(&peer, TerminalRequest::List).await.ok();
+                let _ = updates.send(Update::Hosted(peer, request, keys)).await;
             });
         }
     }
@@ -410,7 +410,7 @@ impl Mobile {
         if let Some(keys) = self.hosted.get_mut(peer) {
             keys.retain(|k| *k != key);
         }
-        if let Some(ended) = self.listing_peers.get_mut(peer) {
+        if let Some(ended) = self.listing_peers.get_mut(peer).and_then(SessionListRequest::context_mut) {
             ended.push(key);
         }
     }
@@ -671,57 +671,7 @@ impl Mobile {
         cx.notify();
     }
 
-    pub(super) fn sessions_subtitle(&self, cx: &App) -> Option<String> {
-        let filters = &self.session_filters;
-        let query = filters.query(cx);
-        let mut total = 0;
-        let mut shown = 0;
-        let mut initial_request = false;
-        for (peer, p) in &self.peers {
-            let available = self.peer_connection(peer).is_connected() && p.supports_shell();
-            if available && filters.scope.device.as_ref().is_none_or(|v| v == peer) {
-                initial_request |=
-                    self.listing_peers.contains_key(peer) && !self.hosted.contains_key(peer);
-            }
-            let hosted = self
-                .hosted
-                .get(peer)
-                .filter(|_| available)
-                .into_iter()
-                .flatten()
-                .copied();
-            let local = self.sessions.values().filter(|s| &s.peer == peer).map(|s| {
-                (
-                    s.key,
-                    s.title.read(cx).label(&s.name),
-                    self.session_state(s.id).is_some_and(SessionState::is_open),
-                    s.id,
-                )
-            });
-            let entries = named_session_entries(
-                p.name.clone().into(),
-                peer,
-                &self.session_names,
-                hosted,
-                local,
-            );
-            total += entries.len();
-            for (key, (title, state, _)) in entries {
-                if filters.matches(&query, peer, &p.name, &title, key.number, state) {
-                    shown += 1;
-                }
-            }
-        }
-        if (self.gateway_status.is_transitioning() || initial_request) && total == 0 {
-            return Some("Loading…".into());
-        }
-        let filtered = filters.has_selections() || !query.is_empty();
-        Some(paxri_ui::components::directory::count_summary(
-            shown, total, filtered, "session", "sessions",
-        ))
-    }
-
-    pub(super) fn sessions_page(&self, ui: Ui, cx: &Context<Self>) -> (AnyElement, Option<views::FloatingAction>) {
+    pub(super) fn sessions_page(&self, ui: Ui, cx: &Context<Self>) -> (AnyElement, Option<views::FloatingAction>, String) {
         let filters = &self.session_filters;
         let query = filters.query(cx);
         let mut devices: Vec<DeviceOption> = self
@@ -730,30 +680,8 @@ impl Mobile {
             .map(|(id, p)| (id.clone(), p.name.clone(), p.platform))
             .collect();
         devices.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-        let targets: Vec<_> = devices
-            .iter()
-            .filter(|(id, _, _)| {
-                self.peer_connection(id).is_connected()
-                    && self.peers[id].supports_shell()
-                    && filters.scope.device.as_ref().is_none_or(|v| v == id)
-            })
-            .cloned()
-            .collect();
-        let launcher = (!targets.is_empty()).then_some(views::FloatingAction::Sessions(targets));
-        let mut rows = Vec::new();
-        let mut failed = Vec::new();
-        let mut total = 0;
-        let mut initial_request = false;
-        for (peer, name, _) in &devices {
-            let available =
-                self.peer_connection(peer).is_connected() && self.peers[peer].supports_shell();
-            if available && filters.scope.device.as_ref().is_none_or(|v| v == peer) {
-                if self.session_list_errors.contains(peer) {
-                    failed.push(name.as_str());
-                }
-                initial_request |=
-                    self.listing_peers.contains_key(peer) && !self.hosted.contains_key(peer);
-            }
+        let directory = filters.scope.collect(&devices, &query, |(peer, name, _)| {
+            let available = self.peer_connection(peer).is_connected() && self.peers[peer].supports_shell();
             let hosted = self
                 .hosted
                 .get(peer)
@@ -769,50 +697,49 @@ impl Mobile {
                     s.id,
                 )
             });
-            let entries = named_session_entries(
-                name.clone().into(),
-                peer,
-                &self.session_names,
-                hosted,
-                local,
-            );
-            total += entries.len();
-            for (key, (title, state, local)) in entries {
-                if !filters.matches(&query, peer, name, &title, key.number, state) {
-                    continue;
-                }
-                let peer = peer.clone();
-                let id = SharedString::from(format!(
-                    "session-actions-{peer}-{}-{}",
-                    key.number, key.nonce
-                ));
-                let action = if let Some(local_id) = local {
-                    self.session_state(local_id).map(SessionState::action)
-                } else if !self.ending_hosted.contains(&(peer.clone(), key)) {
-                    Some(SessionAction::End)
-                } else {
-                    None
-                };
-                let content = self.session_menu(&peer, key, title.clone(), action, local, cx);
-                let actions = ui.actions_menu(id, format!("Actions for {title}").into(), content);
-                let target = peer.clone();
-                rows.push(ui.session_row(
-                    &peer,
-                    name,
-                    key,
-                    title,
-                    state,
-                    Some(actions),
-                    cx.listener(move |v, _, w, cx| {
-                        if let Some(id) = local {
-                            v.navigate(Page::Terminal(id), cx);
-                            cx.notify();
-                        } else {
-                            v.open(target.clone(), Some(key), w, cx);
-                        }
-                    }),
-                ));
+            DeviceSessions {
+                can_launch: available,
+                loading: available && self.listing_peers.contains_key(peer) && !self.hosted.contains_key(peer),
+                failed: available && self.session_list_errors.contains(peer),
+                entries: named_session_entries(name.clone().into(), peer, &self.session_names, hosted, local),
             }
+        });
+        let subtitle = directory.subtitle(self.gateway_status.is_transitioning());
+        let notice = directory.notice();
+        let warning = directory.warning();
+        let launcher = (!directory.targets.is_empty()).then(|| views::FloatingAction::Sessions(directory.targets));
+        let mut rows = Vec::new();
+        for SessionRow { peer, name, key, title, state, local } in directory.rows {
+            let id = SharedString::from(format!(
+                "session-actions-{peer}-{}-{}",
+                key.number, key.nonce
+            ));
+            let action = if let Some(local_id) = local {
+                self.session_state(local_id).map(SessionState::action)
+            } else if !self.ending_hosted.contains(&(peer.to_owned(), key)) {
+                Some(SessionAction::End)
+            } else {
+                None
+            };
+            let content = self.session_menu(peer, key, title.clone(), action, local, cx);
+            let actions = ui.actions_menu(id, format!("Actions for {title}").into(), content);
+            let target = peer.to_owned();
+            rows.push(ui.session_row(
+                peer,
+                name,
+                key,
+                title,
+                state,
+                Some(actions),
+                cx.listener(move |v, _, w, cx| {
+                    if let Some(id) = local {
+                        v.navigate(Page::Terminal(id), cx);
+                        cx.notify();
+                    } else {
+                        v.open(target.clone(), Some(key), w, cx);
+                    }
+                }),
+            ));
         }
         let has_action = launcher.is_some();
         let page = div()
@@ -825,12 +752,7 @@ impl Mobile {
             .pt_2()
             .gap_2()
             .child(filters.controls(&devices, |v| &mut v.session_filters, cx))
-            .when(!rows.is_empty() && !failed.is_empty(), |d| {
-                d.child(ui.muted(format!(
-                    "Couldn’t refresh sessions on {}.",
-                    failed.join(", ")
-                )))
-            })
+            .when_some(warning, |d, message| d.child(ui.muted(message)))
             .when_some(
                 if self.gateway_status.is_transitioning() && rows.is_empty() {
                     Some(paxri_ui::components::ListState::loading("Loading sessions…"))
@@ -840,7 +762,7 @@ impl Mobile {
                             .detail("Start the gateway in Settings → Gateway."),
                     )
                 } else {
-                    session_list_notice(total, rows.len(), initial_request, &failed)
+                    notice
                 },
                 |d, state| d.child(state.render(ui)),
             )
@@ -852,6 +774,6 @@ impl Mobile {
                         .children(rows),
                 )
             });
-        (page.into_any_element(), launcher)
+        (page.into_any_element(), launcher, subtitle)
     }
 }

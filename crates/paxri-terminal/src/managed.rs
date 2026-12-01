@@ -1,7 +1,7 @@
 //! Owner-scoped, gateway-hosted interactive terminals.
 use crate::{Frame, Size};
 use anyhow::{Context, Result, bail, ensure};
-use paxri_core::{PeerSession, StreamKind};
+use paxri_core::{PeerSession, StreamKind, request::{self, QueryTransport}};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -13,6 +13,7 @@ use tokio::{
 pub const HISTORY_LIMIT: usize = 256 * 1024;
 pub const SESSION_LIMIT: usize = paxri_core::limits::DEFAULT_MAX_TERMINAL_SESSIONS;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const HISTORY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const KEEPALIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -82,26 +83,30 @@ pub async fn request_with_timeout<S: PeerSession>(
     limit: Duration,
 ) -> Result<(S::Stream, Vec<Key>)> {
     timeout(limit, async {
-        let mut stream = peer.open(StreamKind::ManagedTerminal).await?;
-        write(&mut stream, &action).await?;
-        match read::<Result<Vec<Key>, String>>(&mut stream)
-            .await
-            .context("the peer gateway must support managed terminals")?
-        {
-            Ok(keys) => Ok((stream, keys)),
-            Err(message) => Err(Rejected(message).into()),
-        }
+        let stream = peer.open(StreamKind::ManagedTerminal).await?;
+        exchange(stream, action).await
     })
     .await
     .context("terminal request timed out")?
 }
 
+/// Refresh the directory using the gateway’s shared query budget.
+pub async fn list<T: QueryTransport>(transport: &T, peer_id: &str) -> Result<Vec<Key>> {
+    request::read_only(transport, peer_id, StreamKind::ManagedTerminal, |stream| async {
+        exchange(stream, Request::List).await.map(|(_, keys)| keys)
+    }).await
+}
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, action: Request) -> Result<(S, Vec<Key>)> {
+    write(&mut stream, &action).await?;
+    let reply: Result<Vec<Key>, String> = read(&mut stream)
+        .await.context("the peer gateway must support managed terminals")?;
+    let keys = reply.map_err(Rejected)?;
+    Ok((stream, keys))
+}
+
 pub async fn read_history(input: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
-    let length = input.read_u32().await? as usize;
-    ensure!(length <= HISTORY_LIMIT, "invalid terminal history length");
-    let mut bytes = vec![0; length];
-    input.read_exact(&mut bytes).await?;
-    Ok(bytes)
+    read_history_with_timeout(input, HISTORY_IDLE_TIMEOUT).await
 }
 
 /// Read replay history while requiring forward progress within `idle_timeout` per chunk.
@@ -313,7 +318,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn read_history_with_timeout_accepts_slow_chunks_and_fails_on_stall() {
+    async fn default_history_reader_accepts_slow_chunks_and_fails_on_stall() {
         let (mut viewer, mut gateway) = duplex(64);
         let writer = tokio::spawn(async move {
             gateway.write_u32(6).await.unwrap();
@@ -322,18 +327,14 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(3)).await;
             gateway.write_all(b"def").await.unwrap();
         });
-        let history = read_history_with_timeout(&mut viewer, Duration::from_secs(5))
-            .await
-            .unwrap();
+        let history = read_history(&mut viewer).await.unwrap();
         writer.await.unwrap();
         assert_eq!(history, b"abcdef");
 
         let (mut viewer, mut gateway) = duplex(64);
         gateway.write_u32(6).await.unwrap();
         gateway.write_all(b"ab").await.unwrap();
-        let err = read_history_with_timeout(&mut viewer, Duration::from_secs(5))
-            .await
-            .unwrap_err();
+        let err = read_history(&mut viewer).await.unwrap_err();
         assert!(err.is::<tokio::time::error::Elapsed>());
     }
 

@@ -3,6 +3,9 @@ use super::{input::Input, *};
 use paxri_config::DevicePlatform;
 use std::collections::BTreeMap;
 
+mod sessions;
+pub use sessions::{DeviceSessions, SessionEntries, SessionListRequest, SessionRow};
+
 #[derive(Default)]
 pub struct SessionScope {
     pub device: Option<String>,
@@ -55,7 +58,7 @@ pub fn named_session_entries<V>(
     titles: &crate::terminal::title::SessionTitles,
     hosted: impl IntoIterator<Item = paxri_control::terminal::managed::Key>,
     local: impl IntoIterator<Item = (paxri_control::terminal::managed::Key, SharedString, bool, V)>,
-) -> BTreeMap<paxri_control::terminal::managed::Key, (SharedString, SessionLocation, Option<V>)> {
+) -> SessionEntries<V> {
     let mut entries = session_entries(name.clone(), hosted, local);
     for (&key, (title, _, local)) in &mut entries {
         if local.is_none()
@@ -65,25 +68,6 @@ pub fn named_session_entries<V>(
         }
     }
     entries
-}
-
-pub fn session_list_notice(
-    total: usize,
-    visible: usize,
-    initial_request: bool,
-    failed: &[&str],
-) -> Option<ListState> {
-    if !failed.is_empty() && visible == 0 {
-        return Some(ListState::empty(Icon::Terminal, format!("Couldn’t refresh sessions on {}.", failed.join(", "))));
-    }
-    if visible != 0 { return None; }
-    Some(if initial_request {
-        ListState::loading("Loading sessions…")
-    } else if total == 0 {
-        ListState::empty(Icon::Terminal, "No sessions yet")
-    } else {
-        ListState::filtered("No matching sessions")
-    })
 }
 
 pub struct ListFilters<T> {
@@ -180,34 +164,9 @@ impl DeviceFilters {
 }
 
 impl SessionFilters {
-    pub fn has_selections(&self) -> bool {
-        self.scope.device.is_some() || self.scope.state.is_some()
-    }
-
     pub fn for_device(&mut self, device: Option<String>, cx: &mut App) {
         self.reset(cx);
         self.scope.device = device;
-    }
-
-    pub fn matches(
-        &self,
-        query: &str,
-        peer: &str,
-        name: &str,
-        title: &str,
-        number: usize,
-        state: SessionLocation,
-    ) -> bool {
-        self.scope.device.as_deref().is_none_or(|id| id == peer)
-            && self.scope.state.is_none_or(|selected| selected == state)
-            && (query.is_empty()
-                || contains_terms(
-                    query,
-                    format!(
-                        "{name} {peer} {title} Session {number} #{number} {}",
-                        state.label()
-                    ),
-                ))
     }
 
     pub fn controls<V: 'static>(

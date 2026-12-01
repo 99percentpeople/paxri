@@ -26,7 +26,7 @@ impl Zoom {
             Self::Pinch(factor) if factor.is_finite() && factor > 0. => current * factor,
             Self::Pinch(_) => current,
         }
-        .clamp(0.5, 2.)
+        .clamp(*super::TerminalAppearance::ZOOM_RANGE.start(), *super::TerminalAppearance::ZOOM_RANGE.end())
     }
 }
 

@@ -31,7 +31,7 @@ impl Global for TerminalZoom {}
 
 impl TerminalZoom {
     fn current(cx: &App) -> f32 {
-        cx.try_global::<Self>().map_or(1., |zoom| zoom.0)
+        cx.try_global::<Self>().map_or_else(|| paxri_ui::theme::terminal_zoom(cx), |zoom| zoom.0)
     }
 
     fn apply(zoom: Zoom, window: &mut Window, cx: &mut App) {

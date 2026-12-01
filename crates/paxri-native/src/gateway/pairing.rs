@@ -1,20 +1,23 @@
 //! An invitation opens only the pairing protocol. A gateway operator decides whether to trust the caller.
 use super::NativeTransport;
 use crate::{CONNECT_TIMEOUT, EndpointTicket};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use iroh::{
     EndpointId,
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
 };
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
-    time::timeout,
+    time::{Instant, sleep_until, timeout},
 };
 
 pub(super) const PROTOCOL: &[u8] = b"paxri/pair/1";
 const MAX_FRAME: usize = 16 * 1024;
+/// How long the initiator can retry the same pairing request and recover its decision.
+pub const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Contact {
@@ -80,26 +83,6 @@ pub enum Decision {
     Rejected(String),
 }
 
-pub struct PendingApproval {
-    connection: Connection,
-    response: iroh::endpoint::RecvStream,
-}
-
-impl PendingApproval {
-    pub async fn decision(&mut self) -> Result<Decision> {
-        let bytes = self.response.read_to_end(MAX_FRAME).await?;
-        let decision: Decision = serde_json::from_slice(&bytes)?;
-        if let Decision::Accepted(contact) = &decision {
-            contact.validate(self.connection.remote_id())?;
-        }
-        Ok(decision)
-    }
-
-    pub fn withdraw(self) {
-        self.connection.close(0u32.into(), b"pairing withdrawn");
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum PairRequest {
@@ -119,6 +102,16 @@ pub enum UnpairAck {
     NewerPairing,
 }
 
+/// Legacy aliases may lack a generation. All recorded generations must agree
+/// with the notice, and a wholly legacy pairing accepts only a legacy notice.
+pub fn matches_pairing_generation<'a>(
+    expected: Option<&str>,
+    aliases: impl IntoIterator<Item = Option<&'a str>>,
+) -> bool {
+    let mut recorded = aliases.into_iter().flatten();
+    recorded.next() == expected && recorded.all(|id| Some(id) == expected)
+}
+
 pub enum Incoming {
     Join(JoinRequest),
     Unpair {
@@ -132,6 +125,7 @@ pub struct JoinRequest {
     pub request_id: String,
     pub token: String,
     pub peer: Contact,
+    pub expires_at: Instant,
     pub reply: oneshot::Sender<Decision>,
 }
 
@@ -165,17 +159,20 @@ impl PairingHandler {
                     "Invalid pairing request ID"
                 );
                 let (reply, response) = oneshot::channel();
+                let expires_at = Instant::now() + APPROVAL_TIMEOUT;
                 self.incoming
                     .try_send(Incoming::Join(JoinRequest {
                         request_id,
                         token,
                         peer: contact,
+                        expires_at,
                         reply,
                     }))
                     .map_err(|_| anyhow::anyhow!("Pairing is busy"))?;
                 let decision = tokio::select! {
                     _ = conn.closed() => return Ok(()),
                     _ = tx.stopped() => return Ok(()),
+                    _ = sleep_until(expires_at) => bail!("Pairing approval timed out"),
                     result = response => result.context("Pairing request closed")?,
                 };
                 serde_json::to_vec(&decision)?
@@ -208,6 +205,29 @@ impl ProtocolHandler for PairingHandler {
     }
 }
 
+async fn wait_for_decision<F: Future<Output = Result<Decision>>>(
+    mut cancel: oneshot::Receiver<()>,
+    mut request: impl FnMut() -> F,
+) -> Result<Option<Decision>> {
+    let exchange = async {
+        match request().await {
+            Ok(decision) => Ok(decision),
+            Err(_) => request().await,
+        }
+    };
+    let decision = tokio::select! {
+        biased;
+        _ = &mut cancel => Ok(None),
+        result = timeout(APPROVAL_TIMEOUT, exchange) => {
+            result.context("Pairing approval timed out").and_then(|decision| decision.map(Some))
+        }
+    };
+    // A sender racing a reply either wins here or sees a closed channel.
+    // Once this returns an approval, its settings write runs to completion.
+    cancel.close();
+    if cancel.try_recv().is_ok() { Ok(None) } else { decision }
+}
+
 impl NativeTransport {
     pub async fn notify_unpair(
         &self,
@@ -236,24 +256,65 @@ impl NativeTransport {
         .context("Peer unpair confirmation timed out")?
     }
 
-    pub async fn request_pairing(
+    /// Both clients use the same deadline and reuse the request ID on the one retry.
+    /// Once a join may have reached the issuer, an ambiguous outcome needs a
+    /// generation-bound withdrawal: the issuer saves its grant before replying.
+    pub async fn join_pairing<T, S, W>(
         &self,
         invite: &Invitation,
         local: &Contact,
         request_id: &str,
-    ) -> Result<Decision> {
-        self.start_pairing(invite, local, request_id)
-            .await?
-            .decision()
-            .await
+        cancel: oneshot::Receiver<()>,
+        save: impl FnOnce(Contact) -> S,
+        queue_withdrawal: impl FnOnce(paxri_config::PendingUnpair) -> W,
+    ) -> Result<Option<T>>
+    where
+        S: Future<Output = Result<T>>,
+        W: Future<Output = Result<bool>>,
+    {
+        let submitted = AtomicBool::new(false);
+        let decision = wait_for_decision(cancel, || {
+            self.request_pairing(invite, local, request_id, &submitted)
+        }).await;
+        let outcome = match decision {
+            Ok(Some(Decision::Rejected(reason))) => bail!("{reason}"),
+            Ok(Some(Decision::Accepted(peer))) => match save(peer).await {
+                Ok(saved) => return Ok(Some(saved)),
+                Err(error) => Err(error),
+            },
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        if submitted.into_inner() {
+            let id = invite.ticket.endpoint_addr().id.to_string();
+            let notice = paxri_config::PendingUnpair {
+                name: format!("Device {}", paxri_config::peer_id::default_prefix(&id)),
+                ticket: invite.ticket.to_string(),
+                request_id: request_id.to_owned(),
+                pairing_id: Some(request_id.to_owned()),
+                expires_at_ms: Some(super::unpair::new_deadline_ms()),
+            };
+            match queue_withdrawal(notice.clone()).await {
+                Ok(true) => {}
+                // Preserve any older notice. If storage failed, still try the live peer.
+                queued => {
+                    self.notify_unpair(&id, &notice).await.with_context(|| match queued {
+                        Err(error) => format!("Withdrawing pairing after saving the notice failed: {error:#}"),
+                        _ => "Withdrawing pairing request".to_owned(),
+                    })?;
+                }
+            }
+        }
+        outcome
     }
 
-    pub async fn start_pairing(
+    async fn request_pairing(
         &self,
         invite: &Invitation,
         local: &Contact,
         request_id: &str,
-    ) -> Result<PendingApproval> {
+        submitted: &AtomicBool,
+    ) -> Result<Decision> {
         let dest = invite.ticket.endpoint_addr();
         let bytes = serde_json::to_vec(&PairRequest::Join {
             request_id: request_id.into(),
@@ -261,15 +322,21 @@ impl NativeTransport {
             contact: local.clone(),
         })?;
         ensure!(bytes.len() <= MAX_FRAME, "Pairing request too large");
-        timeout(CONNECT_TIMEOUT, async {
+        let (conn, mut rx) = timeout(CONNECT_TIMEOUT, async {
             let conn = super::addresses::dial(&self.endpoint, dest.clone(), PROTOCOL).await?;
             let (mut tx, rx) = conn.open_bi().await?;
+            submitted.store(true, Ordering::Relaxed);
             tx.write_all(&bytes).await?;
             tx.finish()?;
-            Ok::<_, anyhow::Error>(PendingApproval { connection: conn, response: rx })
+            Ok::<_, anyhow::Error>((conn, rx))
         })
         .await
-        .context("Could not reach the device for pairing")?
+        .context("Could not reach the device for pairing")??;
+        let decision: Decision = serde_json::from_slice(&rx.read_to_end(MAX_FRAME).await?)?;
+        if let Decision::Accepted(peer) = &decision {
+            peer.validate(conn.remote_id())?;
+        }
+        Ok(decision)
     }
 }
 
@@ -277,6 +344,54 @@ impl NativeTransport {
 mod tests {
     use super::*;
     use paxri_config::{DeviceCapabilities, DevicePlatform};
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_uses_the_remaining_approval_time() {
+        let (_signal, cancel) = oneshot::channel();
+        let start = tokio::time::Instant::now();
+        let mut requests = 0;
+        let result = wait_for_decision(cancel, || {
+            requests += 1;
+            let first = requests == 1;
+            async move {
+                if first {
+                    tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+                    bail!("lost reply");
+                }
+                std::future::pending().await
+            }
+        }).await;
+        assert_eq!(requests, 2);
+        assert_eq!(start.elapsed(), APPROVAL_TIMEOUT);
+        assert_eq!(result.unwrap_err().to_string(), "Pairing approval timed out");
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_reply_wins_before_the_local_commit() {
+        let (signal, cancel) = oneshot::channel();
+        let mut signal = Some(signal);
+        let result = wait_for_decision(cancel, || {
+            signal.take().unwrap().send(()).unwrap();
+            let id = iroh::SecretKey::from_bytes(&[3; 32]).public();
+            std::future::ready(Ok(Decision::Accepted(Contact {
+                name: "Desk".into(),
+                ticket: EndpointTicket::new(iroh::EndpointAddr::new(id)),
+                platform: DevicePlatform::Linux,
+                capabilities: DeviceCapabilities::default(),
+            })))
+        }).await.unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn unpair_matches_recorded_generations_across_current_and_legacy_aliases() {
+        assert!(matches_pairing_generation(None, [None]));
+        assert!(matches_pairing_generation(Some("current"), [None, Some("current"), Some("current")]));
+        assert!(!matches_pairing_generation(Some("old"), [None, Some("current")]));
+        assert!(!matches_pairing_generation(Some("old"), [Some("old"), Some("current")]));
+        assert!(!matches_pairing_generation(Some("current"), [None]));
+        assert!(!matches_pairing_generation(None, [Some("current")]));
+    }
 
     #[test]
     fn pairing_requests_carry_explicit_type_and_initiator_contact() -> Result<()> {

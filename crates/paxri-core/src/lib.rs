@@ -14,6 +14,7 @@ use tokio::{
     time::timeout,
 };
 pub mod connection;
+pub mod request;
 pub mod reverse;
 
 pub mod session;
@@ -65,13 +66,27 @@ async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), frame: &impl Serial
 }
 
 pub async fn peer_platform(transport: &impl Transport, peer: &str) -> Result<DevicePlatform> {
-    let mut stream = transport.open(peer, StreamKind::Services).await?;
-    write_frame(&mut stream, &Request::DeviceInfo).await?;
-    match read_frame(&mut stream).await? {
+    let stream = transport.open(peer, StreamKind::Services).await?;
+    match device_info_reply(stream).await? {
         Answer::DeviceInfo { platform } => Ok(platform),
         Answer::Error { code } => bail!("remote device info: {code}"),
         _ => bail!("missing remote device info"),
     }
+}
+
+async fn device_info_reply(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<Answer> {
+    write_frame(&mut stream, &Request::DeviceInfo).await?;
+    read_frame(&mut stream).await
+}
+
+/// Check the exact connection once using a service provided by both desktop and Android.
+pub async fn probe_connection(session: &impl PeerSession) -> bool {
+    let probe = async {
+        let stream = session.open(StreamKind::Services).await?;
+        let reply = device_info_reply(stream).await?;
+        anyhow::Ok(matches!(reply, Answer::DeviceInfo { .. } | Answer::Error { .. }))
+    };
+    matches!(timeout(Duration::from_secs(3), probe).await, Ok(Ok(true)))
 }
 
 pub async fn open_tcp<T: Transport>(

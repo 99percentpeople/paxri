@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, watch};
 use paxri_config::{Config, DeviceCapabilities, DeviceInfo, DevicePlatform};
 use paxri_core::{
     Transport,
+    request::{QueryLimits, QueryTransport},
     session::{IncomingStream, PROTOCOL},
 };
 
@@ -21,12 +22,14 @@ mod presence;
 mod lan_mapping;
 pub use lan_mapping::LanMapping;
 pub mod pairing;
+pub mod unpair;
 pub use connections::{NativeSession, NativeStream};
 pub use paxri_core::connection::ConnectionPhase;
 pub struct NativeTransport {
     endpoint: Endpoint,
     connections: Arc<connections::Connections>,
     presence_refresh: tokio::sync::Notify,
+    query_limits: QueryLimits,
     peers: RwLock<BTreeMap<String, EndpointAddr>>,
     config: watch::Sender<Arc<Config>>,
 }
@@ -44,6 +47,17 @@ impl Transport for NativeTransport {
         self.connections.get(&self.endpoint, address).await
     }
 }
+impl QueryTransport for NativeTransport {
+    fn query_limits(&self) -> &QueryLimits {
+        &self.query_limits
+    }
+
+    fn online_by_id(&self, peer_id: &str) -> Result<NativeSession> {
+        ensure!(self.config.borrow().is_paired(peer_id), "Device is no longer paired");
+        self.connections.live(peer_id.parse()?).context("Device is offline")
+    }
+}
+
 impl NativeTransport {
     pub fn online_session(&self, peer: &str) -> Result<NativeSession> {
         let peers = self.peers.read().expect("peer map");
@@ -244,6 +258,17 @@ impl NativeTransport {
     }
 }
 
+/// Resolve the recorded ticket only after checking its key against the paired identity.
+pub fn peer_ticket(name: &str, peer: &paxri_config::Peer) -> Result<EndpointTicket> {
+    let id: EndpointId = peer.endpoint_id.parse().with_context(|| format!("public key for {name}"))?;
+    let Some(text) = &peer.ticket else {
+        return Ok(EndpointTicket::new(EndpointAddr::new(id)));
+    };
+    let ticket: EndpointTicket = text.parse().with_context(|| format!("ticket for {name}"))?;
+    ensure!(ticket.endpoint_addr().id == id, "ticket does not match peer {name}");
+    Ok(ticket)
+}
+
 pub async fn start(
     key: SecretKey,
     config: Arc<Config>,
@@ -255,27 +280,17 @@ pub async fn start(
 ) -> Result<(NativeTransport, Router, Option<LanMapping>)> {
     let mut peers = BTreeMap::new();
     for (name, peer) in &config.peers {
-        let id: EndpointId = peer
-            .endpoint_id
-            .parse()
-            .with_context(|| format!("public key for {name}"))?;
-        let address = if let Some(text) = &peer.ticket {
-            let ticket: EndpointTicket =
-                text.parse().with_context(|| format!("ticket for {name}"))?;
-            ensure!(
-                ticket.endpoint_addr().id == id,
-                "ticket does not match peer {name}"
-            );
-            ticket.endpoint_addr().clone()
-        } else if let Some(url) = config.native.relay_url.as_ref().filter(|_| !no_relay) {
-            EndpointAddr::new(id).with_relay_url(url.clone().into())
-        } else {
-            ensure!(
-                !no_relay || !config.forwards.values().any(|rule| rule.peer == *name),
-                "direct-only forwarding to {name} requires a peer ticket"
-            );
-            EndpointAddr::new(id)
-        };
+        let mut address: EndpointAddr = peer_ticket(name, peer)?.into();
+        if peer.ticket.is_none() {
+            if let Some(url) = config.native.relay_url.as_ref().filter(|_| !no_relay) {
+                address = address.with_relay_url(url.clone().into());
+            } else {
+                ensure!(
+                    !no_relay || !config.forwards.values().any(|rule| rule.peer == *name),
+                    "direct-only forwarding to {name} requires a peer ticket"
+                );
+            }
+        }
         peers.insert(name.clone(), address);
     }
     // Reusing the LAN socket port also keeps a router mapping useful across gateway restarts.
@@ -337,6 +352,7 @@ pub async fn start(
     Ok((
         NativeTransport {
             presence_refresh: Default::default(),
+            query_limits: Default::default(),
             endpoint,
             connections,
             peers: RwLock::new(peers),

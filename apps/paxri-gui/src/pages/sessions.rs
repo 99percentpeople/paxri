@@ -6,10 +6,9 @@ use crate::{
 use gpui::{prelude::*, *};
 use paxri_control::{Status, terminal::managed::Request};
 use paxri_ui::components::directory::{
-    DeviceOption, SessionLocation, count_summary, session_list_notice,
+    DeviceOption, DeviceSessions, SessionLocation, SessionRow,
 };
 use paxri_ui::components::{DropdownContent, ListView};
-use std::time::Duration;
 
 impl Dashboard {
     pub(crate) fn show_sessions(&mut self, peer: Option<String>, cx: &mut Context<Self>) {
@@ -42,11 +41,9 @@ impl Dashboard {
                 .terminal_sessions
                 .entry(peer.clone().into())
                 .or_insert_with(|| crate::workspace::PeerSessions::new(&status.device_id, id));
-            if sessions.listing {
+            let Some(request) = sessions.listing.begin(sessions.list_revision) else {
                 continue;
-            }
-            sessions.listing = true;
-            let revision = sessions.list_revision;
+            };
             let gateway = status.device_id.clone();
             let ipc = status.ipc_path.clone();
             let id = id.clone();
@@ -55,14 +52,8 @@ impl Dashboard {
                 let peer = peer.clone();
                 let path = path.clone();
                 async move {
-                    tokio::time::timeout(
-                        Duration::from_secs(2),
-                        paxri_control::managed_terminal(&path, peer, Request::List),
-                    )
-                    .await
-                    .ok()?
-                    .ok()
-                    .map(|(_, keys)| keys)
+                    paxri_control::managed_terminal(&path, peer, Request::List)
+                        .await.ok().map(|(_, keys)| keys)
                 }
             });
             cx.spawn(async move |this, cx| {
@@ -76,7 +67,7 @@ impl Dashboard {
                         return;
                     }
                     if let Some(sessions) = view.terminal_sessions.get_mut(peer.as_str()) {
-                        sessions.listing = false;
+                        let Some(revision) = sessions.listing.finish(request) else { return };
                         if sessions.list_revision != revision {
                             view.refresh_hosted_sessions(false, cx);
                             return;
@@ -116,82 +107,58 @@ impl Dashboard {
                 )
             })
             .collect();
-        let targets = devices
-            .iter()
-            .filter(|(id, _, _)| {
-                status.can_open_shell(id) && filters.scope.device.as_ref().is_none_or(|v| v == id)
-            })
-            .cloned()
-            .collect();
-        let launcher = ui.session_launcher(targets, |peer, window, cx| {
+        let directory = filters.scope.collect(&devices, &query, |(alias, _, _)| {
+            let peer: SharedString = alias.clone().into();
+            let sessions = self.terminal_sessions.get(&peer).filter(|_| status.peer_online(alias));
+            DeviceSessions {
+                can_launch: status.can_open_shell(alias),
+                loading: sessions.is_some_and(|s| s.listing.is_pending() && !s.listed),
+                failed: sessions.is_some_and(|s| s.list_failed),
+                entries: self.open_sessions(&peer, cx),
+            }
+        });
+        let subtitle = directory.subtitle(false);
+        let notice = directory.notice();
+        let warning = directory.warning();
+        let launcher = ui.session_launcher(directory.targets, |peer, window, cx| {
             if let Some(workspace) = window.root::<Workspace>().flatten() {
                 workspace.update(cx, |v, cx| v.new_terminal(peer.clone().into(), window, cx));
             }
         });
         let mut rows = Vec::new();
-        let mut failed = Vec::new();
-        let mut total = 0;
-        let mut initial_request = false;
-        for (alias, name, _) in &devices {
-            let peer = SharedString::from(alias.clone());
-            if status.peer_online(alias)
-                && filters.scope.device.as_ref().is_none_or(|v| v == alias)
-                && let Some(s) = self.terminal_sessions.get(&peer)
-            {
-                if s.list_failed {
-                    failed.push(name.as_str());
-                }
-                initial_request |= s.listing && !s.listed;
-            }
-            for (key, title, state) in self.open_sessions(&peer, cx) {
-                total += 1;
-                if !filters.matches(&query, alias, name, &title, key.number, state) {
-                    continue;
-                }
-                let peer = peer.clone();
-                let actions = (state != SessionLocation::Ended).then(|| {
-                    let id = SharedString::from(format!(
-                        "session-actions-{alias}-{}-{}",
-                        key.number, key.nonce
-                    ));
-                    let view = cx.weak_entity();
-                    let peer = peer.clone();
-                    let content = DropdownContent::new().end_session(move |w, cx| {
-                        let _ = view.update(cx, |v, cx| v.end_listed_session(&peer, key, w, cx));
-                    });
-                    ui.actions_menu(id, format!("Actions for {title}").into(), content)
-                });
-                rows.push(ui.session_row(
-                    alias,
-                    name,
-                    key,
-                    title,
-                    state,
-                    actions,
-                    move |_, w, cx| {
-                        if let Some(ws) = w.root::<Workspace>().flatten() {
-                            ws.update(cx, |v, cx| v.show_terminal(peer.clone(), key, w, cx));
-                        }
-                    },
+        for SessionRow { peer: alias, name, key, title, state, .. } in directory.rows {
+            let peer = SharedString::from(alias.to_owned());
+            let actions = (state != SessionLocation::Ended).then(|| {
+                let id = SharedString::from(format!(
+                    "session-actions-{alias}-{}-{}",
+                    key.number, key.nonce
                 ));
-            }
+                let view = cx.weak_entity();
+                let peer = peer.clone();
+                let content = DropdownContent::new().end_session(move |w, cx| {
+                    let _ = view.update(cx, |v, cx| v.end_listed_session(&peer, key, w, cx));
+                });
+                ui.actions_menu(id, format!("Actions for {title}").into(), content)
+            });
+            rows.push(ui.session_row(
+                alias,
+                name,
+                key,
+                title,
+                state,
+                actions,
+                move |_, w, cx| {
+                    if let Some(ws) = w.root::<Workspace>().flatten() {
+                        ws.update(cx, |v, cx| v.show_terminal(peer.clone(), key, w, cx));
+                    }
+                },
+            ));
         }
-        let filtered = filters.has_selections() || !query.is_empty();
-        let subtitle = if initial_request && total == 0 {
-            "Loading…".to_owned()
-        } else {
-            count_summary(rows.len(), total, filtered, "session", "sessions")
-        };
         let section = ui
             .section()
             .child(filters.controls(&devices, |v| &mut v.session_filters, cx))
-            .when(!rows.is_empty() && !failed.is_empty(), |section| {
-                section.child(ui.muted(format!("Couldn’t refresh sessions on {}.", failed.join(", "))))
-            })
-            .when_some(
-                session_list_notice(total, rows.len(), initial_request, &failed),
-                |d, state| d.child(state.render(ui)),
-            )
+            .when_some(warning, |section, message| section.child(ui.muted(message)))
+            .when_some(notice, |d, state| d.child(state.render(ui)))
             .when(!rows.is_empty(), |page| {
                 page.child(ListView::new().divided().children(rows))
             });

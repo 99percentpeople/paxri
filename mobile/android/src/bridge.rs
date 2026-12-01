@@ -143,12 +143,11 @@ pub(crate) struct DeviceName {
 
 impl DeviceName {
     pub(crate) fn effective(&self) -> String {
-        if self.custom.is_empty() {
+        clean_device_name(if self.custom.is_empty() {
             &self.system
         } else {
             &self.custom
-        }
-        .to_owned()
+        })
     }
 }
 
@@ -161,33 +160,24 @@ pub(crate) static DEVICE_NAME: LazyLock<tokio::sync::watch::Sender<DeviceName>> 
         .0
     });
 
+fn clean_device_name(name: &str) -> String {
+    let mut text: String = name.chars().filter(|c| !c.is_control()).collect();
+    text.truncate(text.floor_char_boundary(256));
+    text.trim().to_owned()
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_paxri_android_PaxriActivity_deviceNameChanged(
     mut env: EnvUnowned,
     _class: JClass,
-    name: JString,
-    model: JString,
+    system: JString,
 ) {
     env.with_env(|_| {
-        let clean = |value: String| {
-            let mut text: String = value.chars().filter(|c| !c.is_control()).collect();
-            text.truncate(text.floor_char_boundary(256));
-            text.trim().to_owned()
-        };
-        let system = clean(model.to_string());
-        let name = DeviceName {
-            custom: clean(name.to_string()),
-            system: if system.is_empty() {
-                "Android".into()
-            } else {
-                system
-            },
-        };
+        let system = clean_device_name(&system.to_string());
+        let system = if system.is_empty() { "Android".into() } else { system };
         if DEVICE_NAME.send_if_modified(|current| {
-            if *current == name {
-                return false;
-            }
-            *current = name;
+            if current.system == system { return false; }
+            current.system = system;
             true
         }) {
             post(Update::DeviceNameChanged);
@@ -442,8 +432,6 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_terminalKey(
 #[derive(Clone, Copy)]
 pub(crate) enum ActivityAction<'a> {
     Toast(&'a str),
-    SaveDeviceName(&'a str),
-    SaveZoom(f32),
     Scan,
     PairingReady,
     OpenBatterySettings,
@@ -484,16 +472,24 @@ pub(crate) fn system_locales() -> Option<String> {
     .filter(|tags| !tags.is_empty())
 }
 
-pub(crate) fn load_terminal_zoom(app: &AndroidApp) -> f32 {
+pub(crate) fn load_activity_profile(app: &AndroidApp, dir: &std::path::Path) -> anyhow::Result<paxri_config::Config> {
     gpui_mobile::android::jni::with_env(|env| {
         let raw = app.activity_as_ptr().cast();
         let activity =
             unsafe { env.as_cast_raw::<Global<JObject>>(&raw) }.map_err(|e| e.to_string())?;
-        env.call_method(activity, jni_str!("terminalZoom"), jni_sig!("()F"), &[])
-            .and_then(|value| value.f())
-            .map_err(|e| e.to_string())
-    })
-    .unwrap_or(1.)
+        let json = env.call_method(&activity, jni_str!("legacyPreferences"), jni_sig!("()Ljava/lang/String;"), &[])
+            .and_then(|value| value.l()).map_err(|e| e.to_string())?;
+        let mut legacy: profile::LegacyPreferences = serde_json::from_str(&gpui_mobile::android::jni::get_string(env, &json))
+            .map_err(|e| e.to_string())?;
+        if let Some(name) = &mut legacy.device_name { *name = clean_device_name(name); }
+        let config = profile::load(dir, Some(&legacy)).map_err(|e| format!("{e:#}"))?;
+        if legacy.device_name.is_some() || legacy.zoom.is_some() {
+            let cleared = env.call_method(activity, jni_str!("clearLegacyPreferences"), jni_sig!("()Z"), &[])
+                .and_then(|value| value.z()).map_err(|e| e.to_string())?;
+            if !cleared { return Err("Could not retire legacy Android preferences".into()); }
+        }
+        Ok(config)
+    }).map_err(anyhow::Error::msg)
 }
 
 pub(crate) fn load_battery_unrestricted(app: &AndroidApp) -> bool {
@@ -533,21 +529,6 @@ pub(crate) fn activity_action(app: &AndroidApp, action: ActivityAction<'_>) -> R
                     jni_str!("showToast"),
                     jni_sig!("(Ljava/lang/String;)V"),
                     &[(&text).into()],
-                )
-            }
-            ActivityAction::SaveZoom(scale) => env.call_method(
-                activity,
-                jni_str!("saveTerminalZoom"),
-                jni_sig!("(F)V"),
-                &[scale.into()],
-            ),
-            ActivityAction::SaveDeviceName(name) => {
-                let value = JString::from_str(env, name).map_err(|e| e.to_string())?;
-                env.call_method(
-                    activity,
-                    jni_str!("saveDeviceName"),
-                    jni_sig!("(Ljava/lang/String;)V"),
-                    &[(&value).into()],
                 )
             }
             ActivityAction::HardwareText(id, key) => {

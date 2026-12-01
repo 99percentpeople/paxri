@@ -84,6 +84,9 @@ pub struct PendingUnpair {
     pub ticket: String,
     pub request_id: String,
     pub pairing_id: Option<String>,
+    /// Absolute local deadline. Older profiles acquire one on their first upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +96,8 @@ pub struct Peer {
     pub pairing_id: Option<String>,
     pub ticket: Option<String>,
     pub platform: Option<DevicePlatform>,
+    #[serde(default)]
+    pub capabilities: Option<DeviceCapabilities>,
     /// Last name advertised by the paired endpoint, including while it is offline.
     pub device_name: Option<String>,
     /// Unix milliseconds of the last pairing or connection state transition observed locally.
