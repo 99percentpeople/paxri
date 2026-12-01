@@ -7,11 +7,11 @@ use crate::{
         ButtonVariant::{Ghost, Primary, Secondary},
         Dialog, DialogContent, DialogMode, DialogSuccess, Icon, ListItem, Ui, actions, heading, tooltip,
     },
-    theme::{TextRole, TypographyExt},
+    theme::BUTTON_HEIGHT,
 };
 use gpui::{prelude::*, *};
 use paxri_control::{Command, DevicePlatform, PAIRING_CODE_LIFETIME, PairingPeer, PairingStatus, Status};
-use paxri_ui::components::{ListState, ListView, single_line};
+use paxri_ui::components::{ListState, ListView};
 use std::time::Duration;
 
 #[derive(PartialEq, Eq)]
@@ -208,11 +208,11 @@ impl Dashboard {
             .border_color(rgb(ui.colors.border))
             .bg(rgb(ui.colors.card))
             .child(
-                div().min_w_0().flex().items_center().gap_2().py_2()
-                    .child(ui.device_icon(DevicePlatform::current()))
-                    .child(single_line(div()).text_role(TextRole::Subtitle).child(self.local_name.clone()))
+                ListItem::new(self.local_name.clone())
+                    .leading(ui.device_icon(DevicePlatform::current()))
                     .when_some(pairing.code_expires_at_ms, |row, expires_at_ms| {
-                        row.child(PairingCountdown { expires_at_ms })
+                        row.trailing(div().w(BUTTON_HEIGHT).flex().justify_center()
+                            .child(PairingCountdown { expires_at_ms }))
                     }),
             )
             .when_some(self.pairing_qr.clone(), |column, qr| {
@@ -390,8 +390,8 @@ impl RenderOnce for PairingCountdown {
         let fraction = remaining_ms as f32 / lifetime_ms as f32;
         let seconds = (remaining_ms + 999) / 1000;
         let ui = Ui::new(window, cx);
-        let fill = rgb(ui.colors.primary.background);
-        div().id("pairing-code-countdown").size(px(18.)).flex_none().rounded_full()
+        let fill = rgb(ui.colors.muted_foreground);
+        div().id("pairing-code-countdown").size(px(16.)).flex_none().rounded_full()
             .role(Role::Timer)
             .aria_label(format!("Pairing code expires in {seconds} seconds"))
             .tooltip(tooltip("Time remaining on this pairing code".into()))

@@ -40,7 +40,7 @@ paxri gateway start
 | Either computer | `paxri pair remove DEVICE` | Revokes local access immediately and requests confirmation from the other gateway |
 | Either computer | `paxri status` | Lists peers, short IDs, streams, and forwarding rules |
 
-For a small terminal, save the QR image with `paxri pair qr --svg > pairing.svg` and open it in a browser. Each code is valid for 60 seconds. In the desktop pairing dialog, the circle beside the device name empties as the code expires and refills when the QR code changes. For a fresh terminal QR or text invitation, run `paxri pair qr` or `paxri pair code` again. Restarting the gateway preserves the original expiry. A request received in time can still be approved after the code changes. Use `paxri pair refresh` to replace the code immediately and dismiss pending approvals.
+For a small terminal, save the QR image with `paxri pair qr --svg > pairing.svg` and open it in a browser. Each code is valid for 60 seconds. In the desktop pairing dialog, the circle at the right of the device header empties as the code expires and refills when the QR code changes. For a fresh terminal QR or text invitation, run `paxri pair qr` or `paxri pair code` again. Restarting the gateway preserves the original expiry. A request received in time can still be approved after the code changes. Use `paxri pair refresh` to replace the code immediately and dismiss pending approvals.
 
 `paxri pair accept` and `paxri pair decline` accept a full public ID or a unique hexadecimal prefix of at least four characters. Peer commands accept the displayed device name, the full public ID, or a unique hexadecimal prefix of at least four characters.
 
