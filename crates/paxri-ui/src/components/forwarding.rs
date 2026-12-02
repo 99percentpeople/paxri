@@ -274,7 +274,11 @@ fn col_direction() -> Div {
 }
 
 fn col_device() -> Div {
-    div().min_w_0().w(px(136.)).flex_none().flex().items_center()
+    div().min_w_0().w(px(120.)).flex_none().flex().items_center()
+}
+
+fn col_protocol() -> Div {
+    div().w(px(82.)).flex_none().flex().items_center()
 }
 
 fn col_route() -> Div {
@@ -282,7 +286,7 @@ fn col_route() -> Div {
 }
 
 fn col_state() -> Div {
-    div().min_w_0().w(px(112.)).flex_none().flex().items_center()
+    div().min_w_0().w(px(96.)).flex_none().flex().items_center()
 }
 
 fn state_dot(ui: Ui, state: ForwardRowState) -> Div {
@@ -341,7 +345,7 @@ impl Ui {
             .children(rows)
     }
 
-    pub fn forwarding_header(self) -> Div {
+    fn forwarding_header(self) -> Div {
         let label = |text: &'static str| {
             div()
                 .text_role(TextRole::Badge)
@@ -351,6 +355,7 @@ impl Ui {
         let header = columns()
             .child(col_rule().child(label("Rule")))
             .child(col_direction().child(label("Direction")))
+            .child(col_protocol().child(label("Protocol")))
             .child(col_device().child(label("Device")))
             .child(col_route().child(label("Route")))
             .child(col_state().child(label("State")));
@@ -402,54 +407,33 @@ impl Ui {
             .when(paused, |d| d.text_color(rgb(ui.colors.muted_foreground)))
             .id((ElementId::from("rule"), SharedString::from(key.clone())))
             .tooltip(tooltip(name.to_owned().into()));
+        let protocol = f.protocol.label();
         let item = if narrow {
             let route = compact_narrow_route(f.direction, listen, &f.target, display_name);
-            let route = format!("{} · {route}", f.protocol.label());
-            let detail = match state {
-                ForwardRowState::Listening => route,
-                ForwardRowState::Connecting => format!("{route} · Connecting…"),
-                ForwardRowState::Paused => format!("{route} · Paused"),
-                ForwardRowState::Error => format!("{route} · {}", error.unwrap_or("Error")),
-            };
-            let detail_color = if state == ForwardRowState::Error {
-                ui.colors.alert.foreground
+            let detail = if state == ForwardRowState::Listening {
+                format!("{protocol} · {route}")
             } else {
-                ui.colors.muted_foreground
+                format!("{protocol} · {} · {route}", state.label())
             };
-            let detail_tip = match error {
-                Some(message) => format!("{direction} · {message}\n{full_route}"),
-                None => format!("{direction} · {}\n{full_route}", state.label()),
-            };
-            let body = div()
-                .w_full()
+            let detail_tip = format!("{direction} · {protocol} · {}\n{full_route}", state.label());
+            let summary = div()
                 .min_w_0()
                 .flex()
-                .flex_col()
-                .gap(px(2.))
+                .items_center()
+                .gap(px(6.))
+                .id((ElementId::from("route"), SharedString::from(key.clone())))
+                .tooltip(tooltip(detail_tip.into()))
+                .child(state_dot(ui, state))
+                .child(single_line(ui.caption(detail)).flex_1());
+            let body = div().min_w_0().flex().flex_col().gap(px(2.))
                 .child(title)
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(state_dot(ui, state))
-                        .child(
-                            single_line(div())
-                                .flex_1()
-                                .text_role(TextRole::Caption)
-                                .text_color(rgb(detail_color))
-                                .id((ElementId::from("route"), SharedString::from(key.clone())))
-                                .tooltip(tooltip(detail_tip.into()))
-                                .child(detail),
-                        ),
-                );
-            ListItem::custom(body)
+                .child(summary);
+            ListItem::custom(body).when_some(error, |item, message| {
+                item.below_detail(ui.caption(message.to_owned()).text_color(rgb(ui.colors.alert.foreground)))
+            })
         } else {
             let route = format!(
-                "{} · {} → {}",
-                f.protocol.label(),
+                "{} → {}",
                 compact_endpoint(listen),
                 compact_endpoint(&f.target)
             );
@@ -472,6 +456,10 @@ impl Ui {
             let fields = columns()
                 .child(col_rule().child(title))
                 .child(col_direction().child(direction_tag(ui, direction)))
+                .child(col_protocol().child(single_line(div())
+                    .text_role(TextRole::Label)
+                    .when(paused, |d| d.text_color(rgb(ui.colors.muted_foreground)))
+                    .child(protocol)))
                 .child(device)
                 .child(col_route().child(line("route", route, full_route, TextRole::Label)))
                 .child(col_state().child(state_indicator(ui, &key, state, error)));
