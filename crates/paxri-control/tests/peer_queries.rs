@@ -36,7 +36,8 @@ impl PeerSession for Session {
     fn peer_id(&self) -> String {
         self.id.clone()
     }
-    async fn open(&self, kind: StreamKind) -> Result<Self::Stream> {
+    async fn open(&self, request: impl Into<paxri_core::session::StreamRequest> + Send) -> Result<Self::Stream> {
+        let kind = request.into().kind();
         let (client, server) = duplex(4096);
         self.streams.send((self.generation, kind, server)).unwrap();
         Ok(client)

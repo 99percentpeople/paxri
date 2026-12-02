@@ -87,6 +87,16 @@ The peer with the lexicographically smaller public key serializes connection sel
 | 8 | Execute a program or shell command with binary pipes |
 | 9 | Create, attach to, list or end gateway-managed terminal sessions |
 | 10 | UDP association accepted by a reverse listener |
+| 240 | Fixed-size primary throughput sample during an authenticated file path comparison |
+
+### Auxiliary file connection
+
+A live primary admission advertises `bulk_paths` in the device information exchange. The requester can dial the same authenticated peer with ALPN `paxri/bulk/1`. Its first bidirectional stream presents the current 16-byte primary admission identifier. The receiver confirms with byte `1`. The requester validates an alternate address on this connection and sends its QUIC path ID as a big-endian `u32`. The receiver selects that same validated path and confirms with byte `1`. Each end checks that the selected address differs from its primary route. Duplicate candidates, stale admissions and unpaired peers are rejected.
+
+The requester opens a type 240 stream on the primary and samples it first, then samples the auxiliary handshake stream. Each sample sends 512 KiB of warm-up followed by two 384 KiB windows in each direction. The receiver times both windows. After the upload it returns two big-endian `u64` durations in microseconds, then sends the download sample. The requester sends one byte with its selected directions (bit 0 for upload, bit 1 for download). The receiver acknowledges a nonzero selection with byte `1`. A failed or inconclusive preparation leaves the original file request on the primary. A new auxiliary application stream starts with type 6 and receives byte `1` before the file protocol begins. Only file streams are accepted.
+
+A capable file host also accepts a read-only `source_size` file request with a `path` and returns `size` with an optional `bytes` count for a regular file. It checks the same pairing and gateway account as a download. A client can use this hint for large downloads when it has a candidate to compare. Directory requests skip recursive size calculation.
+
 
 ## Port forwarding
 

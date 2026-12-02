@@ -88,6 +88,10 @@ pub enum Command {
     },
     OpenFiles {
         peer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upload_size: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        download_source: Option<String>,
     },
     ManagedTerminal { peer: String, action: terminal::managed::Request },
     ForwardedTerminal {
@@ -648,6 +652,27 @@ pub async fn connect(path: &Path, peer: String, target: String) -> Result<Stream
     Ok(socket)
 }
 
+/// Open one logical file stream. The transport can request a download's size if needed.
+pub async fn file_stream<S: paxri_core::PeerSession>(
+    session: &S,
+    upload_size: Option<u64>,
+    download_source: Option<String>,
+) -> Result<S::Stream> {
+    use paxri_core::session::{FileDirection, SizeHint, StreamKind, StreamRequest};
+    let (direction, bytes) = match download_source {
+        Some(source) => {
+            let peer = session.clone();
+            let lookup = async move {
+                let stream = peer.open(StreamKind::Files).await.ok()?;
+                files::source_size(stream, &source).await.ok().flatten()
+            };
+            (FileDirection::Download, SizeHint::Lookup(Box::pin(lookup)))
+        }
+        None => (FileDirection::Upload, SizeHint::Known(upload_size)),
+    };
+    session.open(StreamRequest::File { direction, bytes }).await
+}
+
 /// Open a binary file stream and run the same transfer for a CLI or desktop caller.
 pub async fn copy_files(
     path: &Path,
@@ -657,9 +682,14 @@ pub async fn copy_files(
     require_directory: bool,
     report: &mut files::Report<'_>,
 ) -> Result<()> {
+    let (upload_size, download_source) = match &copy {
+        files::Copy::Upload { source, .. } => (tokio::fs::symlink_metadata(source).await.ok()
+            .filter(|meta| meta.is_file()).map(|meta| meta.len()), None),
+        files::Copy::Download { source, .. } => (None, Some((*source).to_owned())),
+    };
     let (socket, ()) = begin(
         path,
-        Command::OpenFiles { peer: peer.into() },
+        Command::OpenFiles { peer: peer.into(), upload_size, download_source },
         Duration::from_secs(50),
     )
     .await?;

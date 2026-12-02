@@ -136,6 +136,8 @@ pub struct DeviceCapabilities {
     pub create_forward_rules: bool,
     /// Accepts UDP forwarding targets and reverse UDP listeners.
     pub udp_forwarding: bool,
+    /// Negotiates a measured auxiliary file path on an existing paired session.
+    pub bulk_paths: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

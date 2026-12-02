@@ -144,6 +144,15 @@ pub async fn copy(
     result
 }
 
+/// Bounded read-only size hint for scheduling a download on a capable peer.
+pub async fn source_size(mut stream: impl AsyncRead + AsyncWrite + Unpin, path: &str) -> Result<Option<u64>> {
+    wire::write(&mut stream, &Message::SourceSize { path: path.to_owned() }).await?;
+    match wire::read(&mut stream).await? {
+        Message::Size { bytes } => Ok(bytes),
+        _ => bail!("Expected file size"),
+    }
+}
+
 /// The gateway checks the current pairing and its account before allowing filesystem access.
 pub async fn serve(
     mut stream: impl AsyncRead + AsyncWrite + Unpin + Send,
@@ -167,6 +176,12 @@ pub async fn serve(
                 // After Ready the sender may immediately fill the pipe with file bytes.
                 wire::write(&mut stream, &Message::Ready).await?;
                 receive::tree(&mut stream, dest, None, options, &mut |_| {}).await
+            }
+            Message::SourceSize { path } => {
+                let metadata = tokio::fs::symlink_metadata(paths::host_path(&path)?).await?;
+                wire::write(&mut stream, &Message::Size {
+                    bytes: metadata.is_file().then(|| metadata.len()),
+                }).await
             }
             Message::Get { path, options } => {
                 let path = paths::host_path(&path)?;

@@ -163,7 +163,7 @@ impl NativeTransport {
             .map(|(name, dest)| {
                 (
                     name.clone(),
-                    live.get(&dest.id).cloned().into_iter().collect(),
+                    live.get(&dest.id).cloned().unwrap_or_default(),
                 )
             })
             .collect()
@@ -373,6 +373,7 @@ pub async fn start(
     let router = Router::builder(endpoint.clone())
         .accept(pairing::PROTOCOL, pairing::PairingHandler::new(incoming))
         .accept(PROTOCOL, connections.clone())
+        .accept(connections::BULK_PROTOCOL, connections.clone())
         .spawn();
     Ok((
         NativeTransport {

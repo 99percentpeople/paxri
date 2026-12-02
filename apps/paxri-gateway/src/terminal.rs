@@ -49,7 +49,7 @@ pub(super) fn capabilities() -> paxri_config::DeviceCapabilities {
     #[cfg(windows)]
     let shell = exec && windows::has_shell();
     let forwarding = cfg!(unix) && shell;
-    paxri_config::DeviceCapabilities { shell, exec, managed_terminals: shell, terminal_heartbeat: shell, terminal_forwarding: forwarding, terminal_forwarding_info: forwarding, forward_rules: Some(true), create_forward_rules: true, udp_forwarding: true }
+    paxri_config::DeviceCapabilities { shell, exec, managed_terminals: shell, terminal_heartbeat: shell, terminal_forwarding: forwarding, terminal_forwarding_info: forwarding, forward_rules: Some(true), create_forward_rules: true, udp_forwarding: true, bulk_paths: true }
 }
 
 pub(super) async fn watch_capabilities(transport: Arc<paxri_native::gateway::NativeTransport>) {

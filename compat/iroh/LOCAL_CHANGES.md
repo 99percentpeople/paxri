@@ -9,4 +9,4 @@ The gateway uses these extensions to the native endpoint.
 - `Endpoint::watch_network_interfaces` shares the endpoint's OS network notifications. `Endpoint::set_ipv4_source` selects a physical source for new IPv4 paths on the wildcard UDP socket and refreshes address discovery. QUIC can retain its endpoint, existing authenticated connections and explicit path source addresses.
 - `Endpoint::prefer_connection_path` selects a validated transport address for one auxiliary connection. Other connections keep the default selector. Its candidates exclude pinned connections.
 
-The application tests these APIs in `crates/paxri-native/src/relay.rs` and `scripts/check-nat.sh --roam`. Compare these extensions against the published crate when updating iroh.
+The application tests these APIs in `crates/paxri-native/src/relay.rs`, `scripts/check-nat.sh --roam` and `scripts/check-bulk-paths.py`. Compare these extensions against the published crate when updating iroh.

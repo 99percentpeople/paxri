@@ -177,7 +177,7 @@ impl Gateway {
             capabilities: self.device_info_for(peer).map(|i| i.capabilities),
             state: phase.label(true).into(),
             phase,
-            connections: Some(session.map(|s| s.status()).into_iter().collect()),
+            connections: Some(session.map(|s| s.connection_statuses()).unwrap_or_default()),
         })
     }
 
@@ -773,7 +773,7 @@ async fn handle_client(
     | Command::OpenTerminal { peer, .. }
     | Command::Exec { peer, .. }
     | Command::ExecPipe { peer, .. }
-    | Command::OpenFiles { peer } = &mut command
+    | Command::OpenFiles { peer, .. } = &mut command
     {
         let result = gateway.lock().await.canonicalize_peer(peer);
         if let Err(error) = result {
@@ -1091,12 +1091,12 @@ async fn handle_client(
                     .with_context(|| format!("stream to {peer}/{target}"));
             }
             let opened = async {
-                use paxri_core::{PeerSession, StreamKind, Transport};
+                use paxri_core::{PeerSession, Transport};
                 let peer = match &open {
                     Command::OpenTerminal { peer, .. }
                     | Command::Exec { peer, .. }
                     | Command::ExecPipe { peer, .. }
-                    | Command::OpenFiles { peer } => peer.clone(),
+                    | Command::OpenFiles { peer, .. } => peer.clone(),
                     _ => unreachable!(),
                 };
                 // Drive the peer connection state machine (Disconnected/Initializing/Reconnecting -> Connected)
@@ -1112,7 +1112,9 @@ async fn handle_client(
                     Command::ExecPipe { invocation, .. } => {
                         terminal::open(session.clone(), None, invocation).await
                     }
-                    Command::OpenFiles { .. } => session.open(StreamKind::Files).await,
+                    Command::OpenFiles { upload_size, download_source, .. } => {
+                        paxri_control::file_stream(&session, upload_size, download_source).await
+                    }
                     _ => unreachable!(),
                 };
                 if let Err(ref error) = result

@@ -1,7 +1,7 @@
 //! The authenticated, multiplexed connection exposed by a P2P backend.
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::future::Future;
+use std::{future::Future, pin::Pin};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL: &[u8] = b"paxri/session/1";
@@ -24,7 +24,11 @@ pub enum StreamKind {
 
 impl StreamKind {
     pub async fn read(stream: &mut (impl AsyncRead + Unpin)) -> Result<Self> {
-        Ok(match stream.read_u8().await? {
+        Self::from_tag(stream.read_u8().await?)
+    }
+
+    pub fn from_tag(tag: u8) -> Result<Self> {
+        Ok(match tag {
             1 => Self::Services,
             2 => Self::Terminal,
             3 => Self::Command,
@@ -61,10 +65,50 @@ impl StreamKind {
     }
 }
 
+/// Local scheduling information. Only the stream kind is written to the peer.
+pub enum StreamRequest {
+    Kind(StreamKind),
+    File {
+        direction: FileDirection,
+        bytes: SizeHint,
+    },
+}
+
+/// A backend can use the transfer size when available. A remote lookup stays lazy
+/// so a single-path backend can dispatch the request immediately.
+pub enum SizeHint {
+    Known(Option<u64>),
+    Lookup(Pin<Box<dyn Future<Output = Option<u64>> + Send>>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileDirection {
+    Upload,
+    Download,
+}
+
+impl From<StreamKind> for StreamRequest {
+    fn from(kind: StreamKind) -> Self {
+        Self::Kind(kind)
+    }
+}
+
+impl StreamRequest {
+    pub fn kind(self) -> StreamKind {
+        match self {
+            Self::Kind(kind) => kind,
+            Self::File { .. } => StreamKind::Files,
+        }
+    }
+}
+
 pub trait PeerSession: Clone + Send + Sync + 'static {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
     fn peer_id(&self) -> String;
-    fn open(&self, kind: StreamKind) -> impl Future<Output = Result<Self::Stream>> + Send;
+    fn open(
+        &self,
+        request: impl Into<StreamRequest> + Send,
+    ) -> impl Future<Output = Result<Self::Stream>> + Send;
 }
 
 /// The backend delivers streams opened by the peer on both dialed and accepted sessions.
@@ -81,8 +125,8 @@ pub trait Transport: Send + Sync + 'static {
     fn open(
         &self,
         peer: &str,
-        kind: StreamKind,
+        request: impl Into<StreamRequest> + Send,
     ) -> impl Future<Output = Result<<Self::Session as PeerSession>::Stream>> + Send {
-        async move { self.session(peer).await?.open(kind).await }
+        async move { self.session(peer).await?.open(request).await }
     }
 }

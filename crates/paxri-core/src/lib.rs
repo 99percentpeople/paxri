@@ -83,8 +83,15 @@ async fn device_info_reply(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> R
 
 /// Check the exact connection once using a service provided by both desktop and Android.
 pub async fn probe_connection(session: &impl PeerSession) -> bool {
+    probe_service(session.open(StreamKind::Services)).await
+}
+
+/// Measure liveness on a specific physical route using the ordinary device information service.
+pub async fn probe_service<S: AsyncRead + AsyncWrite + Unpin>(
+    opening: impl std::future::Future<Output = Result<S>>,
+) -> bool {
     let probe = async {
-        let stream = session.open(StreamKind::Services).await?;
+        let stream = opening.await?;
         let reply = device_info_reply(stream).await?;
         anyhow::Ok(matches!(reply, Answer::DeviceInfo { .. } | Answer::Error { .. }))
     };

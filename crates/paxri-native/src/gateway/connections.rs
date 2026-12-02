@@ -1,6 +1,9 @@
-//! One authenticated application connection per identity. The smaller endpoint key serializes
-//! admission, including when both peers dial simultaneously. Application streams start only
-//! after selection; a redundant dial can never take a running terminal down with it.
+//! One logical session per identity with an optional measured file path. The smaller endpoint
+//! key serializes admission when both peers dial. Application streams open after selection.
+mod bulk;
+
+pub(super) use bulk::PROTOCOL as BULK_PROTOCOL;
+
 use crate::{CONNECT_TIMEOUT, EndpointTicket};
 use anyhow::{Context, Result};
 use iroh::{
@@ -14,7 +17,7 @@ use paxri_core::{
     connection::{
         ConnectionEvent, ConnectionPhase, ConnectionTraffic, PathKind, PeerConnection, unix_time_ms,
     },
-    session::{IncomingStream, PROTOCOL},
+    session::{IncomingStream, PROTOCOL, StreamRequest},
 };
 use std::{
     collections::BTreeMap,
@@ -33,6 +36,7 @@ use tokio::{
 pub struct NativeSession {
     conn: Connection,
     token: [u8; 16],
+    bulk: Arc<bulk::Bulk>,
     connected_at_ms: i64,
     activity: Arc<Mutex<BTreeMap<StreamKind, usize>>>,
     probe: Arc<Mutex<Option<watch::Receiver<Option<bool>>>>>,
@@ -69,9 +73,11 @@ pub struct NativeStream {
     io: Join<RecvStream, SendStream>,
     session: NativeSession,
     kind: StreamKind,
+    bulk: Option<bulk::Lease>,
 }
 impl Drop for NativeStream {
     fn drop(&mut self) {
+        if self.bulk.is_some() { return; }
         let mut streams = self.session.activity.lock().expect("session activity");
         if let Some(n) = streams.get_mut(&self.kind) {
             *n -= 1;
@@ -135,7 +141,9 @@ impl NativeSession {
         );
     }
 
-    fn stream(&self, kind: StreamKind, rx: RecvStream, tx: SendStream) -> NativeStream {
+    fn stream(
+        &self, kind: StreamKind, rx: RecvStream, tx: SendStream, bulk: Option<bulk::Lease>,
+    ) -> NativeStream {
         if kind == StreamKind::Files {
             // Give queued terminal input and redraws precedence over bulk file bytes.
             let _ = tx.set_priority(-1);
@@ -147,20 +155,27 @@ impl NativeSession {
             StreamKind::ForwardedUdp => StreamKind::Services,
             other => other,
         };
-        *self
-            .activity
-            .lock()
-            .expect("session activity")
-            .entry(kind)
-            .or_default() += 1;
+        if bulk.is_none() {
+            *self.activity.lock().expect("session activity").entry(kind).or_default() += 1;
+        }
         NativeStream {
             io: tokio::io::join(rx, tx),
             session: self.clone(),
             kind,
+            bulk,
         }
     }
     pub fn status(&self) -> PeerConnection {
-        let paths = self.conn.paths();
+        Self::physical_status(&self.conn, self.connected_at_ms, "Shared connection",
+            self.activity.lock().expect("session activity").clone())
+    }
+
+    pub fn connection_statuses(&self) -> Vec<PeerConnection> {
+        std::iter::once(self.status()).chain(self.bulk.status()).collect()
+    }
+
+    fn physical_status(conn: &Connection, since: i64, protocol: &str, streams: BTreeMap<StreamKind, usize>) -> PeerConnection {
+        let paths = conn.paths();
         let (path, address, rtt_ms) = match paths.iter().find(|p| p.is_selected()) {
             Some(p) => {
                 let (kind, address) = match p.remote_addr() {
@@ -172,19 +187,19 @@ impl NativeSession {
             }
             None => (PathKind::Selecting, None, None),
         };
-        let stats = self.conn.stats();
+        let stats = conn.stats();
         PeerConnection {
-            protocol: "Shared connection".into(),
-            connection_id: Some(self.conn.stable_id() as u64),
+            protocol: protocol.into(),
+            connection_id: Some(conn.stable_id() as u64),
             path,
             address,
             rtt_ms,
             traffic: Some(ConnectionTraffic {
-                connected_at_ms: self.connected_at_ms,
+                connected_at_ms: since,
                 sent_bytes: stats.udp_tx.bytes,
                 received_bytes: stats.udp_rx.bytes,
             }),
-            streams: self.activity.lock().expect("session activity").clone(),
+            streams,
         }
     }
 }
@@ -193,16 +208,27 @@ impl PeerSession for NativeSession {
     fn peer_id(&self) -> String {
         self.conn.remote_id().to_string()
     }
-    async fn open(&self, kind: StreamKind) -> Result<NativeStream> {
+    async fn open(&self, request: impl Into<StreamRequest> + Send) -> Result<NativeStream> {
+        match request.into() {
+            StreamRequest::File { direction, bytes } => self.open_file(direction, bytes).await,
+            StreamRequest::Kind(kind) => self.open_on(&self.conn, kind, None).await,
+        }
+    }
+}
+
+impl NativeSession {
+    async fn open_on(
+        &self, conn: &Connection, kind: StreamKind, bulk: Option<bulk::Lease>,
+    ) -> Result<NativeStream> {
         timeout(CONNECT_TIMEOUT, async {
-            let (mut tx, rx) = self.conn.open_bi().await.map_err(|error| match error {
+            let (mut tx, rx) = conn.open_bi().await.map_err(|error| match error {
                 // A local retirement can race the lookup of the current connection.
                 iroh::endpoint::ConnectionError::LocallyClosed =>
                     std::io::Error::new(std::io::ErrorKind::NotConnected, error),
                 other => std::io::Error::from(other),
             })?;
             kind.write(&mut tx).await?;
-            Ok(self.stream(kind, rx, tx))
+            Ok(self.stream(kind, rx, tx, bulk))
         })
         .await
         .context("opening peer stream timed out")?
@@ -410,6 +436,7 @@ pub(super) struct Connections {
     pub(super) local_info: watch::Sender<DeviceInfo>,
     pub(super) peer_info: watch::Sender<super::PeerDeviceInfo>,
     headers: Arc<Semaphore>,
+    bulk_budget: Arc<Semaphore>,
 }
 impl Connections {
     pub(super) fn new(
@@ -430,6 +457,7 @@ impl Connections {
             config,
             incoming,
             headers: Arc::new(Semaphore::new(256)),
+            bulk_budget: Arc::new(Semaphore::new(4)),
         }
     }
     fn paired_slot(&self, id: EndpointId) -> Result<Arc<Slot>> {
@@ -484,12 +512,12 @@ impl Connections {
         self.phase_events.notify();
     }
 
-    pub(super) fn snapshot(&self) -> BTreeMap<EndpointId, PeerConnection> {
+    pub(super) fn snapshot(&self) -> BTreeMap<EndpointId, Vec<PeerConnection>> {
         self.slots
             .lock()
             .expect("peer sessions")
             .iter()
-            .filter_map(|(id, slot)| Some((*id, slot.live()?.status())))
+            .filter_map(|(id, slot)| Some((*id, slot.live()?.connection_statuses())))
             .collect()
     }
     pub(super) async fn get(
@@ -662,13 +690,14 @@ impl Connections {
         let conn = conn.clone();
         let local = self.local_info.subscribe();
         let peers = self.peer_info.clone();
+        let local_bulk = local.borrow().capabilities.bulk_paths;
         tokio::spawn(async move {
             let receive = super::device_info::receive(rx, |info| {
                 // Only the currently selected connection may update this identity.
-                if slot
-                    .live()
-                    .is_some_and(|s| s.conn.stable_id() == conn.stable_id())
+                if let Some(session) = slot.live()
+                    && session.id() == conn.stable_id()
                 {
+                    session.bulk.set_supported(local_bulk && info.capabilities.bulk_paths);
                     super::device_info::record(&peers, conn.remote_id(), info);
                 }
             });
@@ -699,6 +728,8 @@ impl Connections {
         let session = NativeSession {
             conn,
             token,
+            bulk: Arc::new(bulk::Bulk::new(self.endpoint.clone(), self.incoming.clone(),
+                self.headers.clone(), self.bulk_budget.clone())),
             connected_at_ms: unix_time_ms(),
             activity: Default::default(),
             probe: Default::default(),
@@ -738,8 +769,12 @@ impl Connections {
                         let session = session.clone();
                         tasks.spawn(async move {
                             let _permit = permit;
-                            if let Ok(Ok(kind)) = timeout(CONNECT_TIMEOUT, StreamKind::read(&mut rx)).await {
-                                let stream = session.stream(kind, rx, tx);
+                            let Ok(Ok(tag)) = timeout(CONNECT_TIMEOUT, rx.read_u8()).await else { return };
+                            if tag == bulk::PROBE {
+                                drop(_permit);
+                                session.serve_primary_probe(tx, rx).await;
+                            } else if let Ok(kind) = StreamKind::from_tag(tag) {
+                                let stream = session.stream(kind, rx, tx, None);
                                 let _ = incoming.send(IncomingStream { session, kind, stream }).await;
                             }
                         });
@@ -754,8 +789,12 @@ impl Connections {
 
 impl ProtocolHandler for Connections {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        self.admit(conn)
-            .await
+        let result = if conn.alpn() == bulk::PROTOCOL {
+            self.accept_bulk(conn).await
+        } else {
+            self.admit(conn).await
+        };
+        result
             .map_err(|e| AcceptError::from_boxed(e.into()))
     }
     async fn shutdown(&self) {
@@ -915,6 +954,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_hints_are_optional_and_a_stale_auxiliary_cannot_replace_the_session() -> Result<()> {
+        use paxri_core::session::{FileDirection, SizeHint};
+        let a = endpoint().await?;
+        let b = endpoint().await?;
+        let (pa, _at_a, _grants_a) = pool(&a, &b);
+        let (pb, mut at_b, _grants_b) = pool(&b, &a);
+        pb.local_info.send_modify(|info| info.capabilities.bulk_paths = true);
+        let ra = Router::builder(a.clone()).accept(PROTOCOL, pa.clone()).spawn();
+        let rb = Router::builder(b.clone()).accept(PROTOCOL, pb.clone())
+            .accept(BULK_PROTOCOL, pb).spawn();
+        timeout(Duration::from_secs(10), async {
+            let session = pa.get(&a, b.addr()).await?;
+            let extra = a.connect(b.addr(), BULK_PROTOCOL).await?;
+            let (mut tx, _rx) = extra.open_bi().await?;
+            let mut stale = session.token;
+            stale[0] ^= 1;
+            tx.write_all(&stale).await?;
+            extra.closed().await;
+            let bytes = SizeHint::Lookup(Box::pin(async { panic!("unneeded size lookup") }));
+            let mut file = session.open(StreamRequest::File { direction: FileDirection::Download, bytes }).await?;
+            file.write_u8(42).await?;
+            let mut received = at_b.recv().await.context("file not dispatched")?;
+            assert_eq!(received.kind, StreamKind::Files);
+            assert_eq!(received.stream.read_u8().await?, 42);
+            assert_eq!(session.connection_statuses().len(), 1);
+            assert!(pa.live(b.id()).unwrap().same_connection(&session));
+            anyhow::Ok(())
+        }).await??;
+        ra.shutdown().await?;
+        rb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn simultaneous_dials_select_one_connection_for_both_directions() -> Result<()> {
         let a = endpoint().await?;
         let b = endpoint().await?;
@@ -955,7 +1028,7 @@ mod tests {
             pb.local_info.send_replace(android.clone());
             remote_info.wait_for(|all| all.get(&id) == Some(&android)).await?;
             let upgraded = DeviceInfo {
-                capabilities: paxri_config::DeviceCapabilities { shell: true, exec: true, managed_terminals: true, terminal_heartbeat: true, terminal_forwarding: true, terminal_forwarding_info: true, forward_rules: Some(true), create_forward_rules: true, udp_forwarding: true },
+                capabilities: paxri_config::DeviceCapabilities { shell: true, exec: true, managed_terminals: true, terminal_heartbeat: true, terminal_forwarding: true, terminal_forwarding_info: true, forward_rules: Some(true), create_forward_rules: true, udp_forwarding: true, bulk_paths: true },
                 ..android
             };
             pb.local_info.send_replace(upgraded.clone());

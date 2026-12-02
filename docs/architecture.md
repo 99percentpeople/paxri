@@ -24,7 +24,7 @@ CLI or GPUI → local IPC → gateway A ⇄ authenticated peer session ⇄ gatew
 | `crates/paxri-config` | TOML, aliases and short IDs, GUI preferences, and startup settings |
 | `crates/paxri-terminal`, `crates/paxri-files` | PTY and file-transfer framing and implementation |
 
-The native adapter multiplexes reliable ordered streams over a shared iroh connection. A future transport such as WebRTC can implement the same session and stream interfaces, including independent write-side EOF. A browser client and automatic relay promotion are future work. [Protocol](native-protocol.md)
+The native adapter exposes one logical session per paired device. It multiplexes independent streams on a primary iroh connection and can add one measured file connection for that session. Business code opens streams with `PeerSession::open`. A file request may supply its direction and a lazy size hint. The native session decides whether to evaluate that hint, open a candidate, or use the primary. Both connections deliver streams through the same application queue. New file streams can use the auxiliary connection. Open streams keep their original connection until they finish. QUIC can migrate that connection between network paths. If the connection closes, its open streams receive an error or EOF. A managed terminal can reattach by its session ID. Presence, terminal attachment ownership and revocation follow the primary admission. A future transport such as WebRTC can implement the same session and stream interfaces, including independent write-side EOF. A browser client and automatic relay promotion are future work. [Protocol](native-protocol.md)
 
 ## P2P request deadlines and retries
 
