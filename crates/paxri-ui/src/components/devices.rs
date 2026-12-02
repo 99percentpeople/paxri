@@ -181,8 +181,6 @@ impl Ui {
             .flex_col()
             .gap(SPACE_4)
             .child(self.separator())
-            .child(connection)
-            .child(self.separator())
             .child(
                 self.counted_navigation_row(
                     "device-sessions",
@@ -203,6 +201,8 @@ impl Ui {
                     .on_click(open_forwards),
                 )
             })
+            .child(self.separator())
+            .child(connection)
     }
 
     pub fn device_actions(

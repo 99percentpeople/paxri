@@ -100,28 +100,27 @@ impl ConnectionHistory {
         }
     }
 
-    fn metrics(&self, id: &str, path: &PeerConnection, ui: Ui) -> Div {
-        let history = self.routes.get(&Route::new(id, path));
+    fn metrics(&self, id: &str, path: Option<&PeerConnection>, ui: Ui) -> Div {
+        let history = path.and_then(|p| self.routes.get(&Route::new(id, p)));
         let last = history.and_then(|h| h.back());
+        let traffic = path.and_then(|p| p.traffic);
         let mut row = div()
             .w_full()
             .min_w_0()
             .flex()
-            .flex_wrap()
-            .gap_x_4()
-            .gap_y_2();
+            .gap_3();
         for (metric, rate, total) in [
             (
                 Metric::Upload,
                 last.and_then(|s| s.upload),
-                path.traffic.map(|t| t.sent_bytes),
+                traffic.map(|t| t.sent_bytes),
             ),
             (
                 Metric::Download,
                 last.and_then(|s| s.download),
-                path.traffic.map(|t| t.received_bytes),
+                traffic.map(|t| t.received_bytes),
             ),
-            (Metric::Latency, path.rtt_ms, None),
+            (Metric::Latency, path.and_then(|p| p.rtt_ms), None),
         ] {
             let value = match (metric, rate) {
                 (_, None) => "—".to_owned(),
@@ -130,7 +129,6 @@ impl ConnectionHistory {
                 (_, Some(bytes)) => format!("{}/s", format_bytes(bytes)),
             };
             let label = metric.label();
-            let title = ui.caption(label);
             let hint = match total {
                 Some(bytes) => format!(
                     "{} {} on this connection",
@@ -146,32 +144,19 @@ impl ConnectionHistory {
             };
             row = row.child(
                 div()
-                    .min_w(px(145.))
+                    .min_w_0()
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .child(title)
+                    .child(single_line(ui.caption(label)))
+                    .child(single_line(div()).text_role(TextRole::Label).child(value))
                     .child(
                         div()
                             .w_full()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .min_w(px(58.))
-                                    .text_role(TextRole::Label)
-                                    .whitespace_nowrap()
-                                    .flex_none()
-                                    .child(value),
-                            )
+                            .h(px(22.))
                             .children(history.and_then(|h| sparkline(h, metric, ui))),
                     )
-                    .id(SharedString::from(format!(
-                        "{id}-{}-{label}",
-                        path.address.as_deref().unwrap_or(&path.protocol)
-                    )))
+                    .id(label)
                     .tooltip(tooltip(hint.into())),
             );
         }
@@ -292,9 +277,7 @@ fn sparkline(samples: &VecDeque<Sample>, metric: Metric, ui: Ui) -> Option<impl 
                 });
             },
         )
-        .w(px(76.))
-        .min_w_0()
-        .h(px(22.)),
+        .size_full(),
     )
 }
 
@@ -424,26 +407,50 @@ impl ConnectionHistory {
         presence: bool,
         ui: Ui,
     ) -> Div {
-        let mut list = ui.section().child(heading("Connection"));
+        let mut list = ui.section();
+        let details = |i: usize, route: Div, path: Option<&PeerConnection>| {
+            let title: SharedString = match path.filter(|_| i > 0) {
+                Some(path) => path.protocol.clone().into(),
+                None => "Connection".into(),
+            };
+            let mut header = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(single_line(heading(title)).max_w(relative(0.65)).flex_none());
+            if let Some(path) = path {
+                let streams = path.stream_labels_matching(|kind| kind != StreamKind::Terminal)
+                    .collect::<Vec<_>>().join(" · ");
+                if !streams.is_empty() {
+                    header = header.child(div()
+                        .id("path-streams")
+                        .min_w_0()
+                        .flex()
+                        .overflow_x_scroll()
+                        .tooltip(tooltip(streams.clone().into()))
+                        .child(ui.caption(streams).whitespace_nowrap().flex_none()));
+                }
+            }
+            ui.section()
+                .id((SharedString::from(peer_id.to_owned()), i))
+                .child(header)
+                .child(div().min_w_0().flex().flex_col().gap_2()
+                    .child(route.w_full().min_w_0().h_6().flex().items_center().gap_2())
+                    .child(self.metrics(peer_id, path, ui)))
+        };
         let Some(paths) = paths.filter(|paths| !paths.is_empty()) else {
             let label = if paths.is_none() {
                 "Unavailable"
             } else {
                 phase.label(presence)
             };
-            return list.child(ui.muted(label));
+            return list.child(details(0, div().child(ui.muted(label)), None));
         };
         for (i, path) in paths.iter().enumerate() {
-            let streams = path
-                .stream_labels_matching(|kind| kind != StreamKind::Terminal)
-                .collect::<Vec<_>>()
-                .join(" · ");
             let route = div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_2()
                 .child(
                     div()
                         .flex_none()
@@ -451,25 +458,14 @@ impl ConnectionHistory {
                         .text_role(TextRole::Label)
                         .child(path.path.label()),
                 )
-                .when_some(path.address.as_ref(), |r, address| {
-                    r.child(
-                        single_line(ui.muted(connection_host(address)))
-                            .flex_1()
-                            .id(("path-address", i))
-                            .tooltip(tooltip(address.clone().into())),
-                    )
+                .when_some(path.address.as_ref(), |row, address| {
+                    row.child(single_line(ui.muted(connection_host(address)))
+                        .flex_1()
+                        .id("path-address")
+                        .tooltip(tooltip(address.clone().into())))
                 });
-            let details = div()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(route)
-                .child(self.metrics(peer_id, path, ui))
-                .when(!streams.is_empty(), |d| {
-                    d.child(ui.caption(streams))
-                });
-            list = list.when(i > 0, |d| d.child(ui.separator())).child(details);
+            list = list.when(i > 0, |d| d.child(ui.separator()))
+                .child(details(i, route, Some(path)));
         }
         list
     }
