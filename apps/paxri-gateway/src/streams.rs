@@ -87,7 +87,7 @@ pub async fn serve<S: PeerSession>(
                                 Err(e) => Err(e),
                             }
                         }
-                        StreamKind::ForwardRules => crate::forward_management::serve(gateway, &peer, stream).await,
+                        StreamKind::ForwardRules => crate::forward_management::serve(gateway, &session, stream).await,
                         StreamKind::Listen => listeners.serve(session, stream).await,
                         StreamKind::ForwardedTcp | StreamKind::ForwardedUdp => routes.forward(&peer, kind, config, stream).await,
                     };

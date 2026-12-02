@@ -1,6 +1,6 @@
 use crate::STREAM_TIMEOUT;
 use anyhow::{Context, Result, ensure};
-use paxri_config::ForwardProtocol;
+use paxri_config::{ForwardProtocol, SocketProtocol};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -75,13 +75,13 @@ impl Routes {
             .map(|(_, target)| target.clone())
             .context("peer has no active reverse listener with this ID")?;
         match (target, kind) {
-            (Target::Port(ForwardProtocol::Tcp, target), StreamKind::ForwardedTcp) => {
+            (Target::Port(protocol, target), StreamKind::ForwardedTcp) if protocol.sockets().contains(&SocketProtocol::Tcp) => {
                 let address = target.borrow().clone();
                 let mut tcp = paxri_core::connect_tcp(&address).await?;
                 copy_bidirectional(&mut tcp, &mut stream).await?;
                 Ok(())
             }
-            (Target::Port(ForwardProtocol::Udp, mut target), StreamKind::ForwardedUdp) => {
+            (Target::Port(protocol, mut target), StreamKind::ForwardedUdp) if protocol.sockets().contains(&SocketProtocol::Udp) => {
                 let address = target.borrow_and_update().clone();
                 let mut config = config;
                 tokio::select! {
@@ -258,7 +258,7 @@ async fn bind(
     Registration,
 )> {
     timeout(STREAM_TIMEOUT, async {
-        if protocol == ForwardProtocol::Udp { transport.require_udp_forwarding(&session).await?; }
+        transport.require_forward_protocol(&session, protocol).await?;
         let guard = routes.register(session.peer_id(), Target::Port(protocol, targets.clone()))?;
         let mut stream = session.open(StreamKind::Listen).await?;
         let (mut rx, mut tx) = tokio::io::split(&mut stream);

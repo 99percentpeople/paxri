@@ -121,10 +121,13 @@ pub enum Command {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Request {
+pub struct Request {
     version: u16,
+    /// Older clients cannot decode a combined protocol in a rule directory.
+    #[serde(default)]
+    pub dual_forwarding: bool,
     #[serde(flatten)]
-    command: Command,
+    pub command: Command,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -159,7 +162,7 @@ impl ForwardStatus {
                 .unwrap_or(&self.listen)
                 .rsplit_once(':')
                 .map_or(id, |(_, port)| port);
-            return format!("{}-{port}", self.protocol.label().to_ascii_lowercase());
+            return format!("{}-{port}", self.protocol.as_str());
         }
         id.to_owned()
     }
@@ -239,6 +242,9 @@ pub struct Status {
     /// The local gateway accepts a protocol field in forwarding rules.
     #[serde(default)]
     pub udp_forwarding: bool,
+    /// The local gateway accepts forwarding rules that listen on both socket types.
+    #[serde(default)]
+    pub dual_forwarding: bool,
     /// Absent on gateways that predate editable network settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<paxri_config::Native>,
@@ -307,6 +313,22 @@ fn read_status_gui<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Status {
+    pub fn for_client(mut self, dual_forwarding: bool) -> Self {
+        if !dual_forwarding {
+            forwarding::omit_dual_rules(&mut self.forwards);
+            if let Some(directory) = &mut self.peer_forwards {
+                for rules in directory.rules.values_mut() { forwarding::omit_dual_rules(rules); }
+            }
+        }
+        self
+    }
+
+    pub fn check_forward_protocol(&self, protocol: ForwardProtocol) -> Result<()> {
+        ensure!(protocol.supported_by(self.udp_forwarding, self.dual_forwarding),
+            "Update the local gateway to use {} forwarding", protocol.label());
+        Ok(())
+    }
+
     pub fn resolve_peer(&self, selector: &str) -> Result<(&str, &str)> {
         let (name, id) = paxri_config::peer_id::resolve(&self.peers, selector, String::as_str)?;
         Ok((name, id))
@@ -569,13 +591,17 @@ async fn write<T: Serialize>(socket: &mut (impl AsyncWrite + Unpin), value: &T) 
 }
 
 pub async fn receive(socket: &mut Stream) -> Result<Command> {
+    Ok(receive_request(socket).await?.command)
+}
+
+pub async fn receive_request(socket: &mut Stream) -> Result<Request> {
     let req: Request = tokio::time::timeout(DEADLINE, read(socket)).await??;
     ensure!(
         req.version == VERSION,
         "unsupported management protocol {}",
         req.version
     );
-    Ok(req.command)
+    Ok(req)
 }
 
 pub async fn respond<T: Serialize>(socket: &mut Stream, result: Result<T>) -> Result<()> {
@@ -596,7 +622,7 @@ async fn begin<T: DeserializeOwned>(
         let mut stream = connect_local(path)
             .await
             .with_context(|| format!("connect to gateway at {}", path.display()))?;
-        let request = Request { version: VERSION, command };
+        let request = Request { version: VERSION, dual_forwarding: true, command };
         write(&mut stream, &request).await?;
         let reply: Reply<T> = read(&mut stream).await?;
         Ok((stream, reply.into_result(&request.command)?))

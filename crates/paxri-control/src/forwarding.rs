@@ -8,6 +8,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 pub type Rules = BTreeMap<String, ForwardStatus>;
 
+pub fn omit_dual_rules(rules: &mut Rules) {
+    rules.retain(|_, rule| rule.protocol != ForwardProtocol::Both);
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct ForwardDirectory {
     pub rules: BTreeMap<String, Rules>,
@@ -47,9 +51,11 @@ pub enum PeerForward {
 }
 
 impl PeerForward {
-    pub fn requests_udp(&self) -> bool {
-        matches!(self, Self::Create { protocol: Some(ForwardProtocol::Udp), .. }
-            | Self::Edit { protocol: Some(ForwardProtocol::Udp), .. })
+    pub fn requested_protocol(&self) -> Option<ForwardProtocol> {
+        match self {
+            Self::Create { protocol, .. } | Self::Edit { protocol, .. } => *protocol,
+            _ => None,
+        }
     }
 }
 

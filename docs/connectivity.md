@@ -22,7 +22,7 @@ To measure application echo time between two nodes, use `paxri probe listen` and
 
 X11 and SSH agent forwarding use a stream per socket on the terminal's existing peer connection, including when the path uses a relay. The remote X11 proxy listens on loopback. The **X11 forwarding** terminal setting and `paxri shell -X` use the same route. The **SSH agent forwarding** setting and `paxri shell -A` use the same agent route. A Windows initiating gateway reaches its X server over loopback and its SSH agent through a local named pipe. [Using a paired device](../README.md#use-a-paired-device)
 
-UDP port forwarding works on direct and relayed peer connections. Each sender has its own reliable QUIC stream. Loss on the peer path can delay subsequent datagrams from that sender while QUIC retransmits. TCP and UDP rules have separate listening ports even when their port numbers match.
+UDP port forwarding works on direct and relayed peer connections. Each sender has its own reliable QUIC stream. Loss on the peer path can delay subsequent datagrams from that sender while QUIC retransmits. A **TCP + UDP** rule binds one TCP socket and one UDP socket on the same address and port. Each TCP connection and UDP sender still gets its own stream. Separate TCP and UDP rules can also share a port number when they use different targets.
 
 ## Public relay and UDP discovery
 

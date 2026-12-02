@@ -49,8 +49,8 @@ pub struct Rule {
     /// Destination host:port, or a loopback port
     #[arg(long, value_parser = forward_target)]
     target: String,
-    /// Port protocol: tcp or udp. New rules default to tcp; edits keep the current protocol
-    #[arg(long, value_name = "tcp|udp")]
+    /// Listen with tcp, udp or both on one port. New rules default to tcp. Edits keep the current protocol when omitted
+    #[arg(long, value_name = "tcp|udp|both")]
     protocol: Option<ForwardProtocol>,
 }
 
@@ -65,8 +65,8 @@ impl ForwardAction {
                 rule.protocol = None;
             } else {
                 let status = request(ipc, Command::Status).await?;
-                if protocol == ForwardProtocol::Udp {
-                    anyhow::ensure!(status.udp_forwarding, "Update the local gateway to use UDP forwarding");
+                if !protocol.is_tcp() {
+                    status.check_forward_protocol(protocol)?;
                 } else {
                     let owner_supports_udp = match owner.as_deref() {
                         Some(owner) => status.peer_capabilities.get(status.resolve_peer(owner)?.0)

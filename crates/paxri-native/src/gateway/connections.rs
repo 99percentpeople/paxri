@@ -1028,7 +1028,7 @@ mod tests {
             pb.local_info.send_replace(android.clone());
             remote_info.wait_for(|all| all.get(&id) == Some(&android)).await?;
             let upgraded = DeviceInfo {
-                capabilities: paxri_config::DeviceCapabilities { shell: true, exec: true, managed_terminals: true, terminal_heartbeat: true, terminal_forwarding: true, terminal_forwarding_info: true, forward_rules: Some(true), create_forward_rules: true, udp_forwarding: true, bulk_paths: true },
+                capabilities: paxri_config::DeviceCapabilities { shell: true, exec: true, managed_terminals: true, terminal_heartbeat: true, terminal_forwarding: true, terminal_forwarding_info: true, forward_rules: Some(true), create_forward_rules: true, udp_forwarding: true, dual_forwarding: true, bulk_paths: true },
                 ..android
             };
             pb.local_info.send_replace(upgraded.clone());

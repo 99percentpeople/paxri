@@ -11,6 +11,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import struct
 import sqlite3
 import subprocess
 import sys
@@ -83,7 +84,6 @@ def check_native_terminal(root, keys, call, start, cli, ipc, wait):
     import re
     import select
     import signal
-    import struct
     import termios
 
     # The client knows the host address, but the host has not approved the client yet.
@@ -954,6 +954,129 @@ def check_udp_forwards(root, call, rule_state, tcp_listeners, tcp_reverse):
     print("PASS: UDP forward/reverse, independent senders, empty and large datagrams, TCP/UDP coexistence, bilateral edits, retargeting, pause/resume, protocol changes and unpaired isolation")
 
 
+def check_dual_forwards(root, call, rule_state, tcp_target):
+    # The target and the listener must each use the same numeric port for both transports.
+    with socket.socket(type=socket.SOCK_DGRAM) as target, socket.socket(type=socket.SOCK_DGRAM) as client:
+        target.bind(("127.0.0.1", tcp_target))
+        target.settimeout(6)
+        client.settimeout(6)
+        args = ["--peer", "host", "--target", str(tcp_target)]
+
+        def local_request(node, command, **fields):
+            payload = json.dumps(dict(version=1, command=command, **fields)).encode()
+            with socket.socket(socket.AF_UNIX) as control:
+                control.settimeout(10)
+                control.connect(str(root / f"{node}.sock"))
+                control.sendall(struct.pack(">I", len(payload)) + payload)
+                with control.makefile("rb") as reader:
+                    length, = struct.unpack(">I", reader.read(4))
+                    return json.loads(reader.read(length))["result"]["Ok"]
+
+        def udp_round_trip(endpoint):
+            client.sendto(b"datagram", endpoint)
+            data, sender = target.recvfrom(64)
+            assert data == b"datagram"
+            target.sendto(b"reply", sender)
+            assert client.recvfrom(64) == (b"reply", endpoint)
+            return sender
+
+        def listening(rule):
+            state = rule_state("first", rule, lambda r: r["protocol"] == "both" and r["bound"] and not r["error"])
+            ip, port = state["bound"].rsplit(":", 1)
+            return (ip, int(port))
+
+        def exchange(endpoint):
+            with socket.create_connection(endpoint, timeout=6) as tcp, tcp.makefile("rb") as reply:
+                assert reply.readline() == b"ready\n"
+                tcp.sendall(b"stream")
+                udp_round_trip(endpoint)
+                tcp.shutdown(socket.SHUT_WR)
+                assert reply.read() == b"maerts"
+
+        with socket.socket(type=socket.SOCK_DGRAM) as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            endpoint = occupied.getsockname()
+            partial = [*args, "--protocol", "both", "--listen", str(endpoint[1])]
+            try:
+                call("first", "forward", "add", "blocked-local", *partial)
+            except subprocess.CalledProcessError as error:
+                assert "bind forward" in error.stderr, error.stderr
+            else:
+                raise AssertionError("Created a combined rule with UDP already bound")
+            assert "blocked-local" not in json.loads(call("first", "status", "--json"))["forwards"]
+            call("first", "forward", "add", "retry-reverse", "--remote", *partial)
+            rule_state("first", "retry-reverse", lambda r: r["error"] and not r["bound"])
+            with socket.socket() as released:
+                released.bind(endpoint)
+        assert listening("retry-reverse") == endpoint
+        exchange(endpoint)
+        call("first", "forward", "remove", "retry-reverse")
+
+        for rule, flags in [("dual-local", []), ("dual-reverse", ["--remote"])]:
+            call("first", "forward", "add", rule, *args, *flags, "--listen", "0", "--protocol", "both")
+            endpoint = listening(rule)
+            exchange(endpoint)
+            listed = json.loads(call("host", "forward", "list", "--json"))["peers"]["rules"]["first"]
+            assert listed[rule]["protocol"] == "both" and listed[rule]["bound"].endswith(f":{endpoint[1]}")
+            if os.name != "nt":
+                visible = local_request("first", "status")["forwards"]
+                assert rule not in visible and "pull" in visible and "push" in visible
+            call("host", "forward", "pause", rule, "--owner", "first")
+            assert not rule_state("first", rule, lambda r: not r["enabled"])["bound"]
+            with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+                assert tcp.connect_ex(endpoint) != 0
+                udp.bind(endpoint)
+            call("host", "forward", "resume", rule, "--owner", "first")
+            exchange(listening(rule))
+            call("first", "forward", "remove", rule)
+
+        if os.name != "nt":
+            # Android also creates the rule on its paired gateway through this peer operation.
+            local_request("host", "manage_peer_forward", dual_forwarding=True, owner="first", action={
+                "op": "create", "name": "managed dual", "protocol": "both", "direction": "remote",
+                "listen": "127.0.0.1:0", "target": f"127.0.0.1:{tcp_target}",
+            })
+            rules = json.loads(call("host", "forward", "list", "--json"))["peers"]["rules"]["first"]
+            rule, = [key for key, value in rules.items() if value.get("name") == "managed dual"]
+            assert rules[rule]["protocol"] == "both"
+            exchange(listening(rule))
+            call("host", "forward", "remove", rule, "--owner", "first")
+
+        call("first", "forward", "add", "expand", *args, "--listen", "0")
+        bound = rule_state("first", "expand", lambda r: r["bound"])["bound"]
+        ip, port = bound.rsplit(":", 1)
+        endpoint = (ip, int(port))
+        edit = ["forward", "edit", "expand", *args, "--listen", bound]
+        with socket.socket(type=socket.SOCK_DGRAM) as occupied:
+            occupied.bind(endpoint)
+            try:
+                call("first", *edit, "--protocol", "both")
+            except subprocess.CalledProcessError as error:
+                assert "bind forward" in error.stderr, error.stderr
+            else:
+                raise AssertionError("A half-bound dual rule replaced the working TCP rule")
+            assert rule_state("first", "expand", lambda r: r["protocol"] == "tcp")["bound"] == bound
+            with socket.create_connection(endpoint, timeout=6) as tcp, tcp.makefile("rb") as reply:
+                assert reply.readline() == b"ready\n"
+        call("first", *edit, "--protocol", "both")
+        assert listening("expand") == endpoint
+        original_udp = udp_round_trip(endpoint)
+        call("first", *edit, "--protocol", "udp")
+        assert udp_round_trip(endpoint) == original_udp
+        call("first", *edit, "--protocol", "both")
+        assert udp_round_trip(endpoint) == original_udp
+        call("host", "forward", "edit", "expand", "--owner", "first", "--remote",
+             "--listen", bound, "--target", str(tcp_target), "--name", "both sockets")
+        assert listening("expand") == endpoint
+        assert 'protocol = "both"' in (root / "first.toml").read_text()
+        exchange(endpoint)
+        call("first", *edit, "--protocol", "tcp")
+        with socket.socket(type=socket.SOCK_DGRAM) as released:
+            released.bind(endpoint)
+        call("first", "forward", "remove", "expand")
+    print("PASS: one dual rule for simultaneous TCP and UDP, ephemeral port, both directions, peer management, rollback and live protocol edits")
+
+
 def check_shared_forwards(root, call, start, rule_state, target_port):
     peers = ("first", "second", "unpaired")
     ids = {name: call(name, "identity", str(root / (name + ".key"))) for name in peers}
@@ -988,6 +1111,7 @@ def check_shared_forwards(root, call, start, rule_state, target_port):
         assert greeting(reverse[name]) == b"ready\n", name
     assert greeting(listeners["unpaired"]) == b"", "Unpaired identity could reach a local target"
     check_udp_forwards(root, call, rule_state, listeners, reverse)
+    check_dual_forwards(root, call, rule_state, target_port)
     call("unpaired", "forward", "add", "push", "--remote", "--peer", "host", "--listen", "0", "--target", address)
     rule_state("unpaired", "push", lambda rule: not rule["bound"] and
                any(reason in (rule["error"] or "") for reason in ("DENIED", "peer not paired")))

@@ -2,7 +2,7 @@
 use super::{read_frame, write_frame};
 use crate::{PeerSession, StreamKind};
 use anyhow::{Context, Result, bail, ensure};
-use paxri_config::{Config, ForwardProtocol};
+use paxri_config::{Config, ForwardProtocol, SocketProtocol};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::{sync::Arc, time::Duration};
@@ -16,23 +16,38 @@ use tokio::{
 
 pub type ListenerId = [u8; 16];
 
-pub enum PortListener {
-    Tcp(TcpListener),
-    Udp(UdpSocket),
+pub struct PortListeners {
+    pub address: SocketAddr,
+    pub tcp: Option<TcpListener>,
+    pub udp: Option<UdpSocket>,
 }
 
-impl PortListener {
-    pub async fn bind(addr: SocketAddr, protocol: ForwardProtocol) -> std::io::Result<Self> {
-        Ok(match protocol {
-            ForwardProtocol::Tcp => Self::Tcp(TcpListener::bind(addr).await?),
-            ForwardProtocol::Udp => Self::Udp(UdpSocket::bind(addr).await?),
-        })
-    }
-
-    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        match self {
-            Self::Tcp(listener) => listener.local_addr(),
-            Self::Udp(socket) => socket.local_addr(),
+impl PortListeners {
+    pub async fn bind(listen: SocketAddr, protocols: &[SocketProtocol]) -> std::io::Result<Self> {
+        let mut retries = 8;
+        loop {
+            let mut address = listen;
+            let tcp = if protocols.contains(&SocketProtocol::Tcp) {
+                let socket = TcpListener::bind(address).await?;
+                address = socket.local_addr()?;
+                Some(socket)
+            } else { None };
+            let udp = if protocols.contains(&SocketProtocol::Udp) {
+                match UdpSocket::bind(address).await {
+                    Ok(socket) => {
+                        address = socket.local_addr()?;
+                        Some(socket)
+                    }
+                    // The OS chooses an ephemeral TCP port independently of UDP.
+                    Err(e) if tcp.is_some() && listen.port() == 0 && retries > 0
+                        && e.kind() == std::io::ErrorKind::AddrInUse => {
+                        retries -= 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else { None };
+            return Ok(Self { address, tcp, udp });
         }
     }
 }
@@ -127,9 +142,9 @@ impl Listeners {
             );
             let slot = self
                 .listeners
-                .try_acquire()
+                .try_acquire_many(protocol.sockets().len() as u32)
                 .context("Remote listener limit reached")?;
-            let listener = PortListener::bind(listen, protocol)
+            let listener = PortListeners::bind(listen, protocol.sockets())
                 .await
                 .with_context(|| format!("Bind {listen}"))?;
             Ok::<_, anyhow::Error>((listener, slot))
@@ -143,55 +158,56 @@ impl Listeners {
                 return Ok(());
             }
         };
-        respond(&mut send, Ok(listener.local_addr()?)).await?;
-        let listener = match listener {
-            PortListener::Tcp(listener) => listener,
-            PortListener::Udp(socket) => {
-                let open = || {
-                    let session = session.clone();
-                    async move {
-                        let mut stream = session.open(StreamKind::ForwardedUdp).await?;
-                        stream.write_all(&id).await?;
-                        stream.flush().await?;
-                        Ok(stream)
+        respond(&mut send, Ok(listener.address)).await?;
+        let mut flows = JoinSet::new();
+        {
+            let open_udp = || {
+                let session = session.clone();
+                async move {
+                    let mut stream = session.open(StreamKind::ForwardedUdp).await?;
+                    stream.write_all(&id).await?;
+                    stream.flush().await?;
+                    Ok(stream)
+                }
+            };
+            let udp = async {
+                match &listener.udp {
+                    Some(socket) => crate::udp::listen(socket, self.streams.clone(), open_udp).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(udp);
+            loop {
+                let accept = async {
+                    match &listener.tcp {
+                        Some(socket) => socket.accept().await,
+                        None => std::future::pending().await,
                     }
                 };
                 tokio::select! {
                     biased;
-                    _ = recv.read_u8() => {}
-                    _ = config.wait_for(|cfg| !paired(cfg)) => {}
-                    result = crate::udp::listen(&socket, self.streams.clone(), open) => result?,
-                }
-                drop(socket);
-                send.shutdown().await?;
-                return Ok(());
-            }
-        };
-        let mut flows = JoinSet::new();
-        loop {
-            tokio::select! {
-                biased;
-                _ = recv.read_u8() => break,
-                changed = config.changed() => {
-                    if changed.is_err() || !paired(&config.borrow_and_update()) { break; }
-                }
-                _ = flows.join_next(), if !flows.is_empty() => {}
-                accepted = listener.accept() => {
-                    let (mut tcp, _) = match accepted {
-                        Ok(pair) => pair,
-                        Err(e) => { eprintln!("accept on {listen}: {e}"); sleep(Duration::from_millis(250)).await; continue; }
-                    };
-                    let Ok(permit) = self.streams.clone().try_acquire_owned() else { continue };
-                    let session = session.clone();
-                    flows.spawn(async move {
-                        let _permit = permit;
-                        let mut stream=session.open(StreamKind::ForwardedTcp).await?;
-                        // Identify the locally authorized target before forwarding server-first TCP.
-                        stream.write_all(&id).await?;
-                        stream.flush().await?;
-                        copy_bidirectional(&mut tcp,&mut stream).await?;
-                        Ok::<(),anyhow::Error>(())
-                    });
+                    _ = recv.read_u8() => break,
+                    changed = config.changed() => {
+                        if changed.is_err() || !paired(&config.borrow_and_update()) { break; }
+                    }
+                    result = &mut udp => { result?; break; }
+                    _ = flows.join_next(), if !flows.is_empty() => {}
+                    accepted = accept => {
+                        let (mut tcp, _) = match accepted {
+                            Ok(pair) => pair,
+                            Err(e) => { eprintln!("accept on {listen}: {e}"); sleep(Duration::from_millis(250)).await; continue; }
+                        };
+                        let Ok(permit) = self.streams.clone().try_acquire_owned() else { continue };
+                        let session = session.clone();
+                        flows.spawn(async move {
+                            let _permit = permit;
+                            let mut stream = session.open(StreamKind::ForwardedTcp).await?;
+                            stream.write_all(&id).await?;
+                            stream.flush().await?;
+                            copy_bidirectional(&mut tcp, &mut stream).await?;
+                            Ok::<(), anyhow::Error>(())
+                        });
+                    }
                 }
             }
         }

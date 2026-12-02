@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use paxri_config::{Config, DevicePlatform, ForwardProtocol, forward_target};
+use paxri_config::{Config, DevicePlatform, SocketProtocol, forward_target};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -105,29 +105,33 @@ pub async fn open_tcp<T: Transport>(
 ) -> Result<<T::Session as PeerSession>::Stream> {
     let target = forward_target(target).map_err(anyhow::Error::msg)?;
     let stream = transport.open(peer, StreamKind::Services).await?;
-    open_service(stream, target, ForwardProtocol::Tcp).await
+    open_service(stream, target, SocketProtocol::Tcp).await
 }
 
 pub async fn open_udp<S: PeerSession>(session: &S, target: &str) -> Result<S::Stream> {
+    open_port(session, target, SocketProtocol::Udp).await
+}
+
+pub async fn open_port<S: PeerSession>(session: &S, target: &str, protocol: SocketProtocol) -> Result<S::Stream> {
     let target = forward_target(target).map_err(anyhow::Error::msg)?;
     let stream = session.open(StreamKind::Services).await?;
-    open_service(stream, target, ForwardProtocol::Udp).await
+    open_service(stream, target, protocol).await
 }
 
 async fn open_service<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     target: String,
-    protocol: ForwardProtocol,
+    protocol: SocketProtocol,
 ) -> Result<S> {
-    let request = match protocol {
-        ForwardProtocol::Tcp => Request::OpenTcp { target: target.clone() },
-        ForwardProtocol::Udp => Request::OpenUdp { target: target.clone() },
+    let (request, label) = match protocol {
+        SocketProtocol::Tcp => (Request::OpenTcp { target: target.clone() }, "TCP"),
+        SocketProtocol::Udp => (Request::OpenUdp { target: target.clone() }, "UDP"),
     };
     write_frame(&mut stream, &request).await?;
     match read_frame(&mut stream).await? {
-        Answer::Error { code } => bail!("remote {} target {target}: {code}", protocol.label()),
+        Answer::Error { code } => bail!("remote {label} target {target}: {code}"),
         Answer::Ok => Ok(stream),
-        _ => bail!("unexpected {} response", protocol.label()),
+        _ => bail!("unexpected {label} response"),
     }
 }
 

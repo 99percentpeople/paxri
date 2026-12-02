@@ -217,14 +217,16 @@ impl NativeTransport {
     }
 
     /// Capability exchange follows connection admission, including on the first UDP packet.
-    pub async fn require_udp_forwarding(&self, session: &NativeSession) -> Result<()> {
+    pub async fn require_forward_protocol(&self, session: &impl PeerSession, protocol: paxri_config::ForwardProtocol) -> Result<()> {
+        if protocol.is_tcp() { return Ok(()); }
         let id = session.peer_id();
         let mut info = self.subscribe_device_info();
         let advertised = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             info.wait_for(|peers| peers.contains_key(&id)),
-        ).await.context("Peer did not advertise UDP forwarding support")??;
-        ensure!(advertised[&id].capabilities.udp_forwarding, "Peer does not support UDP forwarding");
+        ).await.with_context(|| format!("Peer did not advertise {} forwarding support", protocol.label()))??;
+        let caps = advertised[&id].capabilities;
+        ensure!(protocol.supported_by(caps.udp_forwarding, caps.dual_forwarding), "Peer does not support {} forwarding", protocol.label());
         Ok(())
     }
 

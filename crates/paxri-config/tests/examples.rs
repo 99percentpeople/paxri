@@ -56,6 +56,7 @@ fn forwarding_discovery_respects_advertised_support_and_legacy_peers() {
     // The original snapshot contained only terminal capabilities.
     let legacy: DeviceCapabilities = serde_json::from_str(r#"{"shell":false,"exec":false}"#).unwrap();
     assert!(!legacy.udp_forwarding);
+    assert!(!legacy.dual_forwarding);
     for capabilities in [None, Some(legacy)] {
         assert!(Windows.supports_forward_rules(capabilities));
         assert!(Unknown.supports_forward_rules(capabilities));
@@ -113,6 +114,8 @@ target = "3000"
     let mixed = format!("{dup_remote}\nprotocol = 'udp'");
     assert_eq!(parse(&mixed).unwrap().forwards["web-a-dup"].protocol(), paxri_config::ForwardProtocol::Udp);
     assert!(parse(&mixed.replace("[forwards.7a9c1f3e]", "[forwards.7a9c1f3e]\nprotocol='udp'")).is_err());
+    assert!(parse(&mixed.replace("protocol = 'udp'", "protocol = 'both'")).is_err());
+    assert!(parse(&mixed.replace("[forwards.7a9c1f3e]", "[forwards.7a9c1f3e]\nprotocol='both'")).is_err());
 
     // The same receiving peer CAN bind a different listen port for the same target.
     let diff_remote_port = format!(

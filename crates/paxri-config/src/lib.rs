@@ -136,6 +136,8 @@ pub struct DeviceCapabilities {
     pub create_forward_rules: bool,
     /// Accepts UDP forwarding targets and reverse UDP listeners.
     pub udp_forwarding: bool,
+    /// Accepts rules and reverse listeners combining TCP and UDP on one port.
+    pub dual_forwarding: bool,
     /// Negotiates a measured auxiliary file path on an existing paired session.
     pub bulk_paths: bool,
 }
@@ -210,19 +212,49 @@ impl Direction {
     }
 }
 
+/// A single listening socket or data stream always has one transport protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SocketProtocol { Tcp, Udp }
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ForwardProtocol {
     #[default]
     Tcp,
     Udp,
+    Both,
 }
 
 impl ForwardProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::Both => "both",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Tcp => "TCP",
             Self::Udp => "UDP",
+            Self::Both => "TCP + UDP",
+        }
+    }
+
+    pub fn sockets(self) -> &'static [SocketProtocol] {
+        match self {
+            Self::Tcp => &[SocketProtocol::Tcp],
+            Self::Udp => &[SocketProtocol::Udp],
+            Self::Both => &[SocketProtocol::Tcp, SocketProtocol::Udp],
+        }
+    }
+
+    pub fn supported_by(self, udp_forwarding: bool, dual_forwarding: bool) -> bool {
+        match self {
+            Self::Tcp => true,
+            Self::Udp => udp_forwarding,
+            Self::Both => udp_forwarding && dual_forwarding,
         }
     }
 
@@ -237,7 +269,8 @@ impl std::str::FromStr for ForwardProtocol {
         match s {
             "tcp" => Ok(Self::Tcp),
             "udp" => Ok(Self::Udp),
-            _ => Err("Choose tcp or udp".into()),
+            "both" => Ok(Self::Both),
+            _ => Err("Choose tcp, udp or both".into()),
         }
     }
 }
@@ -260,6 +293,14 @@ pub struct Forward {
 impl Forward {
     pub fn protocol(&self) -> ForwardProtocol {
         self.protocol.unwrap_or_default()
+    }
+
+    /// A local listener opens ordinary TCP and UDP data streams on the target.
+    pub fn peer_protocol(&self) -> ForwardProtocol {
+        match (self.direction, self.protocol()) {
+            (Direction::Local, ForwardProtocol::Both) => ForwardProtocol::Udp,
+            (_, protocol) => protocol,
+        }
     }
 }
 
@@ -315,7 +356,7 @@ pub fn parse(input: &str) -> Result<Config, String> {
             return Err(format!("peers.{name}.endpoint_id requires 64 hex digits"));
         }
     }
-    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
     enum ListenHost {
         Local,
         Remote(String),
@@ -342,7 +383,7 @@ pub fn parse(input: &str) -> Result<Config, String> {
                 Direction::Local => ListenHost::Local,
                 Direction::Remote => ListenHost::Remote(peer.endpoint_id.to_ascii_lowercase()),
             };
-            if !seen_ports.insert((host, forward.protocol(), port)) {
+            if forward.protocol().sockets().iter().any(|&protocol| !seen_ports.insert((host.clone(), protocol, port))) {
                 return Err(match forward.direction {
                     Direction::Local => format!(
                         "forwards.{id}: listen port {port} is already used on this device"

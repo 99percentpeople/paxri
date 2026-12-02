@@ -188,6 +188,7 @@ pub fn protocol_select(
     Select::new("forward-protocol", protocol, change)
         .option(ForwardProtocol::Tcp, "TCP")
         .option(ForwardProtocol::Udp, "UDP")
+        .option(ForwardProtocol::Both, ForwardProtocol::Both.label())
 }
 
 pub fn device_select(

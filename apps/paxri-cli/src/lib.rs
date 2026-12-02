@@ -107,7 +107,7 @@ pub enum Command {
     },
     /// Manage local and remote TCP and UDP listeners
     #[command(
-        after_help = "Examples\n  paxri forward add web --peer home --listen 8080 --target 3000\n  paxri forward add dns --protocol udp --peer home --listen 1053 --target 53\n  paxri forward add preview --remote --peer home --listen 9000 --target 5000"
+        after_help = "Examples\n  paxri forward add web --peer home --listen 8080 --target 3000\n  paxri forward add dns --protocol both --peer home --listen 1053 --target 53\n  paxri forward add preview --remote --peer home --listen 9000 --target 5000"
     )]
     Forward {
         /// Manage an existing rule stored on this paired device

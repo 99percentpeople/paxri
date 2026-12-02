@@ -143,10 +143,11 @@ impl RuleForm {
         let entered_name = self.name.read(cx).text().trim().to_owned();
         let name = (!entered_name.is_empty()).then_some(entered_name);
         let protocol = (self.protocol != self.original_protocol).then_some(self.protocol);
-        if protocol == Some(ForwardProtocol::Udp)
-            && self.dashboard.read(cx).status.as_ref().is_some_and(|s| !s.udp_forwarding)
+        if let Some(protocol) = protocol
+            && let Some(status) = &self.dashboard.read(cx).status
+            && let Err(error) = status.check_forward_protocol(protocol)
         {
-            return Dialog::show_error(window, "Update the local gateway to use UDP forwarding", cx);
+            return Dialog::show_error(window, error.to_string(), cx);
         }
         let command = match &self.owner {
             Some(owner) => Command::ManagePeerForward {

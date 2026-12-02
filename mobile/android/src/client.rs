@@ -132,7 +132,7 @@ impl Client {
         action: paxri_control::PeerForward,
     ) -> Result<paxri_control::forwarding::Rules> {
         let session = self.transport.online_session(peer_id)?;
-        if action.requests_udp() { self.transport.require_udp_forwarding(&session).await?; }
+        if let Some(protocol) = action.requested_protocol() { self.transport.require_forward_protocol(&session, protocol).await?; }
         paxri_control::forwarding::query(self.transport.as_ref(), name, session, action).await
     }
 
@@ -172,6 +172,7 @@ impl Client {
             paxri_config::DeviceCapabilities {
                 forward_rules: Some(false),
                 udp_forwarding: true,
+                dual_forwarding: true,
                 ..Default::default()
             },
             incoming,

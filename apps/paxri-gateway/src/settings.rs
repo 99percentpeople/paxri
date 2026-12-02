@@ -161,7 +161,7 @@ impl SettingsFile {
                     if protocol.is_tcp() {
                         rule.remove("protocol");
                     } else {
-                        rule.insert("protocol", value("udp"));
+                        rule.insert("protocol", value(protocol.as_str()));
                     }
                 }
                 if forward.direction == Direction::Remote {

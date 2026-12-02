@@ -1,6 +1,6 @@
 use crate::Gateway;
 use anyhow::{Context, Result};
-use paxri_config::Forward;
+use paxri_config::{Forward, ForwardProtocol};
 use paxri_control::{Command, ForwardDirectory, PeerForward, Status, forwarding};
 use paxri_core::PeerSession;
 use std::{collections::BTreeSet, sync::Arc};
@@ -12,11 +12,20 @@ use tokio::{
 
 pub(super) async fn serve(
     gateway: Arc<Mutex<Gateway>>,
-    peer_id: &str,
+    session: &impl PeerSession,
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
 ) -> Result<()> {
     let action = forwarding::receive(&mut stream).await?;
-    let result = apply(&gateway, peer_id, action).await;
+    let requested_dual = action.requested_protocol() == Some(ForwardProtocol::Both);
+    let mut result = apply(&gateway, &session.peer_id(), action).await;
+    if !requested_dual && let Ok(rules) = &mut result
+        && rules.values().any(|r| r.protocol == ForwardProtocol::Both)
+    {
+        let transport = gateway.lock().await.transport.clone();
+        if transport.require_forward_protocol(session, ForwardProtocol::Both).await.is_err() {
+            forwarding::omit_dual_rules(rules);
+        }
+    }
     forwarding::reply(&mut stream, result).await
 }
 
@@ -200,7 +209,7 @@ pub(super) async fn change(
 ) -> Result<Status> {
     let transport = gateway.lock().await.transport.clone();
     let session = transport.online_session(owner)?;
-    if action.requests_udp() { transport.require_udp_forwarding(&session).await?; }
+    if let Some(protocol) = action.requested_protocol() { transport.require_forward_protocol(&session, protocol).await?; }
     forwarding::query(transport.as_ref(), owner, session, action).await?;
     Ok(Gateway::status_snapshot(gateway).await)
 }
