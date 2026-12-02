@@ -495,40 +495,27 @@ impl Mobile {
             });
             body = body.child(ListView::new().divided().children(categories));
         } else if let Some(section) = selected {
-            body = body.child(SettingsPage { section, groups }.render(ui, SettingsLayout::Mobile));
-        }
-        if selected == Some(catalog::TERMINAL_CONTROLS) {
-            body = body.child(ui.separator()).child(
-                ListView::new()
-                    .divided()
-                    .child(
-                        paxri_ui::settings::controls::category_button(
-                            ui,
-                            Some(keybar::SECTION),
-                            false,
-                            None,
-                            SettingsLayout::Mobile,
-                        )
-                        .role(Role::Button)
-                        .aria_label("Terminal keys")
-                        .on_click(cx.listener(|v, _, _, cx| v.open_keybar(cx))),
-                    )
-                    .child(
-                        paxri_ui::settings::controls::category_button(
-                            ui,
-                            Some(catalog::SHORTCUTS),
-                            false,
-                            None,
-                            SettingsLayout::Mobile,
-                        )
-                        .role(Role::Button)
-                        .aria_label(catalog::SHORTCUTS.title)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.navigate(Page::SettingsCategory(catalog::SHORTCUTS), cx);
-                            cx.notify();
-                        })),
-                    ),
-            );
+            let settings = SettingsPage { section, groups }.render(ui, SettingsLayout::Mobile);
+            if section == catalog::TERMINAL_CONTROLS {
+                let keys = paxri_ui::settings::controls::category_button(
+                    ui, Some(keybar::SECTION), false, None, SettingsLayout::Mobile,
+                )
+                .role(Role::Button)
+                .aria_label("Terminal keys")
+                .on_click(cx.listener(|v, _, _, cx| v.open_keybar(cx)));
+                let shortcuts = paxri_ui::settings::controls::category_button(
+                    ui, Some(catalog::SHORTCUTS), false, None, SettingsLayout::Mobile,
+                )
+                .role(Role::Button)
+                .aria_label(catalog::SHORTCUTS.title)
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.navigate(Page::SettingsCategory(catalog::SHORTCUTS), cx);
+                    cx.notify();
+                }));
+                body = body.child(ListView::new().divided().child(settings).child(keys).child(shortcuts));
+            } else {
+                body = body.child(settings);
+            }
         }
         self.settings_body(
             (

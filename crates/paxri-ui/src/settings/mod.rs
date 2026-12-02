@@ -100,7 +100,7 @@ pub struct SettingRow {
 }
 
 impl SettingRow {
-    fn render(self, ui: Ui, separator: bool) -> Div {
+    fn render(self, ui: Ui) -> Div {
         let title = actions()
             .child(
                 div()
@@ -145,9 +145,6 @@ impl SettingRow {
                 SPACE_3
             } else {
                 SPACE_4
-            })
-            .when(separator, |row| {
-                row.border_t_1().border_color(rgb(ui.colors.border))
             })
             .child(header)
             .when_some(self.details, |row, details| {
@@ -288,20 +285,21 @@ impl SettingsGroup {
             .children(self.notice);
         let mut last_subsection = None;
         for (index, row) in self.rows.into_iter().enumerate() {
+            if index > 0 {
+                section = section.child(ui.separator());
+            }
             if let Some(heading) = row.subsection
                 && last_subsection != Some(heading)
             {
                 section = section.child(
                     div()
                         .when(index > 0 || has_intro, |d| d.pt(SPACE_4))
-                        .pb(SPACE_2)
                         .text_role(TextRole::Subtitle)
                         .child(heading),
                 );
-                last_subsection = Some(heading);
             }
-            let separator = index > 0 || has_intro || row.subsection.is_some();
-            section = section.child(row.render(ui, separator));
+            last_subsection = row.subsection;
+            section = section.child(row.render(ui));
         }
         section.children(self.footer)
     }
@@ -360,18 +358,19 @@ impl SettingsPage {
             .when_some(section.table.heading_label(), |heading, label| {
                 heading.child(ui.caption(label))
             });
-        div()
+        let mut body = div()
             .w_full()
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(SPACE_3)
-            .when(layout == SettingsLayout::Desktop, |body| body.child(title))
-            .children(
-                self.groups
-                    .into_iter()
-                    .map(|group| group.render(ui, section)),
-            )
+            .when(layout == SettingsLayout::Desktop, |body| body.child(title.mb(SPACE_3)));
+        for (index, group) in self.groups.into_iter().enumerate() {
+            if index > 0 {
+                body = body.child(ui.separator().mb(SPACE_4));
+            }
+            body = body.child(group.render(ui, section));
+        }
+        body
     }
 }
 
