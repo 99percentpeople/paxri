@@ -1366,6 +1366,13 @@ impl EndpointInner {
         rx.await.ok()
     }
 
+    pub(crate) async fn prefer_connection_path(&self, id: EndpointId, conn: usize, addr: TransportAddr) -> bool {
+        let Some(actor) = self.remote_actors.get(&id) else { return false };
+        let (tx, rx) = oneshot::channel();
+        actor.send(RemoteStateMessage::PreferConnectionPath(conn, addr, tx)).await.is_ok()
+            && rx.await.unwrap_or(false)
+    }
+
     /// Registers the connection in the `RemoteStateActor`.
     ///
     /// The actor is responsible for holepunching and opening additional paths to this

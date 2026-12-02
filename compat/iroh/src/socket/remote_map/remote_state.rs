@@ -163,7 +163,7 @@ struct State {
     /// Paths which we still need to open.
     ///
     /// They failed to open because we did not have enough CIDs issued by the remote.
-    pending_open_paths: VecDeque<transports::FourTuple>,
+    pending_open_paths: VecDeque<(ConnId, transports::FourTuple)>,
 
     // Internal state - address lookup
     //
@@ -305,8 +305,13 @@ impl RemoteStateActor {
                     trace!("triggering scheduled path_open");
                     self.state.scheduled_open_path = None;
                     let mut addrs = std::mem::take(&mut self.state.pending_open_paths);
-                    while let Some(addr) = addrs.pop_front() {
-                        self.open_path_on_all_conns(&addr);
+                    while let Some((id, addr)) = addrs.pop_front() {
+                        if let Some(state) = self.connections.get(&id)
+                            && state.preferred.as_ref().is_none_or(|target| *target == addr.remote())
+                            && let Some(conn) = state.handle.upgrade()
+                        {
+                            self.state.open_path_on_conn(id, state, &conn, &addr);
+                        }
                     }
                 }
                 _ = &mut scheduled_hp => {
@@ -367,6 +372,17 @@ impl RemoteStateActor {
             RemoteStateMessage::ResolveRemote(addrs, tx) => {
                 self.state.handle_msg_resolve_remote(addrs, tx);
             }
+            RemoteStateMessage::PreferConnectionPath(id, addr, reply) => {
+                let target = to_transports_addr(self.state.endpoint_id, [addr]).next();
+                let accepted = if let (Some(conn), Some(target)) = (self.connections.get_mut(&ConnId(id)), target) {
+                    conn.preferred = Some(target);
+                    self.select_path();
+                    true
+                } else {
+                    false
+                };
+                let _ = reply.send(accepted);
+            }
             RemoteStateMessage::RemoteInfo(tx) => {
                 let addrs = self.state.paths.to_remote_addrs();
                 let info = RemoteInfo {
@@ -417,6 +433,7 @@ impl RemoteStateActor {
                 path_state: path_state_sender,
                 paths: Default::default(),
                 has_been_direct: false,
+                preferred: None,
             })
             .into_mut();
 
@@ -608,10 +625,8 @@ impl RemoteStateActor {
                 // paths are tracked by remote address only (we ignore the local
                 // IP). Therefore, we mark a remote addr as abandoned in the remote-global
                 // state only once no connections have any path to that remote addr.
-                if !conn_state
-                    .paths
-                    .values()
-                    .any(|tuple| tuple.remote() == network_path.remote())
+                if !self.connections.values().any(|state| state.paths.values()
+                    .any(|tuple| tuple.remote() == network_path.remote()))
                 {
                     self.state.paths.abandoned_path(&network_path.remote());
                 }
@@ -683,18 +698,22 @@ impl RemoteStateActor {
     /// - Opens the selected path if it does not exist on the connection
     /// - Sets the selected path to [`PathStatus::Available`]
     fn apply_selected_path(&mut self) {
-        let Some(selected) = self.state.selected_path.clone() else {
-            // We can't open the selected path on all paths if we don't have one yet.  And
-            // we can't close all "unselected" paths either, because we don't know which one
-            // is selected.
-            return;
-        };
-
+        let default = self.state.selected_path.clone();
         for (conn_id, conn_state) in self.connections.iter() {
             let Some(conn) = conn_state.handle.upgrade() else {
                 continue;
             };
 
+            let selected = match &conn_state.preferred {
+                Some(target) => conn_state.paths.values().find(|p| &p.remote() == target)
+                    .cloned().unwrap_or_else(|| transports::FourTuple::from_remote(target.clone())),
+                None => match &default {
+                    Some(addr) => addr.clone(),
+                    None => continue,
+                },
+            };
+            // Preserve the current working path while an explicit candidate is being validated.
+            let apply_status = conn_state.preferred.is_none() || conn_state.paths.values().any(|p| p == &selected);
             // Open path if it doesn't exist yet.
             self.state
                 .open_path_on_conn(*conn_id, conn_state, &conn, &selected);
@@ -710,6 +729,7 @@ impl RemoteStateActor {
                 // to avoid the client and server independently closing different paths
                 // and racing to abandon the last one.
                 if conn.side().is_client()
+                    && apply_status
                     && path_fourtuple.is_ip()
                     && path_fourtuple != &selected
                     && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
@@ -732,21 +752,13 @@ impl RemoteStateActor {
 
                 // Set path status: The selected path becomes Available, all other paths
                 // become Backup.
-                self.state.set_path_status(*conn_id, &path, path_fourtuple);
+                if apply_status {
+                    self.state.set_path_status(*conn_id, &path, path_fourtuple, path_fourtuple == &selected);
+                }
             }
 
             // Record the new selected path in the path watcher.
             conn_state.path_state.record_selected(&selected);
-        }
-    }
-
-    fn open_path_on_all_conns(&mut self, open_addr: &transports::FourTuple) {
-        for (conn_id, conn_state) in self.connections.iter() {
-            let Some(conn) = conn_state.handle.upgrade() else {
-                continue;
-            };
-            self.state
-                .open_path_on_conn(*conn_id, conn_state, &conn, open_addr);
         }
     }
 
@@ -1017,7 +1029,8 @@ impl State {
             debug!(?e, "failed to set relay path idle timeout");
         }
 
-        self.set_path_status(conn_id, path, &network_path);
+        let selected = conn_state.prefers(&network_path, self.selected_path.as_ref());
+        self.set_path_status(conn_id, path, &network_path, selected);
         self.paths
             .insert_open_path(network_path.remote(), Source::Connection);
         Some(network_path)
@@ -1028,8 +1041,9 @@ impl State {
         conn_id: ConnId,
         path: &noq::Path,
         network_path: &transports::FourTuple,
+        selected: bool,
     ) {
-        let status = self.path_status_for_addr(network_path);
+        let status = if selected { PathStatus::Available } else { PathStatus::Backup };
         match path.set_status(status) {
             Err(error) => warn!(?error, ?network_path, ?status, "set_status failed"),
             Ok(prev_status) if prev_status != status => {
@@ -1066,7 +1080,11 @@ impl State {
         }
 
         let mapped_4tuple = self.mapped_addrs.to_mapped_tuple(open_4tuple);
-        let path_status = self.path_status_for_addr(open_4tuple);
+        let path_status = if conn_state.prefers(open_4tuple, self.selected_path.as_ref()) {
+            PathStatus::Available
+        } else {
+            PathStatus::Backup
+        };
 
         let fut = conn.open_path_ensure(mapped_4tuple, path_status);
         match fut.path_id() {
@@ -1083,26 +1101,15 @@ impl State {
                         // The number of distinct candidate 4-tuples for a remote is
                         // small (single digits), so `contains` is a short linear scan
                         // and bounds the queue to that set.
-                        if !self.pending_open_paths.contains(open_4tuple) {
-                            self.pending_open_paths.push_back(open_4tuple.clone());
+                        let request = (conn_id, open_4tuple.clone());
+                        if !self.pending_open_paths.contains(&request) {
+                            self.pending_open_paths.push_back(request);
                         }
                         trace!(?open_4tuple, ?ret, "scheduling open_path");
                     }
                     _ => warn!(?ret, "Opening path failed"),
                 }
             }
-        }
-    }
-
-    /// Returns the [`PathStatus`] for `addr`.
-    ///
-    /// Returns [`PathStatus::Available`] if `addr` is the currently-selected path,
-    /// or [`PathStatus::Backup`] otherwise.
-    fn path_status_for_addr(&self, addr: &transports::FourTuple) -> PathStatus {
-        if Some(addr) == self.selected_path.as_ref() {
-            PathStatus::Available
-        } else {
-            PathStatus::Backup
         }
     }
 
@@ -1218,6 +1225,9 @@ pub(crate) enum RemoteStateMessage {
     ///
     /// This currently only includes a list of all known transport addresses for the remote.
     RemoteInfo(oneshot::Sender<RemoteInfo>),
+    /// Pin this connection independently from the endpoint-wide default.
+    #[debug("PreferConnectionPath({_0}, {_1:?})")]
+    PreferConnectionPath(usize, TransportAddr, oneshot::Sender<bool>),
     /// The network status has changed in some way
     NetworkChange { is_major: bool },
 }
@@ -1279,9 +1289,18 @@ struct ConnectionState {
     ///
     /// Used for recording metrics.
     has_been_direct: bool,
+    /// A connection-specific target. Resolve the local address from the validated path.
+    preferred: Option<transports::Addr>,
 }
 
 impl ConnectionState {
+    fn prefers(&self, path: &transports::FourTuple, default: Option<&transports::FourTuple>) -> bool {
+        self.preferred.as_ref().map_or_else(
+            || Some(path) == default,
+            |target| *target == path.remote(),
+        )
+    }
+
     /// Tracks an open path for the connection.
     fn add_open_path(
         &mut self,
@@ -1378,6 +1397,7 @@ impl<'a> PathSelectionContext<'a> {
             PathsSource::Live(connections) => Box::new(
                 connections
                     .values()
+                    .filter(|state| state.preferred.is_none())
                     .filter_map(|state| state.handle.upgrade().map(|conn| (state, conn)))
                     .flat_map(|(state, conn)| {
                         state.paths.iter().map(move |(path_id, addr)| {

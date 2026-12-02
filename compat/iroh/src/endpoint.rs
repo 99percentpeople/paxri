@@ -1669,6 +1669,19 @@ impl Endpoint {
         self.inner.remote_info(endpoint_id).await
     }
 
+    /// Prefer a remote transport address on just this connection. Other connections keep
+    /// their usual path policy. The client opens the path and QUIC validates it before
+    /// it appears as selected in the connection's path watcher.
+    pub async fn prefer_connection_path(
+        &self,
+        connection: &Connection,
+        address: TransportAddr,
+    ) -> bool {
+        self.inner
+            .prefer_connection_path(connection.remote_id(), connection.stable_id(), address)
+            .await
+    }
+
     // # Methods for less common state updates.
 
     /// Notifies the system of potential network changes.
