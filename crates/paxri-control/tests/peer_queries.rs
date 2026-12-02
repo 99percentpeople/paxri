@@ -261,6 +261,7 @@ async fn lost_forward_create_reply_is_reported_once_and_rejection_is_definitive(
         let (peer, mut streams) = Peer::new();
         let session = peer.online_by_id("peer")?;
         let op = PeerForward::Create {
+            protocol: None,
             name: None,
             direction: Direction::Local,
             listen: "127.0.0.1:0".parse()?,

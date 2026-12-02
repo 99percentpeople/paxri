@@ -140,10 +140,11 @@ impl NativeSession {
             // Give queued terminal input and redraws precedence over bulk file bytes.
             let _ = tx.set_priority(-1);
         }
-        // Keep activity reports readable by clients that predate pipe execution.
+        // Use established activity categories so older status clients can read the report.
         let kind = match kind {
             StreamKind::Pipe => StreamKind::Command,
             StreamKind::ManagedTerminal => StreamKind::Terminal,
+            StreamKind::ForwardedUdp => StreamKind::Services,
             other => other,
         };
         *self
@@ -954,7 +955,7 @@ mod tests {
             pb.local_info.send_replace(android.clone());
             remote_info.wait_for(|all| all.get(&id) == Some(&android)).await?;
             let upgraded = DeviceInfo {
-                capabilities: paxri_config::DeviceCapabilities { shell: true, exec: true, managed_terminals: true, terminal_heartbeat: true, terminal_forwarding: true, terminal_forwarding_info: true, forward_rules: Some(true), create_forward_rules: true },
+                capabilities: paxri_config::DeviceCapabilities { shell: true, exec: true, managed_terminals: true, terminal_heartbeat: true, terminal_forwarding: true, terminal_forwarding_info: true, forward_rules: Some(true), create_forward_rules: true, udp_forwarding: true },
                 ..android
             };
             pb.local_info.send_replace(upgraded.clone());

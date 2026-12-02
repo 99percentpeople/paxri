@@ -18,6 +18,8 @@ To measure application echo time between two nodes, use `paxri probe listen` and
 
 X11 and SSH agent forwarding use a stream per socket on the terminal's existing peer connection, including when the path uses a relay. The remote X11 proxy listens on loopback. The **X11 forwarding** terminal setting and `paxri shell -X` use the same route. The **SSH agent forwarding** setting and `paxri shell -A` use the same agent route. A Windows initiating gateway reaches its X server over loopback and its SSH agent through a local named pipe. [Using a paired device](../README.md#use-a-paired-device)
 
+UDP port forwarding works on direct and relayed peer connections. Each sender has its own reliable QUIC stream. Loss on the peer path can delay subsequent datagrams from that sender while QUIC retransmits. TCP and UDP rules have separate listening ports even when their port numbers match.
+
 ## Public relay and UDP discovery
 
 With the default public relays, each gateway measures three authenticated ping/pong exchanges to each reachable candidate and ranks them by median RTT. It periodically rechecks the ranking, keeps the current home when latencies are close, and checks sooner on disconnect or network change. A peer that is already online can exchange fresh tickets over its shared connection. A configured `native.relay_url` selects a private relay and limits discovery to that relay.
@@ -70,9 +72,10 @@ Each client gets its own isolated LAN and router. The routers’ external addres
 | Peer UDP initially blocked, then allowed | In a 25-echo run the first three used the relay and the remaining 22 used direct UDP |
 | A direct path was blocked during transfer | The same stream completed. Its first relay response after the loss took 14.16 seconds in one run |
 | TCP forward forced through a private relay | Two gateways transferred a 256 KiB random file and verified its contents |
+| UDP forward forced through a private relay | Empty and 60,000-byte datagrams made a round trip through two gateways behind symmetric NATs |
 | Physical interface and NAT-PMP router replaced | The same open bidirectional stream went direct through the second router. The ticket dropped the old mapping |
 
-The IPv6-only fixture uses a relay hostname with an AAAA record and a matching certificate. Give self-hosted relays a DNS name and matching TLS certificate. Configure IPv6 TCP targets using bracket notation such as `[::1]:3000`.
+The IPv6-only fixture uses a relay hostname with an AAAA record and a matching certificate. Give self-hosted relays a DNS name and matching TLS certificate. Configure IPv6 forwarding targets using bracket notation such as `[::1]:3000`.
 
 On a Windows x64 machine paired with a Linux ARM64 device, a listener pinned to Ethernet accepted traffic on that IPv4 address. A wildcard IPv4 listener accepted loopback, Ethernet, and virtual-interface traffic. A separate IPv6 listener accepted IPv6, and both families could bind the same numeric port. The Windows inbound firewall affected new inbound TCP connections. SSH over an explicitly forwarded SSH service and paxri’s own native PTY are separate uses of the transport.
 

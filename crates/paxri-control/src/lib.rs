@@ -14,7 +14,7 @@ use interprocess::local_socket::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub use paxri_config::{
-    DevicePlatform, Direction, Forward, listen_address, tcp_target,
+    DevicePlatform, Direction, Forward, ForwardProtocol, forward_target, listen_address, tcp_target,
 };
 
 pub mod forwarding;
@@ -125,6 +125,8 @@ struct Request {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ForwardStatus {
+    #[serde(default)]
+    pub protocol: ForwardProtocol,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub listen: String,
@@ -153,7 +155,7 @@ impl ForwardStatus {
                 .unwrap_or(&self.listen)
                 .rsplit_once(':')
                 .map_or(id, |(_, port)| port);
-            return format!("tcp-{port}");
+            return format!("{}-{port}", self.protocol.label().to_ascii_lowercase());
         }
         id.to_owned()
     }
@@ -230,6 +232,9 @@ pub struct PeerStatus {
 pub struct Status {
     #[serde(default)]
     pub peer_presence: bool,
+    /// The local gateway accepts a protocol field in forwarding rules.
+    #[serde(default)]
+    pub udp_forwarding: bool,
     /// Absent on gateways that predate editable network settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<paxri_config::Native>,

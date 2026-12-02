@@ -9,7 +9,7 @@ use std::{
 use tokio::sync::{mpsc, watch};
 use paxri_config::{Config, DeviceCapabilities, DeviceInfo, DevicePlatform};
 use paxri_core::{
-    Transport,
+    PeerSession, Transport,
     request::{QueryLimits, QueryTransport},
     session::{IncomingStream, PROTOCOL},
 };
@@ -214,6 +214,18 @@ impl NativeTransport {
 
     pub fn subscribe_device_info(&self) -> watch::Receiver<PeerDeviceInfo> {
         self.connections.peer_info.subscribe()
+    }
+
+    /// Capability exchange follows connection admission, including on the first UDP packet.
+    pub async fn require_udp_forwarding(&self, session: &NativeSession) -> Result<()> {
+        let id = session.peer_id();
+        let mut info = self.subscribe_device_info();
+        let advertised = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            info.wait_for(|peers| peers.contains_key(&id)),
+        ).await.context("Peer did not advertise UDP forwarding support")??;
+        ensure!(advertised[&id].capabilities.udp_forwarding, "Peer does not support UDP forwarding");
+        Ok(())
     }
 
     pub fn remember_contact(&self, peer: &pairing::Contact) {

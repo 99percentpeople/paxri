@@ -4,7 +4,7 @@ use super::{
 };
 use crate::theme::BUTTON_HEIGHT;
 use paxri_config::DevicePlatform;
-use paxri_control::{Direction, ForwardStatus};
+use paxri_control::{Direction, ForwardProtocol, ForwardStatus};
 use std::net::SocketAddr;
 
 pub const NARROW_WIDTH: Pixels = px(700.);
@@ -73,12 +73,12 @@ impl ForwardFilters {
         contains_terms(
             query,
             format!(
-                "{id} {label} {display_name} {} {} {} {} {direction} {state} {}",
+                "{id} {label} {display_name} {} {} {} {} {direction} {state} {} {}",
                 rule.peer,
                 rule.listen,
                 rule.bound.as_deref().unwrap_or(""),
                 rule.target,
-                rule.state()
+                rule.state(), rule.protocol.label()
             ),
         )
     }
@@ -181,6 +181,15 @@ pub fn direction_select(
         .option(Direction::Remote, "Reverse")
 }
 
+pub fn protocol_select(
+    protocol: ForwardProtocol,
+    change: impl Fn(&ForwardProtocol, &mut Window, &mut App) + 'static,
+) -> Select<ForwardProtocol> {
+    Select::new("forward-protocol", protocol, change)
+        .option(ForwardProtocol::Tcp, "TCP")
+        .option(ForwardProtocol::Udp, "UDP")
+}
+
 pub fn device_select(
     id: impl Into<ElementId>,
     selected: impl Into<Option<String>>,
@@ -198,7 +207,7 @@ pub fn device_select(
 pub fn parse_endpoints(listen: &str, target: &str) -> Result<(SocketAddr, String), String> {
     Ok((
         paxri_control::listen_address(listen.trim())?,
-        paxri_control::tcp_target(target.trim())?,
+        paxri_control::forward_target(target.trim())?,
     ))
 }
 
@@ -394,6 +403,7 @@ impl Ui {
             .tooltip(tooltip(name.to_owned().into()));
         let item = if narrow {
             let route = compact_narrow_route(f.direction, listen, &f.target, display_name);
+            let route = format!("{} · {route}", f.protocol.label());
             let detail = match state {
                 ForwardRowState::Listening => route,
                 ForwardRowState::Connecting => format!("{route} · Connecting…"),
@@ -437,7 +447,8 @@ impl Ui {
             ListItem::custom(body)
         } else {
             let route = format!(
-                "{} → {}",
+                "{} · {} → {}",
+                f.protocol.label(),
                 compact_endpoint(listen),
                 compact_endpoint(&f.target)
             );
@@ -526,7 +537,7 @@ impl RenderOnce for RuleMenu {
 #[cfg(test)]
 mod tests {
     use super::{
-        Direction, ForwardRowState, ForwardStatus, compact_endpoint, compact_narrow_route,
+        Direction, ForwardProtocol, ForwardRowState, ForwardStatus, compact_endpoint, compact_narrow_route,
         direction_help, direction_summary, endpoint_labels, parse_endpoints,
     };
 
@@ -554,6 +565,7 @@ mod tests {
     #[test]
     fn row_state_classifies_listening_connecting_paused_and_error() {
         let base = ForwardStatus {
+            protocol: ForwardProtocol::Tcp,
             name: None,
             listen: "127.0.0.1:8080".into(),
             bound: None,

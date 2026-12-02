@@ -1,14 +1,14 @@
-//! One control stream per remote listener, plus a peer-opened stream per accepted socket.
+//! One control stream per remote listener and one data stream per TCP connection or UDP sender.
 use super::{read_frame, write_frame};
 use crate::{PeerSession, StreamKind};
 use anyhow::{Context, Result, bail, ensure};
-use paxri_config::Config;
+use paxri_config::{Config, ForwardProtocol};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, UdpSocket},
     sync::{Semaphore, watch},
     task::JoinSet,
     time::sleep,
@@ -16,11 +16,34 @@ use tokio::{
 
 pub type ListenerId = [u8; 16];
 
+pub enum PortListener {
+    Tcp(TcpListener),
+    Udp(UdpSocket),
+}
+
+impl PortListener {
+    pub async fn bind(addr: SocketAddr, protocol: ForwardProtocol) -> std::io::Result<Self> {
+        Ok(match protocol {
+            ForwardProtocol::Tcp => Self::Tcp(TcpListener::bind(addr).await?),
+            ForwardProtocol::Udp => Self::Udp(UdpSocket::bind(addr).await?),
+        })
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        match self {
+            Self::Tcp(listener) => listener.local_addr(),
+            Self::Udp(socket) => socket.local_addr(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Listen {
     listen: SocketAddr,
     id: ListenerId,
+    #[serde(default, skip_serializing_if = "ForwardProtocol::is_tcp")]
+    protocol: ForwardProtocol,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -35,8 +58,9 @@ pub async fn request(
     recv: &mut (impl AsyncRead + Unpin),
     listen: SocketAddr,
     id: ListenerId,
+    protocol: ForwardProtocol,
 ) -> Result<SocketAddr> {
-    write_frame(send, &Listen { listen, id }).await?;
+    write_frame(send, &Listen { listen, id, protocol }).await?;
     match read_frame(recv).await? {
         Reply::Bound(addr) => {
             ensure!(
@@ -49,11 +73,6 @@ pub async fn request(
         }
         Reply::Error(error) => bail!("{error}"),
     }
-}
-
-pub async fn receive(recv: &mut (impl AsyncRead + Unpin)) -> Result<(SocketAddr, ListenerId)> {
-    let request = read_frame::<Listen>(recv).await?;
-    Ok((request.listen, request.id))
 }
 
 pub async fn respond(
@@ -99,7 +118,7 @@ impl Listeners {
         let peer = session.peer_id();
         let mut config = self.config.clone();
         let (mut recv, mut send) = tokio::io::split(stream);
-        let (listen, id) = receive(&mut recv).await?;
+        let Listen { listen, id, protocol } = read_frame(&mut recv).await?;
         let paired = |cfg: &Config| cfg.is_paired(&peer);
         let binding = async {
             ensure!(
@@ -110,7 +129,7 @@ impl Listeners {
                 .listeners
                 .try_acquire()
                 .context("Remote listener limit reached")?;
-            let listener = TcpListener::bind(listen)
+            let listener = PortListener::bind(listen, protocol)
                 .await
                 .with_context(|| format!("Bind {listen}"))?;
             Ok::<_, anyhow::Error>((listener, slot))
@@ -125,6 +144,29 @@ impl Listeners {
             }
         };
         respond(&mut send, Ok(listener.local_addr()?)).await?;
+        let listener = match listener {
+            PortListener::Tcp(listener) => listener,
+            PortListener::Udp(socket) => {
+                let open = || {
+                    let session = session.clone();
+                    async move {
+                        let mut stream = session.open(StreamKind::ForwardedUdp).await?;
+                        stream.write_all(&id).await?;
+                        stream.flush().await?;
+                        Ok(stream)
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = recv.read_u8() => {}
+                    _ = config.wait_for(|cfg| !paired(cfg)) => {}
+                    result = crate::udp::listen(&socket, self.streams.clone(), open) => result?,
+                }
+                drop(socket);
+                send.shutdown().await?;
+                return Ok(());
+            }
+        };
         let mut flows = JoinSet::new();
         loop {
             tokio::select! {

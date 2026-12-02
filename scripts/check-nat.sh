@@ -184,10 +184,23 @@ if [[ $8 == 1 ]]; then
 listen = "127.0.0.1:9000"
 peer = "other"
 target = "127.0.0.1:9001"
+[forwards.fixture-udp]
+protocol = "udp"
+listen = "127.0.0.1:9000"
+peer = "other"
+target = "127.0.0.1:9001"
 EOF
     mkdir public
     head -c 262144 /dev/urandom > public/fixture.bin
     ip netns exec node-b python3 -m http.server 9001 --bind 127.0.0.1 --directory public >&2 &
+    ip netns exec node-b python3 - <<'UDP_SERVER' &
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+    server.bind(("127.0.0.1", 9001))
+    while True:
+        packet, source = server.recvfrom(65535)
+        server.sendto(packet, source)
+UDP_SERVER
     for node in b a; do
         ip netns exec "node-$node" "$gateway_bin" --config "$node.toml" --key "$node.key" --ipc "$PWD/$node.sock" >&2 &
     done
@@ -195,6 +208,16 @@ EOF
         if ip netns exec node-a curl -fsS --noproxy '*' --max-time 5 http://127.0.0.1:9000/fixture.bin -o got.bin &&
             cmp -s public/fixture.bin got.bin; then
             echo "PASS: two gateways transferred 256 KiB via a private HTTPS relay behind two symmetric NATs"
+            ip netns exec node-a python3 - <<'UDP_CLIENT'
+import os, socket
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+    client.settimeout(10)
+    dest = ("127.0.0.1", 9000)
+    for packet in (b"", os.urandom(60000)):
+        client.sendto(packet, dest)
+        assert client.recvfrom(65535) == (packet, dest)
+print("PASS: empty and 60,000-byte UDP datagrams round-tripped over the forced relay")
+UDP_CLIENT
             exit 0
         fi
         sleep 0.25

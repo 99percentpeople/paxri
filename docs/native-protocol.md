@@ -19,7 +19,7 @@ Each computer owns one version 1 TOML file. For a working pair of device configu
 | `gateway.limits.max_terminal_sessions` | Maximum concurrent hosted terminal and command sessions (default `16`, range `1`–`128`; takes effect on gateway restart) |
 | `gateway.limits.max_forwards` | Maximum forwarding rules stored in this node’s configuration when creating new rules (default `64`, range `1`–`256`) |
 | `gateway.limits.max_forwards_per_peer` | Maximum forwarding rules a paired peer can create via type 7 rule management, capped by `max_forwards` (default `32`, range `1`–`256`) |
-| `gateway.limits.max_reverse_listeners` | Maximum active peer-requested TCP listeners accepted on type 4 streams (default `64`, range `1`–`256`; takes effect on gateway restart) |
+| `gateway.limits.max_reverse_listeners` | Maximum active peer-requested TCP and UDP listeners accepted on type 4 streams (default `64`, range `1`–`256`; takes effect on gateway restart) |
 | `gateway.limits.max_concurrent_streams` | Maximum concurrent application streams per direction (default `256`, range `1`–`1024`; takes effect on gateway restart) |
 | `gui.controls.shortcuts.copy` | Custom copy shortcut, for example `"Ctrl+K"` |
 | `gui.controls.remote_clipboard`, `clickable_links`, `terminal_bell` | Allow OSC 52 clipboard writes, open terminal links, and play the terminal bell. All default to `true` |
@@ -36,15 +36,16 @@ Each computer owns one version 1 TOML file. For a working pair of device configu
 | `forwards.<id>.name` | Optional display label (duplicates allowed; omitted when unnamed) |
 | `forwards.<id>.listen`, `direction` | Listen address and `local` (default) or `remote` |
 | `forwards.<id>.peer` | Paired device that owns the other end |
-| `forwards.<id>.target` | Destination TCP host and port, or a loopback port |
+| `forwards.<id>.protocol` | `tcp` (default) or `udp` |
+| `forwards.<id>.target` | Destination host and port, or a loopback port |
 
 The gateway stores learned addresses, device details and last connection changes in `peer_state`, local UDP port hints in `local_transport`, and queued notifications in `pending_unpairs`. These tables live in the SQLite database `state.db` beside the profile. Profiles in the same directory have separate rows keyed by their TOML filenames. Each cached peer must match a configured endpoint and its pairing generation. Only the TOML configuration grants access.
 
 Desktop and Android use the same database format. On first open, an existing profile moves its observations and pending notices out of TOML and discards its saved invitation token. Previous JSON state files are removed after their data is committed to SQLite. Recovery checks the grants before importing an interrupted edit. Explicit bootstrap tickets remain in the profile.
 
-A listener can bind to loopback, a particular interface, `0.0.0.0` or `[::]`. Port zero asks the OS for an available port. A bare port in the GUI or CLI uses IPv4 loopback. Each receiving (listening) host enforces unique non-zero listen ports, while the same source/target port can be forwarded to any number of receiving devices (or distinct listen ports) in either direction.
+A listener can bind to loopback, a particular interface, `0.0.0.0` or `[::]`. Port zero asks the OS for an available port. A bare port in the GUI or CLI uses IPv4 loopback. Each receiving (listening) host enforces unique non-zero listen ports per protocol, while the same source/target port can be forwarded to any number of receiving devices (or distinct listen ports) in either direction.
 
-Both endpoints can manage a forwarding rule. The creating gateway stores each rule under a unique key in `[forwards.<id>]` (auto-generated as 8 hex digits when created from the GUI or Android) with an optional, non-unique `name` display label. Use `paxri forward list` to see the rule ID, display name, storage owner, direction from this device, actual bound port, target and state.
+Both endpoints can manage a forwarding rule. The creating gateway stores each rule under a unique key in `[forwards.<id>]` (auto-generated as 8 hex digits when created from the GUI or Android) with an optional, non-unique `name` display label. Use `paxri forward list` to see the rule ID, display name, storage owner, protocol, direction from this device, actual bound port, target and state.
 
 The configuration reader rejects the retired `[services]` and `[port_access]` tables, the peer fields `ssh`, `allow_terminal` and `ports`, and `gui.controls.copy_selection_on_ctrl_c`. Remove these entries before starting the gateway. Forwarding rules use `target` for the destination address. Terminal copy bindings belong in `[gui.controls.shortcuts]`.
 
@@ -76,23 +77,26 @@ The peer with the lexicographically smaller public key serializes connection sel
 
 | Byte | Operation |
 | --- | --- |
-| 1 | Explicit TCP target or device information |
+| 1 | Explicit TCP or UDP target, or device information |
 | 2 | Reserved (retired interactive PTY) |
 | 3 | Execute a program or shell command in a PTY |
-| 4 | Request a TCP listener on the peer |
+| 4 | Request a TCP or UDP listener on the peer |
 | 5 | Connection accepted by a reverse TCP listener or an active shell forwarding endpoint |
 | 6 | File transfer |
 | 7 | List or manage this pairing’s forwarding rules |
 | 8 | Execute a program or shell command with binary pipes |
 | 9 | Create, attach to, list or end gateway-managed terminal sessions |
+| 10 | UDP association accepted by a reverse listener |
 
-## TCP forwarding
+## Port forwarding
 
 On a type 1 stream the initiator sends a big-endian `u32` byte length and 1–4096 bytes of UTF-8 JSON. For example, `{"type":"OPEN_TCP","target":"127.0.0.1:3000"}` connects to port 3000 on the receiving gateway’s loopback interface (falling back to `[::1]:3000` if `127.0.0.1:3000` refuses the connection). The receiver checks pairing, validates the target and connects using its operating-system account. It responds with `{"type":"OK"}` or an error code such as `DENIED`, `TARGET_REFUSED`, `TARGET_TIMEOUT`, `TARGET_UNREACHABLE`, or `INVALID_REQUEST`. After `OK`, the stream carries raw TCP bytes. EOF finishes only that sending direction.
 
-Type 7 uses length-prefixed JSON (up to 1 MiB). A request contains an `op` of `list`, `create`, `edit`, `set_enabled`, or `remove`. The receiver derives the caller from the authenticated session and only returns or changes its own rules for that identity. Create supplies an optional `name` display label, listen address, target and direction from the caller’s perspective, and the gateway assigns a unique rule `id`. Remote creation is bounded by both `gateway.limits.max_forwards_per_peer` (per authenticated identity) and `gateway.limits.max_forwards` (global). Edit, `set_enabled`, and `remove` address the rule by `id`, and edit may update or clear its optional `name` without restarting an unchanged listener. The reply contains the receiver’s rules for the caller or an error. Gateways advertise `capabilities.forward_rules: true`. Gateways that accept new rules from a peer also advertise `capabilities.create_forward_rules: true`. Android stores its rules on the selected gateway and supports listening or connecting to a TCP target while its app is running. It advertises `forward_rules: false` because it does not store a rule directory. With older gateways it can still list, edit, pause, resume and remove their existing rules. Clients skip peers that explicitly advertise `false`. For peers that omit this capability, clients skip Android and web endpoints and continue querying other connected peers.
+For UDP, type 1 uses `{"type":"OPEN_UDP","target":"127.0.0.1:53"}`. An `OK` reply confirms the UDP socket is ready. Each direction then sends a big-endian `u16` payload length and exactly one datagram. A zero length delivers an empty datagram. Stream EOF ends the association. Each source address and port has its own association. Idle associations expire after 60 seconds. A full per-source queue or exhausted stream quota drops incoming datagrams. UDP peers advertise `capabilities.udp_forwarding` before the initiator opens a UDP target or requests a UDP listener.
 
-A type 4 request carries length-prefixed JSON with a `listen` address and a random 16-byte `id`. After checking the authenticated pairing, the host replies with `bound` or `error` and keeps the control stream open. Each accepted TCP socket starts a type 5 stream with the raw 16-byte ID. The initiator checks the peer and active ID before connecting its local target. Closing the control stream releases the port. Unpairing also releases the listener. Existing streams can finish. Persisted rules retry after a disconnect.
+Type 7 uses length-prefixed JSON (up to 1 MiB). A request contains an `op` of `list`, `create`, `edit`, `set_enabled`, or `remove`. The receiver derives the caller from the authenticated session and only returns or changes its own rules for that identity. Create supplies an optional `name` display label, listen address, target and direction from the caller’s perspective, and the gateway assigns a unique rule `id`. The optional `protocol` field selects `tcp` or `udp`. Omitting it creates a TCP rule or preserves the existing protocol on edit. Remote creation is bounded by both `gateway.limits.max_forwards_per_peer` (per authenticated identity) and `gateway.limits.max_forwards` (global). Edit, `set_enabled`, and `remove` address the rule by `id`, and edit may update or clear its optional `name` without restarting an unchanged listener. The reply contains the receiver’s rules for the caller or an error. Gateways advertise `capabilities.forward_rules: true`. Gateways that accept new rules from a peer also advertise `capabilities.create_forward_rules: true`. Android stores its rules on the selected gateway and supports listening or forwarding to a TCP or UDP target while its app is running. It advertises `forward_rules: false` because it does not store a rule directory. With older gateways it can still list, edit, pause, resume and remove their existing rules. Clients skip peers that explicitly advertise `false`. For peers that omit this capability, clients skip Android and web endpoints and continue querying other connected peers.
+
+A type 4 request carries length-prefixed JSON with a `listen` address and a random 16-byte `id`. After checking the authenticated pairing, the host replies with `bound` or `error` and keeps the control stream open. TCP requests omit `protocol` and each accepted connection starts a type 5 stream with the raw 16-byte ID. A UDP request includes `"protocol":"udp"`. Each new UDP source opens a type 10 stream with the listener ID, followed by the same length-prefixed datagrams as type 1. The initiator checks the peer and active ID before connecting its local target. Closing the control stream releases the port. Unpairing also releases the listener. Existing TCP streams can finish. UDP associations end with the listener. Persisted rules retry after a disconnect.
 
 ## Native PTY
 

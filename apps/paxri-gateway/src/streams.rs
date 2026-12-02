@@ -65,7 +65,14 @@ pub async fn serve<S: PeerSession>(
                         return;
                     }
                     let result = match kind {
-                        StreamKind::Services => paxri_core::serve(|| config.borrow().clone(), &peer, stream).await,
+                        StreamKind::Services => {
+                            let current = config.clone();
+                            tokio::select! {
+                                biased;
+                                _ = config.wait_for(|cfg| !is_paired(cfg, &peer)) => Ok(()),
+                                result = paxri_core::serve(|| current.borrow().clone(), &peer, stream) => result,
+                            }
+                        }
                         StreamKind::ManagedTerminal => managed.serve(&terminals, session, stream_slots, stream).await,
                         StreamKind::Terminal => Err(anyhow::anyhow!("Interactive shells require managed terminals")),
                         StreamKind::Command | StreamKind::Pipe => terminals.serve(peer.clone(), kind, stream).await,
@@ -82,7 +89,7 @@ pub async fn serve<S: PeerSession>(
                         }
                         StreamKind::ForwardRules => crate::forward_management::serve(gateway, &peer, stream).await,
                         StreamKind::Listen => listeners.serve(session, stream).await,
-                        StreamKind::ForwardedTcp => routes.forward(&peer, config, stream).await,
+                        StreamKind::ForwardedTcp | StreamKind::ForwardedUdp => routes.forward(&peer, kind, config, stream).await,
                     };
                     if let Err(e) = result {
                         eprintln!("{} stream from {peer}: {e:#}", kind.label());

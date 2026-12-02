@@ -1,6 +1,6 @@
 # paxri
 
-paxri (Peer Access eXchange & Remote Interconnect) lets you open shells, copy files, and forward TCP ports between paired computers across networks. Its Rust CLI and GPUI desktop app use the same background gateway and TOML configuration.
+paxri (Peer Access eXchange & Remote Interconnect) lets you open shells, copy files, and forward TCP and UDP ports between paired computers across networks. Its Rust CLI and GPUI desktop app use the same background gateway and TOML configuration.
 
 The gateway establishes an authenticated iroh connection to each peer. Terminal sessions, file transfers, and forwards each open their own stream on that connection. Peers try direct IPv4 and IPv6 paths and can use an encrypted relay when direct UDP is unavailable.
 
@@ -21,7 +21,7 @@ Linux archives come in glibc builds for AMD64 and ARM64 and a musl build for ARM
 
 ## Pair two computers
 
-Open **paxri** on macOS or run `paxri-gui` on either desktop. In **Devices**, choose **Add Device** at the end of the device list to see the local pairing code or enter one from another device. Enter the first computer’s code on the second, then approve the request on the first. Share the code with the person who controls the other device. Approval grants shell and file access as the gateway account. Paired devices can connect to TCP addresses reachable by the gateway and bind TCP listeners with the gateway account’s privileges.
+Open **paxri** on macOS or run `paxri-gui` on either desktop. In **Devices**, choose **Add Device** at the end of the device list to see the local pairing code or enter one from another device. Enter the first computer’s code on the second, then approve the request on the first. Share the code with the person who controls the other device. Approval grants shell and file access as the gateway account. Paired devices can forward traffic to TCP and UDP addresses reachable by the gateway and bind listening ports with the gateway account’s privileges.
 
 The CLI performs the same steps. On **both** computers, start the gateway if it is idle:
 
@@ -97,16 +97,17 @@ Use `exec --pipe` for scripts and binary tools. It streams stdin, stdout and std
 
 **Files.** `paxri cp` transfers in either direction. `peer:path` is relative to the gateway user’s home directory unless the path is absolute. Use `-r` for directories, `-p` for timestamps and supported Unix permission bits, `-n` to skip existing files, `-v` for per-file reporting, and `-q` for errors only. Multiple sources require an existing destination directory. An interrupted file keeps its previous contents. Completed files in the same transfer remain on disk.
 
-**Port forwarding.** In **Devices → Port forwarding**, choose **Add rule**, select a paired device, optionally set a **Rule name**, and enter the listening port and target. A bare listening port binds IPv4 loopback, and a bare target port connects to IPv4 loopback with IPv6 loopback fallback. **Forward** opens a new listening port on this computer to reach an existing service on the peer. **Reverse** opens a new listening port on the peer to reach an existing service on this computer.
+**Port forwarding.** In **Devices → Port forwarding**, choose **Add rule**, select a paired device, choose **TCP** or **UDP** under **Protocol**, and enter the listening port and target. The rule name is optional. Bare ports use IPv4 loopback. TCP targets also try IPv6 loopback if IPv4 refuses the connection. **Forward** opens a new listening port on this computer to reach an existing service on the peer. **Reverse** opens a new listening port on the peer to reach an existing service on this computer.
 
 ```sh
 paxri forward add web --peer home --listen 8080 --target 3000
 paxri forward add preview --peer home --remote --listen 9000 --target 5000
-paxri forward edit web --rename app --peer home --listen 8080 --target 3000
+paxri forward add dns --protocol udp --peer home --listen 1053 --target 53
+paxri forward edit web --name app --peer home --listen 8080 --target 3000
 paxri forward list
 ```
 
-Open `http://127.0.0.1:8080` on this computer to reach port 3000 on `home`. Both devices can edit, rename, pause, resume or remove their shared rule. The creating gateway stores it. From the other device, use the owner in the list, for example `paxri forward pause web --owner laptop`. Locally stored rules remain visible when the peer goes offline. Rules stored on the peer appear while it is connected. To open a TCP stream directly on stdin/stdout, use `paxri connect home 3000`. [Example configuration](examples/laptop.toml)
+Open `http://127.0.0.1:8080` on this computer to reach port 3000 on `home`. If `home` runs a DNS server on UDP port 53, `dig @127.0.0.1 -p 1053 example.com` uses the UDP rule. Both endpoints need UDP forwarding support. TCP is the default for new rules. On edit, omitting `--protocol` preserves the rule's current protocol. TCP and UDP can use the same port number. Both devices can edit, rename, pause, resume or remove their shared rule. The creating gateway stores it. From the other device, use the owner in the list, for example `paxri forward pause web --owner laptop`. Locally stored rules remain visible when the peer goes offline. Rules stored on the peer appear while it is connected. To open a TCP stream directly on stdin/stdout, use `paxri connect home 3000`. [Example configuration](examples/laptop.toml)
 
 **Desktop.** Select a peer in **Devices** to see its connection, or open its actions menu and choose **Reconnect** to re-check availability and renegotiate a faster direct or relay path. Open **Sessions** in the sidebar to find terminals across paired devices, or open it from a device’s details to filter by that device. Search by terminal title, device, or session number and filter by state. The header shows how many sessions match out of the total. **Port forwarding** lists rules for all devices. Filter by device, add a rule, or open a row’s menu to edit, pause, resume, or remove it. Use the floating terminal button in the lower-right corner to open another session. With multiple available peers, it opens a device picker. The **+** button after the tabs groups sessions by device. Choose **New** beside a device to start a shell, or choose a detached session to reopen it in a tab. Press Ctrl+F (Command+F on macOS) to jump to the search field in Devices, Sessions, Port forwarding or Settings. Esc clears it. Tabs can be renamed, reordered, and detached. When the top tabs no longer fit, use the arrows at either end of the strip to scroll without switching tabs. When you close or detach the active tab, or its shell exits, the window returns to the last tab you visited that is still open there. Closing a background tab keeps the current tab active. Dragging a top tab across **End session**, **Sessions**, or **Settings** keeps the current page visible. Closing a tab or the last GUI window leaves its shell running on the peer gateway and preserves its title. Open **Sessions** to resume it, or choose **End session** from its row menu to stop it. The gateway also ends a session when the shell exits or when the initiating device stays disconnected longer than the hosting gateway’s **Session keep-alive**. Set it in **Settings → Gateway** to 5 minutes (the default), 30 minutes, 1 hour, 6 hours, 24 hours or Forever. It is saved as `session_keep_alive` in `[gateway]`, and changes apply to running sessions. Settings includes application appearance, terminal colors, cursor, and gateway startup.
 

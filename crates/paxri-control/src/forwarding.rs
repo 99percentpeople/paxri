@@ -1,5 +1,5 @@
 //! Only forwarding operations are accepted on a peer management stream.
-use super::{Direction, ForwardStatus, encode, read, write, write_bytes};
+use super::{Direction, ForwardProtocol, ForwardStatus, encode, read, write, write_bytes};
 use anyhow::{Context, Result};
 use paxri_core::{PeerSession, StreamKind, request::{self, QueryTransport}};
 use serde::{Deserialize, Serialize};
@@ -20,12 +20,16 @@ pub enum PeerForward {
     List,
     Create {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<ForwardProtocol>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         listen: SocketAddr,
         target: String,
         direction: Direction,
     },
     Edit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<ForwardProtocol>,
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
@@ -40,6 +44,13 @@ pub enum PeerForward {
     Remove {
         id: String,
     },
+}
+
+impl PeerForward {
+    pub fn requests_udp(&self) -> bool {
+        matches!(self, Self::Create { protocol: Some(ForwardProtocol::Udp), .. }
+            | Self::Edit { protocol: Some(ForwardProtocol::Udp), .. })
+    }
 }
 
 pub async fn receive(stream: &mut (impl AsyncRead + Unpin)) -> Result<PeerForward> {

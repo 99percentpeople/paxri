@@ -1,5 +1,6 @@
 use crate::STREAM_TIMEOUT;
 use anyhow::{Context, Result, ensure};
+use paxri_config::ForwardProtocol;
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -20,7 +21,7 @@ use paxri_native::gateway::{NativeSession, NativeTransport};
 
 #[derive(Clone)]
 enum Target {
-    Tcp(watch::Receiver<String>),
+    Port(ForwardProtocol, watch::Receiver<String>),
     Terminal(crate::terminal::forwarding::local::Endpoint, watch::Receiver<()>),
 }
 #[derive(Clone, Default)]
@@ -58,6 +59,7 @@ impl Routes {
     pub async fn forward(
         &self,
         peer: &str,
+        kind: StreamKind,
         config: watch::Receiver<Arc<paxri_config::Config>>,
         mut stream: impl AsyncRead + AsyncWrite + Unpin,
     ) -> Result<()> {
@@ -72,14 +74,27 @@ impl Routes {
             .filter(|(id, _)| id == peer)
             .map(|(_, target)| target.clone())
             .context("peer has no active reverse listener with this ID")?;
-        match target {
-            Target::Tcp(target) => {
+        match (target, kind) {
+            (Target::Port(ForwardProtocol::Tcp, target), StreamKind::ForwardedTcp) => {
                 let address = target.borrow().clone();
                 let mut tcp = paxri_core::connect_tcp(&address).await?;
                 copy_bidirectional(&mut tcp, &mut stream).await?;
                 Ok(())
             }
-            Target::Terminal(endpoint, mut ended) => {
+            (Target::Port(ForwardProtocol::Udp, mut target), StreamKind::ForwardedUdp) => {
+                let address = target.borrow_and_update().clone();
+                let mut config = config;
+                tokio::select! {
+                    biased;
+                    _ = config.wait_for(|cfg| !cfg.is_paired(peer)) => Ok(()),
+                    _ = target.changed() => Ok(()),
+                    result = async {
+                        let socket = paxri_core::udp::connect(&address).await?;
+                        paxri_core::udp::serve_target(stream, socket).await
+                    } => Ok(result?),
+                }
+            }
+            (Target::Terminal(endpoint, mut ended), StreamKind::ForwardedTcp) => {
                 let mut config = config;
                 tokio::select! {
                     biased;
@@ -88,6 +103,7 @@ impl Routes {
                     result = endpoint.serve(stream) => result,
                 }
             }
+            _ => anyhow::bail!("Forwarded stream protocol does not match this route"),
         }
     }
 }
@@ -110,6 +126,7 @@ impl RemoteForward {
         transport: Arc<NativeTransport>,
         peer: String,
         listen: SocketAddr,
+        protocol: ForwardProtocol,
         target: String,
         routes: Routes,
     ) -> Self {
@@ -166,7 +183,7 @@ impl RemoteForward {
                 let bound = tokio::select! {
                     biased;
                     _ = &mut stop => break,
-                    result = bind(session, listen, &routes, &targets) => result,
+                    result = bind(&transport, session, listen, protocol, &routes, &targets) => result,
                 };
                 let error = match bound {
                     Ok((mut control, bound, _registration)) => {
@@ -216,7 +233,11 @@ impl RemoteForward {
         self.state.borrow().clone()
     }
     pub fn set_target(&self, target: String) {
-        self.target.send_replace(target);
+        self.target.send_if_modified(|current| {
+            if current == &target { return false; }
+            *current = target;
+            true
+        });
     }
     pub async fn stop(self) {
         let _ = self.stop.send(());
@@ -225,8 +246,10 @@ impl RemoteForward {
 }
 
 async fn bind(
+    transport: &NativeTransport,
     session: NativeSession,
     listen: SocketAddr,
+    protocol: ForwardProtocol,
     routes: &Routes,
     targets: &watch::Receiver<String>,
 ) -> Result<(
@@ -235,10 +258,11 @@ async fn bind(
     Registration,
 )> {
     timeout(STREAM_TIMEOUT, async {
-        let guard = routes.register(session.peer_id(), Target::Tcp(targets.clone()))?;
+        if protocol == ForwardProtocol::Udp { transport.require_udp_forwarding(&session).await?; }
+        let guard = routes.register(session.peer_id(), Target::Port(protocol, targets.clone()))?;
         let mut stream = session.open(StreamKind::Listen).await?;
         let (mut rx, mut tx) = tokio::io::split(&mut stream);
-        let bound = wire::request(&mut tx, &mut rx, listen, guard.id).await?;
+        let bound = wire::request(&mut tx, &mut rx, listen, guard.id, protocol).await?;
         Ok((stream, bound, guard))
     })
     .await

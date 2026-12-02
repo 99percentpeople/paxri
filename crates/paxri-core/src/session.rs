@@ -19,6 +19,7 @@ pub enum StreamKind {
     ForwardRules = 7,
     Pipe = 8,
     ManagedTerminal = 9,
+    ForwardedUdp = 10,
 }
 
 impl StreamKind {
@@ -33,6 +34,7 @@ impl StreamKind {
             7 => Self::ForwardRules,
             8 => Self::Pipe,
             9 => Self::ManagedTerminal,
+            10 => Self::ForwardedUdp,
             n => bail!("Unknown peer stream type {n}"),
         })
     }
@@ -54,6 +56,7 @@ impl StreamKind {
             Self::ForwardRules => "Forwarding rules",
             Self::Pipe => "Piped command",
             Self::ManagedTerminal => "Managed terminal",
+            Self::ForwardedUdp => "Forwarded UDP",
         }
     }
 }

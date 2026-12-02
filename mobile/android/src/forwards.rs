@@ -309,6 +309,8 @@ impl Mobile {
 }
 
 pub(super) struct RuleForm {
+    protocol: paxri_control::ForwardProtocol,
+    original_protocol: paxri_control::ForwardProtocol,
     pub inputs: [Entity<Input>; 3],
     pub existing: Option<String>,
     direction: Direction,
@@ -321,6 +323,8 @@ impl RuleForm {
             inputs: ["e.g. web (optional)", "8080 or IP:port", "3000 or host:port"]
                 .map(|placeholder| Input::setting(placeholder, cx)),
             existing: None,
+            protocol: Default::default(),
+            original_protocol: Default::default(),
             direction: Direction::Local,
             saving: false,
         }
@@ -330,10 +334,12 @@ impl RuleForm {
         let [name, listen, target] = &self.inputs;
         let (listen, target) = parse_endpoints(listen.read(cx).text(), target.read(cx).text())?;
         let direction = self.direction;
+        let protocol = (self.protocol != self.original_protocol).then_some(self.protocol);
         let entered = name.read(cx).text().trim();
         let name = (!entered.is_empty()).then(|| entered.to_owned());
         if let Some(id) = &self.existing {
             Ok(PeerForward::Edit {
+                protocol,
                 id: id.clone(),
                 name,
                 listen,
@@ -342,6 +348,7 @@ impl RuleForm {
             })
         } else {
             Ok(PeerForward::Create {
+                protocol,
                 name,
                 listen,
                 target,
@@ -385,6 +392,8 @@ impl Mobile {
             }
         };
         self.rule_form.existing = id.map(str::to_owned);
+        self.rule_form.protocol = rule.map(|r| r.protocol).unwrap_or_default();
+        self.rule_form.original_protocol = self.rule_form.protocol;
         self.rule_form.direction = rule
             .map_or(self.forward_filters.scope.direction.unwrap_or_default(), |r| {
                 r.direction
@@ -553,6 +562,12 @@ impl Mobile {
             .and_then(|id| self.peers.get(id))
             .map_or("the peer", |p| p.name.as_str());
         fields.field("Direction", direction);
+        fields.field("Protocol", paxri_ui::components::forwarding::protocol_select(form.protocol,
+            cx.listener(|this, protocol: &paxri_control::ForwardProtocol, _, cx| {
+                this.rule_form.protocol = *protocol;
+                cx.notify();
+            }),
+        ));
         fields.field(listen_label, listen.clone());
         fields.field(target_label, target.clone());
         let mut page = Self::settings_column()

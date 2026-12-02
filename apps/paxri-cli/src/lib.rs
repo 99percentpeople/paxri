@@ -105,9 +105,9 @@ pub enum Command {
         #[arg(trailing_var_arg = true, num_args = 1.., required_unless_present = "script", value_names = ["PROGRAM", "ARG"])]
         argv: Vec<String>,
     },
-    /// Manage local and remote TCP listeners
+    /// Manage local and remote TCP and UDP listeners
     #[command(
-        after_help = "Examples\n  paxri forward add web --peer home --listen 8080 --target 3000\n  paxri forward add preview --remote --peer home --listen 9000 --target 5000"
+        after_help = "Examples\n  paxri forward add web --peer home --listen 8080 --target 3000\n  paxri forward add dns --protocol udp --peer home --listen 1053 --target 53\n  paxri forward add preview --remote --peer home --listen 9000 --target 5000"
     )]
     Forward {
         /// Manage an existing rule stored on this paired device

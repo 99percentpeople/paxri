@@ -5,13 +5,13 @@ use crate::{
     },
 };
 use gpui::{prelude::*, *};
-use paxri_control::{Command, Direction, Forward, PeerForward, Status};
+use paxri_control::{Command, Direction, Forward, ForwardProtocol, PeerForward, Status};
 use paxri_ui::components::{
     Icon, ListState, ListView,
     directory::count_summary,
     forwarding::{
         NARROW_WIDTH, device_select, direction_help, direction_select, endpoint_labels,
-        parse_endpoints,
+        parse_endpoints, protocol_select,
     },
 };
 
@@ -25,6 +25,8 @@ struct RuleForm {
     listen: Entity<Input>,
     target: Entity<Input>,
     direction: Direction,
+    protocol: ForwardProtocol,
+    original_protocol: ForwardProtocol,
 }
 
 impl Dashboard {
@@ -87,7 +89,10 @@ impl Dashboard {
             return;
         };
         let initial_name = rule.and_then(|r| r.name.as_deref()).unwrap_or("");
+        let protocol = rule.map(|r| r.protocol).unwrap_or_default();
         let form = RuleForm {
+            protocol,
+            original_protocol: protocol,
             dashboard: cx.entity(),
             owner: owner.map(str::to_owned),
             rule_id: id.map(str::to_owned),
@@ -137,10 +142,17 @@ impl RuleForm {
         };
         let entered_name = self.name.read(cx).text().trim().to_owned();
         let name = (!entered_name.is_empty()).then_some(entered_name);
+        let protocol = (self.protocol != self.original_protocol).then_some(self.protocol);
+        if protocol == Some(ForwardProtocol::Udp)
+            && self.dashboard.read(cx).status.as_ref().is_some_and(|s| !s.udp_forwarding)
+        {
+            return Dialog::show_error(window, "Update the local gateway to use UDP forwarding", cx);
+        }
         let command = match &self.owner {
             Some(owner) => Command::ManagePeerForward {
                 owner: owner.clone(),
                 action: PeerForward::Edit {
+                    protocol,
                     id: self.rule_id.clone().unwrap_or_default(),
                     name,
                     listen,
@@ -153,6 +165,7 @@ impl RuleForm {
                 edit: self.rule_id.is_some(),
                 expected_peer: self.original_peer.clone(),
                 rule: Forward {
+                    protocol,
                     name,
                     peer: self.peer.clone(),
                     listen,
@@ -236,7 +249,15 @@ impl RuleForm {
                         modes,
                     )),
             )
-            .child(form_row().child(ui.labeled("Rule name", self.name.clone())))
+            .child(form_row()
+                .child(ui.labeled("Rule name", self.name.clone()))
+                .child(ui.labeled("Protocol", protocol_select(
+                    self.protocol,
+                    cx.listener(|v, protocol: &ForwardProtocol, _, cx| {
+                        v.protocol = *protocol;
+                        cx.notify();
+                    }),
+                ))))
             .child(
                 form_row()
                     .child(ui.labeled(listen_label, self.listen.clone()))

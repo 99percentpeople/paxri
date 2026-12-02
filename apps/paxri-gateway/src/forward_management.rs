@@ -71,6 +71,7 @@ async fn apply(
     };
     match action {
         PeerForward::Create {
+            protocol,
             name,
             listen,
             target,
@@ -84,6 +85,7 @@ async fn apply(
                     edit: false,
                     expected_peer: None,
                     rule: Forward {
+                        protocol,
                         name,
                         peer,
                         listen,
@@ -96,6 +98,7 @@ async fn apply(
         }
         PeerForward::Edit {
             id,
+            protocol,
             name,
             listen,
             target,
@@ -114,6 +117,7 @@ async fn apply(
                         listen,
                         target,
                         direction: direction.opposite(),
+                        protocol,
                     },
                 },
             )
@@ -196,6 +200,7 @@ pub(super) async fn change(
 ) -> Result<Status> {
     let transport = gateway.lock().await.transport.clone();
     let session = transport.online_session(owner)?;
+    if action.requests_udp() { transport.require_udp_forwarding(&session).await?; }
     forwarding::query(transport.as_ref(), owner, session, action).await?;
     Ok(Gateway::status_snapshot(gateway).await)
 }

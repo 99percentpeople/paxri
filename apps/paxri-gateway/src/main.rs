@@ -3,11 +3,11 @@ use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc};
 use anyhow::{Context, Result};
 use clap::Parser;
 use tokio::{
-    net::TcpListener,
     sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     task::{JoinHandle, JoinSet},
 };
-use paxri_config::{Config, Direction, Forward};
+use paxri_config::{Config, Direction, Forward, ForwardProtocol};
+use paxri_core::{Transport, reverse::PortListener};
 mod account;
 mod pairing;
 mod forward_management;
@@ -92,8 +92,11 @@ impl Listener {
     fn update_destination(&self, rule: &Forward) {
         match self {
             Self::Local(l) => {
-                l.route
-                    .send_replace((rule.peer.clone(), rule.target.clone()));
+                l.route.send_if_modified(|route| {
+                    if route.0 == rule.peer && route.1 == rule.target { return false; }
+                    *route = (rule.peer.clone(), rule.target.clone());
+                    true
+                });
             }
             Self::Remote(r) => r.set_target(rule.target.clone()),
             Self::Failed(_) => {}
@@ -144,6 +147,12 @@ impl Gateway {
 
     fn device_info_for(&self, peer: &paxri_config::Peer) -> Option<paxri_config::DeviceInfo> {
         self.device_info.borrow().get(&peer.endpoint_id.to_ascii_lowercase()).cloned()
+    }
+
+    fn forward_protocol_error(&self, rule: &Forward, peer: &paxri_config::Peer) -> Option<String> {
+        let unsupported = rule.protocol() == ForwardProtocol::Udp
+            && self.device_info_for(peer).is_some_and(|info| !info.capabilities.udp_forwarding);
+        unsupported.then(|| format!("{} does not support UDP forwarding", rule.peer))
     }
 
     fn peer_device_name(&self, peer: &paxri_config::Peer) -> Option<String> {
@@ -295,8 +304,8 @@ impl Gateway {
         }
     }
 
-    async fn bind(name: &str, rule: &Forward) -> Result<TcpListener> {
-        let socket = TcpListener::bind(rule.listen)
+    async fn bind(name: &str, rule: &Forward) -> Result<PortListener> {
+        let socket = PortListener::bind(rule.listen, rule.protocol())
             .await
             .with_context(|| format!("bind forward {name} at {}", rule.listen))?;
         Ok(socket)
@@ -307,41 +316,70 @@ impl Gateway {
             self.transport.clone(),
             rule.peer.clone(),
             rule.listen,
+            rule.protocol(),
             rule.target.clone(),
             self.reverse_routes.clone(),
         ))
     }
 
-    fn start_listener(&self, socket: TcpListener, rule: &Forward) -> Result<Listener> {
+    fn start_listener(&self, socket: PortListener, rule: &Forward) -> Result<Listener> {
         let address = socket.local_addr()?;
         let transport = self.transport.clone();
         let slots = self.streams.clone();
         let (route, destination) =
             tokio::sync::watch::channel((rule.peer.clone(), rule.target.clone()));
-        let task = tokio::spawn(async move {
-            loop {
-                let tcp = match socket.accept().await {
-                    Ok((tcp, _)) => tcp,
-                    Err(e) => {
-                        eprintln!("accept on {address}: {e}");
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let task = match socket {
+            PortListener::Tcp(socket) => tokio::spawn(async move {
+                loop {
+                    let tcp = match socket.accept().await {
+                        Ok((tcp, _)) => tcp,
+                        Err(e) => {
+                            eprintln!("accept on {address}: {e}");
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            continue;
+                        }
+                    };
+                    let Ok(permit) = slots.clone().try_acquire_owned() else {
                         continue;
+                    };
+                    let transport = transport.clone();
+                    let (peer, target) = destination.borrow().clone();
+                    // An established TCP flow outlives pause/resume of its listener.
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(e) = paxri_core::forward(&*transport, &peer, &target, tcp).await {
+                            eprintln!("forward to {peer}/{target}: {e:#}");
+                        }
+                    });
+                }
+            }),
+            PortListener::Udp(socket) => tokio::spawn(async move {
+                let mut destination = destination;
+                loop {
+                    let (peer, target) = destination.borrow_and_update().clone();
+                    let open = || {
+                        let transport = transport.clone();
+                        let peer = peer.clone();
+                        let target = target.clone();
+                        async move {
+                            let session = transport.session(&peer).await?;
+                            transport.require_udp_forwarding(&session).await?;
+                            paxri_core::open_udp(&session, &target).await
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        changed = destination.changed() => if changed.is_err() { return; },
+                        result = paxri_core::udp::listen(&socket, slots.clone(), open) => {
+                            if let Err(e) = result {
+                                eprintln!("UDP listener {address}: {e}");
+                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            }
+                        }
                     }
-                };
-                let Ok(permit) = slots.clone().try_acquire_owned() else {
-                    continue;
-                };
-                let transport = transport.clone();
-                let (peer, target) = destination.borrow().clone();
-                // An established TCP flow outlives pause/resume of its listener.
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    if let Err(e) = paxri_core::forward(&*transport, &peer, &target, tcp).await {
-                        eprintln!("forward to {peer}/{target}: {e:#}");
-                    }
-                });
-            }
-        });
+                }
+            }),
+        };
         Ok(Listener::Local(LocalListener {
             address,
             task,
@@ -430,6 +468,9 @@ impl Gateway {
             let mut bind_plan = None;
             if let Command::SaveForward { id, edit, .. } = &change {
                 let rule = &config.forwards[id];
+                if let Some(error) = g.forward_protocol_error(rule, &config.peers[&rule.peer]) {
+                    anyhow::bail!("{error}");
+                }
                 anyhow::ensure!(
                     !g.direct_only || config.peers[&rule.peer].ticket.is_some(),
                     "direct-only forwarding to {} requires a peer ticket",
@@ -441,7 +482,7 @@ impl Gateway {
                             return true;
                         }
                         let prior = &g.config.forwards[id];
-                        prior.direction != rule.direction
+                        prior.protocol() != rule.protocol() || prior.direction != rule.direction
                             || match rule.direction {
                                 Direction::Remote => {
                                     prior.peer != rule.peer || prior.listen != rule.listen
@@ -482,7 +523,7 @@ impl Gateway {
                         let matches_same_port = matches!(
                             g.listeners.get(&id),
                             Some(Listener::Local(old))
-                                if old.address.port() == rule.listen.port()
+                                if old.address.port() == rule.listen.port() && g.config.forwards[&id].protocol() == rule.protocol()
                         );
                         if matches_same_port {
                             let prior_rule = g.config.forwards[&id].clone();
@@ -505,7 +546,7 @@ impl Gateway {
                             bound
                         }
                         Err(retry_err) => {
-                            if let Ok(restored) = TcpListener::bind(prior_addr).await {
+                            if let Ok(restored) = PortListener::bind(prior_addr, prior_rule.protocol()).await {
                                 let mut g = gateway.lock().await;
                                 if let Ok(listener) = g.start_listener(restored, &prior_rule) {
                                     g.listeners.insert(id.clone(), listener);
@@ -523,7 +564,7 @@ impl Gateway {
             Err(err) => {
                 drop(socket);
                 if let Some((old_id, prior_rule, prior_addr)) = released_local
-                    && let Ok(restored) = TcpListener::bind(prior_addr).await
+                    && let Ok(restored) = PortListener::bind(prior_addr, prior_rule.protocol()).await
                 {
                     let mut g = gateway.lock().await;
                     if let Ok(listener) = g.start_listener(restored, &prior_rule) {
@@ -586,6 +627,7 @@ impl Gateway {
         let native = local.as_ref().map_or(&config.native, |p| &p.native);
         Status {
             peer_presence: true,
+            udp_forwarding: true,
             network_restart_required: native != &self.active_native,
             native: Some(native.clone()),
             startup: local
@@ -642,15 +684,20 @@ impl Gateway {
                     .get(name)
                     .map(Listener::state)
                     .unwrap_or_default();
+                let enabled = self.listeners.contains_key(name);
                 let status = ForwardStatus {
+                    protocol: rule.protocol(),
                     name: rule.name.clone(),
                     listen: rule.listen.to_string(),
                     bound: state.address.map(|a| a.to_string()),
                     peer: rule.peer.clone(),
                     direction: rule.direction,
                     target: rule.target.clone(),
-                    enabled: Some(self.listeners.contains_key(name)),
-                    error: state.error,
+                    enabled: Some(enabled),
+                    error: state.error.or_else(|| {
+                        if !enabled { return None; }
+                        self.forward_protocol_error(rule, &self.config.peers[&rule.peer])
+                    }),
                 };
                 (name.clone(), status)
             })

@@ -6,7 +6,7 @@ paxri runs one gateway per device. The gateway owns its private key, listens on 
 CLI or GPUI → local IPC → gateway A ⇄ authenticated peer session ⇄ gateway B
                                                                     ├─ native PTY
                                                                     ├─ file transfer
-                                                                    └─ local TCP service
+                                                                    └─ local TCP or UDP service
 ```
 
 ## Workspace
@@ -67,7 +67,7 @@ Linux and macOS use Unix domain sockets. Windows uses a local named pipe. `--ipc
 
 ## Forwarding and session lifetime
 
-A local forward accepts a local TCP socket and asks the peer to connect to the target TCP address. A remote forward asks the peer to bind a listener, then each accepted connection gets its own stream back to the initiating gateway. Both directions support multiple clients. A rule can bind to a single interface or a wildcard address.
+A local forward accepts a local TCP socket and asks the peer to connect to the target TCP address. A remote forward asks the peer to bind a listener, then each accepted connection gets its own stream back to the initiating gateway. UDP listeners associate each sending IP and port with its own framed stream and connected target socket. The listener routes replies back to the corresponding sender. Each association uses one stream permit and expires after 60 seconds without traffic. Pausing a UDP listener releases its socket and associations. Both directions support multiple clients. A rule can bind to a single interface or a wildcard address.
 
 `paxri connect PEER HOST:PORT` opens a TCP stream directly without a local TCP port. After the local IPC handshake, a four-byte big-endian length wraps chunks of up to 32 KiB on IPC. A zero-length frame signals write-side EOF. The native network stream carries raw TCP bytes after its opening handshake. A failure on one logical stream does not terminate the other streams on that peer session.
 

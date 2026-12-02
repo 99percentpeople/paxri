@@ -157,6 +157,13 @@ impl SettingsFile {
                 }
                 rule.insert("listen", value(forward.listen.to_string()));
                 rule.insert("peer", value(&forward.peer));
+                if let Some(protocol) = forward.protocol {
+                    if protocol.is_tcp() {
+                        rule.remove("protocol");
+                    } else {
+                        rule.insert("protocol", value("udp"));
+                    }
+                }
                 if forward.direction == Direction::Remote {
                     rule.insert("direction", value("remote"));
                 } else {
@@ -325,6 +332,7 @@ mod tests {
             expected_peer: None,
             edit: false,
             rule: paxri_config::Forward {
+                protocol: None,
                 name: Some("Web UI".into()),
                 direction: Direction::Local,
                 listen: "[::1]:0".parse()?,
@@ -380,6 +388,7 @@ mod tests {
             expected_peer: None,
             edit: false,
             rule: paxri_config::Forward {
+                protocol: None,
                 name: None,
                 direction: Direction::Local,
                 listen: "127.0.0.1:0".parse()?,
@@ -393,6 +402,7 @@ mod tests {
             expected_peer: None,
             edit: false,
             rule: paxri_config::Forward {
+                protocol: None,
                 name: None,
                 direction: Direction::Local,
                 listen: "127.0.0.1:0".parse()?,
@@ -407,6 +417,7 @@ mod tests {
                 expected_peer: None,
                 edit: true,
                 rule: paxri_config::Forward {
+                    protocol: None,
                     name: Some("Edited".into()),
                     direction: Direction::Local,
                     listen: "127.0.0.1:0".parse()?,

@@ -1,4 +1,4 @@
-//! TCP forwarding over authenticated reliable streams. Transport types stay in the adapter.
+//! TCP and UDP forwarding over authenticated reliable streams. Transport types stay in the adapter.
 use std::{
     io::ErrorKind,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use paxri_config::{Config, DevicePlatform, tcp_target};
+use paxri_config::{Config, DevicePlatform, ForwardProtocol, forward_target};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -16,6 +16,7 @@ use tokio::{
 pub mod connection;
 pub mod request;
 pub mod reverse;
+pub mod udp;
 
 pub mod session;
 pub use paxri_config::limits;
@@ -28,6 +29,7 @@ const MAX_FRAME: usize = 4096;
 #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
 enum Request {
     OpenTcp { target: String },
+    OpenUdp { target: String },
     DeviceInfo,
 }
 #[derive(Serialize, Deserialize)]
@@ -94,16 +96,31 @@ pub async fn open_tcp<T: Transport>(
     peer: &str,
     target: &str,
 ) -> Result<<T::Session as PeerSession>::Stream> {
-    let target = tcp_target(target).map_err(anyhow::Error::msg)?;
-    let mut stream = transport.open(peer, StreamKind::Services).await?;
-    let request = Request::OpenTcp {
-        target: target.clone(),
+    let target = forward_target(target).map_err(anyhow::Error::msg)?;
+    let stream = transport.open(peer, StreamKind::Services).await?;
+    open_service(stream, target, ForwardProtocol::Tcp).await
+}
+
+pub async fn open_udp<S: PeerSession>(session: &S, target: &str) -> Result<S::Stream> {
+    let target = forward_target(target).map_err(anyhow::Error::msg)?;
+    let stream = session.open(StreamKind::Services).await?;
+    open_service(stream, target, ForwardProtocol::Udp).await
+}
+
+async fn open_service<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    target: String,
+    protocol: ForwardProtocol,
+) -> Result<S> {
+    let request = match protocol {
+        ForwardProtocol::Tcp => Request::OpenTcp { target: target.clone() },
+        ForwardProtocol::Udp => Request::OpenUdp { target: target.clone() },
     };
     write_frame(&mut stream, &request).await?;
     match read_frame(&mut stream).await? {
-        Answer::Error { code } => bail!("remote TCP target {target}: {code}"),
+        Answer::Error { code } => bail!("remote {} target {target}: {code}", protocol.label()),
         Answer::Ok => Ok(stream),
-        _ => bail!("unexpected TCP response"),
+        _ => bail!("unexpected {} response", protocol.label()),
     }
 }
 
@@ -172,7 +189,7 @@ async fn serve_services(
     current_config: impl FnOnce() -> std::sync::Arc<Config>,
     authenticated_id: &str,
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
-    allow_tcp: bool,
+    allow_forward: bool,
 ) -> Result<()> {
     let request = match read_frame(&mut stream).await {
         Ok(request) => request,
@@ -213,15 +230,23 @@ async fn serve_services(
             stream.shutdown().await?;
             return Ok(());
         }
-        Request::OpenTcp { .. } if !allow_tcp => {
+        Request::OpenTcp { .. } | Request::OpenUdp { .. } if !allow_forward => {
             write_frame(&mut stream, &Answer::Error { code: "UNSUPPORTED".into() }).await?;
             stream.shutdown().await?;
             return Ok(());
         }
-        Request::OpenTcp { target } => tcp_target(target),
+        Request::OpenTcp { target } | Request::OpenUdp { target } => forward_target(target),
     };
     let code = match target {
         Err(_) => "INVALID_REQUEST",
+        Ok(address) if matches!(request, Request::OpenUdp { .. }) => match udp::connect(&address).await {
+            Ok(socket) => {
+                write_frame(&mut stream, &Answer::Ok).await?;
+                return Ok(udp::serve_target(stream, socket).await?);
+            }
+            Err(e) if e.kind() == ErrorKind::TimedOut => "TARGET_TIMEOUT",
+            Err(_) => "TARGET_UNREACHABLE",
+        },
         Ok(address) => match connect_tcp(&address).await {
             Ok(tcp) => return accept_tcp(&mut stream, tcp).await,
             Err(e) if e.kind() == ErrorKind::ConnectionRefused => "TARGET_REFUSED",

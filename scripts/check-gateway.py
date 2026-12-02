@@ -821,6 +821,139 @@ def check_peer_queries(root, call, host):
                 print(f"PASS: both directories returned bounded errors for a silent peer in {elapsed:.2f}s")
 
 
+def check_udp_forwards(root, call, rule_state, tcp_listeners, tcp_reverse):
+    def endpoint(bound):
+        host, port = bound.rsplit(":", 1)
+        return host.strip("[]"), int(port)
+
+    with contextlib.ExitStack() as stack:
+        def udp_socket(family=socket.AF_INET):
+            sock = stack.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+            sock.bind(("127.0.0.1" if family == socket.AF_INET else "::1", 0))
+            sock.settimeout(6)
+            return sock
+
+        target, first, second = udp_socket(), udp_socket(), udp_socket()
+        replacement = udp_socket()
+        replacement.settimeout(.25)
+        target_port = str(target.getsockname()[1])
+
+        def exchange(bound):
+            dest = endpoint(bound)
+            large = os.urandom(60000)
+            first.sendto(b"", dest)
+            second.sendto(large, dest)
+            sources = dict(target.recvfrom(65535) for _ in range(2))
+            assert sources.keys() == {b"", large}
+            assert sources[b""] != sources[large]
+            # Reply out of order and send two replies to the first client.
+            target.sendto(large, sources[large])
+            target.sendto(b"", sources[b""])
+            target.sendto(b"second reply", sources[b""])
+            assert second.recvfrom(65535) == (large, dest)
+            assert first.recvfrom(65535) == (b"", dest)
+            assert first.recvfrom(65535) == (b"second reply", dest)
+
+        for rule_id, bound, flags in [
+            ("udp-local", tcp_listeners["first"], []),
+            ("udp-reverse", tcp_reverse["first"], ["--remote"]),
+        ]:
+            # Bind UDP on a port where the corresponding TCP listener is already active.
+            args = [*flags, "--peer", "host", "--listen", bound, "--target", target_port]
+            call("first", "forward", "add", rule_id, "--protocol", "udp", *args)
+            state = rule_state("first", rule_id, lambda r: r["bound"] == bound)
+            assert state["protocol"] == "udp"
+            exchange(bound)
+            call("first", "forward", "edit", rule_id, "--name", "renamed", *args)
+            assert rule_state("first", rule_id, lambda r: r["name"] == "renamed")["protocol"] == "udp"
+            # An edit from the other owner that omits protocol must preserve UDP too.
+            other_direction = [] if flags else ["--remote"]
+            call("host", "forward", "edit", rule_id, "--owner", "first", *other_direction,
+                 "--listen", bound, "--target", target_port)
+            shared = json.loads(call("host", "forward", "list", "--json"))["peers"]["rules"]["first"]
+            assert shared[rule_id]["protocol"] == "udp"
+            # Existing UDP clients retain their listen address when the target changes.
+            new_port = str(replacement.getsockname()[1])
+            call("first", "forward", "edit", rule_id, *flags, "--peer", "host",
+                 "--listen", bound, "--target", new_port)
+            dest = endpoint(bound)
+            deadline = time.monotonic() + 6
+            while True:
+                first.sendto(b"new target", dest)
+                try:
+                    data, source = replacement.recvfrom(64)
+                    break
+                except socket.timeout:
+                    if time.monotonic() > deadline:
+                        raise
+            assert data == b"new target"
+            replacement.sendto(b"new reply", source)
+            assert first.recvfrom(64) == (b"new reply", dest)
+            call("first", "forward", "edit", rule_id, *args)
+            call("first", "forward", "pause", rule_id)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind(endpoint(bound))
+            call("first", "forward", "resume", rule_id)
+            rule_state("first", rule_id, lambda r: r["bound"] == bound)
+            exchange(bound)
+            call("first", "forward", "remove", rule_id)
+
+        call("first", "forward", "add", "switch", "--peer", "host", "--listen", "0", "--target", target_port)
+        bound = rule_state("first", "switch", lambda r: r["bound"])["bound"]
+        args = ["--peer", "host", "--listen", bound, "--target", target_port]
+        call("first", "forward", "edit", "switch", "--protocol", "udp", *args)
+        exchange(bound)
+        assert 'protocol = "udp"' in (root / "first.toml").read_text()
+        # A protocol change must keep the existing rule if the new port cannot be reserved.
+        with socket.socket() as occupied:
+            occupied.bind(endpoint(bound))
+            occupied.listen()
+            try:
+                call("first", "forward", "edit", "switch", "--protocol", "tcp", *args)
+                raise AssertionError("Replaced a working UDP rule with an occupied TCP port")
+            except subprocess.CalledProcessError:
+                pass
+            exchange(bound)
+        call("first", "forward", "edit", "switch", "--protocol", "tcp", *args)
+        assert rule_state("first", "switch", lambda r: r["protocol"] == "tcp")["bound"] == bound
+        call("first", "forward", "remove", "switch")
+
+        if socket.has_ipv6:
+            try:
+                ipv6_target = udp_socket(socket.AF_INET6)
+            except OSError:
+                ipv6_target = None
+            if ipv6_target is not None:
+                ipv6_client = udp_socket(socket.AF_INET6)
+                call("first", "forward", "add", "ipv6", "--protocol", "udp", "--peer", "host",
+                     "--listen", "[::1]:0", "--target", f"[::1]:{ipv6_target.getsockname()[1]}")
+                dest = endpoint(rule_state("first", "ipv6", lambda r: r["bound"])["bound"])
+                ipv6_client.sendto(b"ipv6", dest)
+                data, source = ipv6_target.recvfrom(64)
+                assert data == b"ipv6"
+                ipv6_target.sendto(b"reply", source)
+                reply, sender = ipv6_client.recvfrom(64)
+                assert reply == b"reply" and sender[:2] == dest
+                call("first", "forward", "remove", "ipv6")
+                print("PASS: IPv6 UDP listener and target")
+
+        args = ["--protocol", "udp", "--peer", "host", "--listen", "0", "--target", target_port]
+        call("unpaired", "forward", "add", "udp-denied", *args)
+        denied = rule_state("unpaired", "udp-denied", lambda r: r["bound"])["bound"]
+        first.sendto(b"unpaired", endpoint(denied))
+        call("unpaired", "forward", "add", "reverse-denied", "--remote", *args)
+        rule_state("unpaired", "reverse-denied", lambda r: not r["bound"] and r["error"])
+        target.settimeout(.5)
+        try:
+            target.recvfrom(64)
+            raise AssertionError("An unpaired identity reached the UDP target")
+        except socket.timeout:
+            pass
+        for rule_id in ("udp-denied", "reverse-denied"):
+            call("unpaired", "forward", "remove", rule_id)
+    print("PASS: UDP forward/reverse, independent senders, empty and large datagrams, TCP/UDP coexistence, bilateral edits, retargeting, pause/resume, protocol changes and unpaired isolation")
+
+
 def check_shared_forwards(root, call, start, rule_state, target_port):
     peers = ("first", "second", "unpaired")
     ids = {name: call(name, "identity", str(root / (name + ".key"))) for name in peers}
@@ -854,6 +987,7 @@ def check_shared_forwards(root, call, start, rule_state, target_port):
         reverse[name] = rule_state(name, "push", lambda rule: rule["bound"])["bound"]
         assert greeting(reverse[name]) == b"ready\n", name
     assert greeting(listeners["unpaired"]) == b"", "Unpaired identity could reach a local target"
+    check_udp_forwards(root, call, rule_state, listeners, reverse)
     call("unpaired", "forward", "add", "push", "--remote", "--peer", "host", "--listen", "0", "--target", address)
     rule_state("unpaired", "push", lambda rule: not rule["bound"] and
                any(reason in (rule["error"] or "") for reason in ("DENIED", "peer not paired")))
@@ -968,17 +1102,49 @@ def check_unpair(root, keys, call, start, wait, echo_port):
         for flow in flows:
             flow.sendall(b"x")
             assert flow.recv(1) == b"x"
+        udp_client = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        udp_target = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        udp_target.bind(("127.0.0.1", 0))
+        udp_client.settimeout(6)
+        udp_target.settimeout(6)
+        associations = []
+        for rule_id, flags in [("udp-pull", []), ("udp-push", ["--remote"])]:
+            call("client", "forward", "add", rule_id, "--protocol", "udp", "--peer", "host", *flags,
+                 "--listen", "0", "--target", str(udp_target.getsockname()[1]))
+            state = wait("client", lambda s: s["forwards"][rule_id]["bound"])
+            ip, port = state["forwards"][rule_id]["bound"].rsplit(":", 1)
+            dest = (ip, int(port))
+            udp_client.sendto(b"before unpair", dest)
+            data, source = udp_target.recvfrom(64)
+            assert data == b"before unpair"
+            udp_target.sendto(b"ready", source)
+            assert udp_client.recvfrom(64) == (b"ready", dest)
+            associations.append((dest, source))
         assert "locally" in call("client", "pair", "remove", "other-name")
         for flow in flows:
             try:
                 assert flow.recv(1) == b"", "An unpaired connection still carries data"
             except ConnectionResetError:
                 pass
+        for dest, source in associations:
+            for sock, addr in [(udp_client, dest), (udp_target, source)]:
+                with contextlib.suppress(ConnectionResetError, ConnectionRefusedError):
+                    sock.sendto(b"revoked", addr)
+        for sock in (udp_client, udp_target):
+            sock.settimeout(.4)
+            try:
+                sock.recvfrom(64)
+                raise AssertionError("An unpaired UDP association still carries data")
+            except (socket.timeout, ConnectionResetError, ConnectionRefusedError):
+                pass
     def cleaned(state):
         assert state["peers"] == {"spare": spare} and state["forwards"] == {}
     cleaned(json.loads(call("client", "status", "--json")))
     wait("host", lambda s: not s["peers"])
     wait_confirmation()
+    for dest, _ in associations:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(dest)
     for addr in addresses:
         with socket.socket() as probe:
             probe.settimeout(2)
@@ -1064,7 +1230,7 @@ def check_unpair(root, keys, call, start, wait, echo_port):
          and state_value(root, "SELECT count(*) FROM pending_unpairs WHERE profile=?", (client_scope,)) == 0)
     assert file_snapshot(path) == stable
     assert json.loads(call("host", "status", "--json"))["peers"] == {"Client": keys["client"]}
-    print("PASS: unpair closes live TCP in both directions, releases listeners, removes all identity aliases, "
+    print("PASS: unpair closes live TCP and UDP in both directions, releases listeners, removes all identity aliases, "
           "returns locally on disconnect, retries only to the saved deadline, deletes expired notices on disk "
           "and preserves restored and newer pairings")
 

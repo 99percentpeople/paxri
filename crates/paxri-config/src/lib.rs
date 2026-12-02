@@ -134,6 +134,8 @@ pub struct DeviceCapabilities {
     pub forward_rules: Option<bool>,
     /// Accepts creation of gateway-owned rules scoped to the authenticated pairing.
     pub create_forward_rules: bool,
+    /// Accepts UDP forwarding targets and reverse UDP listeners.
+    pub udp_forwarding: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -206,6 +208,38 @@ impl Direction {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForwardProtocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl ForwardProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+        }
+    }
+
+    pub fn is_tcp(&self) -> bool {
+        *self == Self::Tcp
+    }
+}
+
+impl std::str::FromStr for ForwardProtocol {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "tcp" => Ok(Self::Tcp),
+            "udp" => Ok(Self::Udp),
+            _ => Err("Choose tcp or udp".into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Forward {
@@ -215,7 +249,16 @@ pub struct Forward {
     pub peer: String,
     #[serde(default)]
     pub direction: Direction,
+    /// Omitted in legacy TCP rules. An edit that omits this field keeps the stored protocol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<ForwardProtocol>,
     pub target: String,
+}
+
+impl Forward {
+    pub fn protocol(&self) -> ForwardProtocol {
+        self.protocol.unwrap_or_default()
+    }
 }
 
 /// A bare port in a port rule means IPv4 loopback. Explicit IPs keep their scope.
@@ -225,10 +268,12 @@ pub fn listen_address(input: &str) -> Result<SocketAddr, String> {
     }
     input
         .parse()
-        .map_err(|_| format!("Invalid listen address {input:?}. Enter an IP and TCP port."))
+        .map_err(|_| format!("Invalid listen address {input:?}. Enter an IP and port."))
 }
 
-pub fn tcp_target(input: &str) -> Result<String, String> {
+pub use forward_target as tcp_target;
+
+pub fn forward_target(input: &str) -> Result<String, String> {
     if let Ok(port @ 1..) = input.parse::<u16>() {
         return Ok(format!("127.0.0.1:{port}"));
     }
@@ -238,7 +283,7 @@ pub fn tcp_target(input: &str) -> Result<String, String> {
             .map_or_else(|_| input.to_owned(), |a| a.to_string()));
     }
     Err(format!(
-        "Invalid target {input:?}. Enter a host and TCP port."
+        "Invalid target {input:?}. Enter a host and port."
     ))
 }
 
@@ -288,14 +333,14 @@ pub fn parse(input: &str) -> Result<Config, String> {
                 forward.peer
             ));
         };
-        forward.target = tcp_target(&forward.target).map_err(|e| format!("forwards.{id}: {e}"))?;
+        forward.target = forward_target(&forward.target).map_err(|e| format!("forwards.{id}: {e}"))?;
         let port = forward.listen.port();
         if port != 0 {
             let host = match forward.direction {
                 Direction::Local => ListenHost::Local,
                 Direction::Remote => ListenHost::Remote(peer.endpoint_id.to_ascii_lowercase()),
             };
-            if !seen_ports.insert((host, port)) {
+            if !seen_ports.insert((host, forward.protocol(), port)) {
                 return Err(match forward.direction {
                     Direction::Local => format!(
                         "forwards.{id}: listen port {port} is already used on this device"

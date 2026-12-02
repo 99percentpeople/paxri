@@ -2,7 +2,7 @@ use crate::output;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use paxri_control::{
-    Command, Direction, Forward, PeerForward, listen_address, request, tcp_target,
+    Command, Direction, Forward, ForwardProtocol, PeerForward, forward_target, listen_address, request,
 };
 use std::{
     io::{self, IsTerminal, Write},
@@ -43,18 +43,41 @@ pub struct Rule {
     /// Listening IP and port, or a loopback port
     #[arg(long, value_parser = listen_address)]
     listen: SocketAddr,
-    /// Listen on the peer and forward connections to a TCP target on this device
+    /// Listen on the peer and forward to a target on this device
     #[arg(long)]
     remote: bool,
     /// Destination host:port, or a loopback port
-    #[arg(long, value_parser = tcp_target)]
+    #[arg(long, value_parser = forward_target)]
     target: String,
+    /// Port protocol: tcp or udp. New rules default to tcp; edits keep the current protocol
+    #[arg(long, value_name = "tcp|udp")]
+    protocol: Option<ForwardProtocol>,
 }
 
 impl ForwardAction {
-    pub async fn run(self, ipc: &Path, owner: Option<String>) -> Result<()> {
+    pub async fn run(mut self, ipc: &Path, owner: Option<String>) -> Result<()> {
         let edit = matches!(self, Self::Edit(_));
         let enabled = matches!(self, Self::Resume { .. });
+        if let Self::Add(rule) | Self::Edit(rule) = &mut self
+            && let Some(protocol) = rule.protocol
+        {
+            if !edit && protocol == ForwardProtocol::Tcp {
+                rule.protocol = None;
+            } else {
+                let status = request(ipc, Command::Status).await?;
+                if protocol == ForwardProtocol::Udp {
+                    anyhow::ensure!(status.udp_forwarding, "Update the local gateway to use UDP forwarding");
+                } else {
+                    let owner_supports_udp = match owner.as_deref() {
+                        Some(owner) => status.peer_capabilities.get(status.resolve_peer(owner)?.0)
+                            .is_some_and(|caps| caps.udp_forwarding),
+                        None => true,
+                    };
+                    // Older owners only have TCP rules and reject the optional protocol field.
+                    if !status.udp_forwarding || !owner_supports_udp { rule.protocol = None; }
+                }
+            }
+        }
         if let Self::List { json } = self {
             anyhow::ensure!(owner.is_none(), "List shows rules from all online owners");
             let status = request(ipc, Command::ListForwards).await?;
@@ -82,6 +105,7 @@ impl ForwardAction {
                         .map(|n| n.trim().to_owned())
                         .filter(|n| !n.is_empty());
                     PeerForward::Edit {
+                        protocol: args.protocol,
                         id: args.id,
                         name,
                         target: args.target,
@@ -119,6 +143,7 @@ impl ForwardAction {
                     .map(|n| n.trim().to_owned())
                     .filter(|n| !n.is_empty());
                 let rule = Forward {
+                    protocol: args.protocol,
                     name,
                     listen: args.listen,
                     peer: args.peer.context("Specify the paired device with --peer")?,
