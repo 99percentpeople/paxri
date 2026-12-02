@@ -2,7 +2,7 @@
 mod replay;
 
 use super::*;
-use paxri_terminal::managed::{self as protocol, Key, Request};
+use paxri_terminal::managed::{self as protocol, Forwards, Key, Request};
 use std::{
     collections::BTreeMap,
     sync::{Mutex, Weak},
@@ -23,7 +23,17 @@ struct History {
     viewer: Option<mpsc::Sender<Vec<u8>>>,
 }
 
+struct Viewer {
+    history: Vec<u8>,
+    output: mpsc::Receiver<Vec<u8>>,
+    replaced: watch::Receiver<()>,
+    #[cfg(unix)]
+    connections: Option<forwarding::Connections>,
+}
+
 struct Entry {
+    #[cfg(unix)]
+    forwarding: Mutex<Option<forwarding::Host>>,
     history: Mutex<History>,
     pty: Weak<Session>,
     attachment: watch::Sender<()>,
@@ -88,6 +98,7 @@ impl Registry {
         host: &Terminals,
         owner: OwnerKey,
         size: Size,
+        forwards: Forwards,
     ) -> Result<Arc<Entry>> {
         size.validate()?;
         anyhow::ensure!(
@@ -108,6 +119,14 @@ impl Registry {
         let mut config = host.config.clone();
         let keep_alive = self.session_keep_alive.clone();
         let cmd = command_for(None, &host.tools, &owner.0).await?;
+        #[cfg(unix)]
+        let (cmd, forwarding) = {
+            let mut cmd = cmd;
+            let forwarding = if forwards.enabled() { Some(forwarding::Host::prepare(forwards, &mut cmd).await?) } else { None };
+            (cmd, forwarding)
+        };
+        #[cfg(not(unix))]
+        anyhow::ensure!(!forwards.enabled(), "This gateway does not host terminal forwarding");
         let cfg = config.clone();
         let peer = owner.0.clone();
         let (pty, output) = tokio::task::spawn_blocking(move || {
@@ -121,6 +140,8 @@ impl Registry {
         let (finished, done) = watch::channel(false);
         let entry = Arc::new(Entry {
             history: Mutex::default(),
+            #[cfg(unix)]
+            forwarding: Mutex::new(forwarding),
             pty: Arc::downgrade(&pty),
             attachment: watch::channel(()).0,
             stop,
@@ -175,9 +196,11 @@ impl Registry {
     pub(crate) async fn serve(
         self: &Arc<Self>,
         host: &Terminals,
-        peer: String,
+        session: impl paxri_core::PeerSession,
+        stream_slots: Arc<Semaphore>,
         mut stream: impl AsyncRead + AsyncWrite + Unpin,
     ) -> Result<()> {
+        let peer = session.peer_id();
         let request: Request = timeout(STREAM_TIMEOUT, protocol::read(&mut stream)).await??;
         let find = |key| {
             self.entries
@@ -187,13 +210,18 @@ impl Registry {
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("Session has ended"))
         };
+        if !is_paired(&host.config.borrow(), &peer) {
+            let denied = Err::<(), _>("Device is no longer paired");
+            return timeout(STREAM_TIMEOUT, protocol::write(&mut stream, &denied)).await?;
+        }
+        if let Request::Forwarding(key) = request {
+            let features = find(key).map(|entry| entry.forwarding_features()).map_err(|e| e.to_string());
+            return timeout(STREAM_TIMEOUT, protocol::write(&mut stream, &features)).await?;
+        }
         let mut attachment = None;
         let result: Result<Vec<Key>> = async {
-            anyhow::ensure!(
-                is_paired(&host.config.borrow(), &peer),
-                "Device is no longer paired"
-            );
             match request {
+                Request::Forwarding(_) => unreachable!(),
                 Request::List => {
                     return Ok(self
                         .entries
@@ -210,31 +238,68 @@ impl Registry {
                     let mut done = entry.finished.clone();
                     done.wait_for(|&finished| finished).await?;
                 }
-                Request::Create(key, size) => {
-                    attachment = Some(self.create(host, (peer.clone(), key), size).await?)
-                }
-                Request::Attach(key, size) => {
-                    let entry = find(key)?;
-                    if let Some(pty) = entry.pty.upgrade() {
-                        pty.resize(size.validate()?.into());
+                Request::Create(key, size) | Request::CreateForwarded(key, size, _) |
+                Request::Attach(key, size) | Request::AttachForwarded(key, size, _) => {
+                    let forwards = match request {
+                        Request::CreateForwarded(_, _, forwards) | Request::AttachForwarded(_, _, forwards) => forwards,
+                        _ => Forwards::default(),
+                    };
+                    size.validate()?;
+                    let replay = matches!(request, Request::Attach(..) | Request::AttachForwarded(..));
+                    let entry = if replay {
+                        find(key)?
+                    } else {
+                        self.create(host, (peer.clone(), key), size, forwards).await?
+                    };
+                    let viewer = entry.subscribe(forwards)?;
+                    if replay && let Some(pty) = entry.pty.upgrade() {
+                        pty.resize(size.into());
                     }
-                    attachment = Some(entry);
+                    attachment = Some((entry, viewer, replay));
                 }
             }
             Ok(Vec::new())
         }
         .await;
-        protocol::write(&mut stream, &result.map_err(|e| e.to_string())).await?;
-        if let Some(entry) = attachment {
-            entry
-                .attach(stream, matches!(request, Request::Attach(..)))
-                .await?;
+        timeout(STREAM_TIMEOUT, protocol::write(&mut stream, &result.map_err(|e| e.to_string()))).await??;
+        if let Some((entry, viewer, replay)) = attachment {
+            #[cfg(unix)]
+            let (viewer, connections) = {
+                let mut viewer = viewer;
+                let connections = viewer.connections.take();
+                (viewer, connections)
+            };
+            let side_channels = async {
+                #[cfg(unix)]
+                if let Some(connections) = connections {
+                    let mut done = entry.finished.clone();
+                    tokio::select! {
+                        _ = connections.serve(session, stream_slots) => {}
+                        _ = done.wait_for(|finished| *finished) => {}
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = (session, stream_slots);
+                std::future::pending::<Result<()>>().await
+            };
+            tokio::select! {
+                biased;
+                result = entry.attach(stream, replay, viewer) => result?,
+                result = side_channels => result?,
+            }
         }
         Ok(())
     }
 }
 
 impl Entry {
+    fn forwarding_features(&self) -> protocol::ForwardingFeatures {
+        #[cfg(unix)]
+        { self.forwarding.lock().unwrap().as_ref().map(forwarding::Host::features).unwrap_or_default() }
+        #[cfg(not(unix))]
+        { Default::default() }
+    }
+
     async fn publish(&self, bytes: Vec<u8>) {
         let viewer = {
             let mut h = self.history.lock().unwrap();
@@ -251,26 +316,38 @@ impl Entry {
 
     fn finish(&self, code: u32) {
         let mut h = self.history.lock().unwrap();
+        #[cfg(unix)]
+        self.forwarding.lock().unwrap().take();
         h.exit = Some(code);
         h.viewer = None;
     }
 
-    async fn attach(
-        &self,
-        stream: impl AsyncRead + AsyncWrite + Unpin,
-        replay: bool,
-    ) -> Result<()> {
+    fn subscribe(&self, forwards: Forwards) -> Result<Viewer> {
+        let mut history = self.history.lock().unwrap();
+        #[cfg(unix)]
+        let connections = match &*self.forwarding.lock().unwrap() {
+            Some(host) => Some(host.attach(forwards)?),
+            None if forwards.enabled() => bail!("This shell was created without forwarding. Start a new shell with the requested options."),
+            None => None,
+        };
+        #[cfg(not(unix))]
+        anyhow::ensure!(!forwards.enabled(), "This gateway does not host terminal forwarding");
+        self.attachment.send_replace(());
+        let (sender, output) = mpsc::channel(OUTPUT_QUEUE_SIZE);
+        if history.exit.is_none() {
+            history.viewer = Some(sender);
+        }
+        Ok(Viewer {
+            history: history.bytes.snapshot(), output, replaced: self.attachment.subscribe(),
+            #[cfg(unix)]
+            connections,
+        })
+    }
+
+    async fn attach(&self, stream: impl AsyncRead + AsyncWrite + Unpin, replay: bool, viewer: Viewer) -> Result<()> {
+        let Viewer { history, mut output, mut replaced, .. } = viewer;
         let (mut reader, mut writer) = tokio::io::split(stream);
         let (acknowledge, mut probes) = mpsc::channel(1);
-        let (history, mut output, mut replaced) = {
-            let mut h = self.history.lock().unwrap();
-            self.attachment.send_replace(());
-            let (viewer, output) = mpsc::channel(OUTPUT_QUEUE_SIZE);
-            if h.exit.is_none() {
-                h.viewer = Some(viewer);
-            }
-            (h.bytes.snapshot(), output, self.attachment.subscribe())
-        };
         let send = async {
             if replay {
                 writer.write_u32(history.len() as u32).await?;
@@ -336,6 +413,8 @@ mod tests {
     fn entry() -> Arc<Entry> {
         Arc::new(Entry {
             history: Mutex::default(),
+            #[cfg(unix)]
+            forwarding: Mutex::default(),
             pty: Weak::new(),
             attachment: watch::channel(()).0,
             stop: watch::channel(false).0,
@@ -346,7 +425,7 @@ mod tests {
     fn viewer(entry: &Arc<Entry>) -> DuplexStream {
         let (stream, host) = duplex(16);
         let entry = entry.clone();
-        tokio::spawn(async move { entry.attach(host, true).await.unwrap() });
+        tokio::spawn(async move { entry.attach(host, true, entry.subscribe(Forwards::default()).unwrap()).await.unwrap() });
         stream
     }
 

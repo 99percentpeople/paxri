@@ -1785,6 +1785,17 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    fn activate_from_launcher(&self, token: &str) {
+        if !token.is_empty() {
+            let state = self.borrow();
+            if let Some(activation) = &state.globals.activation {
+                activation.activate(token.to_owned(), &state.surface);
+                return;
+            }
+        }
+        self.activate();
+    }
+
     fn request_attention(&self) {}
 
     fn is_active(&self) -> bool {

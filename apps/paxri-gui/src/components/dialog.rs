@@ -55,12 +55,14 @@ impl Dialog {
             .find(|w| w.read(cx).is_ok_and(|d| d.owner == owner && matches(d)))
     }
 
+    pub(crate) fn modal_child(owner: AnyWindowHandle, cx: &App) -> Option<WindowHandle<Self>> {
+        Self::child_of(owner, cx, |dialog| dialog.mode == DialogMode::Modal)
+    }
+
     /// A dialog blocks input only in its owning workspace. Other windows stay interactive.
     pub(crate) fn guard_owner(content: impl IntoElement, owner: &Window, ui: Ui, cx: &App) -> Div {
         let root = div().relative().size_full().child(content);
-        let Some(child) =
-            Self::child_of(owner.window_handle(), cx, |d| d.mode == DialogMode::Modal)
-        else {
+        let Some(child) = Self::modal_child(owner.window_handle(), cx) else {
             return root;
         };
         let activate = move |w: &mut Window, cx: &mut App| {
@@ -116,7 +118,7 @@ impl Dialog {
         // open_window draws synchronously. Finish the originating control's update first.
         parent.defer(cx, move |parent, cx| {
             let owner = parent.window_handle();
-            if let Some(existing) = Self::child_of(owner, cx, |d| d.mode == DialogMode::Modal)
+            if let Some(existing) = Self::modal_child(owner, cx)
                 .or_else(|| Self::child_of(owner, cx, |d| d.title == title))
             {
                 let _ = existing.update(cx, |_, w, _| w.activate_window());
@@ -172,10 +174,7 @@ impl Dialog {
                     cx.on_release(move |_, cx| {
                         cx.defer(move |cx| {
                             let _ = owner.update(cx, |_, w, cx| {
-                                if mode == DialogMode::Modal
-                                    && Self::child_of(owner, cx, |d| d.mode == DialogMode::Modal)
-                                        .is_none()
-                                {
+                                if mode == DialogMode::Modal && Self::modal_child(owner, cx).is_none() {
                                     #[cfg(windows)]
                                     enable_owner(w, true);
                                     w.activate_window();

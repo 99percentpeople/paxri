@@ -8,7 +8,7 @@ use tokio::{runtime::Handle, task::JoinHandle};
 
 pub use pty::Output;
 use paxri_ui::terminal::lifecycle::StreamEnd;
-use wire::managed::{Key, Request};
+use wire::managed::{ForwardingFeatures, Key, Request};
 
 pub enum SessionEvent {
     HostConfirmed,
@@ -72,6 +72,7 @@ impl Session {
         peer: &str,
         key: Key,
         attach: bool,
+        forwarding: ForwardingFeatures,
         ipc: Option<&Path>,
         runtime: &Handle,
     ) -> (Self, Receiver<SessionEvent>) {
@@ -100,7 +101,24 @@ impl Session {
                 } else {
                     Request::Create(key, size.into())
                 };
-                let (mut stream, _) = tokio::select! {
+                let open = async {
+                    let forwarding = if attach && forwarding.enabled() {
+                        let original = paxri_control::terminal_forwarding_features(&address, peer.clone(), key).await?;
+                        forwarding.intersection(original)
+                    } else {
+                        forwarding
+                    };
+                    if forwarding.enabled() {
+                        let (stream, lease) = paxri_cli::terminal_forwarding::connect(
+                            &address, peer.clone(), key, size.into(), attach, forwarding.agent, forwarding.x11,
+                        ).await?;
+                        Ok((stream, Some(lease)))
+                    } else {
+                        let (stream, _) = paxri_control::managed_terminal(&address, peer.clone(), request).await?;
+                        anyhow::Ok((stream, None))
+                    }
+                };
+                let (mut stream, _forwarding) = tokio::select! {
                     biased;
                     _ = &mut stop => {
                         if attach {
@@ -108,7 +126,7 @@ impl Session {
                         }
                         return Ok(0);
                     }
-                    res = paxri_control::managed_terminal(&address, peer.clone(), request) => res?,
+                    res = open => res?,
                 };
                 let _ = output.send(SessionEvent::HostConfirmed).await;
                 let history = tokio::select! {
@@ -211,7 +229,7 @@ mod tests {
         let ipc = std::path::PathBuf::from(dir.path().file_name().unwrap());
         let gateway = ControlListener::bind(&ipc).await?;
         let (mut session, _output) =
-            Session::start("pi", Key::new(1)?, false, Some(&ipc), &Handle::current());
+            Session::start("pi", Key::new(1)?, false, ForwardingFeatures::default(), Some(&ipc), &Handle::current());
         let quiet = Duration::from_millis(50);
         assert!(timeout(quiet, gateway.accept()).await.is_err());
 

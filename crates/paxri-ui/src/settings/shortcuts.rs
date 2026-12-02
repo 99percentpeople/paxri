@@ -93,6 +93,7 @@ pub fn features_group(
     );
 
     let terminal_bell = controls.terminal_bell;
+    let on_bell = change.clone();
     let bell_description = if cfg!(target_os = "android") {
         "Play the system notification sound when a program rings the bell."
     } else {
@@ -106,8 +107,26 @@ pub fn features_group(
             bell_description,
             "bel alert sound beep icon",
         ),
-        ui.switch("terminal-bell", terminal_bell, move |on, w, cx| change(GuiChange::TerminalBell(*on), w, cx)),
+        ui.switch("terminal-bell", terminal_bell, move |on, w, cx| on_bell(GuiChange::TerminalBell(*on), w, cx)),
     );
 
+    #[cfg(not(target_os = "android"))]
+    {
+        let on_x11 = change.clone();
+        group.grouped_setting(
+            "Features",
+            catalog::X11_FORWARDING,
+            ui.switch("terminal-x11-forwarding", controls.x11_forwarding, move |on, w, cx| {
+                on_x11(GuiChange::X11Forwarding(*on), w, cx)
+            }),
+        );
+        group.grouped_setting(
+            "Features",
+            catalog::SSH_AGENT_FORWARDING,
+            ui.switch("terminal-ssh-agent-forwarding", controls.ssh_agent_forwarding, move |on, w, cx| {
+                change(GuiChange::SshAgentForwarding(*on), w, cx)
+            }),
+        );
+    }
     group
 }

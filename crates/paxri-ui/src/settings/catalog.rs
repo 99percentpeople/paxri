@@ -21,6 +21,19 @@ pub const TERMINAL_CONTROLS: SettingsSection =
 pub const SHORTCUTS: SettingsSection =
     SettingsSection::new(SettingsTable::Named("gui.controls.shortcuts"), "Keyboard shortcuts", Icon::Terminal);
 
+pub const X11_FORWARDING: SettingSpec = SettingSpec::new(
+    "x11_forwarding",
+    "X11 forwarding",
+    "Show graphical programs from supported remote shells on this desktop.",
+    "display X server VcXsrv XQuartz",
+);
+pub const SSH_AGENT_FORWARDING: SettingSpec = SettingSpec::new(
+    "ssh_agent_forwarding",
+    "SSH agent forwarding",
+    "Let programs in supported remote shells request signatures from your local SSH agent.",
+    "authentication SSH_AUTH_SOCK",
+);
+
 pub fn page_for(section: SettingsSection) -> SettingsSection {
     if section == TERMINAL_CONTROLS || section == SHORTCUTS {
         return TERMINAL_CONTROLS;

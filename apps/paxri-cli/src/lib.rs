@@ -13,6 +13,7 @@ pub mod gateway;
 mod management;
 mod output;
 mod shell;
+pub use shell::forwarding as terminal_forwarding;
 mod status;
 mod stdio;
 use management::{ForwardAction, PairAction};
@@ -79,6 +80,8 @@ pub enum Command {
     Shell {
         /// Paired device name, full ID or unique ID prefix
         peer: String,
+        #[command(flatten)]
+        options: shell::Options,
     },
     /// Run a command on a paired device and return its exit status
     #[command(
@@ -248,7 +251,7 @@ async fn dispatch(command: Command, selected: Option<PathBuf>) -> Result<u32> {
         Command::BootGateway { .. } => unreachable!(),
         Command::Gateway { .. } => unreachable!(),
         Command::Cp(args) => return args.run(&ipc).await,
-        Command::Shell { peer } => return shell::run(&ipc, peer, None).await,
+        Command::Shell { peer, options } => return shell::run(&ipc, peer, None, options).await,
         Command::Exec { peer, script, argv, pipe } => {
             use paxri_control::terminal::exec::Invocation;
             let command = match script {
@@ -264,7 +267,7 @@ async fn dispatch(command: Command, selected: Option<PathBuf>) -> Result<u32> {
             if pipe {
                 return shell::pipe(&ipc, peer, command).await;
             }
-            return shell::run(&ipc, peer, Some(command)).await;
+            return shell::run(&ipc, peer, Some(command), Default::default()).await;
         }
         Command::Connect { peer, target } => {
             connect_stdio(&ipc, peer, target).await?;

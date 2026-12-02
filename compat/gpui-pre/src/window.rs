@@ -6464,6 +6464,11 @@ impl Window {
         self.platform_window.activate();
     }
 
+    /// Activate an existing window using the new launch's desktop activation token or startup ID.
+    pub fn activate_window_from_launcher(&self, token: &str) {
+        self.platform_window.activate_from_launcher(token);
+    }
+
     /// Requests that the operating system draw attention to this window.
     pub fn request_attention(&self) {
         self.platform_window.request_attention();

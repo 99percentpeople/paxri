@@ -16,6 +16,8 @@ The device page refreshes **Upload**, **Download**, and **Latency** about once p
 
 To measure application echo time between two nodes, use `paxri probe listen` and `paxri probe connect`. Pass `--relay-only` when measuring relay performance. Use `--no-relay` to test an IP-only route with a known peer ticket. Set `RUST_LOG=iroh::net_report=debug,iroh::socket::remote_map=debug` for detailed native diagnostics.
 
+X11 and SSH agent forwarding use a stream per socket on the terminal's existing peer connection, including when the path uses a relay. The remote X11 proxy listens on loopback. The **X11 forwarding** terminal setting and `paxri shell -X` use the same route. The **SSH agent forwarding** setting and `paxri shell -A` use the same agent route. A Windows initiating gateway reaches its X server over loopback and its SSH agent through a local named pipe. [Using a paired device](../README.md#use-a-paired-device)
+
 ## Public relay and UDP discovery
 
 With the default public relays, each gateway measures three authenticated ping/pong exchanges to each reachable candidate and ranks them by median RTT. It periodically rechecks the ranking, keeps the current home when latencies are close, and checks sooner on disconnect or network change. A peer that is already online can exchange fresh tickets over its shared connection. A configured `native.relay_url` selects a private relay and limits discovery to that relay.

@@ -870,6 +870,23 @@ impl PlatformWindow for WindowsWindow {
             .detach();
     }
 
+    fn activate_from_launcher(&self, _token: &str) {
+        let window = self.0.clone();
+        self.0.executor.spawn(async move {
+            // ShowWindow can send activation messages back to GPUI. Run after the current update.
+            unsafe {
+                let owner = GetAncestor(window.hwnd, GA_ROOTOWNER);
+                if owner != window.hwnd && IsIconic(owner).as_bool() {
+                    let _ = ShowWindow(owner, SW_RESTORE);
+                }
+                if IsIconic(window.hwnd).as_bool() {
+                    let _ = ShowWindow(window.hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(window.hwnd);
+            }
+        }).detach();
+    }
+
     fn request_attention(&self) {
         if self.is_active() {
             return;

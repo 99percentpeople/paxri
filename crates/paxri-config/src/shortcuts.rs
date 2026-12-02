@@ -223,6 +223,10 @@ pub struct TerminalControls {
     pub remote_clipboard: bool,
     pub clickable_links: bool,
     pub terminal_bell: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub x11_forwarding: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ssh_agent_forwarding: bool,
     pub shortcuts: BTreeMap<TerminalAction, Shortcut>,
 }
 
@@ -232,6 +236,8 @@ impl Default for TerminalControls {
             remote_clipboard: true,
             clickable_links: true,
             terminal_bell: true,
+            x11_forwarding: false,
+            ssh_agent_forwarding: false,
             shortcuts: BTreeMap::new(),
         }
     }

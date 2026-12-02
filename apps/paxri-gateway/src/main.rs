@@ -722,6 +722,7 @@ async fn handle_client(
     if let Command::ManagePeerForward { owner: peer, .. }
     | Command::Connect { peer, .. }
     | Command::ManagedTerminal { peer, .. }
+    | Command::ForwardedTerminal { peer, .. }
     | Command::OpenTerminal { peer, .. }
     | Command::Exec { peer, .. }
     | Command::ExecPipe { peer, .. }
@@ -913,9 +914,18 @@ async fn handle_client(
             };
             paxri_control::respond(&mut socket, result).await
         }
-        Command::ManagedTerminal { peer, action } => {
+        command @ (Command::ManagedTerminal { .. } | Command::ForwardedTerminal { .. }) => {
             use paxri_core::PeerSession;
             use paxri_terminal::managed::{self, Request};
+            use tokio::io::AsyncReadExt;
+            let (peer, action, local) = match command {
+                Command::ManagedTerminal { action: Request::CreateForwarded(..) | Request::AttachForwarded(..), .. } =>
+                    return paxri_control::respond::<()>(&mut socket, Err(anyhow::anyhow!("Forwarding requires a local attachment"))).await,
+                Command::ManagedTerminal { peer, action } => (peer, action, None),
+                Command::ForwardedTerminal { peer, key, size, attach, local } =>
+                    (peer, if attach { Request::Attach(key, size) } else { Request::Create(key, size) }, Some(local)),
+                _ => unreachable!(),
+            };
             let (transport, access) = {
                 let state = gateway.lock().await;
                 let access = state.transport.online_session(&peer).and_then(|session| {
@@ -924,17 +934,27 @@ async fn handle_client(
                         anyhow::bail!("Update the remote gateway to use managed terminal sessions");
                     }
                     let permit = state.streams.clone().try_acquire_owned().context("gateway stream limit reached")?;
-                    Ok((session, permit))
+                    let caps = state.device_info.borrow().get(&session.peer_id()).map(|info| info.capabilities).unwrap_or_default();
+                    let (action, lease) = if let Some(local) = local {
+                        anyhow::ensure!(caps.terminal_forwarding, "The peer does not advertise terminal forwarding. Use an updated Unix gateway.");
+                        let (forwards, lease) = state.reverse_routes.shell(&session.peer_id(), local)?;
+                        let action = match action {
+                            Request::Create(key, size) => Request::CreateForwarded(key, size, forwards),
+                            Request::Attach(key, size) => Request::AttachForwarded(key, size, forwards),
+                            _ => unreachable!(),
+                        };
+                        (action, Some(lease))
+                    } else { (action, None) };
+                    Ok((session, permit, action, lease, caps))
                 });
                 (state.transport.clone(), access)
             };
             drop(management_slot);
-            let (session, _permit) = match access {
+            let (session, _permit, action, _forwarding_lease, caps) = match access {
                 Ok(result) => result,
                 Err(e) => return paxri_control::respond::<()>(&mut socket, Err(e)).await,
             };
             if matches!(action, Request::List) {
-                use tokio::io::AsyncReadExt;
                 let id = session.peer_id();
                 let result = tokio::select! {
                     keys = managed::list(transport.as_ref(), &id) => keys,
@@ -942,7 +962,23 @@ async fn handle_client(
                 };
                 return paxri_control::respond(&mut socket, result).await;
             }
-            let (mut stream, keys) = match managed::request(session.clone(), action).await {
+            if let Request::Forwarding(key) = action {
+                if !caps.terminal_forwarding_info {
+                    return paxri_control::respond(&mut socket, Ok(managed::ForwardingFeatures::default())).await;
+                }
+                let id = session.peer_id();
+                let result = tokio::select! {
+                    features = managed::forwarding_features(transport.as_ref(), &id, key) => features,
+                    _ = socket.read_u8() => return Ok(()),
+                };
+                return paxri_control::respond(&mut socket, result).await;
+            }
+            let opened = tokio::select! {
+                biased;
+                _ = socket.read_u8() => return Ok(()),
+                result = managed::request(session.clone(), action) => result,
+            };
+            let (mut stream, keys) = match opened {
                 Ok(result) => result,
                 Err(error) => {
                     if error.is::<tokio::time::error::Elapsed>() {
@@ -952,7 +988,7 @@ async fn handle_client(
                 }
             };
             paxri_control::respond(&mut socket, Ok(keys)).await?;
-            if matches!(action, Request::Create(..) | Request::Attach(..)) {
+            if matches!(action, Request::Create(..) | Request::Attach(..) | Request::CreateForwarded(..) | Request::AttachForwarded(..)) {
                 let (mut read, mut write) = tokio::io::split(&mut stream);
                 let (mut input, mut output) = tokio::io::split(socket);
                 tokio::select! {

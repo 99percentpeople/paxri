@@ -925,6 +925,26 @@ enum WmHintPropertyState {
 }
 
 impl X11Window {
+    fn request_activation(&self, source: u32, timestamp: u32) {
+        let data = [source, timestamp, 0, 0, 0];
+        let message = xproto::ClientMessageEvent::new(
+            32,
+            self.0.x_window,
+            self.0.state.borrow().atoms._NET_ACTIVE_WINDOW,
+            data,
+        );
+        self.0
+            .xcb
+            .send_event(
+                false,
+                self.0.state.borrow().x_root_window,
+                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                message,
+            )
+            .log_err();
+        xcb_flush(&self.0.xcb);
+    }
+
     pub fn new(
         handle: AnyWindowHandle,
         client: X11ClientStatePtr,
@@ -1492,23 +1512,14 @@ impl PlatformWindow for X11Window {
     }
 
     fn activate(&self) {
-        let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
-        let message = xproto::ClientMessageEvent::new(
-            32,
-            self.0.x_window,
-            self.0.state.borrow().atoms._NET_ACTIVE_WINDOW,
-            data,
-        );
-        self.0
-            .xcb
-            .send_event(
-                false,
-                self.0.state.borrow().x_root_window,
-                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
-                message,
-            )
-            .log_err();
-        xcb_flush(&self.0.xcb);
+        self.request_activation(1, xproto::Time::CURRENT_TIME.into());
+    }
+
+    fn activate_from_launcher(&self, startup_id: &str) {
+        let timestamp = startup_id.rsplit_once("_TIME")
+            .and_then(|(_, time)| time.parse().ok())
+            .unwrap_or_else(|| xproto::Time::CURRENT_TIME.into());
+        self.request_activation(2, timestamp);
     }
 
     fn request_attention(&self) {

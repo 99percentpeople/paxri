@@ -286,6 +286,9 @@ impl Workspace {
         let dashboard = self.dashboard.read(cx);
         let runtime = dashboard.runtime.clone();
         let ipc = dashboard.active_address();
+        let supports_forwarding = dashboard.status.as_ref()
+            .and_then(|s| s.peer_capabilities.get(peer.as_ref()))
+            .is_some_and(|caps| caps.terminal_forwarding);
         let connection_id = dashboard
             .status
             .as_ref()
@@ -295,6 +298,7 @@ impl Workspace {
             &peer,
             key,
             attach,
+            supports_forwarding,
             connection_id,
             &runtime,
             ipc.as_deref(),

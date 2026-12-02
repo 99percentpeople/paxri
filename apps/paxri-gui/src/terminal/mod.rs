@@ -101,6 +101,7 @@ pub struct Terminal {
     pub(super) bell: Entity<BellState>,
     peer: String,
     key: paxri_control::terminal::managed::Key,
+    supports_forwarding: bool,
     ipc: Option<PathBuf>,
     runtime: tokio::runtime::Handle,
     emulator: Emulator,
@@ -153,6 +154,7 @@ impl Terminal {
         peer: &str,
         key: paxri_control::terminal::managed::Key,
         attach: bool,
+        supports_forwarding: bool,
         connection_id: u64,
         runtime: &tokio::runtime::Handle,
         ipc: Option<&Path>,
@@ -178,6 +180,7 @@ impl Terminal {
                 bell: cx.new(|_| BellState::default()),
                 peer,
                 key,
+                supports_forwarding,
                 ipc,
                 runtime,
                 emulator,
@@ -219,10 +222,16 @@ impl Terminal {
     }
 
     fn spawn_stream(&mut self, attach: bool, generation: u64, cx: &mut Context<Self>) {
+        let controls = crate::theme::terminal_controls(cx);
+        let forwarding = paxri_control::terminal::managed::ForwardingFeatures {
+            x11: self.supports_forwarding && controls.x11_forwarding,
+            agent: self.supports_forwarding && controls.ssh_agent_forwarding,
+        };
         let (mut session, events) = Session::start(
             &self.peer,
             self.key,
             attach,
+            forwarding,
             self.ipc.as_deref(),
             &self.runtime,
         );

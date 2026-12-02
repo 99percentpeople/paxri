@@ -10,7 +10,9 @@ pub fn observe_window_focus<V: 'static>(
 ) {
     let tab = fallback.clone();
     cx.observe_window_activation(window, move |_, window, cx| {
-        if !window.is_window_active() {
+        if window.is_window_active() {
+            crate::instance::remember(window.window_handle(), cx);
+        } else {
             // GPUI preserves logical focus across native window switches.
             if window
                 .context_stack()

@@ -17,6 +17,7 @@ use paxri_ui::components::directory::{DeviceFilters, SessionFilters};
 use paxri_ui::connections::ConnectionHistory;
 mod chrome;
 mod components;
+mod instance;
 #[cfg(windows)]
 use paxri_ui::ime;
 mod pages;
@@ -608,12 +609,17 @@ fn main() -> anyhow::Result<()> {
 
     #[cfg(windows)]
     release_launch_console();
+    let runtime = tokio::runtime::Runtime::new().context("create desktop IPC runtime")?;
+    let Some(listener) = runtime.block_on(instance::start())? else {
+        return Ok(());
+    };
+    let (requests, activations) = async_channel::bounded(8);
+    let server = runtime.spawn(instance::serve(listener, requests));
     let ipc = options.gateway.ipc;
     let config = theme::offline_path(
         options.config.clone(),
         ipc.is_some() || paxri_control::ipc_from_env().is_some(),
     );
-    let runtime = tokio::runtime::Runtime::new().expect("create IPC runtime");
     let handle = runtime.handle().clone();
     #[cfg(not(windows))]
     let app = gpui_platform::application();
@@ -622,7 +628,11 @@ fn main() -> anyhow::Result<()> {
         gpui_windows::WindowsPlatform::new(false)
             .unwrap_or_else(|error| panic!("failed to initialize Windows platform: {error:#}")),
     ));
-    app.with_quit_mode(QuitMode::LastWindowClosed).run(move |cx: &mut App| {
+    let app = app.with_quit_mode(QuitMode::LastWindowClosed);
+    app.on_reopen(|cx| {
+        instance::activate("", cx);
+    });
+    app.run(move |cx: &mut App| {
         let motion = cx.background_executor().spawn(async { system_reduces_motion() });
         cx.spawn(async move |cx| {
             let reduced = motion.await;
@@ -632,7 +642,9 @@ fn main() -> anyhow::Result<()> {
         let dashboard = cx.new(|cx| Dashboard::new(ipc, options.config, config, handle, cx));
         Workspace::open_home(dashboard, cx).expect("open gateway window");
         cx.activate(true);
+        instance::listen(activations, cx);
     });
+    server.abort();
     Ok(())
 }
 

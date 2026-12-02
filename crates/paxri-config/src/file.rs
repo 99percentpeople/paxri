@@ -317,6 +317,16 @@ pub fn edit_gui(doc: &mut DocumentMut, change: GuiChange) -> Result<()> {
             "terminal_bell",
             Some(enabled.serialize(ser)?),
         ),
+        GuiChange::X11Forwarding(enabled) => (
+            subtable(gui, "controls")?,
+            "x11_forwarding",
+            Some(enabled.serialize(ser)?),
+        ),
+        GuiChange::SshAgentForwarding(enabled) => (
+            subtable(gui, "controls")?,
+            "ssh_agent_forwarding",
+            Some(enabled.serialize(ser)?),
+        ),
         GuiChange::Keybar(v) => {
             let keys = subtable(gui, "keybar")?;
             for (name, mut value) in [

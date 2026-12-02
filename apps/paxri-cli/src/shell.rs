@@ -4,6 +4,11 @@ use std::{io::IsTerminal, path::Path};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use paxri_control::terminal::{Frame, Size, exec::Invocation};
 mod capture;
+mod history;
+mod modes;
+pub mod forwarding;
+mod sessions;
+pub use sessions::Options;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -37,7 +42,11 @@ pub async fn pipe(ipc: &Path, peer: String, invocation: Invocation) -> Result<u3
     .await
 }
 
-pub async fn run(ipc: &Path, peer: String, invocation: Option<Invocation>) -> Result<u32> {
+pub async fn run(ipc: &Path, peer: String, invocation: Option<Invocation>, options: Options) -> Result<u32> {
+    if options.list {
+        sessions::list(ipc, &peer).await?;
+        return Ok(0);
+    }
     let console_output = std::io::stdout().is_terminal();
     let attached = std::io::stdin().is_terminal() && console_output;
     ensure!(
@@ -49,7 +58,11 @@ pub async fn run(ipc: &Path, peer: String, invocation: Option<Invocation>) -> Re
     } else {
         Size { rows: 24, cols: 80 }
     };
-    let socket = paxri_control::open_pty(ipc, peer, size, invocation).await?;
+    let managed_shell = invocation.is_none();
+    let (socket, replay, _forwarding) = match invocation {
+        Some(command) => (paxri_control::open_pty(ipc, peer.clone(), size, Some(command)).await?, Vec::new(), None),
+        None => options.open(ipc, &peer, size).await?,
+    };
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     #[cfg(unix)]
@@ -57,6 +70,7 @@ pub async fn run(ipc: &Path, peer: String, invocation: Option<Invocation>) -> Re
     let _mode = attached.then(platform::RawMode::enter).transpose()?;
     let (mut reader, mut writer) = tokio::io::split(socket);
     let (replies, mut terminal_replies) = tokio::sync::mpsc::channel(4);
+    let detached = std::cell::Cell::new(false);
     let send = async {
         if !attached {
             let mut input = crate::stdio::input()?;
@@ -81,6 +95,7 @@ pub async fn run(ipc: &Path, peer: String, invocation: Option<Invocation>) -> Re
         }
         let mut changes = platform::Resize::new()?;
         let mut input = platform::Input::new();
+        let mut escapes = sessions::Escapes::new();
         // The window may have changed while connecting.
         let mut current = platform::size()?;
         if current != size {
@@ -90,6 +105,15 @@ pub async fn run(ipc: &Path, peer: String, invocation: Option<Invocation>) -> Re
             let frame = tokio::select! {
                 data = input.next() => {
                     let Some(bytes) = data? else { return Ok(0); };
+                    if managed_shell {
+                        let (bytes, detach) = escapes.input(&bytes);
+                        if !bytes.is_empty() { Frame::Data(bytes).write(&mut writer).await?; }
+                        if detach {
+                            detached.set(true);
+                            return Ok(0);
+                        }
+                        continue;
+                    }
                     Frame::Data(bytes)
                 }
                 result = changes.next() => {
@@ -112,12 +136,25 @@ pub async fn run(ipc: &Path, peer: String, invocation: Option<Invocation>) -> Re
         };
         #[cfg(windows)]
         let mut pending = Vec::new();
+        let mut restore = history::Restore::default();
+        let mut modes = (managed_shell && attached).then(modes::ConsoleModes::default);
+        if !replay.is_empty() {
+            let replay = restore.history(&replay);
+            if let Some(modes) = &mut modes { modes.observe(&replay); }
+            #[cfg(unix)]
+            output.write_all(&replay).await?;
+            #[cfg(windows)]
+            windows::write_console(&mut output, &mut pending, &replay).await?;
+            output.flush().await?;
+        }
         loop {
             match Frame::read(&mut reader)
                 .await
                 .context("remote terminal disconnected")?
             {
                 Frame::Data(bytes) => {
+                    let bytes = restore.live(&bytes);
+                    if let Some(modes) = &mut modes { modes.observe(&bytes); }
                     if let Some(term) = &mut capture {
                         let reply = term.replies(&bytes);
                         if !reply.is_empty() {
@@ -143,7 +180,12 @@ pub async fn run(ipc: &Path, peer: String, invocation: Option<Invocation>) -> Re
         tokio::select! { biased; result = receive => result, result = send => result }
     };
     #[cfg(unix)]
-    return tokio::select! { result = session => result, _ = terminate.recv() => Ok(143), _ = hangup.recv() => Ok(129) };
+    let result = tokio::select! { result = session => result, _ = terminate.recv() => Ok(143), _ = hangup.recv() => Ok(129) };
     #[cfg(windows)]
-    session.await
+    let result = session.await;
+    drop(_mode);
+    if detached.get() {
+        eprintln!("Detached. List sessions with paxri shell {peer} --list.");
+    }
+    result
 }

@@ -18,6 +18,7 @@ pub use paxri_config::{
 };
 
 pub mod forwarding;
+pub mod shell_forwarding;
 pub use forwarding::{PeerForward, ForwardDirectory};
 pub use paxri_config::gui::{GuiChange, GuiSettings};
 pub use paxri_files as files;
@@ -89,6 +90,13 @@ pub enum Command {
         peer: String,
     },
     ManagedTerminal { peer: String, action: terminal::managed::Request },
+    ForwardedTerminal {
+        peer: String,
+        key: terminal::managed::Key,
+        size: terminal::Size,
+        attach: bool,
+        local: shell_forwarding::LocalForwards,
+    },
     OpenTerminal {
         peer: String,
         size: terminal::Size,
@@ -414,6 +422,11 @@ fn socket_name(path: &Path) -> Result<Name<'_>> {
     }
 }
 
+/// Connect to a local socket or named pipe without starting a gateway request.
+pub async fn connect_local(path: &Path) -> Result<ControlStream> {
+    Ok(Stream::connect(socket_name(path)?).await?)
+}
+
 pub struct ControlListener {
     listener: Listener,
     // Keep the advisory lock until after the listener has unlinked its socket.
@@ -444,7 +457,7 @@ impl ControlListener {
                 meta.is_dir()
                     && meta.uid() == rustix::process::geteuid().as_raw()
                     && meta.mode() & 0o027 == 0,
-                "IPC directory must be owned by the gateway account with mode 0700 or 0750: {}",
+                "IPC directory must be owned by the current account with mode 0700 or 0750: {}",
                 parent.display()
             );
             let mut lock_name = path.as_os_str().to_owned();
@@ -455,7 +468,7 @@ impl ControlListener {
                 .write(true)
                 .open(lock_name)?;
             lock.try_lock()
-                .context("another gateway owns this IPC address")?;
+                .context("another process owns this IPC address")?;
             match fs::symlink_metadata(path) {
                 Ok(meta) if meta.file_type().is_socket() => {
                     match tokio::time::timeout(
@@ -554,7 +567,7 @@ async fn begin<T: DeserializeOwned>(
     deadline: Duration,
 ) -> Result<(Stream, T)> {
     tokio::time::timeout(deadline, async {
-        let mut stream = Stream::connect(socket_name(path)?)
+        let mut stream = connect_local(path)
             .await
             .with_context(|| format!("connect to gateway at {}", path.display()))?;
         write(
@@ -655,6 +668,12 @@ pub async fn managed_terminal(path: &Path, peer: String, action: terminal::manag
         Duration::from_secs(25)
     };
     begin(path, Command::ManagedTerminal { peer, action }, deadline).await
+}
+
+pub async fn terminal_forwarding_features(path: &Path, peer: String, key: terminal::managed::Key) -> Result<terminal::managed::ForwardingFeatures> {
+    let command = Command::ManagedTerminal { peer, action: terminal::managed::Request::Forwarding(key) };
+    let (_, features) = begin(path, command, paxri_core::request::QUERY_TIMEOUT + DEADLINE).await?;
+    Ok(features)
 }
 
 /// Open a native interactive terminal. After the reply, IPC carries terminal frames directly.

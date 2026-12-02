@@ -47,6 +47,19 @@ mod mac {
         None
     }
 
+    pub(crate) fn restore_minimized(w: &Window) {
+        with_window(w, |window, _| {
+            if let Some(owner) = window.parentWindow()
+                && owner.isMiniaturized()
+            {
+                owner.deminiaturize(None);
+            }
+            if window.isMiniaturized() {
+                window.deminiaturize(None);
+            }
+        });
+    }
+
     // GPUI reports the active window as hovered on macOS, even after the pointer leaves it.
     pub fn pointer_over_window(w: &Window) -> bool {
         let Some(mtm) = MainThreadMarker::new() else {
@@ -176,6 +189,8 @@ mod mac {
 
 #[cfg(target_os = "macos")]
 pub use mac::hide_system_buttons;
+#[cfg(target_os = "macos")]
+pub(crate) use mac::restore_minimized;
 
 #[cfg(target_os = "macos")]
 pub(super) use mac::{

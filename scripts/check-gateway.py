@@ -235,6 +235,8 @@ sys.exit(37)
         os.write(fd, b"""v=kept; printf 'shell-pid=%s\\n' "$$"\r""")
         pid = int(read_until(fd, rb"shell-pid=(\d+)").group(1))
         key, = directory()
+        with managed({"Forwarding": key}) as (_, _, features):
+            assert features == {"agent": False, "x11": False}
         child.terminate()
         child.wait(10)
     assert Path(f"/proc/{pid}").exists()
@@ -1075,14 +1077,15 @@ def main():
     parser.add_argument("--unpair", action="store_true", help="revoke an online or offline device and its active forwards")
     parser.add_argument("--pairing-only", action="store_true", help="exercise expiring pairing codes, rotation and bilateral approval")
     parser.add_argument("--native-terminal", action="store_true", help="exercise a native PTY between two local Linux gateways")
+    parser.add_argument("--terminal-forwarding", action="store_true", help="test CLI reattachment, native X11 windows and SSH agent signatures on Linux")
     parser.add_argument("--session-tools", action="store_true", help="check the tool environment between two unprivileged gateways")
     parser.add_argument("--pipe-exec", action="store_true", help="check binary command I/O between two unprivileged gateways")
     parser.add_argument("--file-copy", action="store_true", help="copy files and directories between two isolated gateways")
     parser.add_argument("--forwarding", action="store_true", help="exercise shared forwarding and management from both endpoints")
     parser.add_argument("--lifecycle", action="store_true", help="exercise background launch, restart and stop")
     args = parser.parse_args()
-    if args.native_terminal and (not sys.platform.startswith("linux") or os.geteuid() == 0):
-        parser.error("--native-terminal requires a standard Linux user")
+    if (args.native_terminal or args.terminal_forwarding) and (not sys.platform.startswith("linux") or os.geteuid() == 0):
+        parser.error("these terminal checks require a standard Linux user")
     bins = args.bin_dir.resolve()
     suffix = ".exe" if os.name == "nt" else ""
     cli, gateway = (str(bins / (n + suffix)) for n in (args.client, "paxri-gateway"))
@@ -1132,8 +1135,11 @@ def main():
         def start(node):
             log = stack.enter_context((root / (node + ".log")).open("a+", encoding="utf-8"))
             env = None
-            if args.native_terminal:
+            if args.native_terminal or args.terminal_forwarding:
                 env = {**os.environ, "SHELL": "/bin/sh", "NO_COLOR": "1", "COLORTERM": ""}
+            if args.terminal_forwarding:
+                for name in ("SSH_AUTH_SOCK", "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"):
+                    env.pop(name, None)
             process = subprocess.Popen([gateway, "--no-relay", "--config", str(root / (node + ".toml")),
                                         "--key", str(root / (node + ".key")), "--ipc", ipc(node)], stderr=log, env=env)
 
@@ -1184,9 +1190,17 @@ endpoint_id="{keys['client']}"
 endpoint_id="{keys['host']}"
 ticket="{ticket}"
 '''
+        if args.terminal_forwarding:
+            client_config += "\n[gui.controls]\nssh_agent_forwarding=true\n"
         (root / "client.toml").write_text(client_config)
         direct, status = start("client")
         assert not status["forwards"] and not host["forwards"]
+        if args.terminal_forwarding:
+            wait("client", lambda s: s.get("peer_capabilities", {}).get("host", {}).get("terminal_forwarding"))
+            helper = Path(__file__).with_name("check-terminal-forwarding.py")
+            subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 800x600x24 -nolisten tcp -noreset",
+                            sys.executable, str(helper), cli, ipc("client"), str(root)], check=True, timeout=90)
+            return
         if args.session_tools:
             wait("client", lambda s: s["peer_connections"].get("host"))
             return check_session_tools(root, keys, call, cli)

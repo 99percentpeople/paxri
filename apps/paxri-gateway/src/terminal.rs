@@ -1,5 +1,6 @@
 //! Host paired terminal sessions and piped commands under the gateway account.
 pub(super) mod managed;
+pub(crate) mod forwarding;
 mod pipe;
 mod tools;
 pub(crate) use tools::SessionTools;
@@ -47,7 +48,8 @@ pub(super) fn capabilities() -> paxri_config::DeviceCapabilities {
     let shell = exec && std::path::Path::new(&CommandBuilder::new_default_prog().get_shell()).is_file();
     #[cfg(windows)]
     let shell = exec && windows::has_shell();
-    paxri_config::DeviceCapabilities { shell, exec, managed_terminals: shell, terminal_heartbeat: shell, forward_rules: Some(true), create_forward_rules: true }
+    let forwarding = cfg!(unix) && shell;
+    paxri_config::DeviceCapabilities { shell, exec, managed_terminals: shell, terminal_heartbeat: shell, terminal_forwarding: forwarding, terminal_forwarding_info: forwarding, forward_rules: Some(true), create_forward_rules: true }
 }
 
 pub(super) async fn watch_capabilities(transport: Arc<paxri_native::gateway::NativeTransport>) {

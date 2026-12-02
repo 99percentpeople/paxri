@@ -24,6 +24,50 @@ pub struct Key {
     pub nonce: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForwardingFeatures {
+    pub agent: bool,
+    pub x11: bool,
+}
+
+impl ForwardingFeatures {
+    pub fn enabled(self) -> bool { self.agent || self.x11 }
+
+    pub fn intersection(self, other: Self) -> Self {
+        Self { agent: self.agent && other.agent, x11: self.x11 && other.x11 }
+    }
+}
+
+/// Only per-attachment reverse route IDs and a substitute X11 cookie cross the peer connection.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Forwards {
+    pub agent: Option<paxri_core::reverse::ListenerId>,
+    pub x11: Option<X11Forward>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct X11Forward {
+    pub route: paxri_core::reverse::ListenerId,
+    pub cookie: Cookie,
+    pub screen: u16,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Cookie(pub [u8; 16]);
+
+impl std::fmt::Debug for Cookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<X11 cookie>")
+    }
+}
+
+impl Forwards {
+    pub fn enabled(self) -> bool {
+        self.agent.is_some() || self.x11.is_some()
+    }
+}
+
 impl Key {
     pub fn new(number: usize) -> Result<Self> {
         Ok(Self {
@@ -36,8 +80,11 @@ impl Key {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Request {
     List,
+    Forwarding(Key),
     Create(Key, Size),
     Attach(Key, Size),
+    CreateForwarded(Key, Size, Forwards),
+    AttachForwarded(Key, Size, Forwards),
     End(Key),
 }
 
@@ -97,9 +144,15 @@ pub async fn list<T: QueryTransport>(transport: &T, peer_id: &str) -> Result<Vec
     }).await
 }
 
-async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, action: Request) -> Result<(S, Vec<Key>)> {
+pub async fn forwarding_features<T: QueryTransport>(transport: &T, peer_id: &str, key: Key) -> Result<ForwardingFeatures> {
+    request::read_only(transport, peer_id, StreamKind::ManagedTerminal, |stream| async {
+        exchange(stream, Request::Forwarding(key)).await.map(|(_, features)| features)
+    }).await
+}
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin, T: DeserializeOwned>(mut stream: S, action: Request) -> Result<(S, T)> {
     write(&mut stream, &action).await?;
-    let reply: Result<Vec<Key>, String> = read(&mut stream)
+    let reply: Result<T, String> = read(&mut stream)
         .await.context("the peer gateway must support managed terminals")?;
     let keys = reply.map_err(Rejected)?;
     Ok((stream, keys))

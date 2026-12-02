@@ -13,3 +13,4 @@ This is the published `gpui-pre` 0.3.6 package (Zed `bcf6582ce3500df93a8a3936664
 - `src/window.rs` tracks the active pointing device across keyboard input so scrollbars can arbitrate touch and cursor hits.
 - `src/window.rs` and `src/scene.rs` support painting an overlay at an animated scale around an anchor. Layout, scrolling and input keep their final geometry during the transition.
 - Small controls can request a shorter horizontal drag threshold for the current touch contact without changing vertical scrolling or the thresholds of other controls.
+- Window activation can carry the desktop launcher’s token when bringing an existing window forward.

@@ -16,6 +16,7 @@ fn terminal_shortcuts_round_trip_and_conflicting_edits_preserve_the_file() {
     fs::write(&path, original).unwrap();
     let defaults = read_gui(&path).unwrap().controls;
     assert_eq!(defaults, TerminalControls::default());
+    assert!(!defaults.x11_forwarding && !defaults.ssh_agent_forwarding);
 
     let paste = TerminalAction::Paste;
     let change = defaults.rebind(paste, Some(Shortcut::from_keys(CTRL | ALT, "v").unwrap())).unwrap();
@@ -23,12 +24,15 @@ fn terminal_shortcuts_round_trip_and_conflicting_edits_preserve_the_file() {
     set_gui(&path, GuiChange::RemoteClipboard(false), false).unwrap();
     set_gui(&path, GuiChange::ClickableLinks(false), false).unwrap();
     set_gui(&path, GuiChange::TerminalBell(false), false).unwrap();
+    set_gui(&path, GuiChange::X11Forwarding(true), false).unwrap();
+    set_gui(&path, GuiChange::SshAgentForwarding(true), false).unwrap();
     let saved = read_gui(&path).unwrap().controls;
     assert_eq!(saved.resolve(CTRL | ALT, "v"), Some(paste));
     assert_eq!(saved.resolve(CTRL | SHIFT, "v"), None);
     assert!(!saved.remote_clipboard);
     assert!(!saved.clickable_links);
     assert!(!saved.terminal_bell);
+    assert!(saved.x11_forwarding && saved.ssh_agent_forwarding);
 
     let before = fs::read_to_string(&path).unwrap();
     assert!(before.starts_with(original));
@@ -48,6 +52,9 @@ fn terminal_shortcuts_round_trip_and_conflicting_edits_preserve_the_file() {
     assert_eq!(restored.shortcut(paste), defaults.shortcut(paste));
     assert!(restored.shortcuts.is_empty());
     assert!(!restored.remote_clipboard);
+    set_gui(&path, GuiChange::X11Forwarding(false), false).unwrap();
+    let controls = read_gui(&path).unwrap().controls;
+    assert!(!controls.x11_forwarding && controls.ssh_agent_forwarding);
 }
 
 #[test]

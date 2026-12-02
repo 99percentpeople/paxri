@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 anyhow = "1"
 vte = { version = "0.15", default-features = false }
+subtle = "2"
 gethostname = "1"
 getrandom = "0.4"
 toml_edit = "0.25"
@@ -20,6 +21,7 @@ paxri-control = { path = "../../crates/paxri-control" }
 paxri-terminal = { path = "../../crates/paxri-terminal" }
 
 [target.'cfg(unix)'.dependencies]
+tempfile = "3"
 rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]

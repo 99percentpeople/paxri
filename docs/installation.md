@@ -16,6 +16,10 @@ Every archive has `README.md` and this guide, `installation.md`, at its top leve
 
 On Windows, extract the whole ZIP into one directory. Keep `conpty.dll` and `OpenConsole.exe` beside the gateway to support mouse input and screen switching in remote terminal applications. Restart the gateway after updating those files.
 
+To show a remote Unix application on a Windows desktop, install VcXsrv for the current user or for all users. Enable **X11 forwarding** in **Settings → Terminal controls → Features**, then open a new terminal on the Unix peer. The CLI accepts `paxri shell -X PEER` from PowerShell or Windows Terminal. [VcXsrv releases](https://github.com/marchaesen/vcxsrv/releases)
+
+For SSH agent forwarding on Windows, start the **OpenSSH Authentication Agent** service or your compatible local agent and check its identities with `ssh-add -l`. Enable **SSH agent forwarding** in the same Features group for desktop terminals, or run `paxri shell -A PEER` for one CLI session. [Windows OpenSSH key management](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_keymanagement)
+
 Every Linux archive includes `bin/paxri`, `bin/paxri-gateway`, and `bin/paxri-gui`, plus `install-systemd.sh` and `paxri-gateway.service` for a system service. The glibc builds target Debian 12 (glibc 2.36). The musl build targets Alpine 3.23. Opening the GUI requires a graphical session, a Vulkan driver, and the desktop runtime libraries, including Fontconfig and XKB.
 
 ## Headless ARM64 musl installation

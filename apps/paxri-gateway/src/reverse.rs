@@ -18,12 +18,16 @@ use paxri_core::{
 };
 use paxri_native::gateway::{NativeSession, NativeTransport};
 
-type Target = (String, watch::Receiver<String>);
+#[derive(Clone)]
+enum Target {
+    Tcp(watch::Receiver<String>),
+    Terminal(crate::terminal::forwarding::local::Endpoint, watch::Receiver<()>),
+}
 #[derive(Clone, Default)]
-pub(crate) struct Routes(Arc<Mutex<BTreeMap<ListenerId, Target>>>);
+pub(crate) struct Routes(Arc<Mutex<BTreeMap<ListenerId, (String, Target)>>>);
 
-struct Registration {
-    id: ListenerId,
+pub(crate) struct Registration {
+    pub(crate) id: ListenerId,
     routes: Routes,
 }
 impl Drop for Registration {
@@ -36,7 +40,10 @@ impl Drop for Registration {
     }
 }
 impl Routes {
-    fn register(&self, peer: String, targets: watch::Receiver<String>) -> Result<Registration> {
+    pub(crate) fn register_terminal(&self, peer: &str, endpoint: crate::terminal::forwarding::local::Endpoint, ended: watch::Receiver<()>) -> Result<Registration> {
+        self.register(peer.to_owned(), Target::Terminal(endpoint, ended))
+    }
+    fn register(&self, peer: String, targets: Target) -> Result<Registration> {
         let mut id = [0; 16];
         getrandom::fill(&mut id)
             .map_err(|e| anyhow::anyhow!("generate remote listener ID: {e}"))?;
@@ -51,21 +58,37 @@ impl Routes {
     pub async fn forward(
         &self,
         peer: &str,
+        config: watch::Receiver<Arc<paxri_config::Config>>,
         mut stream: impl AsyncRead + AsyncWrite + Unpin,
     ) -> Result<()> {
         let mut id = [0; 16];
         timeout(STREAM_TIMEOUT, stream.read_exact(&mut id)).await??;
+        ensure!(config.borrow().is_paired(peer), "Device is no longer paired");
         let target = self
             .0
             .lock()
             .expect("reverse routes")
             .get(&id)
             .filter(|(id, _)| id == peer)
-            .map(|(_, target)| target.borrow().clone())
+            .map(|(_, target)| target.clone())
             .context("peer has no active reverse listener with this ID")?;
-        let mut tcp = paxri_core::connect_tcp(&target).await?;
-        copy_bidirectional(&mut tcp, &mut stream).await?;
-        Ok(())
+        match target {
+            Target::Tcp(target) => {
+                let address = target.borrow().clone();
+                let mut tcp = paxri_core::connect_tcp(&address).await?;
+                copy_bidirectional(&mut tcp, &mut stream).await?;
+                Ok(())
+            }
+            Target::Terminal(endpoint, mut ended) => {
+                let mut config = config;
+                tokio::select! {
+                    biased;
+                    _ = ended.changed() => Ok(()),
+                    _ = config.wait_for(|cfg| !cfg.is_paired(peer)) => Ok(()),
+                    result = endpoint.serve(stream) => result,
+                }
+            }
+        }
     }
 }
 
@@ -212,7 +235,7 @@ async fn bind(
     Registration,
 )> {
     timeout(STREAM_TIMEOUT, async {
-        let guard = routes.register(session.peer_id(), targets.clone())?;
+        let guard = routes.register(session.peer_id(), Target::Tcp(targets.clone()))?;
         let mut stream = session.open(StreamKind::Listen).await?;
         let (mut rx, mut tx) = tokio::io::split(&mut stream);
         let bound = wire::request(&mut tx, &mut rx, listen, guard.id).await?;

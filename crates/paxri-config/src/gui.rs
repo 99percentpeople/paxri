@@ -170,6 +170,8 @@ pub enum GuiChange {
     RemoteClipboard(bool),
     ClickableLinks(bool),
     TerminalBell(bool),
+    X11Forwarding(bool),
+    SshAgentForwarding(bool),
 }
 
 impl Appearance {
