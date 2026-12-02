@@ -92,6 +92,15 @@ pub enum Request {
 #[derive(Debug)]
 pub struct Rejected(String);
 
+/// Missing-session reply also sent by older gateways.
+pub const SESSION_ENDED: &str = "Session has ended";
+
+impl From<String> for Rejected {
+    fn from(reason: String) -> Self {
+        Self(reason)
+    }
+}
+
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)

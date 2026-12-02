@@ -365,7 +365,7 @@ impl Workspace {
         self.refresh_title(w);
     }
 
-    fn terminal_exited(view: Entity<terminal::Terminal>, _: &terminal::ShellExited, cx: &mut App) {
+    fn terminal_exited(view: Entity<terminal::Terminal>, event: &terminal::ShellExited, cx: &mut App) {
         // A tab can change windows while its shell is running.
         for window in cx
             .windows()
@@ -380,7 +380,7 @@ impl Workspace {
                     .cloned()
             });
             if let Some(page) = page {
-                let _ = window.update(cx, |owner, w, cx| owner.close_tab(&page, w, cx));
+                let _ = window.update(cx, |owner, w, cx| owner.close_tab(&page, event.remove_hosted, w, cx));
                 break;
             }
         }
@@ -418,8 +418,8 @@ impl Workspace {
         cx.notify();
     }
 
-    fn close_tab(&mut self, page: &Page, w: &mut Window, cx: &mut Context<Self>) {
-        self.forget_terminal(page, cx);
+    fn close_tab(&mut self, page: &Page, ended_on_host: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.forget_terminal(page, ended_on_host, cx);
         // If the user already closed the separate Home window, keep Home reachable.
         if self.tabs.len() == 1
             && self
@@ -512,7 +512,7 @@ impl Workspace {
             let workspace = cx.weak_entity();
             let close = tab_close_button(
                 ui,
-                cx.listener(move |v, _, w, cx| v.close_tab(&closing, w, cx)),
+                cx.listener(move |v, _, w, cx| v.close_tab(&closing, false, w, cx)),
             );
             let tab = page
                 .tab(ui, settings, self.active == *page, close, label, cx)
@@ -522,7 +522,7 @@ impl Workspace {
                         MouseButton::Middle,
                         cx.listener(move |v, _, w, cx| {
                             cx.stop_propagation();
-                            v.close_tab(&middle_close, w, cx);
+                            v.close_tab(&middle_close, false, w, cx);
                         }),
                     )
                 });

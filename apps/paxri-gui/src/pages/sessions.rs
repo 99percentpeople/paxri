@@ -6,9 +6,10 @@ use crate::{
 use gpui::{prelude::*, *};
 use paxri_control::{Status, terminal::managed::Request};
 use paxri_ui::components::directory::{
-    DeviceOption, DeviceSessions, SessionLocation, SessionRow,
+    DeviceOption, DeviceSessions, SessionRow,
 };
 use paxri_ui::components::{DropdownContent, ListView};
+use paxri_ui::terminal::lifecycle::{SessionAction, SessionStatus};
 
 impl Dashboard {
     pub(crate) fn show_sessions(&mut self, peer: Option<String>, cx: &mut Context<Self>) {
@@ -40,7 +41,7 @@ impl Dashboard {
             let sessions = self
                 .terminal_sessions
                 .entry(peer.clone().into())
-                .or_insert_with(|| crate::workspace::PeerSessions::new(&status.device_id, id));
+                .or_insert_with(|| crate::workspace::PeerSessions::new(status, id));
             let Some(request) = sessions.listing.begin(sessions.list_revision) else {
                 continue;
             };
@@ -126,18 +127,25 @@ impl Dashboard {
             }
         });
         let mut rows = Vec::new();
-        for SessionRow { peer: alias, name, key, title, state, .. } in directory.rows {
+        for SessionRow { peer: alias, name, key, title, state, local } in directory.rows {
             let peer = SharedString::from(alias.to_owned());
-            let actions = (state != SessionLocation::Ended).then(|| {
+            let actions = (local.is_some() || state == SessionStatus::Detached).then(|| {
                 let id = SharedString::from(format!(
                     "session-actions-{alias}-{}-{}",
                     key.number, key.nonce
                 ));
                 let view = cx.weak_entity();
                 let peer = peer.clone();
-                let content = DropdownContent::new().end_session(move |w, cx| {
-                    let _ = view.update(cx, |v, cx| v.end_listed_session(&peer, key, w, cx));
-                });
+                let action = state.action();
+                let act = move |w: &mut Window, cx: &mut App| {
+                    let _ = view.update(cx, |v, cx| v.act_on_listed_session(&peer, key, action, w, cx));
+                };
+                let menu = DropdownContent::new();
+                let content = match action {
+                    SessionAction::End => menu.end_session(act),
+                    SessionAction::Cancel => menu.item("cancel-session", Icon::Close.label("Cancel session"), act),
+                    SessionAction::Close => menu.item("close-session", Icon::Close.label("Close session"), act),
+                };
                 ui.actions_menu(id, format!("Actions for {title}").into(), content)
             });
             rows.push(ui.session_row(

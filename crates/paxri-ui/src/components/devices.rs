@@ -1,5 +1,6 @@
 use super::*;
 use paxri_config::DevicePlatform;
+use crate::terminal::lifecycle::SessionStatus;
 
 #[derive(Clone, Copy)]
 pub struct DeviceCounts {
@@ -227,23 +228,24 @@ impl Ui {
         name: &str,
         key: paxri_control::terminal::managed::Key,
         title: SharedString,
-        location: directory::SessionLocation,
+        status: SessionStatus,
         actions: Option<ActionsMenu>,
         open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Button {
         let id = SharedString::from(format!("show-terminal-{peer}-{}-{}", key.number, key.nonce));
-        let ended = location == directory::SessionLocation::Ended;
+        let ended = status == SessionStatus::Ended;
         let dot = div().size(px(7.)).rounded_full().flex_none();
-        let dot = match location {
-            directory::SessionLocation::Open => dot.bg(rgb(self.colors.success)),
-            directory::SessionLocation::Gateway => {
+        let dot = match status {
+            SessionStatus::Open => dot.bg(rgb(self.colors.success)),
+            SessionStatus::Detached => {
                 dot.border_1().border_color(rgb(self.colors.success))
             }
-            directory::SessionLocation::Ended => {
+            SessionStatus::Starting | SessionStatus::Attaching | SessionStatus::Reconnecting | SessionStatus::Stopping => dot.bg(rgb(self.colors.warning)),
+            SessionStatus::Ended => {
                 dot.border_1().border_color(rgb(self.colors.muted_foreground))
             }
         };
-        let detail = session_detail(title.as_ref(), name, key.number, location);
+        let detail = session_detail(title.as_ref(), name, key.number, status);
         let heading = list_item::list_title(title.clone())
             .when(ended, |text| text.text_color(rgb(self.colors.muted_foreground)));
         ListItem::custom(heading)
@@ -259,12 +261,12 @@ fn session_detail(
     title: &str,
     device_name: &str,
     number: usize,
-    location: directory::SessionLocation,
+    status: SessionStatus,
 ) -> String {
     if title == device_name {
-        format!("#{number} · {}", location.label())
+        format!("#{number} · {}", status.label())
     } else {
-        format!("{device_name} · #{number} · {}", location.label())
+        format!("{device_name} · #{number} · {}", status.label())
     }
 }
 
@@ -276,20 +278,20 @@ impl DropdownContent {
 
 #[cfg(test)]
 mod tests {
-    use super::{directory::SessionLocation, session_detail};
+    use super::{SessionStatus, session_detail};
 
     #[test]
     fn session_detail_omits_duplicate_device_name_when_title_matches() {
         assert_eq!(
-            session_detail("Studio", "Studio", 1, SessionLocation::Open),
+            session_detail("Studio", "Studio", 1, SessionStatus::Open),
             "#1 · Open"
         );
         assert_eq!(
-            session_detail("vim", "Studio", 2, SessionLocation::Gateway),
+            session_detail("vim", "Studio", 2, SessionStatus::Detached),
             "Studio · #2 · Detached"
         );
         assert_eq!(
-            session_detail("Studio 2", "Studio", 2, SessionLocation::Ended),
+            session_detail("Studio 2", "Studio", 2, SessionStatus::Ended),
             "Studio · #2 · Ended"
         );
     }

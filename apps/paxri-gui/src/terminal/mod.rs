@@ -107,7 +107,6 @@ pub struct Terminal {
     emulator: Emulator,
     lifecycle: PeerLifecycle,
     session: Option<Session>,
-    error: Option<String>,
     marked: cursor::Preedit,
     viewport: Bounds<Pixels>,
     selecting: bool,
@@ -121,8 +120,12 @@ pub struct Terminal {
     focus_observers: Option<(WindowId, [Subscription; 3])>,
 }
 
-pub(super) struct ShellExited;
+pub(super) struct ShellExited {
+    pub(super) remove_hosted: bool,
+}
 impl EventEmitter<ShellExited> for Terminal {}
+pub(super) struct SessionStatusChanged;
+impl EventEmitter<SessionStatusChanged> for Terminal {}
 
 impl Focusable for Terminal {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -186,7 +189,6 @@ impl Terminal {
                 emulator,
                 lifecycle: PeerLifecycle::default(),
                 session: None,
-                error: None,
                 marked: cursor::Preedit::default(),
                 viewport: Bounds::default(),
                 selecting: false,
@@ -245,17 +247,16 @@ impl Terminal {
             });
         }
         self.session = Some(session);
-        self.error = None;
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 let Ok(pending) = this.update(cx, |view: &mut Terminal, cx| {
-                    if view.generation() != generation {
+                    if !view.current_generation(generation) {
                         return None;
                     }
                     view.output(generation, event, cx);
                     // Coalesce ready chunks into the same frame.
                     for event in std::iter::from_fn(|| events.try_recv().ok()).take(32) {
-                        if view.generation() != generation {
+                        if !view.current_generation(generation) {
                             break;
                         }
                         view.output(generation, event, cx);
@@ -342,14 +343,12 @@ impl Terminal {
         .detach();
     }
 
-    fn session_state(&self) -> Option<&SessionState> {
+    pub(super) fn session_state(&self) -> Option<&SessionState> {
         self.lifecycle.session_state(LOCAL_SESSION_ID)
     }
 
-    fn generation(&self) -> u64 {
-        self.lifecycle
-            .session(LOCAL_SESSION_ID)
-            .map_or(0, |s| s.generation)
+    fn current_generation(&self, generation: u64) -> bool {
+        self.lifecycle.session(LOCAL_SESSION_ID).is_some_and(|s| s.generation == generation)
     }
 
     pub(super) fn on_connection_changed(
@@ -360,8 +359,16 @@ impl Terminal {
         self.apply_lifecycle(LifecycleEvent::ConnectionChanged(state), cx);
     }
 
+    pub(super) fn peer_removed(&mut self, cx: &mut Context<Self>) {
+        self.apply_lifecycle(LifecycleEvent::PeerRemoved, cx);
+    }
+
     fn apply_lifecycle(&mut self, event: LifecycleEvent, cx: &mut Context<Self>) {
+        let previous = self.session_state().map(SessionState::status);
         let effects = self.lifecycle.handle(event);
+        if self.session_state().map(SessionState::status) != previous {
+            cx.emit(SessionStatusChanged);
+        }
         let mut dispatch_pending = false;
         for effect in effects {
             match effect {
@@ -376,27 +383,17 @@ impl Terminal {
                 }
                 LifecycleEffect::AbortJob { .. } => {
                     self.session = None;
-                    if let Some(SessionState::Ended(reason)) = self.session_state() {
-                        self.error = Some(reason.clone());
-                    }
                 }
                 LifecycleEffect::SendExit { .. } => {
                     if let Some(session) = &mut self.session {
                         session.end();
                     }
                 }
-                LifecycleEffect::DismissSession { .. } => {
+                LifecycleEffect::DismissSession { remove_hosted, .. } => {
                     self.session = None;
-                    self.error = None;
-                    cx.emit(ShellExited);
+                    cx.emit(ShellExited { remove_hosted });
                 }
-                LifecycleEffect::StopInput { .. } => {
-                    self.marked.clear();
-                    if let Some(SessionState::Ended(reason)) = self.session_state() {
-                        self.error = Some(reason.clone());
-                    }
-                }
-                LifecycleEffect::ClearComposing { .. } => {
+                LifecycleEffect::StopInput { .. } | LifecycleEffect::ClearComposing { .. } => {
                     self.marked.clear();
                 }
                 LifecycleEffect::ScheduleRetry { id } => {
@@ -448,7 +445,7 @@ impl Terminal {
     }
 
     pub(super) fn has_exited(&self) -> bool {
-        self.session_state().is_none_or(SessionState::is_ended) && self.error.is_none()
+        self.session_state().is_none()
     }
 
     pub(super) fn is_bell_ringing(&self, cx: &App) -> bool {
@@ -456,23 +453,8 @@ impl Terminal {
     }
 
     fn status_banner(&self) -> Option<String> {
-        if let Some(error) = &self.error {
-            return Some(error.clone());
-        }
-        match self.session_state()? {
-            SessionState::Initializing => Some("Starting session…".into()),
-            SessionState::Attaching => Some("Connecting…".into()),
-            SessionState::Reconnecting => match self.lifecycle.connection() {
-                PeerConnectionState::Connected { .. } => Some("Reconnecting…".into()),
-                PeerConnectionState::Initializing | PeerConnectionState::Reconnecting => {
-                    Some("Reconnecting device…".into())
-                }
-                PeerConnectionState::Stopping => Some("Connection stopping…".into()),
-                PeerConnectionState::Disconnected => Some("Device offline".into()),
-            },
-            SessionState::Stopping => Some("Stopping session…".into()),
-            SessionState::Active | SessionState::Ended(_) => None,
-        }
+        let state = self.session_state()?;
+        (!state.is_active()).then(|| state.description(self.lifecycle.connection()))
     }
 
     fn resize(&mut self, available: Bounds<Pixels>, cx: &mut Context<Self>) -> Bounds<Pixels> {
@@ -515,13 +497,6 @@ impl Terminal {
                 );
             }
             SessionEvent::Output(Output::Replay(bytes)) => {
-                self.apply_lifecycle(
-                    LifecycleEvent::HostConfirmed {
-                        id: LOCAL_SESSION_ID,
-                        generation,
-                    },
-                    cx,
-                );
                 let appearance = crate::theme::current(cx).terminal;
                 let mut fresh = Emulator::with_palette(
                     self.grid_size(),
@@ -535,36 +510,26 @@ impl Terminal {
                 let _ = self.emulator.take_bell();
             }
             SessionEvent::Output(Output::Bytes(bytes)) => {
-                self.apply_lifecycle(
-                    LifecycleEvent::SessionConnected {
-                        id: LOCAL_SESSION_ID,
-                        generation,
-                    },
-                    cx,
-                );
                 self.emulator.process(&bytes);
             }
             SessionEvent::Output(Output::Error(error)) => {
-                if self.is_running() {
-                    self.error = Some(format!("Terminal I/O: {error}"));
+                if let Some(window) = cx.active_window() {
+                    crate::components::Toast::show(format!("Terminal I/O: {error}"), window, cx);
                 }
             }
             SessionEvent::Output(Output::Exited(_)) => {}
             SessionEvent::Ended(end) => {
                 self.session = None;
-                let exited_cleanly = matches!(end, StreamEnd::Exited(_));
-                self.apply_lifecycle(
+                let event = if matches!(end, StreamEnd::Exited(_)) {
+                    LifecycleEvent::SessionGone { id: LOCAL_SESSION_ID, generation }
+                } else {
                     LifecycleEvent::StreamEnded {
                         id: LOCAL_SESSION_ID,
                         generation,
                         end,
-                    },
-                    cx,
-                );
-                if exited_cleanly && self.session_state().is_some_and(SessionState::is_ended) {
-                    self.error = None;
-                    cx.emit(ShellExited);
-                }
+                    }
+                };
+                self.apply_lifecycle(event, cx);
             }
         }
     }

@@ -329,6 +329,7 @@ impl Dashboard {
                 view.saving = false;
                 view.gateway_action = None;
                 let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
+                let gateway_was_online = view.status.is_some();
                 match result {
                     Ok(RequestResult::Peer(peer)) => {
                         if let Some(status) = &mut view.status
@@ -380,7 +381,6 @@ impl Dashboard {
                             old.device_id != status.device_id || old.ipc_path != status.ipc_path
                         }) {
                             view.connection_history = Default::default();
-                            view.terminal_sessions.clear();
                         } else if let Some(message) = &status.pairing.message
                             && view.status.as_ref().and_then(|s| s.pairing.message.as_ref()) != Some(message)
                             && let Some(window) = cx.active_window()
@@ -395,9 +395,6 @@ impl Dashboard {
                         view.watch_presence(&status, cx);
                         if let Some(peer) = saved_peer && view.forward_filters.scope.device.is_some() {
                             view.forward_filters.scope.device = Some(peer);
-                        }
-                        if let Some(old) = &view.status {
-                            view.terminal_sessions.retain(|name, _| status.peers.get(name.as_ref()).is_some_and(|id| Some(id) == old.peers.get(name.as_ref())));
                         }
                         view.reconcile_device_selection(&status);
                         view.profile_native = legacy;
@@ -466,6 +463,9 @@ impl Dashboard {
                         view.status = None;
                         view.offline = Some(GatewayOffline::Failed(error));
                     }
+                }
+                if gateway_was_online && view.status.is_none() {
+                    view.disconnect_terminal_views(cx);
                 }
                 if let Some(native) = view.status.as_ref()
                     .and_then(|s| s.native.as_ref())

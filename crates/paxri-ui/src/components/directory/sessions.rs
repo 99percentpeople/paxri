@@ -1,4 +1,4 @@
-use super::{DeviceOption, SessionLocation, SessionScope, contains_terms, count_summary};
+use super::{DeviceOption, SessionStatus, SessionScope, contains_terms, count_summary};
 use crate::components::{Icon, ListState};
 use gpui::SharedString;
 use paxri_control::terminal::managed::Key;
@@ -39,7 +39,7 @@ impl<T> SessionListRequest<T> {
     }
 }
 
-pub type SessionEntries<V> = BTreeMap<Key, (SharedString, SessionLocation, Option<V>)>;
+pub type SessionEntries<V> = BTreeMap<Key, (SharedString, SessionStatus, Option<V>)>;
 
 pub struct DeviceSessions<V> {
     pub can_launch: bool,
@@ -53,7 +53,7 @@ pub struct SessionRow<'a, V> {
     pub name: &'a str,
     pub key: Key,
     pub title: SharedString,
-    pub state: SessionLocation,
+    pub state: SessionStatus,
     pub local: Option<V>,
 }
 
@@ -202,7 +202,7 @@ mod tests {
                             number: 1,
                             nonce: 1,
                         },
-                        ("shell".into(), SessionLocation::Gateway, None::<()>),
+                        ("shell".into(), SessionStatus::Detached, None::<()>),
                     )]
                     .into()
                 } else {
@@ -233,7 +233,7 @@ mod tests {
         let devices = ["one", "two"].map(|name| (name.into(), name.into(), DevicePlatform::Linux));
         let scope = SessionScope {
             device: Some("two".into()),
-            state: Some(SessionLocation::Open),
+            state: Some(SessionStatus::Open),
         };
         let list = scope.collect(&devices, "logs #2", |(peer, _, _)| DeviceSessions {
             can_launch: true,
@@ -245,14 +245,14 @@ mod tests {
                         number: 1,
                         nonce: 1,
                     },
-                    ("logs".into(), SessionLocation::Gateway, None),
+                    ("logs".into(), SessionStatus::Detached, None),
                 ),
                 (
                     Key {
                         number: 2,
                         nonce: 2,
                     },
-                    ("logs".into(), SessionLocation::Open, Some(42)),
+                    ("logs".into(), SessionStatus::Open, Some(42)),
                 ),
             ]
             .into(),

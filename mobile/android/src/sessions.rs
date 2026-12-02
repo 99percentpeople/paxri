@@ -8,7 +8,7 @@ use paxri_ui::terminal::title::next_session_number;
 
 pub(super) use paxri_ui::terminal::lifecycle::{
     LifecycleEffect, LifecycleEvent, PeerConnectionState, PeerLifecycle, SessionAction,
-    SessionState, StreamEnd,
+    SessionState, SessionStatus, StreamEnd,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,7 +97,7 @@ impl Mobile {
         let connection = self.peer_connection(&session.peer);
         let subtitle = self
             .session_state(id)
-            .map(|state| state.subtitle(session.key.number, connection))
+            .map(|state| format!("Session {} · {}", session.key.number, state.description(connection)))
             .unwrap_or_else(|| format!("Session {}", session.key.number));
         (session.title.read(cx).label(&session.name), subtitle)
     }
@@ -654,6 +654,7 @@ impl Mobile {
         {
             return;
         }
+        cx.notify();
         let tx = self.updates.clone();
         self.rt.spawn(async move {
             let result = client
@@ -688,14 +689,14 @@ impl Mobile {
                 .filter(|_| available)
                 .into_iter()
                 .flatten()
-                .copied();
-            let local = self.sessions.values().filter(|s| &s.peer == peer).map(|s| {
-                (
+                .map(|&key| (key, self.ending_hosted.contains(&(peer.clone(), key))));
+            let local = self.sessions.values().filter(|s| &s.peer == peer).filter_map(|s| {
+                Some((
                     s.key,
                     s.title.read(cx).label(&s.name),
-                    self.session_state(s.id).is_some_and(SessionState::is_open),
+                    self.session_state(s.id)?,
                     s.id,
-                )
+                ))
             });
             DeviceSessions {
                 can_launch: available,
@@ -714,13 +715,7 @@ impl Mobile {
                 "session-actions-{peer}-{}-{}",
                 key.number, key.nonce
             ));
-            let action = if let Some(local_id) = local {
-                self.session_state(local_id).map(SessionState::action)
-            } else if !self.ending_hosted.contains(&(peer.to_owned(), key)) {
-                Some(SessionAction::End)
-            } else {
-                None
-            };
+            let action = (local.is_some() || state == SessionStatus::Detached).then(|| state.action());
             let content = self.session_menu(peer, key, title.clone(), action, local, cx);
             let actions = ui.actions_menu(id, format!("Actions for {title}").into(), content);
             let target = peer.to_owned();
@@ -735,7 +730,7 @@ impl Mobile {
                     if let Some(id) = local {
                         v.navigate(Page::Terminal(id), cx);
                         cx.notify();
-                    } else {
+                    } else if state == SessionStatus::Detached {
                         v.open(target.clone(), Some(key), w, cx);
                     }
                 }),

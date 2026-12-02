@@ -73,6 +73,45 @@ pub enum SessionState {
     Ended(String),
 }
 
+/// The status shown for a session. Local views derive it from their lifecycle on each read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionStatus {
+    Starting,
+    Attaching,
+    Open,
+    Reconnecting,
+    Stopping,
+    Detached,
+    Ended,
+}
+
+impl SessionStatus {
+    pub const ALL: [Self; 7] = [
+        Self::Starting, Self::Attaching, Self::Open, Self::Reconnecting,
+        Self::Stopping, Self::Detached, Self::Ended,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "Starting",
+            Self::Attaching => "Attaching",
+            Self::Open => "Open",
+            Self::Reconnecting => "Reconnecting",
+            Self::Stopping => "Stopping",
+            Self::Detached => "Detached",
+            Self::Ended => "Ended",
+        }
+    }
+
+    pub fn action(self) -> SessionAction {
+        match self {
+            Self::Starting => SessionAction::Cancel,
+            Self::Attaching | Self::Open | Self::Reconnecting | Self::Detached => SessionAction::End,
+            Self::Stopping | Self::Ended => SessionAction::Close,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionAction {
     /// Abort local initialization without sending a remote stop (`Initializing`).
@@ -163,35 +202,30 @@ impl SessionState {
         )
     }
 
-    pub fn action(&self) -> SessionAction {
+    pub fn status(&self) -> SessionStatus {
         match self {
-            Self::Initializing => SessionAction::Cancel,
-            Self::Attaching | Self::Active | Self::Reconnecting => SessionAction::End,
-            Self::Stopping | Self::Ended(_) => SessionAction::Close,
+            Self::Initializing => SessionStatus::Starting,
+            Self::Attaching => SessionStatus::Attaching,
+            Self::Active => SessionStatus::Open,
+            Self::Reconnecting => SessionStatus::Reconnecting,
+            Self::Stopping => SessionStatus::Stopping,
+            Self::Ended(_) => SessionStatus::Ended,
         }
     }
 
-    pub fn subtitle(&self, number: usize, connection: PeerConnectionState) -> String {
-        match self {
-            Self::Initializing => format!("Session {number} · Starting…"),
-            Self::Attaching => format!("Session {number} · Connecting…"),
-            Self::Active => format!("Session {number}"),
-            Self::Reconnecting => match connection {
-                PeerConnectionState::Connected { .. } => {
-                    format!("Session {number} · Reconnecting…")
-                }
-                PeerConnectionState::Initializing | PeerConnectionState::Reconnecting => {
-                    format!("Session {number} · Reconnecting device…")
-                }
-                PeerConnectionState::Stopping => format!("Session {number} · Connection stopping"),
-                PeerConnectionState::Disconnected => format!("Session {number} · Device offline"),
-            },
-            Self::Stopping => match connection {
-                PeerConnectionState::Connected { .. } => format!("Session {number} · Stopping…"),
-                _ => format!("Session {number} · Device offline · Stop pending"),
-            },
-            Self::Ended(reason) => format!("Session {number} · {reason}"),
-        }
+    pub fn action(&self) -> SessionAction {
+        self.status().action()
+    }
+
+    pub fn description(&self, connection: PeerConnectionState) -> String {
+        let label = self.status().label();
+        let detail = match (self, connection) {
+            (Self::Ended(reason), _) => reason,
+            (Self::Reconnecting | Self::Stopping, PeerConnectionState::Disconnected) => "Device offline",
+            (Self::Reconnecting | Self::Stopping, PeerConnectionState::Stopping) => "Connection stopping",
+            _ => return label.to_owned(),
+        };
+        format!("{label} · {detail}")
     }
 
     /// Record that the host accepted session creation and now owns the PTY.
@@ -586,6 +620,8 @@ impl PeerLifecycle {
                 if session.generation != generation {
                     return effects;
                 }
+                // Queued output or readiness from this attachment must not open its successor.
+                session.generation += 1;
                 session.in_flight = false;
                 session.bound_connection = None;
                 let online = self.connection.is_connected();
@@ -603,6 +639,7 @@ impl PeerLifecycle {
                         session.retry_ready = false;
                         effects.push(LifecycleEffect::ClearComposing { id });
                         effects.push(LifecycleEffect::StopInput { id });
+                        effects.push(LifecycleEffect::DispatchPending);
                     }
                     EndTransition::RetryNow => {
                         session.retry_ready = true;
@@ -613,6 +650,7 @@ impl PeerLifecycle {
                         session.retry_ready = false;
                         effects.push(LifecycleEffect::ClearComposing { id });
                         effects.push(LifecycleEffect::ScheduleRetry { id });
+                        effects.push(LifecycleEffect::DispatchPending);
                     }
                 }
             }
@@ -750,7 +788,7 @@ impl PeerLifecycle {
                 };
                 let defer_background_reconnect = active_session
                     .and_then(|id| self.sessions.get(&id))
-                    .is_some_and(|s| s.state.is_connecting());
+                    .is_some_and(|s| s.state.is_connecting() && (s.in_flight || s.retry_ready));
                 let mut order: Vec<u64> = Vec::with_capacity(self.sessions.len());
                 if let Some(id) = active_session
                     && self.sessions.contains_key(&id)
@@ -818,6 +856,21 @@ impl PeerLifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_readiness_from_a_timed_out_stream_cannot_open_its_retry() {
+        let mut peer = PeerLifecycle::default();
+        peer.handle(LifecycleEvent::ConnectionChanged(PeerConnectionState::Connected { connection_id: 5 }));
+        peer.handle(LifecycleEvent::OpenSession { id: 1, attach: true });
+        peer.handle(LifecycleEvent::StreamEnded { id: 1, generation: 0, end: StreamEnd::TimedOut });
+        peer.handle(LifecycleEvent::RetryTimerElapsed { id: 1 });
+        let retry = peer.handle(LifecycleEvent::DispatchPending { active_session: None, visible: true });
+        assert_eq!(retry, [LifecycleEffect::SpawnAttach { id: 1, generation: 1, connection_id: 5 }]);
+        peer.handle(LifecycleEvent::SessionConnected { id: 1, generation: 0 });
+        assert_eq!(peer.session_state(1), Some(&SessionState::Reconnecting));
+        peer.handle(LifecycleEvent::SessionConnected { id: 1, generation: 1 });
+        assert_eq!(peer.session_state(1), Some(&SessionState::Active));
+    }
 
     #[test]
     fn open_session_is_blocked_unless_parent_connection_is_connected() {
@@ -988,6 +1041,16 @@ mod tests {
                 connection_id: 2,
             }]
         );
+        // A failed foreground attach leaves its retry on the timer and releases session 1.
+        for end in [StreamEnd::TimedOut, StreamEnd::Rejected("Session has ended".into())] {
+            let mut failed = peer.clone();
+            let effects = failed.handle(LifecycleEvent::StreamEnded { id: 2, generation: 1, end });
+            assert!(effects.contains(&LifecycleEffect::DispatchPending));
+            assert_eq!(
+                failed.handle(LifecycleEvent::DispatchPending { active_session: Some(2), visible: true }),
+                [LifecycleEffect::SpawnAttach { id: 1, generation: 1, connection_id: 2 }]
+            );
+        }
         // Once foreground session 2 becomes Active, background session 1 is dispatched.
         let ready = peer.handle(LifecycleEvent::SessionConnected {
             id: 2,

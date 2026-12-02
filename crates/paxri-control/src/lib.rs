@@ -387,6 +387,22 @@ impl Status {
 struct Reply<T> {
     version: u16,
     result: Result<T, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    terminal_rejected: bool,
+}
+
+impl<T> Reply<T> {
+    fn into_result(self, command: &Command) -> Result<T> {
+        ensure!(self.version == VERSION, "unsupported management response version");
+        self.result.map_err(|message| {
+            let terminal = matches!(command, Command::ManagedTerminal { .. } | Command::ForwardedTerminal { .. });
+            if terminal && (self.terminal_rejected || message == terminal::managed::SESSION_ENDED) {
+                terminal::managed::Rejected::from(message).into()
+            } else {
+                anyhow::Error::msg(message)
+            }
+        })
+    }
 }
 
 pub fn ipc_from_env() -> Option<PathBuf> {
@@ -565,6 +581,7 @@ pub async fn receive(socket: &mut Stream) -> Result<Command> {
 pub async fn respond<T: Serialize>(socket: &mut Stream, result: Result<T>) -> Result<()> {
     let reply = Reply {
         version: VERSION,
+        terminal_rejected: result.as_ref().is_err_and(|e| e.is::<terminal::managed::Rejected>()),
         result: result.map_err(|e| format!("{e:#}")),
     };
     tokio::time::timeout(DEADLINE, write(socket, &reply)).await?
@@ -579,20 +596,10 @@ async fn begin<T: DeserializeOwned>(
         let mut stream = connect_local(path)
             .await
             .with_context(|| format!("connect to gateway at {}", path.display()))?;
-        write(
-            &mut stream,
-            &Request {
-                version: VERSION,
-                command,
-            },
-        )
-        .await?;
+        let request = Request { version: VERSION, command };
+        write(&mut stream, &request).await?;
         let reply: Reply<T> = read(&mut stream).await?;
-        ensure!(
-            reply.version == VERSION,
-            "unsupported management response version"
-        );
-        Ok((stream, reply.result.map_err(anyhow::Error::msg)?))
+        Ok((stream, reply.into_result(&request.command)?))
     })
     .await
     .context("gateway request timed out")?
@@ -809,6 +816,24 @@ async fn receive_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_missing_shell_reply_is_definitive_only_for_terminal_requests() -> Result<()> {
+        let command = Command::ManagedTerminal { peer: "pi".into(), action: terminal::managed::Request::List };
+        for (command, message, rejected) in [
+            (&command, "Session has ended", true),
+            (&command, "Connection lost", false),
+            (&Command::Status, "Session has ended", false),
+        ] {
+            let reply: Reply<()> = serde_json::from_value(serde_json::json!({
+                "version": VERSION, "result": { "Err": message }
+            }))?;
+            let error = reply.into_result(command).unwrap_err();
+            assert_eq!(error.is::<terminal::managed::Rejected>(), rejected);
+            assert_eq!(error.to_string(), message);
+        }
+        Ok(())
+    }
 
     #[test]
     fn older_gateway_status_preserves_current_terminal_controls() -> Result<()> {

@@ -4,8 +4,9 @@ use crate::{
     theme::{TextRole, TypographyExt},
 };
 use paxri_control::DevicePlatform;
+use paxri_ui::terminal::lifecycle::SessionStatus;
 use paxri_ui::components::{
-    Dropdown, DropdownContent, DropdownState, DropdownTrigger, directory::SessionLocation,
+    Dropdown, DropdownContent, DropdownState, DropdownTrigger,
 };
 
 struct RestorableSession {
@@ -166,7 +167,7 @@ impl Workspace {
                     .open_sessions(&peer_key, cx)
                     .into_iter()
                     .filter_map(|(key, (title, location, _))| {
-                        (location == SessionLocation::Gateway)
+                        (location == SessionStatus::Detached)
                             .then_some(RestorableSession { key, title })
                     })
                     .collect();

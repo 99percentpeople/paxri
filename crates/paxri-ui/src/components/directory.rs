@@ -1,5 +1,6 @@
 //! Search and scope controls shared by the desktop and Android directories.
 use super::{input::Input, *};
+use crate::terminal::lifecycle::{SessionState, SessionStatus};
 use paxri_config::DevicePlatform;
 use std::collections::BTreeMap;
 
@@ -9,55 +10,34 @@ pub use sessions::{DeviceSessions, SessionEntries, SessionListRequest, SessionRo
 #[derive(Default)]
 pub struct SessionScope {
     pub device: Option<String>,
-    pub state: Option<SessionLocation>,
+    pub state: Option<SessionStatus>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SessionLocation {
-    Open,
-    Gateway,
-    Ended,
-}
-
-impl SessionLocation {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Open => "Open",
-            Self::Gateway => "Detached",
-            Self::Ended => "Ended",
-        }
-    }
-}
-
-/// When a local view has ended, a shell still listed by its gateway can be attached again.
-pub fn session_entries<K: Ord, V>(
+/// A gateway lists shell keys. Only a local view knows whether its attachment is ready.
+fn session_entries<'a, K: Ord, V>(
     name: SharedString,
-    hosted: impl IntoIterator<Item = K>,
-    local: impl IntoIterator<Item = (K, SharedString, bool, V)>,
-) -> BTreeMap<K, (SharedString, SessionLocation, Option<V>)> {
+    hosted: impl IntoIterator<Item = (K, bool)>,
+    local: impl IntoIterator<Item = (K, SharedString, &'a SessionState, V)>,
+) -> BTreeMap<K, (SharedString, SessionStatus, Option<V>)> {
     let mut entries: BTreeMap<_, _> = hosted
         .into_iter()
-        .map(|key| (key, (name.clone(), SessionLocation::Gateway, None)))
+        .map(|(key, stopping)| {
+            let status = if stopping { SessionStatus::Stopping } else { SessionStatus::Detached };
+            (key, (name.clone(), status, None))
+        })
         .collect();
-    for (key, title, open, view) in local {
-        let (location, target) = if open {
-            (SessionLocation::Open, Some(view))
-        } else if entries.contains_key(&key) {
-            (SessionLocation::Gateway, None)
-        } else {
-            (SessionLocation::Ended, Some(view))
-        };
-        entries.insert(key, (title, location, target));
+    for (key, title, state, view) in local {
+        entries.insert(key, (title, state.status(), Some(view)));
     }
     entries
 }
 
-pub fn named_session_entries<V>(
+pub fn named_session_entries<'a, V>(
     name: SharedString,
     scope: &str,
     titles: &crate::terminal::title::SessionTitles,
-    hosted: impl IntoIterator<Item = paxri_control::terminal::managed::Key>,
-    local: impl IntoIterator<Item = (paxri_control::terminal::managed::Key, SharedString, bool, V)>,
+    hosted: impl IntoIterator<Item = (paxri_control::terminal::managed::Key, bool)>,
+    local: impl IntoIterator<Item = (paxri_control::terminal::managed::Key, SharedString, &'a SessionState, V)>,
 ) -> SessionEntries<V> {
     let mut entries = session_entries(name.clone(), hosted, local);
     for (&key, (title, _, local)) in &mut entries {
@@ -191,17 +171,13 @@ impl SessionFilters {
         let mut states = Select::new(
             "state",
             Some(self.scope.state),
-            cx.listener(move |v, state: &Option<SessionLocation>, _, cx| {
+            cx.listener(move |v, state: &Option<SessionStatus>, _, cx| {
                 access(v).scope.state = *state;
                 cx.notify();
             }),
         )
         .option(None, "All states");
-        for state in [
-            SessionLocation::Open,
-            SessionLocation::Gateway,
-            SessionLocation::Ended,
-        ] {
+        for state in SessionStatus::ALL {
             states = states.option(Some(state), state.label());
         }
         let owner = cx.weak_entity();
@@ -318,36 +294,67 @@ pub fn count_summary(
 
 #[cfg(test)]
 mod tests {
-    use super::{SessionLocation, contains_terms, count_summary, session_entries};
+    use super::{SessionState, SessionStatus, contains_terms, count_summary, session_entries};
+
+    #[test]
+    fn gateway_listing_cannot_turn_a_reconnecting_view_open() {
+        use crate::terminal::lifecycle::{LifecycleEffect, LifecycleEvent, PeerConnectionState, PeerLifecycle};
+        let status = |peer: &PeerLifecycle| {
+            let rows = session_entries("pi".into(), [(1, false)], [(1, "shell".into(), peer.session_state(1).unwrap(), 42)]);
+            assert_eq!(rows[&1].2, Some(42));
+            rows[&1].1
+        };
+        let mut peer = PeerLifecycle::default();
+        peer.handle(LifecycleEvent::ConnectionChanged(PeerConnectionState::Connected { connection_id: 10 }));
+        peer.handle(LifecycleEvent::OpenSession { id: 1, attach: false });
+        assert_eq!(status(&peer), SessionStatus::Starting);
+        peer.handle(LifecycleEvent::HostConfirmed { id: 1, generation: 0 });
+        assert_eq!(status(&peer), SessionStatus::Attaching);
+        peer.handle(LifecycleEvent::SessionConnected { id: 1, generation: 0 });
+        assert_eq!(status(&peer), SessionStatus::Open);
+        peer.handle(LifecycleEvent::ConnectionChanged(PeerConnectionState::Disconnected));
+        assert_eq!(status(&peer), SessionStatus::Reconnecting);
+        assert_eq!(peer.session_state(1).unwrap().description(peer.connection()), "Reconnecting · Device offline");
+        peer.handle(LifecycleEvent::ConnectionChanged(PeerConnectionState::Connected { connection_id: 11 }));
+        let retry = peer.handle(LifecycleEvent::DispatchPending { active_session: None, visible: true });
+        assert_eq!(retry, [LifecycleEffect::SpawnAttach { id: 1, generation: 1, connection_id: 11 }]);
+        peer.handle(LifecycleEvent::SessionConnected { id: 1, generation: 0 });
+        assert_eq!(status(&peer), SessionStatus::Reconnecting);
+        peer.handle(LifecycleEvent::SessionConnected { id: 1, generation: 1 });
+        assert_eq!(status(&peer), SessionStatus::Open);
+        peer.handle(LifecycleEvent::UserStop { id: 1 });
+        assert_eq!(status(&peer), SessionStatus::Stopping);
+    }
 
     #[test]
     fn session_list_preserves_local_titles_and_picks_the_live_target() {
         let entries = session_entries(
             "Device".into(),
-            [1, 2, 4],
+            [(1, false), (2, false), (4, false), (5, true)],
             [
-                (1, "editor".into(), true, 11),
-                (2, "shell".into(), false, 22),
-                (3, "logs".into(), false, 33),
+                (1, "editor".into(), &SessionState::Active, 11),
+                (2, "shell".into(), &SessionState::Ended("Rejected".into()), 22),
+                (3, "logs".into(), &SessionState::Ended("Exited".into()), 33),
             ],
         );
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.len(), 5);
         assert_eq!(
             entries[&1],
-            ("editor".into(), SessionLocation::Open, Some(11))
+            ("editor".into(), SessionStatus::Open, Some(11))
         );
         assert_eq!(
             entries[&2],
-            ("shell".into(), SessionLocation::Gateway, None)
+            ("shell".into(), SessionStatus::Ended, Some(22))
         );
         assert_eq!(
             entries[&3],
-            ("logs".into(), SessionLocation::Ended, Some(33))
+            ("logs".into(), SessionStatus::Ended, Some(33))
         );
         assert_eq!(
             entries[&4],
-            ("Device".into(), SessionLocation::Gateway, None)
+            ("Device".into(), SessionStatus::Detached, None)
         );
+        assert_eq!(entries[&5], ("Device".into(), SessionStatus::Stopping, None));
     }
 
     #[test]

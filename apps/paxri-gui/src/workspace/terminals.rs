@@ -3,12 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use terminal::Terminal;
 use paxri_ui::{
     components::directory::{SessionEntries, SessionListRequest, named_session_entries},
+    terminal::lifecycle::{PeerConnectionState, SessionAction},
     terminal::title::next_session_number,
 };
 
 #[derive(Default)]
 pub(crate) struct PeerSessions {
     pub(crate) title_scope: String,
+    ipc: Option<PathBuf>,
     last_number: usize,
     pub(crate) hosted: Vec<SessionKey>,
     pub(crate) listing: SessionListRequest<u64>,
@@ -20,8 +22,19 @@ pub(crate) struct PeerSessions {
 }
 
 impl PeerSessions {
-    pub(crate) fn new(gateway: &str, peer_id: &str) -> Self {
-        Self { title_scope: format!("{gateway}/{peer_id}"), ..Self::default() }
+    pub(crate) fn new(status: &paxri_control::Status, peer_id: &str) -> Self {
+        Self { title_scope: format!("{}/{peer_id}", status.device_id), ipc: status.ipc_path.clone(), ..Self::default() }
+    }
+
+    fn belongs_to(&self, status: &paxri_control::Status, peer: &str) -> bool {
+        self.ipc == status.ipc_path && status.peers.get(peer)
+            .is_some_and(|id| self.title_scope == format!("{}/{id}", status.device_id))
+    }
+
+    fn connection_changed(&self, state: PeerConnectionState, cx: &mut App) {
+        for view in self.open.values().filter_map(WeakEntity::upgrade) {
+            view.update(cx, |terminal, cx| terminal.on_connection_changed(state, cx));
+        }
     }
 
     pub(crate) fn has_live_view(&self, key: SessionKey, cx: &App) -> bool {
@@ -35,50 +48,62 @@ impl PeerSessions {
 }
 
 impl Dashboard {
-    pub(crate) fn sync_peer_connections(&self, status: &paxri_control::Status, cx: &mut App) {
-        use paxri_ui::terminal::lifecycle::PeerConnectionState;
-        for (peer, sessions) in &self.terminal_sessions {
+    pub(crate) fn disconnect_terminal_views(&mut self, cx: &mut App) {
+        for sessions in self.terminal_sessions.values_mut() {
+            sessions.connection_changed(PeerConnectionState::Disconnected, cx);
+            sessions.listing = SessionListRequest::default();
+            sessions.listed = false;
+            sessions.hosted.clear();
+        }
+    }
+
+    pub(crate) fn sync_peer_connections(&mut self, status: &paxri_control::Status, cx: &mut App) {
+        self.terminal_sessions.retain(|peer, sessions| {
+            if !sessions.belongs_to(status, peer) {
+                for view in sessions.open.values().filter_map(WeakEntity::upgrade) {
+                    view.update(cx, |terminal, cx| terminal.peer_removed(cx));
+                }
+                return false;
+            }
             let phase = status.peer_phase(peer);
             let conn_id = status
                 .peer_connection_id(peer)
                 .or_else(|| status.peer_online(peer).then_some(1));
             let state = PeerConnectionState::from_phase(phase, conn_id);
-            for weak in sessions.open.values() {
-                if let Some(view) = weak.upgrade() {
-                    view.update(cx, |terminal, cx| terminal.on_connection_changed(state, cx));
-                }
-            }
-        }
+            sessions.connection_changed(state, cx);
+            true
+        });
     }
 
-    pub(crate) fn end_listed_session(
+    pub(crate) fn act_on_listed_session(
         &mut self,
         peer: &SharedString,
         key: SessionKey,
+        action: SessionAction,
         w: &Window,
         cx: &mut Context<Self>,
     ) {
         let path = self
             .active_address()
             .unwrap_or_else(paxri_control::default_address);
-        let Some(status) = &self.status else { return };
-        let Some(id) = status.peers.get(peer.as_ref()).cloned() else {
-            return;
-        };
         let Some(sessions) = self.terminal_sessions.get_mut(peer) else {
             return;
         };
-        if let Some(view) = sessions.open.get(&key).and_then(WeakEntity::upgrade)
-            && view.read(cx).is_running()
-        {
-            view.update(cx, |terminal, cx| terminal.end(cx));
+        if let Some(view) = sessions.open.get(&key).and_then(WeakEntity::upgrade) {
+            if view.read(cx).action() == action {
+                view.update(cx, |terminal, cx| terminal.end(cx));
+            }
             return;
         }
-        if !sessions.hosted.contains(&key) || !sessions.ending.insert(key) {
+        let Some(id) = self.status.as_ref().and_then(|s| s.peers.get(peer.as_ref())).cloned() else {
+            return;
+        };
+        if action != SessionAction::End || !sessions.hosted.contains(&key) || !sessions.ending.insert(key) {
             return;
         }
-        let gateway = status.device_id.clone();
-        let ipc = status.ipc_path.clone();
+        cx.notify();
+        let scope = sessions.title_scope.clone();
+        let ipc = sessions.ipc.clone();
         let peer = peer.clone();
         let window = w.window_handle();
         let job = self.runtime.spawn({
@@ -96,14 +121,9 @@ impl Dashboard {
         cx.spawn(async move |this, cx| {
             let result = job.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |view, cx| {
-                if !view.status.as_ref().is_some_and(|s| {
-                    s.device_id == gateway
-                        && s.ipc_path == ipc
-                        && s.peers.get(peer.as_ref()) == Some(&id)
-                }) {
-                    return;
-                }
-                if let Some(sessions) = view.terminal_sessions.get_mut(&peer) {
+                if let Some(sessions) = view.terminal_sessions.get_mut(&peer)
+                    && sessions.ipc == ipc && sessions.title_scope == scope
+                {
                     sessions.ending.remove(&key);
                     match result {
                         Ok(()) => {
@@ -188,12 +208,13 @@ impl Dashboard {
         let Some(sessions) = self.terminal_sessions.get(peer) else {
             return BTreeMap::new();
         };
-        let hosted = sessions.hosted.iter().filter(|_| self.can_open_shell(peer)).copied();
+        let hosted = sessions.hosted.iter().filter(|_| self.can_open_shell(peer))
+            .map(|key| (*key, sessions.ending.contains(key)));
         let name: SharedString = self.status.as_ref().map_or(peer.as_ref(), |s| s.peer_display_name(peer)).to_owned().into();
         let local = sessions.open.iter().filter_map(|(&key, weak)| {
             let view = weak.upgrade()?;
             let view = view.read(cx);
-            Some((key, view.title.read(cx).label(&name), view.is_running(), ()))
+            Some((key, view.title.read(cx).label(&name), view.session_state()?, ()))
         });
         named_session_entries(
             name.clone(),
@@ -213,7 +234,7 @@ impl Dashboard {
     ) {
         let Some(status) = &self.status else { return };
         let Some(peer_id) = status.peers.get(peer.as_ref()) else { return };
-        let sessions = self.terminal_sessions.entry(peer.clone()).or_insert_with(|| PeerSessions::new(&status.device_id, peer_id));
+        let sessions = self.terminal_sessions.entry(peer.clone()).or_insert_with(|| PeerSessions::new(status, peer_id));
         let title = view.read(cx).title.clone();
         let bell = view.read(cx).bell.clone();
         if let Some(saved) = self.session_titles.get(&sessions.title_scope, key) {
@@ -229,10 +250,11 @@ impl Dashboard {
         })
         .detach();
         cx.observe(&bell, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(view, |_, _, _: &terminal::SessionStatusChanged, cx| cx.notify()).detach();
         let id = view.entity_id();
         // Closing a native window also releases its tabs.
         cx.observe_release(view, move |d, terminal, cx| {
-            d.unregister_terminal(&peer, key, id, terminal, cx);
+            d.unregister_terminal(&peer, key, id, terminal, false, cx);
             cx.notify();
         })
         .detach();
@@ -245,6 +267,7 @@ impl Dashboard {
         key: SessionKey,
         id: EntityId,
         terminal: &Terminal,
+        ended_on_host: bool,
         cx: &App,
     ) {
         if let Some(sessions) = self.terminal_sessions.get_mut(peer)
@@ -253,12 +276,13 @@ impl Dashboard {
                 .get(&key)
                 .is_some_and(|view| view.entity_id() == id)
         {
-            if terminal.has_exited() {
+            if ended_on_host {
                 sessions.remove_hosted(key);
                 if let Err(e) = self.session_titles.retain(&sessions.title_scope, |k| k != key) {
                     eprintln!("Removing session title: {e}");
                 }
             } else if terminal.is_confirmed_on_host() {
+                sessions.list_revision += 1;
                 if let Err(e) =
                     self.session_titles
                         .set(&sessions.title_scope, key, terminal.title.read(cx))
@@ -345,24 +369,23 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let sessions = self.dashboard.read(cx).terminal_sessions.get(&peer);
-        if let Some(view) = sessions.and_then(|s| {
-            let view = s.open.get(&key)?.upgrade()?;
-            (view.read(cx).is_running() || !s.hosted.contains(&key) || !self.dashboard.read(cx).can_open_shell(&peer)).then_some(view)
-        }) {
+        if let Some(view) = sessions.and_then(|s| s.open.get(&key)?.upgrade()) {
             self.focus_open_page(&Page::terminal(peer, key, view, cx), w, cx);
-        } else if self.dashboard.read(cx).can_open_shell(&peer) {
+        } else if sessions.is_some_and(|s| s.hosted.contains(&key) && !s.ending.contains(&key))
+            && self.dashboard.read(cx).can_open_shell(&peer)
+        {
             let page = self.terminal_tab(peer, key, true, w, cx);
             self.append_tab(page, w, cx);
         }
     }
 
-    pub(super) fn forget_terminal(&self, page: &Page, cx: &mut Context<Self>) {
+    pub(super) fn forget_terminal(&self, page: &Page, ended_on_host: bool, cx: &mut Context<Self>) {
         if let Page::Terminal {
             peer, key, view, ..
         } = page
         {
             self.dashboard.update(cx, |d, cx| {
-                d.unregister_terminal(peer, *key, view.entity_id(), view.read(cx), cx);
+                d.unregister_terminal(peer, *key, view.entity_id(), view.read(cx), ended_on_host, cx);
                 cx.notify();
             });
         }

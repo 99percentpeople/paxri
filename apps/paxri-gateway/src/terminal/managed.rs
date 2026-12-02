@@ -208,7 +208,7 @@ impl Registry {
                 .unwrap()
                 .get(&(peer.clone(), key))
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("Session has ended"))
+                .ok_or_else(|| anyhow::anyhow!(protocol::SESSION_ENDED))
         };
         if !is_paired(&host.config.borrow(), &peer) {
             let denied = Err::<(), _>("Device is no longer paired");

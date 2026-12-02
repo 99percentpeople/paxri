@@ -215,6 +215,43 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn attach_preserves_host_rejection_and_retries_transport_failure() -> anyhow::Result<()> {
+        use paxri_control::{ControlListener, receive, respond};
+        let dir = tempfile::Builder::new().prefix("paxri-attach-").tempdir()?;
+        #[cfg(unix)]
+        let ipc = dir.path().join("ipc/gateway.sock");
+        #[cfg(windows)]
+        let ipc = std::path::PathBuf::from(dir.path().file_name().unwrap());
+        let gateway = ControlListener::bind(&ipc).await?;
+        let key = Key::new(1)?;
+        for (reason, rejected) in [("Attachment refused", true), ("Route interrupted", false)] {
+            let (mut session, events) = Session::start(
+                "pi", key, true, ForwardingFeatures::default(), Some(&ipc), &Handle::current(),
+            );
+            session.resize(PtySize::default());
+            let mut stream = gateway.accept().await?;
+            assert!(matches!(receive(&mut stream).await?, paxri_control::Command::ManagedTerminal {
+                action: Request::Attach(received, _), ..
+            } if received == key));
+            let error = if rejected {
+                wire::managed::Rejected::from(reason.to_owned()).into()
+            } else {
+                anyhow::Error::msg(reason)
+            };
+            respond::<()>(&mut stream, Err(error)).await?;
+            let SessionEvent::Ended(end) = events.recv().await? else { panic!("expected attach failure") };
+            let mut state = paxri_ui::terminal::lifecycle::SessionState::Reconnecting;
+            state.on_stream_end(end, true);
+            if rejected {
+                assert_eq!(state, paxri_ui::terminal::lifecycle::SessionState::Ended(reason.into()));
+            } else {
+                assert!(state.is_reconnecting());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn first_layout_sizes_the_shell_and_enter_is_forwarded_once() -> anyhow::Result<()> {
         use paxri_control::{Command, ControlListener, receive, respond};
         use std::time::Duration;

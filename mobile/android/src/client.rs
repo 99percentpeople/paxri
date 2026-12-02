@@ -769,10 +769,10 @@ impl Client {
                     result = Err(ConnectionReplaced.into());
                 }
             }
-            if let Request::Attach(key, _) | Request::End(key) = action
+            if let Request::End(key) = action
                 && result.as_ref().is_err_and(|e| e.is::<Rejected>())
             {
-                // The shell may have exited or an earlier stop may have reached the host.
+                // An earlier stop may have reached the host before its reply was lost.
                 match self.manage_terminal(&peer, Request::List).await {
                     Ok(keys) if !keys.contains(&key) => {
                         let _ = out.send(Update::SessionGone(id)).await;
