@@ -176,6 +176,9 @@ pub(crate) struct Options {
     #[cfg(not(wasm_browser))]
     pub(crate) dns_resolver: DnsResolver,
 
+    /// Native interface preference for relay dials.
+    #[cfg(not(wasm_browser))]
+    pub(crate) relay_interface: iroh_relay::client::InterfaceWatch,
     /// Proxy configuration.
     pub(crate) proxy_url: Option<Url>,
 
@@ -884,6 +887,8 @@ impl EndpointInner {
             address_lookup_user_data,
             #[cfg(not(wasm_browser))]
             dns_resolver,
+            #[cfg(not(wasm_browser))]
+            relay_interface,
             proxy_url,
             server_config,
             tls_config,
@@ -929,6 +934,8 @@ impl EndpointInner {
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
+            #[cfg(not(wasm_browser))]
+            relay_interface,
             proxy_url: proxy_url.clone(),
             ipv6_reported: ipv6_reported.clone(),
             tls_config: tls_config.clone(),
@@ -1366,11 +1373,17 @@ impl EndpointInner {
         rx.await.ok()
     }
 
-    pub(crate) async fn prefer_connection_path(&self, id: EndpointId, conn: usize, addr: TransportAddr) -> bool {
+    pub(crate) async fn request_connection_path(&self, id: EndpointId, conn: usize, addr: TransportAddr, prefer: bool) -> bool {
         let Some(actor) = self.remote_actors.get(&id) else { return false };
         let (tx, rx) = oneshot::channel();
-        actor.send(RemoteStateMessage::PreferConnectionPath(conn, addr, tx)).await.is_ok()
+        actor.send(RemoteStateMessage::RequestConnectionPath(conn, addr, prefer, tx)).await.is_ok()
             && rx.await.unwrap_or(false)
+    }
+
+    pub(crate) async fn withdraw_remote_path(&self, id: EndpointId, addr: TransportAddr) {
+        if let Some(actor) = self.remote_actors.get(&id) {
+            let _ = actor.send(RemoteStateMessage::WithdrawRemotePath(addr)).await;
+        }
     }
 
     /// Registers the connection in the `RemoteStateActor`.
@@ -1788,6 +1801,9 @@ impl Actor {
     }
 
     fn handle_relay_map_change(&mut self) {
+        if self.sock.my_relay().is_some_and(|url| !self.sock.relay_map.contains(&url)) {
+            self.transports_network_change.set_home_relay(None);
+        }
         self.re_stun(UpdateReason::RelayMapChange);
     }
 
@@ -2010,11 +2026,10 @@ impl Actor {
     fn handle_net_report_report(&mut self, mut report: Option<net_report::Report>) {
         if let Some(ref mut r) = report {
             self.sock.ipv6_reported.store(r.udp_v6, Ordering::Relaxed);
-            if r.preferred_relay.is_none()
-                && let Some(my_relay) = self.sock.my_relay()
-            {
-                r.preferred_relay.replace(my_relay);
-            }
+            // The relay map can change while a report is running.
+            r.preferred_relay = r.preferred_relay.take()
+                .filter(|url| self.sock.relay_map.contains(url))
+                .or_else(|| self.sock.my_relay().filter(|url| self.sock.relay_map.contains(url)));
 
             // Notify all transports
             self.transports_network_change.on_network_change(r);
@@ -2215,6 +2230,8 @@ mod tests {
                 TransportConfig::default_ipv6(),
             ],
             secret_key,
+            #[cfg(not(wasm_browser))]
+            relay_interface: Default::default(),
             proxy_url: None,
             dns_resolver: DnsResolver::new(),
             server_config,
@@ -2634,6 +2651,8 @@ mod tests {
             secret_key: secret_key.clone(),
             address_lookup_user_data: None,
             dns_resolver,
+            #[cfg(not(wasm_browser))]
+            relay_interface: Default::default(),
             proxy_url: None,
             server_config,
             tls_config: CaTlsConfig::default()

@@ -372,11 +372,22 @@ impl RemoteStateActor {
             RemoteStateMessage::ResolveRemote(addrs, tx) => {
                 self.state.handle_msg_resolve_remote(addrs, tx);
             }
-            RemoteStateMessage::PreferConnectionPath(id, addr, reply) => {
+            RemoteStateMessage::RequestConnectionPath(id, addr, prefer, reply) => {
                 let target = to_transports_addr(self.state.endpoint_id, [addr]).next();
                 let accepted = if let (Some(conn), Some(target)) = (self.connections.get_mut(&ConnId(id)), target) {
-                    conn.preferred = Some(target);
-                    self.select_path();
+                    if prefer {
+                        conn.preferred = Some(target);
+                        self.select_path();
+                    } else if let Some(handle) = conn.handle.upgrade() {
+                        let existing = conn.paths.iter().find(|(_, addr)| addr.remote() == target);
+                        if let Some(path) = existing.and_then(|(id, _)| handle.path(*id)) {
+                            // Successive backup probes keep the RTT usable even on an idle path.
+                            let _ = path.ping();
+                            self.select_path();
+                        } else {
+                            self.state.open_path_on_conn(ConnId(id), conn, &handle, &transports::FourTuple::from_remote(target));
+                        }
+                    }
                     true
                 } else {
                     false
@@ -390,6 +401,21 @@ impl RemoteStateActor {
                     addrs,
                 };
                 tx.send(info).ok();
+            }
+            RemoteStateMessage::WithdrawRemotePath(addr) => {
+                let Some(target) = to_transports_addr(self.state.endpoint_id, [addr]).next() else { return };
+                self.state.pending_open_paths.retain(|(_, tuple)| tuple.remote() != target);
+                for state in self.connections.values_mut() {
+                    if state.preferred.as_ref() == Some(&target) { state.preferred = None; }
+                    if let Some(conn) = state.handle.upgrade() && conn.side().is_client() {
+                        for (id, tuple) in &state.paths {
+                            if tuple.remote() == target && let Some(path) = conn.path(*id) {
+                                // QUIC retains the last live path if no alternative is available.
+                                let _ = path.close();
+                            }
+                        }
+                    }
+                }
             }
             RemoteStateMessage::NetworkChange { is_major } => {
                 self.handle_msg_network_change(is_major);
@@ -1226,8 +1252,10 @@ pub(crate) enum RemoteStateMessage {
     /// This currently only includes a list of all known transport addresses for the remote.
     RemoteInfo(oneshot::Sender<RemoteInfo>),
     /// Pin this connection independently from the endpoint-wide default.
-    #[debug("PreferConnectionPath({_0}, {_1:?})")]
-    PreferConnectionPath(usize, TransportAddr, oneshot::Sender<bool>),
+    #[debug("RequestConnectionPath({_0}, {_1:?}, {_2})")]
+    RequestConnectionPath(usize, TransportAddr, bool, oneshot::Sender<bool>),
+    #[debug("WithdrawRemotePath({_0:?})")]
+    WithdrawRemotePath(TransportAddr),
     /// The network status has changed in some way
     NetworkChange { is_major: bool },
 }

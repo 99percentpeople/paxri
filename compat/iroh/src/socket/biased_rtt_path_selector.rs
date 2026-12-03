@@ -55,7 +55,7 @@ impl TransportBias {
     }
 
     /// Creates a backup transport bias with no RTT advantage.
-    fn backup() -> Self {
+    pub(crate) fn backup() -> Self {
         Self {
             transport_type: TransportType::Backup,
             rtt_bias: 0,
@@ -108,7 +108,7 @@ impl Default for BiasedRttPathSelector {
 
 impl BiasedRttPathSelector {
     /// Returns a new selector with the given bias added or updated for `kind`.
-    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    #[cfg(feature = "unstable-custom-transports")]
     pub(crate) fn with_bias(self, kind: AddrKind, bias: TransportBias) -> Self {
         let mut map = (*self.biases).clone();
         map.insert(kind, bias);

@@ -251,10 +251,8 @@ pub(super) struct RelayNetworkChangeSender {
 }
 
 impl RelayNetworkChangeSender {
-    pub(super) fn on_network_change(&self, report: &crate::socket::Report) {
-        self.send_relay_actor(RelayActorMessage::NetworkChange {
-            report: report.clone(),
-        });
+    pub(super) fn set_home_relay(&self, home: Option<RelayUrl>) {
+        self.send_relay_actor(RelayActorMessage::HomeRelay(home));
     }
 
     /// Triggers an immediate health check on relay connections after a network change.
@@ -435,6 +433,8 @@ mod tests {
             my_relay: HomeRelayWatch::default(),
             secret_key: SecretKey::from_bytes(&[7u8; 32]),
             dns_resolver: DnsResolver::new(),
+            #[cfg(not(wasm_browser))]
+            relay_interface: Default::default(),
             proxy_url: None,
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()

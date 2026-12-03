@@ -62,7 +62,7 @@ use url::Url;
 
 #[cfg(not(wasm_browser))]
 use crate::dns::DnsResolver;
-use crate::{endpoint::RelayStatus, net_report::Report, socket::Metrics as SocketMetrics};
+use crate::{endpoint::RelayStatus, socket::Metrics as SocketMetrics};
 
 /// How long a non-home relay connection needs to be idle (last written to) before we close it.
 const RELAY_INACTIVE_CLEANUP_TIME: Duration = Duration::from_secs(60);
@@ -139,6 +139,8 @@ struct ActiveRelayActor {
     /// The relay server for this actor.
     url: RelayUrl,
     /// Builder which can repeatedly build a relay client.
+    #[cfg(not(wasm_browser))]
+    relay_interface: iroh_relay::client::InterfaceWatch,
     relay_client_builder: relay::client::ClientBuilder,
     /// Whether or not this is the home relay server.
     ///
@@ -207,6 +209,8 @@ struct RelayConnectionOptions {
     secret_key: SecretKey,
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
+    #[cfg(not(wasm_browser))]
+    relay_interface: iroh_relay::client::InterfaceWatch,
     proxy_url: Option<Url>,
     prefer_ipv6: Arc<AtomicBool>,
     tls_config: rustls::ClientConfig,
@@ -272,6 +276,8 @@ impl ActiveRelayActor {
             metrics,
             my_relay,
         } = opts;
+        #[cfg(not(wasm_browser))]
+        let relay_interface = connection_opts.relay_interface.clone();
         let relay_client_builder = Self::create_relay_builder(url.clone(), connection_opts);
         ActiveRelayActor {
             prio_inbox,
@@ -279,6 +285,8 @@ impl ActiveRelayActor {
             relay_datagrams_recv,
             relay_datagrams_send,
             url,
+            #[cfg(not(wasm_browser))]
+            relay_interface,
             relay_client_builder,
             is_home_relay: false,
             inactive_timeout: Box::pin(time::sleep(RELAY_INACTIVE_CLEANUP_TIME)),
@@ -296,6 +304,8 @@ impl ActiveRelayActor {
             secret_key,
             #[cfg(not(wasm_browser))]
             dns_resolver,
+            #[cfg(not(wasm_browser))]
+            relay_interface,
             proxy_url,
             prefer_ipv6,
             tls_config,
@@ -310,6 +320,10 @@ impl ActiveRelayActor {
         )
         .tls_client_config(tls_config)
         .address_family_selector(move || prefer_ipv6.load(Ordering::Relaxed));
+        #[cfg(not(wasm_browser))]
+        {
+            builder = builder.dial_interface(relay_interface);
+        }
         if let Some(proxy_url) = proxy_url {
             builder = builder.proxy_url(proxy_url);
         }
@@ -326,7 +340,20 @@ impl ActiveRelayActor {
     async fn run(mut self) {
         let mut backoff = Self::build_backoff();
 
-        while let Err(err) = self.run_once().await {
+        #[cfg(not(wasm_browser))]
+        let mut interface = self.relay_interface.clone();
+        loop {
+            #[cfg(not(wasm_browser))]
+            let outcome = {
+                interface.current();
+                tokio::select! {
+                    res = self.run_once() => res,
+                    _ = interface.changed() => { backoff = Self::build_backoff(); continue; }
+                }
+            };
+            #[cfg(wasm_browser)]
+            let outcome = self.run_once().await;
+            let Err(err) = outcome else { break };
             debug!("{err:#}");
             let was_established = matches!(err, RelayConnectionError::Established { .. });
             let last_failure = Some(Arc::new(RelayConnectionFailure::new(err)));
@@ -897,9 +924,7 @@ impl ConnectedRelayState {
 
 pub(super) enum RelayActorMessage {
     MaybeCloseRelaysOnRebind,
-    NetworkChange {
-        report: Report,
-    },
+    HomeRelay(Option<RelayUrl>),
     /// Trigger an immediate health check on all relay connections.
     ///
     /// Sent after a major network change to detect broken connections faster
@@ -938,6 +963,8 @@ pub(crate) struct Config {
     #[cfg(not(wasm_browser))]
     pub dns_resolver: DnsResolver,
     /// Proxy
+    #[cfg(not(wasm_browser))]
+    pub relay_interface: iroh_relay::client::InterfaceWatch,
     pub proxy_url: Option<Url>,
     /// If the last net_report report, reports IPv6 to be available.
     pub ipv6_reported: Arc<AtomicBool>,
@@ -1186,8 +1213,8 @@ impl RelayActor {
 
     async fn handle_msg(&mut self, msg: RelayActorMessage) {
         match msg {
-            RelayActorMessage::NetworkChange { report } => {
-                self.on_network_change(report).await;
+            RelayActorMessage::HomeRelay(home) => {
+                self.update_home_relay(home).await;
             }
             RelayActorMessage::MaybeCloseRelaysOnRebind => {
                 self.maybe_close_relays_on_rebind().await;
@@ -1229,15 +1256,15 @@ impl RelayActor {
         }
     }
 
-    async fn on_network_change(&mut self, report: Report) {
+    async fn update_home_relay(&mut self, home: Option<RelayUrl>) {
         let prev = self.config.my_relay.get();
         let prev_url = prev.as_ref().map(RelayStatus::url);
-        if report.preferred_relay.as_ref() == prev_url {
+        if home.as_ref() == prev_url {
             // No change.
             return;
         }
 
-        if let Some(relay_url) = report.preferred_relay {
+        if let Some(relay_url) = home {
             self.config.metrics.relay_home_change.inc();
 
             // On change, notify all currently connected relay servers and
@@ -1253,6 +1280,9 @@ impl RelayActor {
             self.set_home_relay(relay_url).await;
         } else {
             self.config.my_relay.clear();
+            if let Some(actor) = prev_url.and_then(|url| self.active_relays.get(url)) {
+                let _ = actor.inbox_addr.send(ActiveRelayMessage::SetHomeRelay(false)).await;
+            }
         }
     }
 
@@ -1350,6 +1380,8 @@ impl RelayActor {
             secret_key: self.config.secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: self.config.dns_resolver.clone(),
+            #[cfg(not(wasm_browser))]
+            relay_interface: self.config.relay_interface.clone(),
             proxy_url: self.config.proxy_url.clone(),
             prefer_ipv6: self.config.ipv6_reported.clone(),
             tls_config: self.config.tls_config.clone(),
@@ -1541,6 +1573,8 @@ mod tests {
             my_relay: Default::default(),
             secret_key: SecretKey::from_bytes(&[0u8; 32]),
             dns_resolver: DnsResolver::new(),
+            #[cfg(not(wasm_browser))]
+            relay_interface: Default::default(),
             proxy_url: None,
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()
@@ -1584,6 +1618,8 @@ mod tests {
             connection_opts: RelayConnectionOptions {
                 secret_key,
                 dns_resolver: DnsResolver::new(),
+                #[cfg(not(wasm_browser))]
+                relay_interface: Default::default(),
                 proxy_url: None,
                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
                 tls_config: CaTlsConfig::insecure_skip_verify()
@@ -1949,6 +1985,8 @@ mod tests {
             connection_opts: RelayConnectionOptions {
                 secret_key,
                 dns_resolver: DnsResolver::new(),
+                #[cfg(not(wasm_browser))]
+                relay_interface: Default::default(),
                 proxy_url: None,
                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
                 tls_config: CaTlsConfig::insecure_skip_verify()

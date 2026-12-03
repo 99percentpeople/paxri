@@ -511,8 +511,12 @@ impl NetworkChangeSender {
             ip.on_network_change(report);
         }
 
+        self.set_home_relay(report.preferred_relay.as_ref());
+    }
+
+    pub(crate) fn set_home_relay(&self, home: Option<&RelayUrl>) {
         for relay in &self.relay {
-            relay.on_network_change(report);
+            relay.set_home_relay(home.cloned());
         }
     }
 

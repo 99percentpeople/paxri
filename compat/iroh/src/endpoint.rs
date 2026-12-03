@@ -138,6 +138,8 @@ pub struct Builder {
     /// Default address filter applied to all address lookup services added via
     /// [`Builder::address_lookup`].
     addr_filter: Option<AddrFilter>,
+    #[cfg(not(wasm_browser))]
+    relay_interface: iroh_relay::client::InterfaceWatch,
     proxy_url: Option<Url>,
     ca_tls_config: Option<CaTlsConfig>,
     #[cfg(not(wasm_browser))]
@@ -206,6 +208,8 @@ impl Builder {
             address_lookup: Default::default(),
             address_lookup_user_data: Default::default(),
             addr_filter: None,
+            #[cfg(not(wasm_browser))]
+            relay_interface: Default::default(),
             proxy_url: None,
             ca_tls_config: None,
             #[cfg(not(wasm_browser))]
@@ -272,6 +276,8 @@ impl Builder {
             transports: self.transports,
             secret_key,
             address_lookup_user_data: self.address_lookup_user_data,
+            #[cfg(not(wasm_browser))]
+            relay_interface: self.relay_interface,
             proxy_url: self.proxy_url,
             #[cfg(not(wasm_browser))]
             dns_resolver,
@@ -695,6 +701,13 @@ impl Builder {
         self
     }
 
+    /// Choose the outbound interface and DNS resolver for native relay connections.
+    #[cfg(not(wasm_browser))]
+    pub fn relay_interface(mut self, interface: iroh_relay::client::InterfaceWatch) -> Self {
+        self.relay_interface = interface;
+        self
+    }
+
     /// Sets an explicit proxy url to proxy all HTTP(S) traffic through.
     pub fn proxy_url(mut self, url: Url) -> Self {
         self.proxy_url.replace(url);
@@ -822,6 +835,14 @@ impl Builder {
     pub fn add_custom_transport(mut self, factory: Arc<dyn CustomTransport>) -> Self {
         self.transports.push(TransportConfig::Custom(factory));
         self
+    }
+
+    /// Use the default selector, ranking this custom relay alongside native relays.
+    #[cfg(feature = "unstable-custom-transports")]
+    pub fn default_selector_with_custom_relay(self, id: u64) -> Self {
+        use crate::socket::biased_rtt_path_selector::TransportBias;
+        self.path_selector(Arc::new(BiasedRttPathSelector::default()
+            .with_bias(transports::AddrKind::Custom(id), TransportBias::backup())))
     }
 
     /// Sets a custom [`PathSelector`] for this endpoint.
@@ -1678,8 +1699,20 @@ impl Endpoint {
         address: TransportAddr,
     ) -> bool {
         self.inner
-            .prefer_connection_path(connection.remote_id(), connection.stable_id(), address)
+            .request_connection_path(connection.remote_id(), connection.stable_id(), address, true)
             .await
+    }
+
+    /// Validate an additional candidate on this connection without pinning the selected path.
+    /// The QUIC client opens a missing path. For an open path either side sends a ping
+    /// and re-evaluates current measurements with its normal selector.
+    pub async fn probe_connection_path(&self, connection: &Connection, address: TransportAddr) -> bool {
+        self.inner.request_connection_path(connection.remote_id(), connection.stable_id(), address, false).await
+    }
+
+    /// Retire an expired private transport address on the peer's primary and auxiliary connections.
+    pub async fn withdraw_remote_path(&self, peer: EndpointId, address: TransportAddr) {
+        self.inner.withdraw_remote_path(peer, address).await;
     }
 
     // # Methods for less common state updates.

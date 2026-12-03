@@ -3916,8 +3916,6 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e5589e7c1475700686603a970275687f760df853bc6525c7eb1347aa31d7230"
 dependencies = [
  "blake3",
  "bytes",
@@ -3957,6 +3955,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "simdutf8",
+ "socket2",
  "strum",
  "time",
  "tokio",

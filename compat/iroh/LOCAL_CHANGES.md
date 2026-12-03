@@ -5,8 +5,12 @@ This directory contains the library sources and normalized Cargo manifest from `
 The gateway uses these extensions to the native endpoint.
 
 - `NetReportConfig::qad_servers` supplies an independent set of QUIC address discovery servers. The network report probes them from its existing QUIC endpoint and compares observations from distinct destination IPs per address family. The data relay map still determines which servers are eligible to be the home relay.
+- Removing the current home relay from the relay map withdraws its advertised address and demotes the relay connection. In-flight network reports check the current map before selecting or retaining a home relay.
 - `PortmapperConfig::Custom` passes the selected mapping protocols to the portmapper client.
 - `Endpoint::watch_network_interfaces` shares the endpoint's OS network notifications. `Endpoint::set_ipv4_source` selects a physical source for new IPv4 paths on the wildcard UDP socket and refreshes address discovery. QUIC can retain its endpoint, existing authenticated connections and explicit path source addresses.
+- `Builder::relay_interface` shares the current native interface with active relay actors. An interface change redials the relay with the new binding.
 - `Endpoint::prefer_connection_path` selects a validated transport address for one auxiliary connection. Other connections keep the default selector. Its candidates exclude pinned connections.
+- `Endpoint::probe_connection_path` opens an authenticated session's additional candidate for QUIC validation. Repeating the probe on an open path sends a ping and re-evaluates the measured paths with the normal selector. `Builder::default_selector_with_custom_relay` ranks a custom relay in the same RTT tier as native relays, below direct paths.
+- `Endpoint::withdraw_remote_path` retires expired allocations on the peer's connections and clears any file connection preference for that address.
 
-The application tests these APIs in `crates/paxri-native/src/relay.rs`, `scripts/check-nat.sh --roam` and `scripts/check-bulk-paths.py`. Compare these extensions against the published crate when updating iroh.
+The application tests these APIs in `crates/paxri-native/src/relay.rs`, `crates/paxri-native/src/gateway/turn/tests.rs`, `scripts/check-nat.sh --roam` and `scripts/check-bulk-paths.py`. Compare these extensions against the published crate when updating iroh.
