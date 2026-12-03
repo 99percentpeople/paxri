@@ -195,9 +195,8 @@ struct Mobile {
     modal: Option<Modal>,
     modal_motion: paxri_ui::components::OverlayMotion,
     name_input: Entity<paxri_ui::components::input::Input>,
-    relay_input: Entity<paxri_ui::components::input::Input>,
-    saved_relay: String,
-    active_relay: String,
+    node_editors: paxri_ui::settings::relays::NodeEditors,
+    saved_native: paxri_config::Native,
     gateway_status: GatewayStatus,
     gateway_policy: GatewayPolicy,
     gateway_details: bool,
@@ -304,8 +303,6 @@ impl Mobile {
                 }
                 if field == this.name_input {
                     this.commit_device_name(cx);
-                } else if field == this.relay_input {
-                    this.commit_relay_url(cx);
                 }
                 this.editing_input = None;
                 gpui_mobile::set_text_input_callback(None);
@@ -405,8 +402,6 @@ impl Mobile {
         if let Some(input) = self.editing_input.take() {
             if self.name_input == input {
                 self.commit_device_name(cx);
-            } else if self.relay_input == input {
-                self.commit_relay_url(cx);
             } else if let Some(field) = self
                 .terminal_settings
                 .numbers
@@ -679,7 +674,8 @@ impl Mobile {
                     _ => None,
                 },
                 match self.page {
-                    Page::Sessions(_) => Some(std::time::Duration::from_secs(3)),
+                    Page::Sessions(_) | Page::SettingsCategory(paxri_ui::settings::catalog::NETWORK) =>
+                        Some(std::time::Duration::from_secs(3)),
                     Page::Devices | Page::Forwards(_) => Some(std::time::Duration::from_secs(9)),
                     _ => None,
                 },
@@ -745,14 +741,13 @@ impl Mobile {
         );
         match event {
             Update::GatewayStatus(status) => {
-                if status.is_running() {
-                    self.active_relay = status.relay_url().unwrap_or_default().to_owned();
-                }
                 self.gateway_status = status;
+                self.sync_relay_editor(cx);
             }
             Update::GatewayStopped => {
                 self.client = None;
                 self.presence = Presence::default();
+                self.sync_relay_editor(cx);
                 self.hosted.clear();
                 self.reconnecting.clear();
                 self.listing_peers.clear();
@@ -769,6 +764,7 @@ impl Mobile {
             }
             Update::Ready(client, peers) => {
                 self.client = Some(client);
+                self.sync_relay_editor(cx);
                 self.peers = peers;
                 self.watch_current_page();
                 self.refresh_sessions();
@@ -1243,6 +1239,7 @@ impl Mobile {
                     })
                     .collect();
                 self.presence = snapshot;
+                self.sync_relay_editor(cx);
                 for (peer, state) in next_states {
                     self.emit_lifecycle(&peer, LifecycleEvent::ConnectionChanged(state), cx);
                 }
@@ -1252,7 +1249,7 @@ impl Mobile {
                     || matches!(
                         self.page,
                         Page::SettingsCategory(section)
-                            if section != paxri_ui::settings::catalog::GATEWAY
+                            if !matches!(section, paxri_ui::settings::catalog::GATEWAY | paxri_ui::settings::catalog::NETWORK)
                     )
                 {
                     return;
@@ -1329,13 +1326,13 @@ fn android_main(android: AndroidApp) {
     let loaded = disk.as_deref().ok_or_else(|| anyhow::anyhow!("App storage unavailable"))
         .and_then(profile::load)
         .and_then(|config| Ok((profile::SavedDevices::read(&config)?.peers, config)));
-    let (initial_peers, preferences, gateway_policy, initial_relay, settings_error) = match loaded {
+    let (initial_peers, preferences, gateway_policy, initial_native, settings_error) = match loaded {
         Ok((peers, config)) => {
             DEVICE_NAME.send_modify(|names| names.custom = config.device_name.unwrap_or_default());
             (peers, config.gui, GatewayPolicy::from(&config.gateway),
-                config.native.relay_url.map(|url| url.to_string()).unwrap_or_default(), None)
+                config.native, None)
         }
-        Err(error) => (Peers::new(), Default::default(), GatewayPolicy::default(), String::new(),
+        Err(error) => (Peers::new(), Default::default(), GatewayPolicy::default(), Default::default(),
             Some(format!("Loading settings: {error:#}"))),
     };
     let terminal_zoom = preferences.terminal.zoom.unwrap_or(1.);
@@ -1349,10 +1346,6 @@ fn android_main(android: AndroidApp) {
         tx.clone(),
     );
     let initial_gateway_status = GATEWAY.status();
-    let active_relay = initial_gateway_status
-        .relay_url()
-        .map(str::to_owned)
-        .unwrap_or_else(|| initial_relay.clone());
     let platform = gpui_mobile::android::jni::shared_platform().unwrap();
     // A busy PTY must not crowd out Back, pairing or window-inset events.
     let (controls, platform_events) = async_channel::unbounded();
@@ -1406,18 +1399,27 @@ fn android_main(android: AndroidApp) {
                 let names = DEVICE_NAME.borrow().clone();
                 let name_input = paxri_ui::components::input::Input::setting(&names.system, cx);
                 name_input.update(cx, |input, cx| input.set_text(&names.custom, cx));
-                let relay_input = paxri_ui::components::input::Input::setting(
-                    "Automatic public relay",
-                    cx,
-                );
-                relay_input.update(cx, |input, cx| input.set_text(&initial_relay, cx));
+                let node_editors = paxri_ui::settings::relays::NodeEditors::new(paxri_native::default_relay_urls(), cx);
+                node_editors.sync(initial_native.directory_urls.as_deref(), initial_native.configured_relays(),
+                    initial_native.turn.urls.as_deref(), None, None, cx);
+                for editor in node_editors.all() {
+                    cx.subscribe(editor, |v: &mut Mobile, editor, change: &paxri_config::NativeChange, cx| {
+                        let result = v.save_native(change.clone(), cx);
+                        editor.update(cx, |e, cx| e.finish(&result, cx));
+                    }).detach();
+                }
+                cx.subscribe(&node_editors.sources, |v: &mut Mobile, _, _: &paxri_ui::settings::relays::RefreshDirectories, _| {
+                    if let Some(client) = &v.client { client.refresh_directories(); }
+                }).detach();
                 use gpui_mobile::KeyboardType;
                 let device_filters = DeviceFilters::new("Search devices…", cx);
                 let forward_filters = ForwardFilters::for_forwards(cx);
                 let session_filters = SessionFilters::new("Search sessions…", cx);
                 let mut inputs = vec![
                     (name_input.clone(), KeyboardType::Default),
-                    (relay_input.clone(), KeyboardType::Default),
+                    (node_editors.relays.read(cx).input.clone(), KeyboardType::Default),
+                    (node_editors.sources.read(cx).input.clone(), KeyboardType::Default),
+                    (node_editors.turn.read(cx).input.clone(), KeyboardType::Default),
                     (forward_filters.search.clone(), KeyboardType::Default),
                     (device_filters.search.clone(), KeyboardType::Default),
                     (session_filters.search.clone(), KeyboardType::Default),
@@ -1441,9 +1443,8 @@ fn android_main(android: AndroidApp) {
                 }
                 Mobile {
                     name_input,
-                    relay_input,
-                    saved_relay: initial_relay,
-                    active_relay,
+                    node_editors,
+                    saved_native: initial_native,
                     gateway_status: initial_gateway_status,
                     gateway_policy,
                     gateway_details: false,

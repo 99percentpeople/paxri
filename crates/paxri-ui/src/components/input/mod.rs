@@ -63,6 +63,7 @@ pub struct TextInput<const MULTILINE: bool> {
     drag_steps: Option<i32>,
     commit_on_finish: bool,
     inline: bool,
+    embedded: bool,
     layout: Option<InputLayout>,
     bounds: Option<Bounds<Pixels>>,
     scroll: Point<Pixels>,
@@ -82,6 +83,13 @@ impl TextInput<false> {
     pub fn setting(placeholder: &str, cx: &mut App) -> Entity<Self> {
         let input = Self::new("", placeholder, cx);
         input.update(cx, |field, _| field.commit_on_finish = true);
+        input
+    }
+
+    /// The enclosing control draws the border and manages outside clicks.
+    pub fn embedded(placeholder: &str, cx: &mut App) -> Entity<Self> {
+        let input = Self::setting(placeholder, cx);
+        input.update(cx, |field, _| field.embedded = true);
         input
     }
 
@@ -152,6 +160,7 @@ impl<const MULTILINE: bool> TextInput<MULTILINE> {
             inline,
             focus: cx.focus_handle().tab_stop(true),
             blur_subscription: None,
+            embedded: false,
             buffer,
             layout: None,
             bounds: None,
@@ -655,7 +664,13 @@ impl<const MULTILINE: bool> Render for TextInput<MULTILINE> {
         let move_selection = cx.listener(Self::move_selection);
         let end_selection = cx.listener(Self::end_selection);
         let ui = Ui::new(window, cx);
-        ui.input_frame("input", &focus)
+        let frame = if self.embedded {
+            div().id("input").track_focus(&focus).key_context("TextField")
+                .w_full().h(rems(1.5)).cursor(CursorStyle::IBeam)
+        } else {
+            ui.input_frame("input", &focus)
+        };
+        frame
             .when(self.number.is_some(), |frame| {
                 frame
                     .relative()

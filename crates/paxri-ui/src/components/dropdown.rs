@@ -5,6 +5,8 @@ use super::{
 };
 use std::rc::Rc;
 
+mod suggestions;
+
 type SelectAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Tracks whichever dropdown popup is open so platform navigation and overlays stay in sync.
@@ -14,6 +16,7 @@ impl Global for ActiveDropdown {}
 
 pub struct DropdownState {
     focus: FocusHandle,
+    input: Option<WeakEntity<input::Input>>,
     motion: OverlayMotion,
     item_count: usize,
     highlighted: Option<usize>,
@@ -58,7 +61,10 @@ impl DropdownState {
     }
 
     fn init(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus = cx.focus_handle().tab_stop(true);
+        Self::with_focus(cx.focus_handle().tab_stop(true), window, cx)
+    }
+
+    fn with_focus(focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.on_blur(&focus, window, |menu, _, cx| menu.dismiss(cx))
             .detach();
         cx.observe_window_activation(window, |menu, window, cx| {
@@ -80,6 +86,7 @@ impl DropdownState {
         .detach();
         Self {
             focus,
+            input: None,
             motion: OverlayMotion::default(),
             item_count: 0,
             highlighted: None,
@@ -103,6 +110,9 @@ impl DropdownState {
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         if self.is_open() {
             self.motion.set_open(false, cx);
+            if let Some(input) = &self.input {
+                let _ = input.update(cx, |field, cx| field.set_text("", cx));
+            }
             // Notify Android's back handler while retaining the outgoing menu for its fade.
             if cx.try_global::<ActiveDropdown>().and_then(|active| active.0.as_ref())
                 .is_some_and(|menu| menu.entity_id() == cx.entity_id())
@@ -168,7 +178,7 @@ impl DropdownState {
         if let Some(previous) = previous {
             let _ = previous.update(cx, Self::hide_immediately);
         }
-        if let Some(trigger) = self.trigger_bounds {
+        if self.input.is_none() && let Some(trigger) = self.trigger_bounds {
             let placement = self.field_placement(trigger, count, window, cx);
             self.scroll.set_offset(point(px(0.), -placement.opening_scroll));
             self.highlighted = selected;
@@ -205,8 +215,13 @@ impl DropdownState {
     pub fn active_field_popup_top(window: &Window, cx: &App) -> Option<Pixels> {
         let menu = Self::active(cx)?;
         let menu = menu.read(cx);
-        menu.trigger_bounds
-            .map(|trigger| menu.field_placement(trigger, menu.item_count, window, cx).top)
+        menu.trigger_bounds.map(|trigger| {
+            if menu.input.is_some() {
+                suggestions::placement(trigger, menu.item_count, window, cx).top
+            } else {
+                menu.field_placement(trigger, menu.item_count, window, cx).top
+            }
+        })
     }
 
     fn field_placement(
@@ -448,6 +463,7 @@ impl RenderOnce for CheckedLabel {
 
 #[derive(Default)]
 pub struct DropdownContent {
+    hint: Option<SharedString>,
     items: Vec<MenuItem>,
     checked: Option<usize>,
     pending_separator: bool,
@@ -548,6 +564,7 @@ impl DropdownContent {
             DropdownLayout::AboveEnd => point(1., 1.),
             _ => point(0., 0.),
         };
+        let mut above_input = false;
         let mut height = safe_height;
         let mut offset = SPACE_1;
         const MAX_MENU_WIDTH: Pixels = px(320.);
@@ -582,11 +599,30 @@ impl DropdownContent {
             anchor.y = ((trigger.center().y - placement.top) / height).clamp(0., 1.);
             offset = placement.top - trigger.bottom();
         }
+        if layout == DropdownLayout::Suggestions && let Some(trigger) = menu.trigger_bounds {
+            let placement = suggestions::placement(trigger, menu.item_count, window, cx);
+            list = list.max_w(safe_width).w(trigger.size.width.min(safe_width));
+            height = placement.height;
+            above_input = placement.above;
+            offset = if above_input { -trigger.size.height - SPACE_1 } else { SPACE_1 };
+        }
         list = list
             .track_scroll(&menu.scroll)
             .when(layout != DropdownLayout::Field, |list| list.smooth_scroll_wheel())
             .max_h(height)
-            .on_mouse_down_out(move |_, _, cx| outside.update(cx, DropdownState::dismiss));
+            .on_mouse_down_out(move |event, window, cx| outside.update(cx, |menu, cx| {
+                if layout == DropdownLayout::Suggestions {
+                    if menu.trigger_bounds.is_some_and(|b| b.contains(&event.position)) { return; }
+                    if menu.focus.is_focused(window) { window.blur(cx); }
+                }
+                menu.dismiss(cx);
+            }));
+        if layout == DropdownLayout::Suggestions {
+            list = list.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default());
+        }
+        if let Some(hint) = self.hint {
+            list = list.child(ui.muted(hint).h(MENU_ROW_HEIGHT).px(SPACE_2).flex().items_center());
+        }
         if layout == DropdownLayout::Field {
             let state = state.clone();
             // A wheel or touch-pan delta is shared between expanding into safe space and scrolling.
@@ -616,20 +652,23 @@ impl DropdownContent {
                 .when(layout == DropdownLayout::Filters, |row| {
                     row.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 })
-                .on_mouse_move(move |_, _, cx| {
+                .when(layout == DropdownLayout::Suggestions, |row| row.hover(|style| {
+                    style.bg(rgb(ui.colors.accent.background)).text_color(rgb(ui.colors.accent.foreground))
+                }))
+                .when(layout != DropdownLayout::Suggestions, |row| row.on_mouse_move(move |_, _, cx| {
                     hover.update(cx, |menu, cx| {
                         if menu.is_open() {
                             menu.highlight(Some(index), cx);
                         }
                     });
-                })
+                }))
                 .on_click(move |event, window, cx| {
                     if event.standard_click() && select.read(cx).is_open() {
                         select.update(cx, |menu, cx| {
-                            if layout == DropdownLayout::Filters {
-                                menu.highlight(Some(index), cx);
-                            } else {
-                                menu.dismiss(cx);
+                            match layout {
+                                DropdownLayout::Filters => menu.highlight(Some(index), cx),
+                                DropdownLayout::Suggestions => menu.highlight(None, cx),
+                                _ => menu.dismiss(cx),
                             }
                         });
                         (item.on_select)(window, cx);
@@ -641,10 +680,11 @@ impl DropdownContent {
             corner: match layout {
                 DropdownLayout::End | DropdownLayout::Filters => PopupCorner::TopRight,
                 DropdownLayout::AboveEnd => PopupCorner::BottomRight,
+                DropdownLayout::Suggestions if above_input => PopupCorner::BottomLeft,
                 _ => PopupCorner::TopLeft,
             },
             offset: point(px(0.), offset + match layout {
-                DropdownLayout::Field => px(0.),
+                DropdownLayout::Field | DropdownLayout::Suggestions => px(0.),
                 DropdownLayout::AboveEnd => px(4.) * (1. - progress),
                 _ => px(-4.) * (1. - progress),
             }),
@@ -674,6 +714,7 @@ enum PopupCorner {
     TopLeft,
     TopRight,
     BottomRight,
+    BottomLeft,
 }
 
 fn clamp_popup(
@@ -688,6 +729,7 @@ fn clamp_popup(
         PopupCorner::TopLeft => anchor,
         PopupCorner::TopRight => point(anchor.x - size.width, anchor.y),
         PopupCorner::BottomRight => point(anchor.x - size.width, anchor.y - size.height),
+        PopupCorner::BottomLeft => point(anchor.x, anchor.y - size.height),
     } + offset;
     let min_x = insets.left;
     let max_x = (viewport.width - insets.right - size.width).max(min_x);
@@ -875,6 +917,7 @@ enum DropdownLayout {
     AboveEnd,
     Start,
     Field,
+    Suggestions,
 }
 
 #[derive(IntoElement)]

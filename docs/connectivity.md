@@ -36,6 +36,16 @@ UDP port forwarding works on direct and relayed peer connections. Each sender ha
 
 ## Public relay and UDP discovery
 
+Open **Settings → Network → Relay nodes** to choose native relays. **TURN servers** accepts `turn:` (UDP or TCP) and `turns:` (TLS) addresses. Focus a field to open the list. Type a name, hostname or URL to filter it. Click a row to toggle it, or use the arrow keys and Enter. Press Enter after typing or pasting a complete URL, or tap **Done** on the Android keyboard. The **Add** row also accepts a new URL. Submitting a URL already in the selection keeps it selected. Changes immediately pin that group. Escape or a click outside closes the list. A saved empty list disables that kind of server. **Reset** returns that group to automatic selection. Restart the gateway after changing a transport selection. **Allow TURN relay** also controls the TURN transport.
+
+In **TURN servers**, each tag and dropdown row shows `host:port` followed by **UDP**, **TCP** or **TLS**. The same host and port can have separate selections for different transports. Type `443 TLS` to find TLS endpoints on port 443, or enter a full TURN URL.
+
+At the bottom of **Settings → Network**, **Network overview → Current connections** shows each active peer path and its end-to-end QUIC RTT. A separate file-transfer connection gets its own row. When the path uses a native relay, the row identifies the relay. A TURN path reports the round trip to the peer through the allocation.
+
+Under **Relay probes**, each RTT is the median from this gateway to that native relay. **Connected** means the gateway has an open connection to the node. **Reachable** means the last probe succeeded. **Unreachable** means it failed. **Awaiting probe** means the first probe is pending. A dash means no RTT measurement is available.
+
+**TURN candidates** groups entries by host and port and shows the RTT for each selected transport (UDP, TCP or TLS). The gateway takes the median of three STUN Binding exchanges over that transport after connection setup. The probes use the same interface policy as allocations and run without a relay login or allocation. The gateway refreshes the samples every five minutes, retries after a minute if all entries fail, and measures again when the network changes. **No reply** keeps the entry available for allocation because some TURN servers do not answer Binding requests.
+
 Each gateway gives recently measured lower-latency entries a head start when it needs a new TURN allocation. Entries within 5 ms of the fastest keep their configured order. Other candidates remain available if an attempt fails or takes longer. Once the peers validate a complete path, QUIC uses end-to-end RTT for relay path selection. The local entry RTT does not include the other gateway or the transit between the two allocations.
 
 Each gateway measures three authenticated ping/pong exchanges to each reachable candidate and ranks them by median RTT. It periodically rechecks the ranking, keeps the current home when latencies are close, and checks sooner on disconnect or network change. A peer that is already online can exchange fresh tickets over its shared connection. An explicit `native.relay_urls` list limits local relay ranking and UDP observers to those nodes. A list containing only private nodes also disables public address lookup. Existing `native.relay_url` configurations select one node.
@@ -54,7 +64,7 @@ A consistent mapping still needs a successful peer-to-peer check. UDP filtering,
 
 The gateway fetches its configured directory URLs in parallel. The default source is the [paxri public node directory](https://paxri-node-directory.myzzzyearz-e00.workers.dev/v1/nodes). In automatic mode, native relay candidates combine iroh’s built-in nodes with directory relays. TURN uses the addresses listed by the selected directories. Each gateway applies its own selection when allocating a relay. A manual selection pins each group independently, including across directory refreshes and gateway restarts. Pinning a source list controls which directories the gateway contacts.
 
-Run `paxri network refresh` to refetch selected sources. Source changes take effect immediately. With no sources selected the gateway skips directory requests.
+Change sources under **Settings → Network → Node directories**. Source changes take effect immediately. **Network overview → Directory status** shows fetch errors and the time until refresh for each source. Use **Refresh now** beside the **Node directories** heading or run `paxri network refresh` to refetch selected sources. The button is available with the input closed. With no sources selected the gateway skips directory requests. A direct-only gateway also skips them.
 
 Each source has its own expiry. Successful responses are cached beside the profile. If a refresh fails, the gateway keeps unexpired entries, drops expired entries and retries. Native relay rankings update while the gateway is running. New TURN allocations use the current selection.
 

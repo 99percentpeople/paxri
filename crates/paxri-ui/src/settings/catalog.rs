@@ -7,6 +7,8 @@ pub const GATEWAY: SettingsSection =
     SettingsSection::new(SettingsTable::Named("gateway"), "Gateway", Icon::Server);
 pub const NETWORK: SettingsSection =
     SettingsSection::new(SettingsTable::Named("native"), "Network", Icon::Globe);
+pub const NETWORK_OVERVIEW: SettingsSection =
+    SettingsSection::new(NETWORK.table, "Network overview", Icon::Globe);
 pub const APPEARANCE: SettingsSection =
     SettingsSection::new(SettingsTable::Named("gui"), "Appearance", Icon::Sun);
 pub const TERMINAL: SettingsSection = SettingsSection::new(
@@ -82,16 +84,30 @@ pub const UPNP: SettingSpec = SettingSpec::new(
     "",
 );
 pub const LAN_MAPPING: SettingSpec = SettingSpec::new(
-    "lan_port_mapping",
-    "Physical LAN mapping",
-    "Try the physical IPv4 router using NAT-PMP when a VPN controls the default route.",
-    "",
+    "lan_port_mapping", "Prefer physical LAN",
+    "Use the LAN for direct IPv4, TURN and relay connections. Request a UDP port mapping when the router supports it.",
+    "physical lan mapping nat-pmp vpn interface ethernet wi-fi relay",
 );
 pub const RELAY: SettingSpec = SettingSpec::new(
     "relay_url",
     "Relay URL",
     "Leave blank to select a public relay automatically.",
     "custom server",
+);
+pub const NODE_DIRECTORIES: SettingSpec = SettingSpec::new(
+    "directory_urls", "Node directories", "Select sources for available relay and TURN nodes.", "list source refresh expiry URL",
+);
+pub const TURN_NODES: SettingSpec = SettingSpec::new(
+    "turn.urls", "TURN servers", "Use discovered servers automatically or select TURN URLs.", "relay transport udp tcp tls",
+);
+pub const RELAY_NODES: SettingSpec = SettingSpec::new(
+    "relay_urls", "Relay nodes",
+    "Use official and discovered relays automatically or select individual URLs.",
+    "iroh private relay_url",
+);
+pub const TURN_ENABLED: SettingSpec = SettingSpec::new(
+    "turn.enabled", "Allow TURN relay",
+    "Try a TURN server when a direct connection is unavailable.", "candidate fallback",
 );
 pub const THEME: SettingSpec = SettingSpec::new(
     "appearance",

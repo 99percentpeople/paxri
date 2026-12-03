@@ -63,47 +63,41 @@ impl Mobile {
             .update(cx, |input, cx| input.set_text(&value, cx));
     }
 
-    pub(super) fn commit_relay_url(&mut self, cx: &mut Context<Self>) {
-        let input = self.relay_input.read(cx);
-        if input.is_composing() {
-            return;
-        }
-        let value = input.text().trim().to_owned();
-        if value == self.saved_relay {
-            self.relay_input
-                .update(cx, |input, cx| input.set_text(&value, cx));
-            return;
-        }
-        let change = NativeChange::RelayUrl((!value.is_empty()).then_some(value));
-        match config_path(self.data_dir.as_deref())
-            .and_then(|path| file::set_native(&path, change, true))
-        {
-            Ok(native) => {
-                let saved = native
-                    .relay_url
-                    .as_ref()
-                    .map(|url| url.as_str().to_owned())
-                    .unwrap_or_default();
-                let changed = saved != self.saved_relay;
-                self.saved_relay = saved.clone();
-                self.relay_input
-                    .update(cx, |input, cx| input.set_text(&saved, cx));
-                if changed {
-                    let message = if self.saved_relay == self.active_relay {
-                        "Relay URL restored to active setting"
-                    } else if self.saved_relay.is_empty() {
-                        "Automatic public relay saved. Restart the gateway to apply."
-                    } else {
-                        "Relay URL saved. Restart the gateway to apply."
-                    };
-                    Toast::show(message, self.window, cx);
-                }
-                cx.notify();
-            }
+    pub(super) fn sync_relay_editor(&self, cx: &mut App) {
+        let nodes = self.client.as_ref().filter(|_| self.gateway_status.is_running()).map(|_| self.presence.relays.as_slice());
+        self.node_editors.sync(self.saved_native.directory_urls.as_deref(), self.saved_native.configured_relays(),
+            self.saved_native.turn.urls.as_deref(), nodes, nodes.and(self.presence.directory.as_ref()), cx);
+    }
+
+    pub(super) fn save_native(&mut self, change: NativeChange, cx: &mut Context<Self>) -> Result<(), String> {
+        let path = config_path(self.data_dir.as_deref()).map_err(|e| e.to_string())?;
+        let native = match file::set_native(&path, change, true) {
+            Ok(native) => native,
             Err(error) => {
-                Toast::show(format!("{error:#}"), self.window, cx);
+                if let Ok(local) = file::read_local(&path) {
+                    self.saved_native = local.native;
+                    self.sync_relay_editor(cx);
+                }
+                return Err(format!("{error:#}"));
             }
+        };
+        if let Some(client) = &self.client { client.set_directories(native.directory_urls.as_deref()); }
+        if native != self.saved_native {
+            let message = if self.gateway_status.native().is_some_and(|active| active.transport_changed(&native)) {
+                "Network settings saved. Restart the gateway to apply."
+            } else {
+                "Network settings saved"
+            };
+            Toast::show(message, self.window, cx);
         }
+        self.saved_native = native;
+        self.sync_relay_editor(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    fn change_native(&mut self, change: NativeChange, cx: &mut Context<Self>) {
+        if let Err(error) = self.save_native(change, cx) { Toast::show(error, self.window, cx); }
     }
 
     pub(super) fn change_gateway(
@@ -311,19 +305,15 @@ impl Mobile {
         );
         if self.gateway_details {
             let mut lines = Vec::new();
-            let active_relay = if self.active_relay.is_empty() {
-                "Automatic public relay"
-            } else {
-                self.active_relay.as_str()
+            let active = self.gateway_status.native().unwrap_or(&self.saved_native);
+            let describe = |native: &paxri_config::Native| match native.configured_relays() {
+                None => "Automatic public relays".to_owned(),
+                Some([]) => "Disabled".to_owned(),
+                Some(nodes) => nodes.iter().map(|u| u.as_str()).collect::<Vec<_>>().join(", "),
             };
-            lines.push(format!("Relay · {active_relay}"));
-            if self.saved_relay != self.active_relay {
-                let pending = if self.saved_relay.is_empty() {
-                    "Automatic public relay"
-                } else {
-                    self.saved_relay.as_str()
-                };
-                lines.push(format!("Pending relay (restart to apply) · {pending}"));
+            lines.push(format!("Active relays · {}", describe(active)));
+            if self.saved_native.configured_relays() != active.configured_relays() {
+                lines.push(format!("Pending relays (restart to apply) · {}", describe(&self.saved_native)));
             }
             lines.push(format!(
                 "Foreground service · {}",
@@ -431,11 +421,20 @@ impl Mobile {
             groups.extend([appearance, terminal]);
         } else if selected == Some(catalog::NETWORK) {
             let mut network = SettingsGroup::new(catalog::NETWORK);
-            network.setting(
-                catalog::RELAY,
-                paxri_ui::settings::controls::setting_field(self.relay_input.clone()),
-            );
-            if self.saved_relay != self.active_relay {
+            self.node_editors.add_directory_row(&mut network, ui, cx);
+            for (spec, editor) in [(catalog::RELAY_NODES, &self.node_editors.relays), (catalog::TURN_NODES, &self.node_editors.turn)] {
+                network.setting(spec, div()).details = Some(editor.clone().into_any_element());
+            }
+            for (spec, value, change) in [
+                (catalog::LAN_MAPPING, self.saved_native.lan_port_mapping, NativeChange::LanPortMapping as fn(bool) -> NativeChange),
+                (catalog::TURN_ENABLED, self.saved_native.turn.enabled, NativeChange::TurnEnabled),
+            ] {
+                let view = cx.entity().downgrade();
+                network.setting(spec, ui.setting_toggle(spec.key, value, true, move |on, _, cx| {
+                    let _ = view.update(cx, |v, cx| v.change_native(change(*on), cx));
+                }));
+            }
+            if self.gateway_status.native().is_some_and(|active| active.transport_changed(&self.saved_native)) {
                 network.footer = Some(
                     paxri_ui::components::row()
                         .w_full()
@@ -443,7 +442,7 @@ impl Mobile {
                         .gap_x(SPACE_3)
                         .gap_y(SPACE_2)
                         .child(
-                            ui.caption("Restart the gateway to apply saved relay changes.")
+                            ui.caption("Restart the gateway to apply saved network changes.")
                                 .min_w_0()
                                 .flex_1()
                                 .flex_basis(px(220.)),
@@ -462,12 +461,24 @@ impl Mobile {
                 );
             } else {
                 network.footer = Some(
-                    ui.caption("Relay URL changes take effect after restarting the gateway.")
+                    ui.caption("Network changes take effect at the next gateway start.")
                         .pt(SPACE_1)
                         .into_any_element(),
                 );
             }
             groups.push(network);
+            let live = self.client.as_ref().filter(|_| self.gateway_status.is_running())
+                .and(self.presence.directory.as_ref());
+            groups.push(paxri_ui::settings::NetworkOverview {
+                peers: live.map(|_| self.presence.paths.iter().filter_map(|(id, paths)| {
+                    Some((self.peers.get(id)?.name.as_str(), paths.as_slice()))
+                }).collect()),
+                relays: live.map(|_| self.presence.relays.as_slice()),
+                directory: live,
+                configured_turn: live.and(self.saved_native.turn.urls.as_deref()),
+                turn_enabled: Some(self.saved_native.turn.enabled),
+                turn_probes: live.map(|_| &self.presence.turn_probes),
+            }.group(ui));
         } else if selected == Some(catalog::TERMINAL_CONTROLS) {
             let view = cx.entity().downgrade();
             let change = move |change, _: &mut Window, cx: &mut App| {

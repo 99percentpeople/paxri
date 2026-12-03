@@ -61,7 +61,7 @@ pub(crate) enum GatewayStatus {
     Starting,
     Running {
         device_id: String,
-        relay_url: Option<String>,
+        native: paxri_config::Native,
         connected_count: usize,
         paired_count: usize,
     },
@@ -97,9 +97,9 @@ impl GatewayStatus {
         }
     }
 
-    pub(crate) fn relay_url(&self) -> Option<&str> {
+    pub(crate) fn native(&self) -> Option<&paxri_config::Native> {
         match self {
-            Self::Running { relay_url, .. } => relay_url.as_deref(),
+            Self::Running { native, .. } => Some(native),
             _ => None,
         }
     }
@@ -397,18 +397,18 @@ impl MobileGateway {
             let profile = crate::profile::load(&dir)?;
             self.inner.lock().unwrap().policy = GatewayPolicy::from(&profile.gateway);
             crate::DEVICE_NAME.send_modify(|names| names.custom = profile.device_name.clone().unwrap_or_default());
-            let relay_url = profile.native.relay_url.as_ref().map(ToString::to_string);
+            let native = profile.native.clone();
             let client = Client::start(&dir, profile, sink.clone(), |paired, connected| {
                 GATEWAY.on_connections_changed(paired, connected);
             }).await?;
-            Ok::<_, anyhow::Error>((client, relay_url))
+            Ok::<_, anyhow::Error>((client, native))
         }.await;
         match result {
-            Ok((client, relay_url)) => {
+            Ok((client, native)) => {
                 let peers = client.list().await;
                 let status = GatewayStatus::Running {
                     device_id: client.device_id().to_owned(),
-                    relay_url,
+                    native,
                     connected_count: 0,
                     paired_count: peers.len(),
                 };

@@ -39,7 +39,7 @@
          @Override public boolean onKeyPreIme(int code, KeyEvent event) {
              if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
 -                nativeIme(session, 4, "", 0, 0);
-+                deliverIme(session, 4, "", 0, 0);
++                deliverIme(session, IME_DISMISS, "", 0, 0);
              }
              return super.onKeyPreIme(code, event);
          }
@@ -77,12 +77,12 @@
                          return true;
                      }
                      depth++;
-@@ -216,13 +219,52 @@
+@@ -216,13 +219,55 @@
                      if (connectionSession != session) return false;
                      if (action == EditorInfo.IME_ACTION_DONE) {
                          finishComposingText();
 -                        nativeIme(session, 4, "", 0, 0);
-+                        deliverIme(session, 4, "", 0, 0);
++                        deliverIme(session, IME_SUBMIT, "", 0, 0);
                          return true;
                      }
                      return commitText("\n", 1);
@@ -125,6 +125,9 @@
 +        }
 +    }
 +
++    protected static final int IME_DISMISS = 4;
++    protected static final int IME_SUBMIT = 5;
++
 +    protected void configureIme(EditText field, long session) {}
 +
 +    protected void deliverIme(long session, int kind, String text, int start, int end) {
@@ -142,7 +145,27 @@
  };
  use parking_lot::Mutex;
  use std::{
-@@ -68,17 +69,15 @@
+@@ -46,11 +47,17 @@
+         if event.session != SESSION.load(Ordering::Acquire) {
+             continue;
+         }
+-        if event.kind == 4 {
++        // The IME sends Done after committing its text. Back only dismisses the field.
++        let key = match event.kind {
++            4 => Some("escape"),
++            5 => Some("enter"),
++            _ => None,
++        };
++        if let Some(key) = key {
+             finish_composition(slot);
+             input(PlatformInput::KeyDown(KeyDownEvent {
+                 keystroke: Keystroke {
+-                    key: "escape".into(),
++                    key: key.into(),
+                     key_char: None,
+                     modifiers: Modifiers::default(),
+                 },
+@@ -68,17 +75,15 @@
          };
          match event.kind {
              0 => {
@@ -166,7 +189,7 @@
              }
              2 | 3 => {
                  if let Some(selection) = handler.selected_text_range(false) {
-@@ -110,7 +109,7 @@
+@@ -110,7 +115,7 @@
      }
      let handler = slot.borrow_mut().take();
      if let Some(mut handler) = handler {

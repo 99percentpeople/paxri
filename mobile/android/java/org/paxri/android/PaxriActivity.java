@@ -579,7 +579,7 @@ public final class PaxriActivity extends GpuiInputActivity {
     @Override protected void deliverIme(long session, int kind, String text, int start, int end) {
         if (session != imeSession || terminalInputSession != touchSession) return;
         if (touchSession == 0) {
-            if (kind == 1 && "\n".equals(text)) kind = 4;
+            if (kind == 1 && "\n".equals(text)) kind = IME_SUBMIT;
             super.deliverIme(session, kind, text, start, end);
             return;
         }
@@ -597,7 +597,7 @@ public final class PaxriActivity extends GpuiInputActivity {
             }
             return;
         }
-        super.deliverIme(session, kind, text, start, end);
+        super.deliverIme(session, kind == IME_SUBMIT ? IME_DISMISS : kind, text, start, end);
     }
 
     @Override public void gpuiResetComposition(long session) {

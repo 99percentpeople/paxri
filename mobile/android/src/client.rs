@@ -61,6 +61,9 @@ impl Drop for AbortOnDrop {
 
 #[derive(Default)]
 pub struct Presence {
+    pub directory: Option<paxri_config::nodes::DirectoryStatus>,
+    pub relays: Vec<paxri_core::connection::RelayNodeStatus>,
+    pub turn_probes: paxri_core::connection::TurnProbes,
     pub paths: BTreeMap<String, Vec<PeerConnection>>,
     pub states: BTreeMap<String, PeerConnectionState>,
     pub changed_at: BTreeMap<String, i64>,
@@ -125,6 +128,9 @@ impl Peer {
 }
 
 impl Client {
+    pub fn refresh_directories(&self) { self.transport.directory.refresh(); }
+    pub fn set_directories(&self, urls: Option<&[paxri_config::Url]>) { self.transport.directory.configure(urls); }
+
     pub async fn manage_forward(
         &self,
         peer_id: &str,
@@ -412,12 +418,16 @@ impl Client {
             return;
         };
         let mut changes = transport.subscribe_peer_changes();
+        let mut relays = transport.subscribe_relays();
+        let mut turn_probes = transport.subscribe_turn_probes();
+        let mut directory = transport.directory.subscribe();
         let mut phases = transport.subscribe_phase_changes();
         let mut config = transport.subscribe_config();
         let mut times = BTreeMap::new();
         let mut foreground = crate::ACTIVITY_VISIBLE.subscribe();
         let mut last_service_state = None;
         loop {
+            let catalog = directory.borrow_and_update().clone();
             let latest = changes.borrow_and_update().clone();
             let _ = *phases.borrow_and_update();
             if times != latest {
@@ -459,6 +469,9 @@ impl Client {
             }
             if visible {
                 let snapshot = Presence {
+                    relays: relays.borrow_and_update().clone(),
+                    turn_probes: turn_probes.borrow_and_update().clone(),
+                    directory: Some(catalog),
                     paths,
                     states,
                     changed_at: times.clone(),
@@ -472,6 +485,9 @@ impl Client {
             }
             tokio::select! {
                 result = changes.changed() => if result.is_err() { break; },
+                result = relays.changed() => if result.is_err() { break; },
+                result = turn_probes.changed() => if result.is_err() { break; },
+                result = directory.changed() => if result.is_err() { break; },
                 result = phases.changed() => if result.is_err() { break; },
                 result = config.changed() => if result.is_err() { break; },
                 result = viewed.changed() => if result.is_err() { break; },

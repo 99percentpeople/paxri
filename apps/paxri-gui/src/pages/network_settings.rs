@@ -9,8 +9,25 @@ use gpui::{prelude::*, *};
 use paxri_cli::gateway::Action;
 use paxri_config::NativeChange;
 use paxri_control::Command;
+use paxri_ui::settings::NetworkOverview;
 
 impl Dashboard {
+    pub(super) fn network_overview(&self, ui: Ui) -> SettingsGroup {
+        let Some(status) = &self.status else { return NetworkOverview::default().group(ui) };
+        let relays = status.relays.as_ref();
+        let peers = status.peer_connections.as_ref().map(|all| {
+            all.iter().map(|(alias, paths)| (status.peer_display_name(alias), paths.as_slice())).collect()
+        });
+        NetworkOverview {
+            peers,
+            relays: relays.map(|r| r.nodes.as_slice()),
+            directory: relays.and_then(|r| r.directory.as_ref()),
+            configured_turn: relays.and_then(|r| r.turn_urls.as_deref()),
+            turn_enabled: status.turn.as_ref().map(|turn| turn.enabled),
+            turn_probes: status.turn.as_ref().and_then(|turn| turn.probes.as_ref()),
+        }.group(ui)
+    }
+
     pub(crate) fn commit_relay_url(&mut self, cx: &mut Context<Self>) {
         if self.status.as_ref().is_some_and(|s| s.native.is_none()) {
             return;
@@ -93,16 +110,33 @@ impl Dashboard {
             group.setting(spec, control);
         }
 
-        let relay = if legacy.is_some() {
-            let value = settings
-                .relay_url
-                .as_ref()
-                .map_or("Automatic public relay", |url| url.as_str());
-            ui.muted(value.to_owned()).text_right()
+        let directories_supported = self.status.as_ref().is_none_or(|s| s.relays.as_ref().is_some_and(|r| r.directory.is_some()));
+        if directories_supported {
+            self.node_editors.add_directory_row(&mut group, ui, cx);
+        }
+        if self.status.as_ref().is_none_or(|s| s.relays.is_some()) {
+            group.setting(catalog::RELAY_NODES, div()).details = Some(self.node_editors.relays.clone().into_any_element());
         } else {
-            self.relay_field.render()
-        };
-        group.setting(catalog::RELAY, relay);
+            let control = if legacy.is_some() {
+                let label = settings.relay_url.as_ref().map_or("Automatic public relay", |url| url.as_str());
+                ui.muted(label.to_owned()).text_right()
+            } else {
+                self.relay_field.render()
+            };
+            group.setting(catalog::RELAY, control);
+        }
+        if directories_supported {
+            group.setting(catalog::TURN_NODES, div()).details = Some(self.node_editors.turn.clone().into_any_element());
+        }
+        if let Some(enabled) = self.status.as_ref().map_or(Some(settings.turn.enabled),
+            |s| s.turn.as_ref().map(|turn| turn.enabled)) {
+            let view = cx.entity().downgrade();
+            group.setting(catalog::TURN_ENABLED, ui.setting_toggle("turn-enabled", enabled, true, move |on, _, cx| {
+                let _ = view.update(cx, |v, cx| v.send(Command::SetNative { change: NativeChange::TurnEnabled(*on) }, cx));
+            }));
+        } else if legacy.is_none() {
+            group.notice = Some(ui.muted("Update the gateway to edit TURN settings.").into_any_element());
+        }
         if let Some(status) = &self.status
             && status.network_restart_required
         {
@@ -121,7 +155,7 @@ impl Dashboard {
             group.footer = Some(note.into_any_element());
         } else {
             group.footer = Some(
-                ui.caption("Network changes take effect at the next gateway start.")
+                ui.caption("Directory changes apply immediately. Restart the gateway after changing transport settings.")
                     .pt(theme::SPACE_1)
                     .into_any_element(),
             );

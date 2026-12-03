@@ -84,6 +84,7 @@ struct Dashboard {
     settings_editor: pages::SettingsEditor,
     name_field: TextSetting,
     relay_field: TextSetting,
+    node_editors: paxri_ui::settings::relays::NodeEditors,
     profile_native: Option<Native>,
     gateway_details: bool,
     pairing_input: Entity<Input>,
@@ -221,6 +222,11 @@ impl Dashboard {
                 change: NativeChange::RelayUrl(_)
             })
         );
+        let list_saved = match &command {
+            Operation::Api(Command::SetNative { change: NativeChange::RelayUrls { .. } }) => Some(paxri_config::nodes::NodeList::Relays),
+            Operation::Api(Command::SetNative { change: NativeChange::NodeUrls { list, .. } }) => Some(*list),
+            _ => None,
+        };
         let joined = matches!(command, Operation::Api(Command::JoinPairing { .. }));
         let opening = matches!(command, Operation::Open);
         self.busy = true;
@@ -454,7 +460,7 @@ impl Dashboard {
                         view.offline = None;
                     }
                     Err(error) if changing && !opening => {
-                        if on_complete.is_none() && !name_saved && !relay_saved {
+                        if on_complete.is_none() && !name_saved && !relay_saved && list_saved.is_none() {
                             components::notify_active(error, cx);
                         }
                     }
@@ -473,11 +479,20 @@ impl Dashboard {
                 {
                     view.relay_field
                         .sync(native.relay_url.as_ref().map_or("", |url| url.as_str()), cx);
+                    let live = view.status.as_ref().and_then(|s| s.relays.as_ref());
+                    let configured = live.map_or_else(|| native.configured_relays(), |r| r.configured.as_deref());
+                    let sources = live.map_or_else(|| native.directory_urls.as_deref(), |r| r.directory_urls.as_deref());
+                    let turn = live.map_or_else(|| native.turn.urls.as_deref(), |r| r.turn_urls.as_deref());
+                    view.node_editors.sync(sources, configured, turn, live.map(|r| r.nodes.as_slice()),
+                        live.and_then(|r| r.directory.as_ref()), cx);
                 }
                 if name_saved {
                     view.name_field.finish(&outcome, cx);
                 } else if relay_saved {
                     view.relay_field.finish(&outcome, cx);
+                } else if let Some(list) = list_saved {
+                    view.node_editors.get(list).update(cx, |editor, cx| editor.finish(&outcome, cx));
+                    if outcome.is_err() { view.refresh_presence = true; }
                 }
                 #[cfg(windows)]
                 if startup_changed {
@@ -504,7 +519,17 @@ impl Dashboard {
         runtime: tokio::runtime::Handle,
         cx: &mut Context<Self>,
     ) -> Self {
+        let node_editors = paxri_ui::settings::relays::NodeEditors::new(paxri_native::default_relay_urls(), cx);
+        for editor in node_editors.all() {
+            cx.subscribe(editor, |view, _, change: &NativeChange, cx| {
+                view.send(Command::SetNative { change: change.clone() }, cx);
+            }).detach();
+        }
+        cx.subscribe(&node_editors.sources, |v, _, _: &paxri_ui::settings::relays::RefreshDirectories, cx| {
+            v.send(Command::RefreshNodeDirectories, cx);
+        }).detach();
         let mut view = Self {
+            node_editors,
             presence_watch: None,
             refresh_presence: false,
             listing_forwards: false,

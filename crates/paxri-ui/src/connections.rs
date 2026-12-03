@@ -123,9 +123,8 @@ impl ConnectionHistory {
             (Metric::Latency, path.and_then(|p| p.rtt_ms), None),
         ] {
             let value = match (metric, rate) {
+                (Metric::Latency, rtt) => latency_label(rtt),
                 (_, None) => "—".to_owned(),
-                (Metric::Latency, Some(0)) => "<1 ms".to_owned(),
-                (Metric::Latency, Some(ms)) => format!("{ms} ms"),
                 (_, Some(bytes)) => format!("{}/s", format_bytes(bytes)),
             };
             let label = metric.label();
@@ -483,6 +482,14 @@ pub fn presence_detail(state: &str, now: i64, changed: Option<i64>) -> String {
         _ => format!("{}d ago", minutes / 1440),
     };
     format!("{state} · {age}")
+}
+
+pub(crate) fn latency_label(rtt_ms: Option<u64>) -> String {
+    match rtt_ms {
+        None => "—".into(),
+        Some(0) => "<1 ms".into(),
+        Some(ms) => format!("{ms} ms"),
+    }
 }
 
 pub fn reconnect_toast(name: &str, connections: &[PeerConnection]) -> String {
