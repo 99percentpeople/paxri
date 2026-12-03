@@ -38,6 +38,24 @@ Public UDP address discovery uses the **same QUIC socket** as gateway traffic. I
 
 A consistent mapping still needs a successful peer-to-peer check. UDP filtering, carrier NAT, VPN routing, and the peer’s network determine whether an address is actually reachable.
 
+## Node directories
+
+A directory serves a JSON document by HTTP GET. Use HTTPS on public networks. `ttl_seconds` is measured from receipt and defaults to one hour. `expires_at` is an optional Unix timestamp in seconds. The earliest deadline applies. An individual URL may also be written as an object with `url` and `expires_at`. Expired entries drop out of the list.
+
+```json
+{
+  "version": 1,
+  "ttl_seconds": 21600,
+  "turn_credentials_url": "/v1/turn/credentials",
+  "relays": ["https://relay.example.org"],
+  "turn": ["turns:turn.example.org:443?transport=tcp"]
+}
+```
+
+A directory can advertise an optional `turn_credentials_url` on its own HTTPS origin. Relative paths resolve against the directory URL. Loopback directories can use HTTP for development. Clients POST an empty request when they need an allocation. The response contains `expires_at` in Unix seconds and an `iceServers` array. Each entry has a `urls` array, `username` and `credential`. A gateway uses a login only for matching TURN URLs advertised by that directory and selected on the device. A manually selected server can use credentials when a selected directory also lists it. Clients keep credentials in memory for allocation. Directory caches and status contain only public metadata.
+
+The example Worker in `services/node-directory/` exposes `GET /v1/nodes`. Set the Worker secrets `TURN_KEY_ID` and `TURN_KEY_API_TOKEN` to the Cloudflare TURN key ID and its secret, then deploy with `bun run deploy`. The configured Worker also exposes `POST /v1/turn/credentials` to every visitor. Each response contains one-hour TURN credentials and carries `Cache-Control: no-store`. Traffic is charged to the directory operator’s TURN account. Other directories can issue credentials for their own servers using the same response format. Older profiles can keep their legacy issuer settings and files. This version ignores those references. [Cloudflare TURN credentials](https://developers.cloudflare.com/realtime/turn/generate-credentials/)
+
 ## Multiple IPv4 exits and roaming
 
 Operating-system routing selects the default UDP exit. If a physical LAN router supports mapping and that path should carry direct traffic, enable this on that device:
