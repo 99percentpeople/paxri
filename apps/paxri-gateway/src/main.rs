@@ -573,8 +573,19 @@ impl Gateway {
             peer_presence: true,
             udp_forwarding: true,
             dual_forwarding: true,
-            network_restart_required: native != &self.active_native,
+            network_restart_required: native.transport_changed(&self.active_native),
             native: Some(native.clone()),
+            relays: Some(paxri_control::RelaySettingsStatus {
+                configured: native.configured_relays().map(<[_]>::to_vec),
+                nodes: self.transport.subscribe_relays().borrow().clone(),
+                directory: Some(self.transport.directory.subscribe().borrow().clone()),
+                directory_urls: native.directory_urls.clone(),
+                turn_urls: native.turn.urls.clone(),
+            }),
+            turn: Some(paxri_control::TurnStatus {
+                enabled: native.turn.enabled,
+                probes: Some(self.transport.subscribe_turn_probes().borrow().clone()),
+            }),
             startup: local
                 .as_ref()
                 .map_or(config.gateway.startup, |p| p.gateway.startup),
@@ -778,6 +789,9 @@ async fn handle_client(
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let state = gateway.lock().await;
             let mut changes = state.transport.subscribe_peer_changes();
+            let mut relays = state.transport.subscribe_relays();
+            let mut turn_probes = state.transport.subscribe_turn_probes();
+            let mut directory = state.transport.directory.subscribe();
             let mut info = state.transport.subscribe_device_info();
             let mut config = state.transport.subscribe_config();
             let subscription = state.streams.clone().try_acquire_owned();
@@ -795,6 +809,9 @@ async fn handle_client(
                         writer.write_all(&[1]).await?;
                         let event = tokio::select! {
                             event = changes.changed() => event,
+                            event = relays.changed() => event,
+                            event = turn_probes.changed() => event,
+                            event = directory.changed() => event,
                             event = info.changed() => event,
                             event = config.changed() => event,
                         };
@@ -807,15 +824,24 @@ async fn handle_client(
             let snapshot = reconnect_peer(&gateway, &peer).await;
             respond_status(&mut socket, snapshot).await
         }
+        Command::RefreshNodeDirectories => {
+            gateway.lock().await.transport.directory.refresh();
+            respond_status(&mut socket, Ok(Gateway::status_snapshot(&gateway).await)).await
+        }
         Command::SetNative { change } => {
             let result = async {
                 let _io = lock_config_io(&gateway).await;
                 let path = gateway.lock().await.file.path.clone();
-                tokio::task::spawn_blocking(move || {
+                let saved = tokio::task::spawn_blocking(move || {
                     paxri_config::file::set_native(&path, change, false)
                 })
                 .await
                 .context("set_native task panicked")??;
+                {
+                    let mut state = gateway.lock().await;
+                    state.transport.directory.configure(saved.directory_urls.as_deref());
+                    state.active_native.directory_urls = saved.directory_urls;
+                }
                 Ok(Gateway::status_snapshot(&gateway).await)
             }
             .await;
@@ -1330,6 +1356,13 @@ mod windows;
 fn main() -> Result<()> {
     #[cfg(windows)]
     terminal::launch_if_requested()?;
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .try_init();
+    }
     let options = Options::parse();
     #[cfg(windows)]
     if options.windows_service {

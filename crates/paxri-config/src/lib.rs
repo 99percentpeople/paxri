@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
-use url::{Host, Url};
+use url::Host;
+pub use url::Url;
 
 pub mod file;
 pub mod gui;
@@ -11,6 +12,8 @@ pub mod limits;
 pub mod shortcuts;
 pub mod peer_id;
 pub mod startup;
+pub mod turn;
+pub mod nodes;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,9 +51,17 @@ impl Config {
 pub struct Native {
     pub upnp: bool,
     pub relay_url: Option<Url>,
-    /// Find a LAN router for native IPv4 UDP when the system default route uses a VPN.
+    /// The saved list is exposed separately over IPC for clients with a strict Native schema.
+    #[serde(default, skip_serializing)]
+    pub relay_urls: Option<Vec<Url>>,
+    #[serde(default, skip_serializing)]
+    pub directory_urls: Option<Vec<Url>>,
+    /// Prefer the physical LAN for direct IPv4, TURN and native relay traffic.
     #[serde(default)]
     pub lan_port_mapping: bool,
+    /// IPC exposes this in a separate status field for older clients with a strict Native schema.
+    #[serde(default, skip_serializing)]
+    pub turn: turn::TurnSettings,
 }
 
 impl Default for Native {
@@ -58,8 +69,23 @@ impl Default for Native {
         Self {
             upnp: true,
             relay_url: None,
+            relay_urls: None,
+            directory_urls: None,
             lan_port_mapping: false,
+            turn: Default::default(),
         }
+    }
+}
+
+impl Native {
+    pub fn transport_changed(&self, other: &Self) -> bool {
+        self.upnp != other.upnp || self.lan_port_mapping != other.lan_port_mapping ||
+            self.configured_relays() != other.configured_relays() || self.turn != other.turn
+    }
+
+    /// None follows iroh's defaults. An explicit empty list disables native relays.
+    pub fn configured_relays(&self) -> Option<&[Url]> {
+        self.relay_urls.as_deref().or_else(|| self.relay_url.as_ref().map(std::slice::from_ref))
     }
 }
 
@@ -70,6 +96,9 @@ pub enum NativeChange {
     LanPortMapping(bool),
     /// None restores automatic public relay selection.
     RelayUrl(Option<String>),
+    RelayUrls { expected: Option<Vec<Url>>, urls: Option<Vec<Url>> },
+    NodeUrls { list: nodes::NodeList, expected: Option<Vec<Url>>, urls: Option<Vec<Url>> },
+    TurnEnabled(bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -140,6 +169,12 @@ pub struct DeviceCapabilities {
     pub dual_forwarding: bool,
     /// Negotiates a measured auxiliary file path on an existing paired session.
     pub bulk_paths: bool,
+    /// Can negotiate a private TURN candidate on an admitted session.
+    pub turn_paths: bool,
+    /// Legacy peer-issued credentials. Directory-based clients advertise this as false.
+    pub turn_issuer: bool,
+    /// Can acquire its own credentials for a TURN allocation.
+    pub turn_local: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -350,6 +385,14 @@ pub fn parse(input: &str) -> Result<Config, String> {
     {
         return Err(format!("native.relay_url {error}"));
     }
+    if let Some(urls) = &config.native.relay_urls {
+        if config.native.relay_url.is_some() {
+            return Err("Use only one of native.relay_urls and native.relay_url".into());
+        }
+        nodes::NodeList::Relays.validate(urls).map_err(|e| format!("native.relay_urls: {e}"))?;
+    }
+    if let Some(urls) = &config.native.directory_urls { nodes::NodeList::Sources.validate(urls)?; }
+    config.native.turn.validate()?;
     for (name, peer) in &config.peers {
         if peer.endpoint_id.len() != 64 || !peer.endpoint_id.bytes().all(|c| c.is_ascii_hexdigit())
         {
@@ -413,6 +456,15 @@ fn check_relay_url(relay: &Url) -> Result<(), String> {
         return Err("requires an HTTP(S) URL with a host".into());
     }
     Ok(())
+}
+
+/// DNS names with and without a final root dot identify the same relay.
+pub fn relay_url_key(url: &Url) -> Url {
+    let mut key = url.clone();
+    if let Some(host) = url.domain().and_then(|h| h.strip_suffix('.')) {
+        let _ = key.set_host(Some(host));
+    }
+    key
 }
 
 fn valid_target(target: &str) -> bool {

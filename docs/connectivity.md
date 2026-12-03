@@ -2,15 +2,25 @@
 
 paxri authenticates a device by its public key. An endpoint ticket provides its identity, relay hints, and IP candidates. When the default public infrastructure is enabled, the gateway can also look up the peer’s current address. A relay gives the two endpoints an initial path. iroh checks direct IPv4 and IPv6 UDP paths while the same encrypted connection carries traffic.
 
+## TURN candidates
+
+Desktop and Android enable **Settings → Network → Allow TURN relay** by default. If the primary connection needs a relay, each gateway requests a short-lived login from a configured directory that advertises its selected TURN server. The peers exchange allocated addresses over their authenticated connection. Either gateway can turn off TURN and restart. `--no-relay` also disables TURN.
+
+Each peer tests the allocated address before adding the path to QUIC. Direct IP paths have first priority. Among validated relay paths the primary uses measured RTT with a switching margin. A large file can use a different path when its throughput test qualifies. Existing terminal, pipe and forwarding streams can continue on the same QUIC connection when its path changes. If TURN setup fails, traffic continues on the original path. Disconnecting releases its allocations, and a long-running relayed session can request fresh credentials.
+
+If QUIC loses a TURN path while its allocation is still active, the gateway tries the same address again. It allows 2, 5 and 10 seconds for successive validations before releasing the allocation and negotiating a replacement, subject to the existing offer rate limit. While a native relay carries traffic and the TURN path stays open as a backup, the gateway probes the backup every 10 seconds and compares the measured RTTs again. A selected direct IP path suspends these checks.
+
+Use `paxri status PEER` to see the selected path. A TURN-capable peer can show **Direct** or **Relay** while that path is preferred. Set `RUST_LOG=paxri_native::gateway=debug` on the gateway to see the chosen local TURN transport and port.
+
 ## Observe the actual path
 
 A silent disconnect can leave a device listed as online until the gateway detects the loss. Unpairing revokes local access immediately in this state. Its background delivery window is two minutes. [Pairing and addressing](native-protocol.md#pairing-and-addressing)
 
 The remote terminal and forwarding lists allow one retry on the peer’s current live connection. Both attempts share eight seconds, including any wait for a query slot. A failed refresh can finish while the device still appears online.
 
-Select a peer in the Devices sidebar or run `paxri status PEER`. **Direct** shows the peer address used by the connection. **Relay** identifies the relay carrying traffic. **Selecting path** means path selection is in progress. The displayed RTT is the QUIC estimate. `--json` includes per-connection details and counts of active streams. Gateways announce themselves silently to paired peers at startup, on network changes, and when returning to the Android app, keeping shared connections available between sessions. When a previously live connection drops, the gateway retries briefly with short backoff (`2s`, `5s`, `15s`) and then stops background polling, waiting passively for the peer to reconnect when it comes back online or for an explicit reconnect or stream request. The desktop receives connection changes from its local gateway. Disconnected terminals keep their last output until you close them. Use `paxri status PEER --check` to explicitly contact a peer for diagnostics.
+Select a peer in the Devices sidebar or run `paxri status PEER`. **Direct** shows the peer address used by the connection. **Relay** identifies the native iroh relay. **TURN relay** shows the remote TURN allocation carrying traffic. **Selecting path** means path selection is in progress. The displayed RTT is the QUIC estimate. `--json` includes per-connection details and counts of active streams. Gateways announce themselves silently to paired peers at startup, on network changes, and when returning to the Android app, keeping shared connections available between sessions. When a previously live connection drops, the gateway retries briefly with short backoff (`2s`, `5s`, `15s`) and then stops background polling, waiting passively for the peer to reconnect when it comes back online or for an explicit reconnect or stream request. The desktop receives connection changes from its local gateway. Disconnected terminals keep their last output until you close them. Use `paxri status PEER --check` to explicitly contact a peer for diagnostics.
 
-A file copy can show a second **File transfer connection** alongside the **Shared connection**. A regular file of at least 16 MiB can trigger a comparison when the peers advertise the feature and a distinct IP or relay is known. Each endpoint measures received bytes over time in both directions. A route qualifies independently for upload and download when both samples show over 25% more throughput. During an active terminal or forwarded session it can also qualify with comparable throughput and a lower 95th-percentile response time on the primary. A single path, an unavailable alternative or an older peer uses the primary connection. A directory can reuse an already measured connection.
+A file copy can show a second **File transfer connection** alongside the **Shared connection**. A regular file of at least 16 MiB can trigger a comparison when the peers advertise the feature and a distinct IP, native relay or active TURN candidate is known. Each endpoint measures received bytes over time in both directions. A route qualifies independently for upload and download when both samples show over 25% more throughput. During an active terminal or forwarded session it can also qualify with comparable throughput and a lower 95th-percentile response time on the primary. A single path, an unavailable alternative or an older peer uses the primary connection. A directory can reuse an already measured connection.
 
 Opening and testing the candidate has a six-second budget and uses up to 5 MiB of sample payload across both routes. Each peer waits at least a minute between outgoing comparisons. Idle file connections retire after about 30 seconds. Measurements are eligible for new streams for two minutes. Existing copies finish on their original connection. A disconnect or unpair of the primary also retires its file connection.
 
@@ -26,7 +36,9 @@ UDP port forwarding works on direct and relayed peer connections. Each sender ha
 
 ## Public relay and UDP discovery
 
-With the default public relays, each gateway measures three authenticated ping/pong exchanges to each reachable candidate and ranks them by median RTT. It periodically rechecks the ranking, keeps the current home when latencies are close, and checks sooner on disconnect or network change. A peer that is already online can exchange fresh tickets over its shared connection. A configured `native.relay_url` selects a private relay and limits discovery to that relay.
+Each gateway gives recently measured lower-latency entries a head start when it needs a new TURN allocation. Entries within 5 ms of the fastest keep their configured order. Other candidates remain available if an attempt fails or takes longer. Once the peers validate a complete path, QUIC uses end-to-end RTT for relay path selection. The local entry RTT does not include the other gateway or the transit between the two allocations.
+
+Each gateway measures three authenticated ping/pong exchanges to each reachable candidate and ranks them by median RTT. It periodically rechecks the ranking, keeps the current home when latencies are close, and checks sooner on disconnect or network change. A peer that is already online can exchange fresh tickets over its shared connection. An explicit `native.relay_urls` list limits local relay ranking and UDP observers to those nodes. A list containing only private nodes also disables public address lookup. Existing `native.relay_url` configurations select one node.
 
 Public UDP address discovery uses the **same QUIC socket** as gateway traffic. IPv4 and IPv6 observations are grouped separately by the actual IP address of the observer. Even if the lowest-latency data relay cannot answer UDP discovery, other observers can return candidates.
 
@@ -39,6 +51,12 @@ Public UDP address discovery uses the **same QUIC socket** as gateway traffic. I
 A consistent mapping still needs a successful peer-to-peer check. UDP filtering, carrier NAT, VPN routing, and the peer’s network determine whether an address is actually reachable.
 
 ## Node directories
+
+The gateway fetches its configured directory URLs in parallel. The default source is the [paxri public node directory](https://paxri-node-directory.myzzzyearz-e00.workers.dev/v1/nodes). In automatic mode, native relay candidates combine iroh’s built-in nodes with directory relays. TURN uses the addresses listed by the selected directories. Each gateway applies its own selection when allocating a relay. A manual selection pins each group independently, including across directory refreshes and gateway restarts. Pinning a source list controls which directories the gateway contacts.
+
+Run `paxri network refresh` to refetch selected sources. Source changes take effect immediately. With no sources selected the gateway skips directory requests.
+
+Each source has its own expiry. Successful responses are cached beside the profile. If a refresh fails, the gateway keeps unexpired entries, drops expired entries and retries. Native relay rankings update while the gateway is running. New TURN allocations use the current selection.
 
 A directory serves a JSON document by HTTP GET. Use HTTPS on public networks. `ttl_seconds` is measured from receipt and defaults to one hour. `expires_at` is an optional Unix timestamp in seconds. The earliest deadline applies. An individual URL may also be written as an object with `url` and `expires_at`. Expired entries drop out of the list.
 
@@ -58,16 +76,18 @@ The example Worker in `services/node-directory/` exposes `GET /v1/nodes`. Set th
 
 ## Multiple IPv4 exits and roaming
 
-Operating-system routing selects the default UDP exit. If a physical LAN router supports mapping and that path should carry direct traffic, enable this on that device:
+Operating-system routing applies by default. Enable **Settings → Network → Prefer physical LAN** on each device that should use its physical network. Restart the gateway after changing the switch. The existing config key is:
 
 ```toml
 [native]
 lan_port_mapping = true
 ```
 
-The IPv4 QUIC socket stays bound to a wildcard address. The gateway chooses an active physical source, verifies the on-link router, and requests a finite NAT-PMP lease for the actual socket port. It renews at half the granted lifetime. After a network change it reselects the interface and router, withdraws an obsolete address, and announces the replacement. A router that comes online later is retried. If no physical NAT-PMP router responds, the normal OS-selected PCP, UPnP, and NAT-PMP mapper can be used. IPv6 paths and the relay remain available. A stream can survive a move when QUIC recovers a usable path before the connection times out. [NAT-PMP](https://www.rfc-editor.org/rfc/rfc6886.html)
+The gateway selects an active LAN interface with an on-link IPv4 router. New direct IPv4 paths use its source address. TURN UDP, TCP and TLS connections, native relay connections and their RTT probes bind to the selected interface. They can use the physical network even when the router does not grant a port mapping. Relay hostnames use DNS servers reachable over that LAN and its router. With no eligible LAN the gateway uses normal system routing. Node directory requests, iroh address lookup and an explicitly configured HTTP proxy use the system connection.
 
-A machine with a reachable public UDP address can accept direct traffic itself. To forward encrypted traffic between two *other* peers, run a separate iroh relay with a publicly reachable HTTPS endpoint. Creating a port mapping alone does not make a gateway a relay. The default public-relay selection can fail over between its candidates. An explicitly configured private relay is a single discovery and fallback endpoint. Established direct paths can continue during a relay outage.
+A NAT-PMP router can grant and renew an external UDP mapping for the gateway’s QUIC port. The gateway tracks interface changes, withdraws obsolete addresses and reopens relay connections when its physical network changes. Without a physical NAT-PMP router it can still try the usual PCP, UPnP and NAT-PMP mapper. [NAT-PMP](https://www.rfc-editor.org/rfc/rfc6886.html)
+
+A machine with a reachable public UDP address can accept direct traffic itself. To forward encrypted traffic between two *other* peers, run a separate iroh relay with a publicly reachable HTTPS endpoint. Creating a port mapping alone does not make a gateway a relay. The gateway can fail over among its configured relay nodes. Established direct paths can continue during a relay outage.
 
 ## Reproduce the Linux network experiments
 

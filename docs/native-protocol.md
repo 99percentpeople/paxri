@@ -29,9 +29,13 @@ Each computer owns one version 1 TOML file. For a working pair of device configu
 | `gui.terminal.scheme` | `follow-app` (default), `light`, `dark`, or `midnight` |
 | `gui.terminal.zoom` | Initial terminal scale from 0.5 to 2.0 (default 1.0). Android saves pinch and keyboard zoom here |
 | `gui.terminal.cursor_shape`, `blink_cursor` | `underline` (default), `bar`, or `block`. Blinking defaults to false |
-| `native.relay_url` | Optional HTTP(S) relay. Use HTTPS for a public deployment |
+| `native.directory_urls` | Directory source URLs. Omit to use the paxri Worker. An empty array disables fetching. |
+| `native.relay_urls` | Up to 64 distinct HTTP(S) relay URLs without embedded credentials or fragments. Omit to use official and discovered nodes. An empty array disables native relays. Use HTTPS for public deployments. |
+| `native.relay_url` | Existing single-relay setting. Use one of these two keys per profile. |
 | `native.upnp` | Allow UPnP discovery and UDP mappings on the default router (desktop default `true`, Android default `false`). PCP and NAT-PMP remain enabled |
-| `native.lan_port_mapping` | Opt in to physical IPv4 interface selection and NAT-PMP lease renewal |
+| `native.lan_port_mapping` | Prefer the physical LAN for direct IPv4, TURN, native relays and relay probes. Request and renew a NAT-PMP lease where supported |
+| `native.turn.urls` | Optional pinned TURN URIs. An empty array disables TURN. Omit to follow the selected directories. |
+| `native.turn.enabled` | Allow TURN candidates from either paired gateway (default `true`). `--no-relay` disables them. |
 | `peers.<alias>.endpoint_id`, `ticket` | 64 hex digits identifying the device and an optional user-supplied bootstrap ticket |
 | `forwards.<id>.name` | Optional display label (duplicates allowed; omitted when unnamed) |
 | `forwards.<id>.listen`, `direction` | Listen address and `local` (default) or `remote` |
@@ -48,6 +52,8 @@ A listener can bind to loopback, a particular interface, `0.0.0.0` or `[::]`. Po
 Both endpoints can manage a forwarding rule. The creating gateway stores each rule under a unique key in `[forwards.<id>]` (auto-generated as 8 hex digits when created from the GUI or Android) with an optional, non-unique `name` display label. Use `paxri forward list` to see the rule ID, display name, storage owner, protocol, direction from this device, actual bound port, target and state.
 
 The configuration reader rejects the retired `[services]` and `[port_access]` tables, the peer fields `ssh`, `allow_terminal` and `ports`, and `gui.controls.copy_selection_on_ctrl_c`. Remove these entries before starting the gateway. Forwarding rules use `target` for the destination address. Terminal copy bindings belong in `[gui.controls.shortcuts]`.
+
+The local `paxri status --json` response includes `relays.configured` for the saved selection and `relays.nodes` for the running gateway. Each node reports its URL, connection flag, last probe time in Unix milliseconds, and median RTT in milliseconds. A completed probe with a null RTT failed. Older gateways omit `relays`.
 
 ## Pairing and addressing
 
@@ -88,6 +94,15 @@ The peer with the lexicographically smaller public key serializes connection sel
 | 9 | Create, attach to, list or end gateway-managed terminal sessions |
 | 10 | UDP association accepted by a reverse listener |
 | 240 | Fixed-size primary throughput sample during an authenticated file path comparison |
+| 241 | Directory-authenticated TURN candidate negotiation and lease |
+
+### TURN candidates
+
+A gateway advertises `turn_paths` and `turn_local` on the admitted connection. The smaller endpoint ID opens a type 241 bidirectional stream when both peers support local credentials. An older peer advertising `turn_issuer` initiates for compatibility. Messages are length-prefixed JSON with a big-endian `u16` length of up to 4096 bytes. The first message retains empty `username` and `credential` fields. Each updated endpoint obtains its own expiring login from the directory and exchanges its allocated address with its peer. Each candidate has a random 16-byte `nonce` and a relayed IPv4 socket `address`. Each device applies its own automatic or pinned endpoint selection. Recent local STUN Binding RTTs order new allocation attempts. The optional IPC field `turn.probes` maps canonical TURN URLs to `checked_at_ms` and `rtt_ms`. An entry without a check time is awaiting its first probe. A completed check without an RTT received no usable response. Peers exchange only allocation information during path setup. Local probe results stay on the device.
+
+The peers prove bidirectional UDP reachability to the advertised address. A challenge starts with the six ASCII bytes `PTURN1`, a zero byte, and 16 random bytes. The response replaces the zero with one. Each peer then sends a ready byte of 1 on the control stream. The QUIC client probes the additional path and iroh selects among validated paths. The custom transport ID is `0x706178726954`. Its 22-byte address contains the nonce, IPv4 octets and big-endian port. The gateway keeps the route private to the live session. Pairing tickets, address updates and saved peer information carry no TURN allocation or login.
+
+The control stream stays open for the allocation lifetime. Closing it, losing the primary admission or failing the TURN liveness check retires the path. QUIC can reopen a lost path using the existing allocation and nonce. If validation keeps failing, the gateways retire that allocation. The initiating peer can negotiate fresh credentials. Older peers continue using IP and native relays.
 
 ### Auxiliary file connection
 

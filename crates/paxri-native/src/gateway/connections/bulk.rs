@@ -44,6 +44,7 @@ pub(super) struct Bulk {
     incoming: mpsc::Sender<IncomingStream<NativeSession>>,
     headers: Arc<Semaphore>,
     budget: Arc<Semaphore>,
+    turn: Option<crate::gateway::turn::Network>,
     supported: watch::Sender<Option<bool>>,
     outgoing: AsyncMutex<()>,
     inbound: Semaphore,
@@ -141,12 +142,14 @@ impl Bulk {
         incoming: mpsc::Sender<IncomingStream<NativeSession>>,
         headers: Arc<Semaphore>,
         budget: Arc<Semaphore>,
+        turn: Option<crate::gateway::turn::Network>,
     ) -> Self {
         Self {
             endpoint,
             incoming,
             headers,
             budget,
+            turn,
             supported: watch::channel(None).0,
             outgoing: Default::default(),
             inbound: Semaphore::new(1),
@@ -212,10 +215,17 @@ impl Bulk {
                         && (loopback || !sock.ip().is_loopback())
                 }
                 TransportAddr::Relay(_) => true,
+                TransportAddr::Custom(a) => self.turn.as_ref().is_some_and(|net| net.active(primary.remote_id(), a)),
                 _ => false,
             })
             .collect();
-        addrs.sort_by_key(|a| (!matches!(a, TransportAddr::Ip(_)), a.clone()));
+        // Try live, validated alternatives before spending the comparison budget on old hints.
+        let paths = primary.paths();
+        addrs.sort_by_key(|addr| (
+            !paths.iter().any(|p| p.remote_addr() == addr),
+            !matches!(addr, TransportAddr::Ip(_)),
+            addr.clone(),
+        ));
         addrs
     }
 }

@@ -41,6 +41,7 @@ pub enum Command {
     },
     Shutdown,
     RefreshPairingCode,
+    RefreshNodeDirectories,
     CancelPairing,
     Unpair {
         peer: String,
@@ -236,6 +237,26 @@ pub struct PeerStatus {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct TurnStatus {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes: Option<paxri_core::connection::TurnProbes>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RelaySettingsStatus {
+    /// None follows the default public list, including when it changes after an upgrade.
+    pub configured: Option<Vec<paxri_config::Url>>,
+    pub nodes: Vec<paxri_core::connection::RelayNodeStatus>,
+    #[serde(default)]
+    pub directory: Option<paxri_config::nodes::DirectoryStatus>,
+    #[serde(default)]
+    pub directory_urls: Option<Vec<paxri_config::Url>>,
+    #[serde(default)]
+    pub turn_urls: Option<Vec<paxri_config::Url>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Status {
     #[serde(default)]
     pub peer_presence: bool,
@@ -248,6 +269,11 @@ pub struct Status {
     /// Absent on gateways that predate editable network settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<paxri_config::Native>,
+    /// Separate from native because earlier clients reject unknown fields inside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relays: Option<RelaySettingsStatus>,
     #[serde(default)]
     pub network_restart_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

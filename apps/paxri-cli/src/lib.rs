@@ -18,6 +18,12 @@ mod status;
 mod stdio;
 use management::{ForwardAction, PairAction};
 
+#[derive(Subcommand)]
+pub enum NetworkAction {
+    /// Refresh all selected directories now
+    Refresh,
+}
+
 #[derive(Args)]
 pub struct GatewayOptions {
     /// Gateway socket path on Unix or local pipe name on Windows
@@ -59,6 +65,11 @@ pub enum Command {
         /// Print the full status as JSON, including complete device IDs
         #[arg(long)]
         json: bool,
+    },
+    /// Manage network node directories
+    Network {
+        #[command(subcommand)]
+        action: NetworkAction,
     },
     /// Pair devices by code and approval for terminal, file and TCP access
     Pair {
@@ -163,7 +174,7 @@ pub enum ProbeCommand {
     Connect {
         #[command(flatten)]
         node: Node,
-        /// Peer ticket. Omit when both devices use the same configured native.relay_url
+        /// Peer ticket. Omit when both devices have a shared relay in native.relay_urls
         #[arg(long, required_if_eq("no_relay", "true"))]
         ticket: Option<EndpointTicket>,
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(1..=300))]
@@ -285,6 +296,12 @@ async fn dispatch(command: Command, selected: Option<PathBuf>) -> Result<u32> {
                 print!("{}", output::status(&status));
             }
         }
+        Command::Network { action: NetworkAction::Refresh } => {
+            let status = paxri_control::request(&ipc, paxri_control::Command::Status).await?;
+            anyhow::ensure!(status.relays.and_then(|r| r.directory).is_some(), "Update the gateway to refresh node directories.");
+            paxri_control::request(&ipc, paxri_control::Command::RefreshNodeDirectories).await?;
+            println!("Node directory refresh requested.");
+        }
         Command::Pair { action } => action.run(&ipc).await?,
         Command::Ticket => println!(
             "{}",
@@ -334,12 +351,14 @@ async fn run_probe(command: ProbeCommand) -> Result<()> {
         .parse()
         .context("invalid peer public key")?;
     let key = native::identity::load(&node.key)?;
-    let bind = native::bind_probe(key, &config.native, node.no_relay, node.relay_only);
+    let no_relay = node.no_relay || config.native.configured_relays() == Some(&[]);
+    let directory = native::directory::Directory::start(&node.config, config.native.directory_urls.as_deref(), !no_relay);
+    let bind = native::bind_probe_with_directory(key, &config.native, no_relay, node.relay_only, Some(directory.subscribe()));
     match command {
-        ProbeCommand::Listen(node) => {
+        ProbeCommand::Listen(_) => {
             let router = native::listen(bind.await?, peer);
-            let ticket = native::ticket(router.endpoint(), node.no_relay).await?;
-            if !node.no_relay && ticket.endpoint_addr().relay_urls().next().is_none() {
+            let ticket = native::ticket(router.endpoint(), no_relay).await?;
+            if !no_relay && ticket.endpoint_addr().relay_urls().next().is_none() {
                 eprintln!("Relay unavailable. This ticket contains direct addresses only.");
             }
             println!("ticket={ticket}");

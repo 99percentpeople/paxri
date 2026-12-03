@@ -1,0 +1,435 @@
+//! A TURN allocation always relays UDP datagrams. The client-to-server leg can use TLS.
+use super::credentials::{self, Credentials, Login};
+use anyhow::{Context, Result, anyhow};
+use async_trait::async_trait;
+use iroh_relay::client::InterfaceWatch;
+use paxri_config::{
+    Url,
+    nodes::{DirectoryStatus, TurnEndpoint, TurnTransport},
+};
+use std::{collections::BTreeMap, fmt};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::watch;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
+    net::{TcpSocket, UdpSocket, lookup_host},
+    sync::Mutex,
+    task::JoinSet,
+    time::{Instant, sleep_until, timeout},
+};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{ClientConfig as TlsConfig, pki_types::ServerName},
+};
+use turn::client::{Client, ClientConfig};
+use webrtc_util::Conn;
+
+pub(super) type Socket = Arc<dyn Conn + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub(super) struct Servers {
+    pub urls: Option<Vec<Url>>,
+    pub directory: Option<watch::Receiver<DirectoryStatus>>,
+    pub interface: InterfaceWatch,
+    pub(super) probes: watch::Sender<paxri_core::connection::TurnProbes>,
+    #[cfg(test)]
+    local: BTreeMap<Url, Login>,
+    #[cfg(test)]
+    pub test_tls: Option<Arc<TlsConfig>>,
+    #[cfg(test)]
+    pub fixture: bool,
+}
+
+impl fmt::Debug for Servers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TURN servers")
+    }
+}
+
+impl Servers {
+    pub(super) fn configured(
+        config: &paxri_config::turn::TurnSettings,
+        directory: watch::Receiver<DirectoryStatus>,
+        interface: InterfaceWatch,
+    ) -> Self {
+        Self {
+            urls: config.urls.clone(),
+            directory: Some(directory),
+            interface,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_fixture_login(mut self, name: &str) -> Self {
+        for ep in self.endpoints() {
+            self.local.insert(
+                ep.url(),
+                Login {
+                    credentials: Credentials {
+                        username: name.into(),
+                        credential: "fixture-secret".into(),
+                    },
+                    expires_at: paxri_core::connection::unix_time_ms() + 3600_000,
+                },
+            );
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(udp: &[u16], tls: Option<u16>, roots: Option<Arc<TlsConfig>>) -> Self {
+        let mut urls: Vec<Url> = udp
+            .iter()
+            .map(|p| format!("turn:localhost:{p}").parse().unwrap())
+            .collect();
+        urls.extend(tls.map(|p| format!("turns:localhost:{p}").parse().unwrap()));
+        Self {
+            urls: Some(urls),
+            test_tls: roots,
+            fixture: true,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn selected_urls(&self) -> Vec<Url> {
+        self.urls.clone().unwrap_or_else(|| {
+            self.directory
+                .as_ref()
+                .map(|d| d.borrow().turn.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    fn endpoints(&self) -> Vec<TurnEndpoint> {
+        self.selected_urls()
+            .iter()
+            .filter_map(|u| TurnEndpoint::parse(u).ok())
+            .collect()
+    }
+
+    pub(super) fn can_allocate(&self) -> bool {
+        #[cfg(test)]
+        if !self.local.is_empty() {
+            return true;
+        }
+        let endpoints = self.endpoints();
+        self.directory.as_ref().is_some_and(|d| {
+            let state = d.borrow();
+            endpoints
+                .iter()
+                .any(|ep| state.turn_credentials.contains_key(&ep.url()))
+        })
+    }
+}
+
+// Cancellation during setup must also stop the TURN library's background reader.
+pub(super) struct ClientGuard {
+    pub(super) client: Client,
+    relay: Option<Socket>,
+}
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        let client = self.client.clone();
+        let relay = self.relay.take();
+        tokio::spawn(async move {
+            if let Some(socket) = relay {
+                let _ = timeout(Duration::from_secs(2), socket.close()).await;
+            }
+            let _ = client.close().await;
+        });
+    }
+}
+
+pub(super) struct Allocation {
+    pub socket: Socket,
+    _client: ClientGuard,
+    pub interface: InterfaceWatch,
+    expires_at: i64,
+}
+
+impl Allocation {
+    pub fn remaining(&self) -> Duration {
+        Duration::from_millis(
+            self.expires_at
+                .saturating_sub(paxri_core::connection::unix_time_ms())
+                .max(0) as u64,
+        )
+    }
+}
+
+impl Servers {
+    pub async fn allocate(&self) -> Result<Allocation> {
+        let mut endpoints = self.endpoints();
+        super::probes::rank(
+            &mut endpoints,
+            &self.probes.borrow(),
+            paxri_core::connection::unix_time_ms(),
+        );
+        #[cfg(test)]
+        if !self.local.is_empty() {
+            return self
+                .try_servers(endpoints.into_iter().enumerate().collect(), &self.local)
+                .await;
+        }
+        let mut by_directory: BTreeMap<Url, Vec<(usize, TurnEndpoint)>> = BTreeMap::new();
+        if let Some(directory) = &self.directory {
+            let state = directory.borrow();
+            let eligible = endpoints.into_iter().filter_map(|ep| {
+                state
+                    .turn_credentials
+                    .get(&ep.url())
+                    .map(|issuer| (issuer, ep))
+            });
+            for (priority, (issuer, ep)) in eligible.enumerate() {
+                by_directory
+                    .entry(issuer.clone())
+                    .or_default()
+                    .push((priority, ep));
+            }
+        }
+        let http = crate::directory::http()?;
+        let mut groups = JoinSet::new();
+        for (issuer, servers) in by_directory {
+            let network = self.clone();
+            let http = http.clone();
+            groups.spawn(async move {
+                let allowed = servers.iter().map(|(_, ep)| ep.url()).collect::<Vec<_>>();
+                let logins = credentials::fetch(&http, issuer, &allowed).await?;
+                network.try_servers(servers, &logins).await
+            });
+        }
+        while let Some(result) = groups.join_next().await {
+            if let Ok(Ok(allocation)) = result {
+                return Ok(allocation);
+            }
+        }
+        Err(anyhow!("no directory provided a usable TURN allocation"))
+    }
+
+    async fn try_servers(
+        &self,
+        endpoints: Vec<(usize, TurnEndpoint)>,
+        logins: &BTreeMap<Url, Login>,
+    ) -> Result<Allocation> {
+        let mut attempts = JoinSet::new();
+        // Start the stagger after this issuer responds, even when fetching its logins was slow.
+        let start = Instant::now();
+        for (priority, ep) in endpoints {
+            let Some(login) = logins.get(&ep.url()).cloned() else {
+                continue;
+            };
+            let servers = self.clone();
+            let delay = Duration::from_millis(250 * priority as u64);
+            attempts.spawn(async move {
+                sleep_until(start + delay.min(Duration::from_secs(2))).await;
+                let allocated = servers.allocate_one(&ep, login).await?;
+                log::debug!(
+                    "TURN allocation ready over {:?} port {}",
+                    ep.transport,
+                    ep.port
+                );
+                Ok::<_, anyhow::Error>(allocated)
+            });
+        }
+        timeout(Duration::from_secs(10), async {
+            while let Some(result) = attempts.join_next().await {
+                if let Ok(Ok(allocation)) = result {
+                    return Ok(allocation);
+                }
+            }
+            Err(anyhow!("TURN servers unavailable"))
+        })
+        .await?
+    }
+
+    async fn allocate_one(&self, ep: &TurnEndpoint, login: Login) -> Result<Allocation> {
+        let (mut client, interface) = self.open_client(ep, login.credentials).await?;
+        let socket: Socket = Arc::new(client.client.allocate().await?);
+        client.relay = Some(socket.clone());
+        Ok(Allocation {
+            socket,
+            _client: client,
+            interface,
+            expires_at: login.expires_at,
+        })
+    }
+
+    pub(super) async fn open_client(
+        &self,
+        ep: &TurnEndpoint,
+        credentials: Credentials,
+    ) -> Result<(ClientGuard, InterfaceWatch)> {
+        let mut interface = self.interface.clone();
+        let selected = interface.current();
+        let remote = if let Ok(ip) = ep.host.parse::<Ipv4Addr>() {
+            SocketAddr::from((ip, ep.port))
+        } else if let Some(route) = &selected
+            && ep.host != "localhost"
+        {
+            let ip = route
+                .resolver()
+                .lookup_ipv4(&ep.host, Duration::from_secs(3))
+                .await?
+                .next()
+                .context("TURN server has no IPv4 address")?;
+            SocketAddr::new(ip, ep.port)
+        } else {
+            lookup_host((ep.host.as_str(), ep.port))
+                .await?
+                .find(SocketAddr::is_ipv4)
+                .context("TURN server has no IPv4 address")?
+        };
+        let bind = |socket: &socket2::Socket| -> io::Result<()> {
+            if let Some(route) = &selected {
+                route.bind(socket, remote)?;
+            }
+            Ok(())
+        };
+        let carrier: Socket = if ep.transport != TurnTransport::Udp {
+            let socket = TcpSocket::new_v4()?;
+            bind(&socket2::SockRef::from(&socket))?;
+            let tcp = socket.connect(remote).await?;
+            tcp.set_nodelay(true)?;
+            let local = tcp.local_addr()?;
+            if ep.transport == TurnTransport::Tls {
+                let name = ServerName::try_from(ep.host.clone())?;
+                let stream = TlsConnector::from(self.tls_config()?)
+                    .connect(name, tcp)
+                    .await?;
+                Arc::new(Framed::new(stream, local, remote))
+            } else {
+                Arc::new(Framed::new(tcp, local, remote))
+            }
+        } else {
+            let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+            bind(&socket2::SockRef::from(&udp))?;
+            udp.connect(remote).await?;
+            Arc::new(udp)
+        };
+        let client = ClientGuard {
+            client: Client::new(ClientConfig {
+                stun_serv_addr: remote.to_string(),
+                turn_serv_addr: remote.to_string(),
+                username: credentials.username,
+                password: credentials.credential,
+                realm: String::new(),
+                software: String::new(),
+                rto_in_ms: 200,
+                conn: carrier,
+                vnet: None,
+            })
+            .await?,
+            relay: None,
+        };
+        client.client.listen().await?;
+        Ok((client, interface))
+    }
+
+    fn tls_config(&self) -> Result<Arc<TlsConfig>> {
+        #[cfg(test)]
+        if let Some(tls) = &self.test_tls {
+            return Ok(tls.clone());
+        }
+        Ok(Arc::new(
+            iroh_relay::tls::CaTlsConfig::system()
+                .client_config(iroh_relay::tls::default_provider())?,
+        ))
+    }
+}
+
+// RFC 8656 §11.5. A TLS read can contain a partial frame or several frames.
+pub(super) struct Framed<S> {
+    reader: Mutex<ReadHalf<S>>,
+    writer: Mutex<WriteHalf<S>>,
+    local: SocketAddr,
+    remote: SocketAddr,
+}
+
+impl<S: AsyncRead + AsyncWrite> Framed<S> {
+    pub fn new(stream: S, local: SocketAddr, remote: SocketAddr) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            reader: Mutex::new(reader),
+            writer: Mutex::new(writer),
+            local,
+            remote,
+        }
+    }
+}
+
+fn frame_size(header: &[u8]) -> io::Result<usize> {
+    if header.len() >= 4 {
+        let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        match header[0] >> 6 {
+            0 if len % 4 == 0 => return Ok(20 + len),
+            1 => return Ok(4 + len.next_multiple_of(4)),
+            _ => {}
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid TURN stream frame",
+    ))
+}
+
+#[async_trait]
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> Conn for Framed<S> {
+    async fn connect(&self, addr: SocketAddr) -> webrtc_util::Result<()> {
+        if addr != self.remote {
+            return Err(io::Error::other("unexpected TURN server").into());
+        }
+        Ok(())
+    }
+    async fn recv(&self, buf: &mut [u8]) -> webrtc_util::Result<usize> {
+        let mut reader = self.reader.lock().await;
+        let mut header = [0; 4];
+        reader.read_exact(&mut header).await?;
+        let n = frame_size(&header)?;
+        if n > buf.len() {
+            return Err(io::Error::other("oversized TURN frame").into());
+        }
+        buf[..4].copy_from_slice(&header);
+        reader.read_exact(&mut buf[4..n]).await?;
+        Ok(n)
+    }
+    async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
+        Ok((self.recv(buf).await?, self.remote))
+    }
+    async fn send(&self, buf: &[u8]) -> webrtc_util::Result<usize> {
+        let size = frame_size(buf)?;
+        let unpadded_channel =
+            buf[0] >> 6 == 1 && buf.len() == 4 + usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+        if buf.len() != size && !unpadded_channel {
+            return Err(io::Error::other("invalid TURN frame length").into());
+        }
+        let mut writer = self.writer.lock().await;
+        writer.write_all(buf).await?;
+        if size > buf.len() {
+            writer.write_all(&[0; 3][..size - buf.len()]).await?;
+        }
+        writer.flush().await?;
+        Ok(buf.len())
+    }
+    async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> webrtc_util::Result<usize> {
+        self.connect(addr).await?;
+        self.send(buf).await
+    }
+    fn local_addr(&self) -> webrtc_util::Result<SocketAddr> {
+        Ok(self.local)
+    }
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        Some(self.remote)
+    }
+    async fn close(&self) -> webrtc_util::Result<()> {
+        Ok(self.writer.lock().await.shutdown().await?)
+    }
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+}

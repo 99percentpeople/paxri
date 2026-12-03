@@ -21,6 +21,8 @@ mod device_info;
 mod connections;
 mod presence;
 mod lan_mapping;
+pub(crate) mod egress;
+mod turn;
 pub use lan_mapping::LanMapping;
 pub mod pairing;
 pub mod unpair;
@@ -28,6 +30,9 @@ pub use connections::{NativeSession, NativeStream};
 pub use paxri_core::connection::ConnectionPhase;
 pub struct NativeTransport {
     endpoint: Endpoint,
+    pub directory: crate::directory::Directory,
+    relay_status: watch::Sender<Vec<paxri_core::connection::RelayNodeStatus>>,
+    turn_probes: watch::Sender<paxri_core::connection::TurnProbes>,
     connections: Arc<connections::Connections>,
     presence_refresh: tokio::sync::Notify,
     query_limits: QueryLimits,
@@ -194,8 +199,11 @@ impl NativeTransport {
         crate::ticket(&self.endpoint, direct_only).await
     }
 
-    pub fn set_capabilities(&self, capabilities: DeviceCapabilities) {
+    pub fn set_capabilities(&self, mut capabilities: DeviceCapabilities) {
         self.connections.local_info.send_if_modified(|info| {
+            capabilities.turn_paths = info.capabilities.turn_paths;
+            capabilities.turn_issuer = info.capabilities.turn_issuer;
+            capabilities.turn_local = info.capabilities.turn_local;
             if info.capabilities == capabilities { return false; }
             info.capabilities = capabilities;
             true
@@ -268,6 +276,12 @@ impl NativeTransport {
     pub fn id(&self) -> String {
         self.endpoint.id().to_string()
     }
+    pub fn subscribe_relays(&self) -> watch::Receiver<Vec<paxri_core::connection::RelayNodeStatus>> {
+        self.relay_status.subscribe()
+    }
+    pub fn subscribe_turn_probes(&self) -> watch::Receiver<paxri_core::connection::TurnProbes> {
+        self.turn_probes.subscribe()
+    }
     pub fn current_ticket(&self) -> EndpointTicket {
         EndpointTicket::new(self.endpoint.addr())
     }
@@ -289,22 +303,25 @@ pub async fn start(
     profile: &Path,
     config: Arc<Config>,
     no_relay: bool,
-    capabilities: DeviceCapabilities,
+    mut capabilities: DeviceCapabilities,
     incoming: mpsc::Sender<pairing::Incoming>,
     streams: mpsc::Sender<IncomingStream<NativeSession>>,
     peer_addresses: mpsc::Sender<EndpointTicket>,
 ) -> Result<(NativeTransport, Router, Option<LanMapping>)> {
     let mut peers = BTreeMap::new();
+    let configured_relays = config.native.configured_relays();
     for (name, peer) in &config.peers {
         let mut address: EndpointAddr = peer_ticket(name, peer)?.into();
         if peer.ticket.is_none() {
-            if let Some(url) = config.native.relay_url.as_ref().filter(|_| !no_relay) {
-                address = address.with_relay_url(url.clone().into());
-            } else {
+            if no_relay || configured_relays == Some(&[]) {
                 ensure!(
-                    !no_relay || !config.forwards.values().any(|rule| rule.peer == *name),
+                    !config.forwards.values().any(|rule| rule.peer == *name),
                     "direct-only forwarding to {name} requires a peer ticket"
                 );
+            } else if let Some(urls) = configured_relays {
+                for url in urls {
+                    address = address.with_relay_url(url.clone().into());
+                }
             }
         }
         peers.insert(name.clone(), address);
@@ -320,10 +337,21 @@ pub async fn start(
     } else {
         None
     };
-    let public = crate::deferred_public_relays(&config.native, no_relay);
+    let physical = egress::PhysicalNetwork::configured(config.native.lan_port_mapping).await;
+    let interface = physical.as_ref().map(egress::PhysicalNetwork::subscribe).unwrap_or_default();
+    let relays = crate::relay::RelayPool::configured(&config.native, no_relay, interface.clone());
+    let directory = crate::directory::Directory::start(profile, config.native.directory_urls.as_deref(), !no_relay);
+    let turn = turn::Network::configured(&config.native.turn, no_relay, directory.subscribe(), interface.clone());
+    capabilities.turn_paths = turn.is_some();
+    capabilities.turn_local = turn.is_some();
+    capabilities.turn_issuer = false;
     let bind = |reuse_saved: bool| -> Result<_> {
         let mut builder =
-            crate::builder(key.clone(), &config.native, no_relay, true, public.as_ref());
+            crate::builder(key.clone(), &config.native, true, relays.as_ref());
+        if let Some(network) = &turn {
+            builder = builder.add_custom_transport(Arc::new(network.clone()))
+                .default_selector_with_custom_relay(turn::ID);
+        }
         if config.native.lan_port_mapping {
             // The roaming controller owns both physical LAN and default-router leases.
             builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
@@ -357,13 +385,9 @@ pub async fn start(
             eprintln!("Could not save UDP port hint: {err:#}");
         }
     }
-    if let Some(public) = public {
-        public.monitor(endpoint.clone());
-    }
-    let mapping = config
-        .native
-        .lan_port_mapping
-        .then(|| LanMapping::start(endpoint.clone(), config.native.upnp));
+    let relay_status = relays.map_or_else(|| watch::Sender::new(Vec::new()), |pool| pool.monitor_directory(endpoint.clone(), configured_relays.is_none().then(|| directory.subscribe())));
+    let turn_probes = turn.as_ref().map(|network| network.monitor_probes(endpoint.clone())).unwrap_or_default();
+    let mapping = physical.map(|p| LanMapping::start(endpoint.clone(), config.native.upnp, p));
     let (config, settings) = watch::channel(config);
     let connections = Arc::new(connections::Connections::new(
         endpoint.clone(),
@@ -371,6 +395,7 @@ pub async fn start(
         streams,
         peer_addresses,
         DeviceInfo { platform: DevicePlatform::current(), capabilities, device_name: None },
+        turn,
     ));
     let router = Router::builder(endpoint.clone())
         .accept(pairing::PROTOCOL, pairing::PairingHandler::new(incoming))
@@ -382,6 +407,9 @@ pub async fn start(
             presence_refresh: Default::default(),
             query_limits: Default::default(),
             endpoint,
+            relay_status,
+            turn_probes,
+            directory,
             connections,
             peers: RwLock::new(peers),
             config,

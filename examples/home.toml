@@ -2,7 +2,12 @@ version = 1
 
 # Set this on both devices to use a shared self-hosted relay.
 # [native]
-# relay_url = "https://relay.example.org"
+# relay_urls = ["https://relay.example.org", "https://backup.example.org"]
+# directory_urls = ["https://directory.example.org/v1/nodes"]
+# [native.turn]
+# urls = ["turns:turn.example.org:443?transport=tcp"]
+# TURN logins come from the selected node directories.
+
 
 [peers.laptop]
 # Replace this example public key with the peer device ID.

@@ -1,13 +1,15 @@
-//! Choose a public home relay using the same authenticated transport that carries data.
+//! Choose a home relay using the same authenticated transport that carries data.
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use iroh::{Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey, Watcher, dns::DnsResolver};
 use iroh_relay::{
-    client::ClientBuilder,
+    client::{ClientBuilder, InterfaceWatch},
     protos::relay::{ClientToRelayMsg, RelayToClientMsg},
     tls::{CaTlsConfig, default_provider},
 };
+use paxri_core::connection::{RelayNodeStatus, unix_time_ms};
 use std::{collections::BTreeMap, time::Duration};
+use tokio::sync::watch;
 use tokio::{
     task::JoinSet,
     time::{Instant, sleep_until, timeout},
@@ -17,10 +19,11 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const RECHECK: Duration = Duration::from_secs(300);
 const RETRY: Duration = Duration::from_secs(10);
 
-async fn measure(url: RelayUrl, dns: DnsResolver, key: SecretKey) -> Result<Duration> {
+async fn measure(url: RelayUrl, dns: DnsResolver, key: SecretKey, interface: InterfaceWatch) -> Result<Duration> {
     let tls = CaTlsConfig::system().client_config(default_provider())?;
     let mut client = ClientBuilder::new(url, key, dns)
         .tls_client_config(tls)
+        .dial_interface(interface)
         .connect()
         .await?;
     let mut samples = [Duration::ZERO; 3];
@@ -41,15 +44,16 @@ async fn measure(url: RelayUrl, dns: DnsResolver, key: SecretKey) -> Result<Dura
     Ok(samples[1])
 }
 
-async fn latencies(map: &RelayMap, dns: DnsResolver) -> BTreeMap<RelayUrl, Duration> {
+async fn latencies(map: &RelayMap, dns: DnsResolver, interface: &InterfaceWatch) -> BTreeMap<RelayUrl, Duration> {
     let mut probes = JoinSet::new();
     // A probe must never displace the real gateway's registration at a relay.
     let key = SecretKey::generate();
     for url in map.urls::<Vec<_>>() {
         let dns = dns.clone();
         let key = key.clone();
+        let interface = interface.clone();
         probes.spawn(async move {
-            let rtt = timeout(PROBE_TIMEOUT, measure(url.clone(), dns, key))
+            let rtt = timeout(PROBE_TIMEOUT, measure(url.clone(), dns, key, interface))
                 .await
                 .ok()?
                 .ok()?;
@@ -77,62 +81,118 @@ fn fastest(times: &BTreeMap<RelayUrl, Duration>, current: Option<&RelayUrl>) -> 
     Some(best.clone())
 }
 
-pub(crate) struct PublicRelays {
+pub(crate) struct RelayPool {
+    pub(crate) interface: InterfaceWatch,
     candidates: RelayMap,
     selected: Option<RelayUrl>,
 }
 
-impl PublicRelays {
+impl RelayPool {
     pub(crate) fn discovery(&self) -> iroh::endpoint::NetReportConfig {
         let mut config = iroh::endpoint::NetReportConfig::default();
         config.qad_servers = Some(self.candidates.clone());
         config
     }
 
-    pub(crate) fn deferred() -> Self {
-        Self {
-            candidates: RelayMode::Default.relay_map(),
-            selected: None,
+    pub(crate) fn configured(config: &paxri_config::Native, no_relay: bool, interface: InterfaceWatch) -> Option<Self> {
+        if no_relay {
+            return None;
         }
+        let candidates = match config.configured_relays() {
+            None => RelayMode::Default.relay_map(),
+            Some([]) => return None,
+            Some(urls) => Self::map(urls),
+        };
+        Some(Self { candidates, selected: None, interface })
     }
 
-    pub(crate) async fn rank() -> Self {
-        let candidates = RelayMode::Default.relay_map();
-        let times = latencies(&candidates, DnsResolver::new()).await;
-        let selected = fastest(&times, None);
-        if let Some(url) = &selected {
-            eprintln!(
-                "Public relay {url} selected ({:.0} ms median ping)",
-                times[url].as_secs_f64() * 1000.
-            );
-        }
-        Self {
-            candidates,
-            selected,
-        }
+    fn map(urls: &[paxri_config::Url]) -> RelayMap {
+        let defaults = RelayMode::Default.relay_map().relays::<Vec<_>>();
+        RelayMap::from_iter(urls.iter().map(|url| {
+            defaults.iter().find(|n| paxri_config::relay_url_key(&n.url) == paxri_config::relay_url_key(url))
+                .map(|n| (**n).clone())
+                .unwrap_or_else(|| iroh_relay::RelayConfig::from(RelayUrl::from(url.clone())))
+        }))
+    }
+
+    pub(crate) fn uses_public_relay(&self) -> bool {
+        let defaults = RelayMode::Default.relay_map();
+        self.candidates
+            .urls::<Vec<_>>()
+            .iter()
+            .any(|url| defaults.get(url).is_some())
+    }
+
+    pub(crate) async fn rank(&mut self) {
+        let times = latencies(&self.candidates, DnsResolver::new(), &self.interface).await;
+        self.selected = fastest(&times, None);
     }
 
     pub(crate) fn mode(&self) -> RelayMode {
-        self.selected
-            .clone()
-            .map_or(RelayMode::Default, |url| RelayMode::custom([url]))
+        self.selected.clone().map_or_else(
+            // Removing standby relays from the endpoint must leave them available for the next probe.
+            || RelayMode::Custom(self.candidates.relays::<Vec<_>>().into_iter().collect()),
+            |url| RelayMode::custom([url]),
+        )
     }
 
-    pub(crate) fn monitor(mut self, ep: Endpoint) {
+    #[cfg(test)]
+    pub(crate) fn monitor(self, ep: Endpoint) -> watch::Sender<Vec<RelayNodeStatus>> {
+        self.monitor_directory(ep, None)
+    }
+
+    pub(crate) fn monitor_directory(
+        mut self,
+        ep: Endpoint,
+        mut directory: Option<watch::Receiver<paxri_config::nodes::DirectoryStatus>>,
+    ) -> watch::Sender<Vec<RelayNodeStatus>> {
+        let defaults: Vec<paxri_config::Url> = self.candidates.urls::<Vec<_>>()
+            .into_iter().map(Into::into).collect();
+        let rows = watch::Sender::new(
+            defaults.iter().cloned()
+                .map(|url| RelayNodeStatus {
+                    url,
+                    connected: false,
+                    checked_at_ms: None,
+                    rtt_ms: None,
+                })
+                .collect::<Vec<_>>(),
+        );
+        let updates = rows.clone();
         tokio::spawn(async move {
             let mut status = ep.home_relay_status();
+            let mark_connected = |items: &[iroh::endpoint::RelayStatus]| {
+                updates.send_if_modified(|nodes| {
+                    let mut changed = false;
+                    for node in nodes {
+                        let active = items
+                            .iter()
+                            .any(|item| **item.url() == node.url && item.is_connected());
+                        changed |= node.connected != active;
+                        node.connected = active;
+                    }
+                    changed
+                });
+            };
             let mut interfaces = ep.watch_network_interfaces();
+            let mut egress = self.interface.clone();
+            egress.current();
             let mut reports = ep.net_report();
             let mut last_observations = None;
             let mut rank_now = self.selected.is_none();
+            let mut previous_nodes = Vec::new();
+            if let Some(rx) = &mut directory { rx.mark_changed(); }
             loop {
+                // get() also acknowledges changes that arrived during the latency probes.
+                let home = status.get();
+                mark_connected(&home);
                 let connected =
                     |items: &[iroh::endpoint::RelayStatus]| items.iter().any(|r| r.is_connected());
                 let mut deadline = if std::mem::take(&mut rank_now) {
                     Instant::now()
                 } else {
                     Instant::now()
-                        + if connected(&status.get()) {
+                        + if connected(&home) {
                             RECHECK
                         } else {
                             RETRY
@@ -142,6 +202,34 @@ impl PublicRelays {
                     tokio::select! {
                         _ = ep.closed() => return,
                         _ = sleep_until(deadline) => break,
+                        _ = egress.changed() => break,
+                        update = async {
+                            match &mut directory {
+                                Some(rx) => rx.changed().await.map(|()| rx.borrow_and_update().relays.clone()).ok(),
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            let Some(extra) = update else { directory = None; continue };
+                            let mut urls = defaults.clone();
+                            paxri_config::nodes::NodeList::Relays.extend(&mut urls, &extra);
+                            let next = Self::map(&urls);
+                            if next.urls::<Vec<_>>() == self.candidates.urls::<Vec<_>>() { continue; }
+                            previous_nodes = self.candidates.urls::<Vec<_>>();
+                            // NetReportConfig holds the same map for UDP address discovery.
+                            self.candidates.extend(&next);
+                            for old in &previous_nodes {
+                                if !next.contains(old) { self.candidates.remove(old); }
+                            }
+                            updates.send_modify(|rows| {
+                                let old = std::mem::take(rows);
+                                *rows = self.candidates.urls::<Vec<_>>().into_iter().map(|url| {
+                                    old.iter().find(|r| r.url == *url).cloned().unwrap_or(RelayNodeStatus {
+                                        url: url.into(), connected: false, checked_at_ms: None, rtt_ms: None,
+                                    })
+                                }).collect();
+                            });
+                            break;
+                        }
                         update = interfaces.updated() => {
                             if update.is_err() { return; }
                             deadline = deadline.min(Instant::now() + Duration::from_secs(1));
@@ -160,8 +248,10 @@ impl PublicRelays {
                             }
                         }
                         change = status.updated() => match change {
-                            Ok(items) if !connected(&items) => deadline = deadline.min(Instant::now() + RETRY),
-                            Ok(_) => {},
+                            Ok(items) => {
+                                mark_connected(&items);
+                                if !connected(&items) { deadline = deadline.min(Instant::now() + RETRY); }
+                            }
                             Err(_) => return,
                         },
                     }
@@ -169,18 +259,30 @@ impl PublicRelays {
                 let Ok(dns) = ep.dns_resolver() else { return };
                 let times = tokio::select! {
                     _ = ep.closed() => return,
-                    times = latencies(&self.candidates, dns.clone()) => times,
+                    times = latencies(&self.candidates, dns.clone(), &self.interface) => times,
                 };
+                let checked_at = unix_time_ms();
+                updates.send_modify(|nodes| {
+                    for node in nodes {
+                        node.checked_at_ms = Some(checked_at);
+                        node.rtt_ms = times
+                            .get(&RelayUrl::from(node.url.clone()))
+                            .map(|rtt| rtt.as_millis() as u64);
+                    }
+                });
                 let next = fastest(&times, self.selected.as_ref());
-                if next == self.selected {
+                if next == self.selected && previous_nodes.is_empty() {
                     continue;
                 }
-                // Install alternatives first. When every probe fails, leave all defaults
+                // Install alternatives first. When every probe fails, leave all configured relays
                 // available for iroh's normal reconnect and direct-address discovery.
                 for relay in self.candidates.relays::<Vec<_>>() {
                     if next.as_ref().is_none_or(|u| u == &relay.url) {
                         ep.insert_relay(relay.url.clone(), relay).await;
                     }
+                }
+                for old in previous_nodes.drain(..) {
+                    if self.candidates.get(&old).is_none() { ep.remove_relay(&old).await; }
                 }
                 if let Some(url) = &next {
                     for old in self.candidates.urls::<Vec<_>>() {
@@ -189,13 +291,14 @@ impl PublicRelays {
                         }
                     }
                     eprintln!(
-                        "Public relay {url} selected ({:.0} ms median ping)",
+                        "Relay {url} selected ({:.0} ms median ping)",
                         times[url].as_secs_f64() * 1000.
                     );
                 }
                 self.selected = next;
             }
         });
+        rows
     }
 }
 
@@ -280,7 +383,8 @@ mod tests {
                 Some(true) => secondary.quic = Some(RelayQuicConfig::new(router_port)),
                 Some(false) => {}
             }
-            let ranked = PublicRelays {
+            let ranked = RelayPool {
+                interface: Default::default(),
                 candidates: RelayMap::from_iter([primary.clone(), secondary]),
                 selected: Some(home.url.clone()),
             };
@@ -339,13 +443,14 @@ mod tests {
         let (first, a) = local().await?;
         let (second, b) = local().await?;
         let candidates = RelayMap::from_iter([a.clone(), b.clone()]);
-        let times = latencies(&candidates, DnsResolver::new()).await;
+        let times = latencies(&candidates, DnsResolver::new(), &Default::default()).await;
         assert_eq!(
             times.len(),
             2,
             "both real relay connections must answer pings"
         );
-        let ranked = PublicRelays {
+        let ranked = RelayPool {
+            interface: Default::default(),
             candidates,
             selected: Some(a.clone()),
         };
@@ -381,16 +486,21 @@ mod tests {
         let server = Server::spawn(config).await?;
         let live: RelayUrl = format!("http://{}", server.http_addr().unwrap()).parse()?;
         let dead: RelayUrl = "http://127.0.0.1:1".parse()?;
-        let candidates = RelayMap::from_iter([dead.clone(), live.clone()]);
-        let deferred = PublicRelays {
-            candidates: candidates.clone(),
-            selected: None,
+        let native = paxri_config::Native {
+            relay_urls: Some(vec![dead.clone().into(), live.clone().into()]),
+            ..Default::default()
         };
+        let pool = RelayPool::configured(&native, false, Default::default()).unwrap();
+        assert!(!pool.uses_public_relay());
+        let active = pool.mode().relay_map();
+        assert_eq!(active.urls::<Vec<_>>().len(), 2);
+        active.remove(&dead);
+        assert!(pool.candidates.contains(&dead), "standby nodes must remain eligible for the next probe");
         let ep = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Custom(candidates))
+            .relay_mode(pool.mode())
             .bind()
             .await?;
-        deferred.monitor(ep.clone());
+        let mut nodes = pool.monitor(ep.clone()).subscribe();
         timeout(Duration::from_secs(12), async {
             let mut changes = ep.watch_addr();
             loop {
@@ -403,6 +513,65 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .await??;
+        timeout(
+            Duration::from_secs(12),
+            nodes.wait_for(|rows| {
+                rows.len() == 2
+                    && rows
+                        .iter()
+                        .any(|r| r.url == *live && r.connected && r.rtt_ms.is_some())
+                    && rows.iter().any(|r| {
+                        r.url == *dead
+                            && !r.connected
+                            && r.checked_at_ms.is_some()
+                            && r.rtt_ms.is_none()
+                    })
+            }),
+        )
+        .await??;
+        ep.close().await;
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn directory_relay_can_become_home_and_is_withdrawn_after_expiry() -> Result<()> {
+        use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+        use paxri_config::nodes::DirectoryStatus;
+
+        let mut config = ServerConfig::default();
+        config.relay = Some(RelayConfig::new((std::net::Ipv4Addr::LOCALHOST, 0)));
+        let server = Server::spawn(config).await?;
+        let live: RelayUrl = format!("http://{}", server.http_addr().unwrap()).parse()?;
+        let dead: RelayUrl = "http://127.0.0.1:1".parse()?;
+        let pool = RelayPool {
+            interface: Default::default(),
+            candidates: RelayMap::from_iter([dead.clone()]),
+            selected: None,
+        };
+        let observers = pool.discovery().qad_servers.unwrap();
+        let ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(pool.mode()).bind().await?;
+        let (directory, state) = watch::channel(DirectoryStatus::default());
+        let mut nodes = pool.monitor_directory(ep.clone(), Some(state)).subscribe();
+        directory.send_modify(|d| d.relays.push(live.clone().into()));
+        timeout(Duration::from_secs(12), nodes.wait_for(|rows| {
+            rows.iter().any(|r| r.url == *live && r.connected && r.rtt_ms.is_some())
+        })).await.context("discovered relay did not become the connected home")??;
+        assert!(ep.addr().relay_urls().any(|url| url == &live));
+        assert!(observers.contains(&live));
+        directory.send_modify(|d| d.relays.clear());
+        timeout(Duration::from_secs(12), nodes.wait_for(|rows| {
+            rows.len() == 1 && rows[0].url == *dead
+        })).await.context("withdrawn relay remained in candidate rows")??;
+        assert!(!observers.contains(&live));
+        timeout(Duration::from_secs(12), async {
+            let mut addr = ep.watch_addr();
+            while addr.get().relay_urls().any(|url| url == &live) {
+                addr.updated().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }).await.context("withdrawn relay remained in the advertised endpoint address")??;
         ep.close().await;
         server.shutdown().await?;
         Ok(())

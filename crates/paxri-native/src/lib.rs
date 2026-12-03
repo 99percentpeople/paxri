@@ -1,5 +1,6 @@
 //! Native iroh transport and standalone authenticated connectivity probes.
 pub mod gateway;
+pub mod directory;
 pub mod identity;
 mod relay;
 
@@ -33,31 +34,35 @@ pub async fn bind_probe(
     no_relay: bool,
     relay_only: bool,
 ) -> Result<Endpoint> {
-    ensure!(!(no_relay && relay_only), "Incompatible probe transports");
-    let public = public_relays(config, no_relay).await;
-    let mut builder = builder(key, config, no_relay, false, public.as_ref());
+    bind_probe_with_directory(key, config, no_relay, relay_only, None).await
+}
+
+pub async fn bind_probe_with_directory(
+    key: SecretKey, config: &Native, no_relay: bool, relay_only: bool,
+    directory: Option<tokio::sync::watch::Receiver<paxri_config::nodes::DirectoryStatus>>,
+) -> Result<Endpoint> {
+    let physical = gateway::egress::PhysicalNetwork::configured(config.lan_port_mapping).await;
+    let interface = physical.as_ref().map(gateway::egress::PhysicalNetwork::subscribe).unwrap_or_default();
+    let mut relays = relay::RelayPool::configured(config, no_relay, interface);
+    ensure!(!relay_only || relays.is_some(), "A relay-only probe requires an enabled relay");
+    if let Some(pool) = &mut relays {
+        pool.rank().await;
+    }
+    let mut builder = builder(key, config, false, relays.as_ref());
     if relay_only {
         builder = builder.clear_ip_transports();
     }
+    if physical.is_some() { builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled); }
     let endpoint = builder.bind().await?;
-    if let Some(public) = public {
-        public.monitor(endpoint.clone());
+    if let Some(p) = physical { gateway::LanMapping::start(endpoint.clone(), config.upnp, p).until_endpoint_closes(); }
+    if let Some(pool) = relays {
+        pool.monitor_directory(endpoint.clone(), directory.filter(|_| config.configured_relays().is_none()));
     }
     Ok(endpoint)
 }
 
-async fn public_relays(config: &Native, no_relay: bool) -> Option<relay::PublicRelays> {
-    if no_relay || config.relay_url.is_some() {
-        return None;
-    }
-    Some(relay::PublicRelays::rank().await)
-}
-
-pub(crate) fn deferred_public_relays(config: &Native, no_relay: bool) -> Option<relay::PublicRelays> {
-    if no_relay || config.relay_url.is_some() {
-        return None;
-    }
-    Some(relay::PublicRelays::deferred())
+pub fn default_relay_urls() -> Vec<paxri_config::Url> {
+    RelayMode::Default.relay_map().urls::<Vec<_>>().into_iter().map(Into::into).collect()
 }
 
 fn mapping_protocols(upnp: bool) -> portmapper::Config {
@@ -67,22 +72,17 @@ fn mapping_protocols(upnp: bool) -> portmapper::Config {
 fn builder(
     key: SecretKey,
     config: &Native,
-    no_relay: bool,
     discovery: bool,
-    public: Option<&relay::PublicRelays>,
+    relays: Option<&relay::RelayPool>,
 ) -> iroh::endpoint::Builder {
-    let builder = if discovery && !no_relay && config.relay_url.is_none() {
-        Endpoint::builder(presets::N0).relay_mode(public.map_or(RelayMode::Default, |p| p.mode()))
+    let preset = if discovery && config.relay_url.is_none() && relays.is_some_and(relay::RelayPool::uses_public_relay) {
+        Endpoint::builder(presets::N0)
     } else {
-        let mode = match (no_relay, &config.relay_url) {
-            (true, _) => RelayMode::Disabled,
-            (false, Some(url)) => RelayMode::custom([url.clone().into()]),
-            (false, None) => public.map_or(RelayMode::Default, |p| p.mode()),
-        };
-        Endpoint::builder(presets::Minimal).relay_mode(mode)
+        Endpoint::builder(presets::Minimal)
     };
-    let builder = match public {
-        Some(relays) => builder.net_report_config(relays.discovery()),
+    let builder = preset.relay_mode(relays.map_or(RelayMode::Disabled, relay::RelayPool::mode));
+    let builder = match relays {
+        Some(relays) => builder.net_report_config(relays.discovery()).relay_interface(relays.interface.clone()),
         None => builder,
     };
     builder
@@ -147,10 +147,12 @@ pub async fn ticket(endpoint: &Endpoint, no_relay: bool) -> Result<EndpointTicke
 
 /// Bootstrap a paired connection through the peer's known home relay.
 pub fn relay_ticket(peer: EndpointId, config: &Native) -> Result<EndpointTicket> {
-    let relay = config.relay_url.as_ref().context(
-        "pass --ticket or configure native.relay_url on both peers to use their shared relay",
+    let relays = config.configured_relays().filter(|r| !r.is_empty()).context(
+        "pass --ticket or configure shared native.relay_urls on both peers",
     )?;
-    let addr = EndpointAddr::new(peer).with_relay_url(relay.clone().into());
+    let addr = relays.iter().fold(EndpointAddr::new(peer), |addr, url| {
+        addr.with_relay_url(url.clone().into())
+    });
     Ok(EndpointTicket::new(addr))
 }
 

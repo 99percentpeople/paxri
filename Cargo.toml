@@ -82,3 +82,4 @@ gpui-pre-windows = { path = "compat/gpui-pre-windows" }
 # See compat/iroh/LOCAL_CHANGES.md for the native endpoint extensions.
 iroh = { path = "compat/iroh" }
 iroh-relay = { path = "compat/iroh-relay" }
+turn = { path = "compat/turn" }

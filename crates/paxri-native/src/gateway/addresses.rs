@@ -113,7 +113,8 @@ fn checked_ticket(bytes: &[u8], peer: EndpointId) -> Result<EndpointTicket> {
     let ticket: EndpointTicket = std::str::from_utf8(bytes)?.parse()?;
     let addr = ticket.endpoint_addr();
     ensure!(
-        addr.id == peer && !addr.is_empty() && addr.addrs.len() <= 64,
+        addr.id == peer && !addr.is_empty() && addr.addrs.len() <= 64
+            && !addr.addrs.iter().any(|a| matches!(a, TransportAddr::Custom(c) if c.id() == super::turn::ID)),
         "Invalid addresses for authenticated peer"
     );
     Ok(ticket)

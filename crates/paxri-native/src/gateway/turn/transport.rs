@@ -1,0 +1,332 @@
+//! Private per-session routes for iroh. Only the authenticated control stream publishes addresses.
+use super::allocation::{Allocation, Servers};
+use anyhow::Result;
+use iroh::endpoint::transports::{
+    CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit,
+};
+use iroh_base::CustomAddr;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    io,
+    net::{SocketAddr, SocketAddrV4},
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    sync::mpsc,
+    time::{interval, timeout},
+};
+
+pub(in crate::gateway) const ID: u64 = 0x7061_7872_6954;
+const QUEUE: usize = 128;
+const PROBE: &[u8; 6] = b"PTURN1";
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Candidate {
+    nonce: [u8; 16],
+    pub(super) address: SocketAddrV4,
+}
+
+impl Candidate {
+    pub(super) fn new(address: SocketAddr) -> Result<Self> {
+        let SocketAddr::V4(address) = address else {
+            anyhow::bail!("unsupported TURN address family");
+        };
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce)?;
+        Ok(Self { nonce, address })
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        let ip = self.address.ip();
+        let [first, second, third, _] = ip.octets();
+        self.address.port() > 1023
+            && !ip.is_loopback()
+            && !ip.is_private()
+            && !ip.is_link_local()
+            && !ip.is_documentation()
+            && (1..224).contains(&first)
+            && !matches!(
+                (first, second, third),
+                (100, 64..=127, _) | (198, 18..=19, _) | (192, 0, 0) | (192, 88, 99)
+            )
+    }
+
+    pub(super) fn custom(&self) -> CustomAddr {
+        let mut data = [0; 22];
+        data[..16].copy_from_slice(&self.nonce);
+        data[16..20].copy_from_slice(&self.address.ip().octets());
+        data[20..].copy_from_slice(&self.address.port().to_be_bytes());
+        CustomAddr::from_parts(ID, &data)
+    }
+}
+
+pub(in crate::gateway) fn address(addr: &CustomAddr) -> Option<SocketAddrV4> {
+    let data: &[u8; 22] = addr.data().try_into().ok()?;
+    (addr.id() == ID).then(|| {
+        SocketAddrV4::new(
+            [data[16], data[17], data[18], data[19]].into(),
+            u16::from_be_bytes([data[20], data[21]]),
+        )
+    })
+}
+
+struct Packet {
+    remote: CustomAddr,
+    data: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct Destination {
+    peer: iroh::EndpointId,
+    packets: mpsc::Sender<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::gateway) struct Network {
+    pub(super) servers: Servers,
+    routes: Arc<Mutex<BTreeMap<CustomAddr, Destination>>>,
+    inbound: mpsc::Sender<Packet>,
+    receiver: Arc<Mutex<mpsc::Receiver<Packet>>>,
+    published: n0_watcher::Watchable<Vec<CustomAddr>>,
+}
+
+impl Network {
+    pub(super) fn new(servers: Servers) -> Self {
+        let (inbound, receiver) = mpsc::channel(QUEUE);
+        Self {
+            servers,
+            routes: Default::default(),
+            inbound,
+            receiver: Arc::new(Mutex::new(receiver)),
+            published: n0_watcher::Watchable::new(vec![]),
+        }
+    }
+
+    pub(in crate::gateway) fn configured(
+        settings: &paxri_config::turn::TurnSettings,
+        no_relay: bool,
+        directory: tokio::sync::watch::Receiver<paxri_config::nodes::DirectoryStatus>,
+        interface: iroh_relay::client::InterfaceWatch,
+    ) -> Option<Self> {
+        if no_relay || !settings.enabled || settings.urls.as_ref().is_some_and(Vec::is_empty) {
+            return None;
+        }
+        Some(Self::new(Servers::configured(
+            settings, directory, interface,
+        )))
+    }
+
+    pub(in crate::gateway) fn active(&self, peer: iroh::EndpointId, addr: &CustomAddr) -> bool {
+        self.routes
+            .lock()
+            .expect("TURN routes")
+            .get(addr)
+            .is_some_and(|d| d.peer == peer)
+    }
+
+    pub(super) fn register(&self, peer: iroh::EndpointId, candidate: Candidate) -> Result<Route> {
+        let addr = candidate.custom();
+        let (tx, rx) = mpsc::channel(QUEUE);
+        let mut routes = self.routes.lock().expect("TURN routes");
+        let Entry::Vacant(entry) = routes.entry(addr.clone()) else {
+            anyhow::bail!("duplicate TURN candidate");
+        };
+        entry.insert(Destination { peer, packets: tx });
+        Ok(Route {
+            network: self.clone(),
+            remote: addr,
+            rx,
+        })
+    }
+}
+
+pub(super) struct Route {
+    network: Network,
+    remote: CustomAddr,
+    rx: mpsc::Receiver<Vec<u8>>,
+}
+
+impl Drop for Route {
+    fn drop(&mut self) {
+        self.network
+            .routes
+            .lock()
+            .expect("TURN routes")
+            .remove(&self.remote);
+    }
+}
+
+fn probe_reply(buf: &[u8]) -> Option<[u8; 23]> {
+    let mut packet: [u8; 23] = buf.try_into().ok()?;
+    if &packet[..6] != PROBE || packet[6] != 0 {
+        return None;
+    }
+    packet[6] = 1;
+    Some(packet)
+}
+
+fn challenge() -> Result<[u8; 23]> {
+    let mut packet = [0; 23];
+    packet[..6].copy_from_slice(PROBE);
+    getrandom::fill(&mut packet[7..])?;
+    Ok(packet)
+}
+
+// Prove control of the advertised UDP address before forwarding any QUIC packet.
+// The random challenge is sent only across the relay, never on the negotiation stream.
+pub(super) async fn validate(allocation: &Allocation, peer: Candidate) -> Result<()> {
+    let challenge = challenge()?;
+    let mut expected = challenge;
+    expected[6] = 1;
+    let addr = SocketAddr::V4(peer.address);
+    timeout(Duration::from_secs(5), async {
+        let mut tick = interval(Duration::from_millis(300));
+        let mut buf = [0; 2048];
+        loop {
+            tokio::select! {
+                _ = tick.tick() => { allocation.socket.send_to(&challenge, addr).await?; }
+                msg = allocation.socket.recv_from(&mut buf) => {
+                    let (n, from) = msg?;
+                    if from != addr { continue; }
+                    if buf[..n] == expected { return Ok(()); }
+                    if let Some(reply) = probe_reply(&buf[..n]) { allocation.socket.send_to(&reply, addr).await?; }
+                }
+            }
+        }
+    }).await?
+}
+
+impl Route {
+    pub(super) async fn forward(&mut self, allocation: &Allocation, peer: Candidate) -> Result<()> {
+        let addr = SocketAddr::V4(peer.address);
+        let sender = async {
+            while let Some(data) = self.rx.recv().await {
+                allocation.socket.send_to(&data, addr).await?;
+            }
+            anyhow::bail!("TURN route closed")
+        };
+        let receiver = async {
+            let mut buf = vec![0; 65535];
+            let mut tick = interval(Duration::from_secs(10));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut expected = [0; 23];
+            let mut missed = 0;
+            loop {
+                let (n, from) = tokio::select! {
+                    msg = allocation.socket.recv_from(&mut buf) => msg?,
+                    _ = tick.tick() => {
+                        if missed >= 3 { anyhow::bail!("TURN route stopped responding"); }
+                        let ping = challenge()?;
+                        expected = ping;
+                        expected[6] = 1;
+                        missed += 1;
+                        allocation.socket.send_to(&ping, addr).await?;
+                        continue;
+                    }
+                };
+                if from != addr || n == 0 {
+                    continue;
+                }
+                if n == 23 && buf.starts_with(PROBE) {
+                    if buf[..n] == expected {
+                        missed = 0;
+                    }
+                    if let Some(reply) = probe_reply(&buf[..n]) {
+                        allocation.socket.send_to(&reply, addr).await?;
+                    }
+                    continue;
+                }
+                let packet = Packet {
+                    remote: self.remote.clone(),
+                    data: buf[..n].to_vec(),
+                };
+                // Drop on congestion just as a bounded UDP socket would.
+                match self.network.inbound.try_send(packet) {
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        anyhow::bail!("TURN endpoint closed")
+                    }
+                    _ => {}
+                }
+            }
+        };
+        tokio::select! { result = sender => result, result = receiver => result }
+    }
+}
+
+impl CustomTransport for Network {
+    fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl CustomSender for Network {
+    fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
+        addr.id() == ID
+    }
+
+    fn poll_send(
+        &self,
+        _: &mut Context<'_>,
+        dst: &CustomAddr,
+        _: Option<&CustomAddr>,
+        tx: &Transmit<'_>,
+    ) -> Poll<io::Result<()>> {
+        let routes = self.routes.lock().expect("TURN routes");
+        // Expired paths can still receive QUIC loss probes until they are retired.
+        if let Some(destination) = routes.get(dst) {
+            for segment in tx
+                .contents
+                .chunks(tx.segment_size.unwrap_or(tx.contents.len()).max(1))
+            {
+                if destination.packets.try_send(segment.to_vec()).is_err() {
+                    break;
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl CustomEndpoint for Network {
+    fn watch_local_addrs(&self) -> n0_watcher::Direct<Vec<CustomAddr>> {
+        self.published.watch()
+    }
+    fn create_sender(&self) -> Arc<dyn CustomSender> {
+        Arc::new(self.clone())
+    }
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        metas: &mut [noq_udp::RecvMeta],
+        infos: &mut [RecvInfo],
+    ) -> Poll<io::Result<usize>> {
+        let mut rx = self.receiver.lock().expect("TURN inbound queue");
+        let mut count = 0;
+        while count < bufs.len() {
+            match rx.poll_recv(cx) {
+                Poll::Ready(Some(packet)) => {
+                    let len = packet.data.len();
+                    if len > bufs[count].len() {
+                        continue;
+                    }
+                    bufs[count][..len].copy_from_slice(&packet.data);
+                    infos[count] = RecvInfo::new(packet.remote, None);
+                    metas[count] = Default::default();
+                    metas[count].len = len;
+                    metas[count].stride = len;
+                    count += 1;
+                }
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(io::Error::other("TURN endpoint closed")));
+                }
+                Poll::Pending if count == 0 => return Poll::Pending,
+                Poll::Pending => break,
+            }
+        }
+        Poll::Ready(Ok(count))
+    }
+}

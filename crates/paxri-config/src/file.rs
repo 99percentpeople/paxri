@@ -407,9 +407,66 @@ fn edit_settings(
     })
 }
 
+fn set_value(table: &mut dyn TableLike, key: &str, value: Option<toml_edit::Value>) {
+    if let Some(mut value) = value {
+        if let Some(old) = table.get(key).and_then(Item::as_value) {
+            *value.decor_mut() = old.decor().clone();
+        }
+        table.insert(key, Item::Value(value));
+    } else {
+        table.remove(key);
+    }
+}
+
+fn set_relay_value(native: &mut dyn TableLike, key: &str, previous: &str, value: Option<toml_edit::Value>) {
+    let decor = native.get_key_value(key).or_else(|| native.get_key_value(previous))
+        .and_then(|(k, item)| Some((k.leaf_decor().clone(), item.as_value()?.decor().clone())));
+    native.remove(previous);
+    set_value(native, key, value);
+    if let Some((key_decor, value_decor)) = decor
+        && let Some((mut k, Item::Value(v))) = native.get_key_value_mut(key)
+    {
+        *k.leaf_decor_mut() = key_decor;
+        *v.decor_mut() = value_decor;
+    }
+}
+
 pub fn set_native(path: &Path, change: crate::NativeChange, create: bool) -> Result<crate::Native> {
     use crate::NativeChange;
     let config = edit_settings(path, create, |doc| {
+        use crate::nodes::NodeList;
+        let edit = match &change {
+            NativeChange::RelayUrls { expected, urls } => Some((NodeList::Relays, expected, urls)),
+            NativeChange::NodeUrls { list, expected, urls } => Some((*list, expected, urls)),
+            _ => None,
+        };
+        if let Some((list, expected, urls)) = edit {
+            let current = state::parse_settings(&doc.to_string())?.native;
+            ensure!(list.configured(&current) == expected.as_deref(),
+                "Node selection changed. Reload the saved selection and try again.");
+            if let Some(urls) = urls { list.validate(urls).map_err(anyhow::Error::msg)?; }
+            let native = subtable(doc.as_table_mut(), "native")?;
+            let (table, key) = match list {
+                NodeList::Sources => (native, "directory_urls"),
+                NodeList::Relays => (native, "relay_urls"),
+                NodeList::Turn => (subtable(native, "turn")?, "urls"),
+            };
+            let array = urls.as_ref().map(|items| {
+                let old = table.get(key).and_then(Item::as_array);
+                let mut array = old.cloned().unwrap_or_default();
+                array.clear();
+                for url in items {
+                    let retained = old.and_then(|a| a.iter().find(|v|
+                        v.as_str().and_then(|s| s.parse::<crate::Url>().ok()).as_ref() == Some(url)));
+                    if let Some(value) = retained { array.push_formatted(value.clone()); }
+                    else { array.push(url.as_str()); }
+                }
+                toml_edit::Value::Array(array)
+            });
+            if list == NodeList::Relays { set_relay_value(table, key, "relay_url", array); }
+            else { set_value(table, key, array); }
+            return Ok(());
+        }
         let native = subtable(doc.as_table_mut(), "native")?;
         let (key, value) = match change {
             NativeChange::Upnp(enabled) => ("upnp", Some(toml_edit::Value::from(enabled))),
@@ -422,17 +479,17 @@ pub fn set_native(path: &Path, change: crate::NativeChange, create: bool) -> Res
                     .map(crate::validate_relay_url)
                     .transpose()
                     .map_err(anyhow::Error::msg)?;
-                ("relay_url", validated.map(|u| toml_edit::Value::from(u.as_str())))
+                let value = validated.map(|u| toml_edit::Value::from(u.as_str()));
+                set_relay_value(native, "relay_url", "relay_urls", value);
+                return Ok(());
             }
+            NativeChange::TurnEnabled(enabled) => {
+                set_value(subtable(native, "turn")?, "enabled", Some(enabled.into()));
+                return Ok(());
+            }
+            NativeChange::RelayUrls { .. } | NativeChange::NodeUrls { .. } => unreachable!(),
         };
-        if let Some(mut value) = value {
-            if let Some(old) = native.get(key).and_then(Item::as_value) {
-                *value.decor_mut() = old.decor().clone();
-            }
-            native.insert(key, Item::Value(value));
-        } else {
-            native.remove(key);
-        }
+        set_value(native, key, value);
         Ok(())
     })?;
     Ok(config.native)
@@ -470,6 +527,31 @@ pub fn save_gateway(path: &Path, expected: &str, proposed: String) -> Result<Str
 mod network_tests {
     use super::*;
     use crate::NativeChange;
+
+    #[test]
+    fn relay_selection_round_trips_and_rejects_stale_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("node.toml");
+        fs::write(&path, "version = 1\n[native]\n# retain this comment\nrelay_url = 'https://old.example' # home\n")?;
+        let old = crate::validate_relay_url("https://old.example").unwrap();
+        let new = crate::validate_relay_url("http://localhost:3340").unwrap();
+        let both = vec![old.clone(), new.clone()];
+        let edit = |expected, urls| set_native(&path, NativeChange::RelayUrls { expected, urls }, false);
+        let saved = edit(Some(vec![old.clone()]), Some(both.clone()))?;
+        assert_eq!(saved.configured_relays(), Some(both.as_slice()));
+        let disk = fs::read_to_string(&path)?;
+        assert!(disk.contains("# retain this comment") && disk.contains("# home") && !disk.contains("relay_url ="));
+        assert_eq!(read_local(&path)?.native, saved);
+        assert!(edit(Some(vec![old.clone()]), None).is_err());
+        let duplicate = crate::validate_relay_url("https://old.example.").unwrap();
+        assert!(edit(Some(both.clone()), Some(vec![old, duplicate])).is_err());
+        assert!(edit(Some(both.clone()), Some(vec!["ftp://relay.invalid".parse()?])).is_err());
+        assert_eq!(fs::read_to_string(&path)?, disk);
+        assert_eq!(edit(Some(both), Some(vec![]))?.configured_relays(), Some([].as_slice()));
+        assert_eq!(edit(Some(vec![]), None)?.configured_relays(), None);
+        assert!(crate::parse("version=1\n[native]\nrelay_url='https://a.test'\nrelay_urls=[]").is_err());
+        Ok(())
+    }
 
     #[test]
     fn unpair_notices_require_a_deadline_and_reading_never_extends_it() -> Result<()> {

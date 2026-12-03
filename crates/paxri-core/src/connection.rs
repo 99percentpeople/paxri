@@ -11,6 +11,24 @@ pub fn unix_time_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// Local gateway-to-relay observations, independent of the path used by a peer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayNodeStatus {
+    pub url: paxri_config::Url,
+    pub connected: bool,
+    pub checked_at_ms: Option<i64>,
+    pub rtt_ms: Option<u64>,
+}
+
+/// Local round trip on one TURN carrier, keyed by the canonical transport URL.
+pub type TurnProbes = BTreeMap<paxri_config::Url, TurnProbe>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnProbe {
+    pub checked_at_ms: Option<i64>,
+    pub rtt_ms: Option<u64>,
+}
+
 /// Explicit lifecycle phase of a paired peer's shared transport connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,6 +152,7 @@ pub fn format_bytes(bytes: u64) -> String {
 pub enum PathKind {
     Direct,
     Relay,
+    Turn,
     Selecting,
     #[serde(other)]
     Other,
@@ -144,6 +163,7 @@ impl PathKind {
         match self {
             PathKind::Direct => "Direct",
             PathKind::Relay => "Relay",
+            PathKind::Turn => "TURN relay",
             PathKind::Selecting => "Selecting path",
             PathKind::Other => "Other",
         }

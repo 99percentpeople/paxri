@@ -37,6 +37,7 @@ pub struct NativeSession {
     conn: Connection,
     token: [u8; 16],
     bulk: Arc<bulk::Bulk>,
+    turn: Option<Arc<super::turn::Session>>,
     connected_at_ms: i64,
     activity: Arc<Mutex<BTreeMap<StreamKind, usize>>>,
     probe: Arc<Mutex<Option<watch::Receiver<Option<bool>>>>>,
@@ -128,6 +129,11 @@ impl NativeSession {
         self.conn.closed().await;
     }
 
+    #[cfg(test)]
+    pub(super) fn quic_connection(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Retire this specific connection after a failed application-level round trip.
     pub fn close_unresponsive(&self) {
         self.conn.close(0u32.into(), b"peer is not responding");
@@ -137,6 +143,7 @@ impl NativeSession {
             self.conn
                 .paths()
                 .iter()
+                .filter(|path| !matches!(path.remote_addr(), TransportAddr::Custom(a) if a.id() == super::turn::ID))
                 .map(|path| path.remote_addr().clone()),
         );
     }
@@ -181,6 +188,8 @@ impl NativeSession {
                 let (kind, address) = match p.remote_addr() {
                     TransportAddr::Ip(a) => (PathKind::Direct, a.to_string()),
                     TransportAddr::Relay(u) => (PathKind::Relay, u.to_string()),
+                    TransportAddr::Custom(a) if let Some(socket) = super::turn::address(a) =>
+                        (PathKind::Turn, socket.to_string()),
                     other => (PathKind::Other, other.to_string()),
                 };
                 (kind, Some(address), Some(p.rtt().as_millis() as u64))
@@ -437,6 +446,7 @@ pub(super) struct Connections {
     pub(super) peer_info: watch::Sender<super::PeerDeviceInfo>,
     headers: Arc<Semaphore>,
     bulk_budget: Arc<Semaphore>,
+    turn: Option<super::turn::Network>,
 }
 impl Connections {
     pub(super) fn new(
@@ -445,9 +455,11 @@ impl Connections {
         incoming: mpsc::Sender<IncomingStream<NativeSession>>,
         peer_addresses: mpsc::Sender<EndpointTicket>,
         local_info: DeviceInfo,
+        turn: Option<super::turn::Network>,
     ) -> Self {
         Self {
             endpoint,
+            turn,
             peer_addresses,
             slots: Default::default(),
             changes: PeerChanges::default(),
@@ -698,6 +710,7 @@ impl Connections {
                     && session.id() == conn.stable_id()
                 {
                     session.bulk.set_supported(local_bulk && info.capabilities.bulk_paths);
+                    if let Some(turn) = &session.turn { turn.capabilities(info.capabilities); }
                     super::device_info::record(&peers, conn.remote_id(), info);
                 }
             });
@@ -726,10 +739,11 @@ impl Connections {
             "peer no longer paired"
         );
         let session = NativeSession {
+            turn: self.turn.clone().map(|net| super::turn::Session::new(net, self.endpoint.clone(), conn.clone())),
             conn,
             token,
             bulk: Arc::new(bulk::Bulk::new(self.endpoint.clone(), self.incoming.clone(),
-                self.headers.clone(), self.bulk_budget.clone())),
+                self.headers.clone(), self.bulk_budget.clone(), self.turn.clone())),
             connected_at_ms: unix_time_ms(),
             activity: Default::default(),
             probe: Default::default(),
@@ -773,6 +787,11 @@ impl Connections {
                             if tag == bulk::PROBE {
                                 drop(_permit);
                                 session.serve_primary_probe(tx, rx).await;
+                            } else if tag == super::turn::TAG {
+                                drop(_permit);
+                                if let Some(turn) = &session.turn && let Err(err) = turn.accept(tx, rx).await {
+                                    log::debug!("TURN offer ended for {}: {err}", session.conn.remote_id().fmt_short());
+                                }
                             } else if let Ok(kind) = StreamKind::from_tag(tag) {
                                 let stream = session.stream(kind, rx, tx, None);
                                 let _ = incoming.send(IncomingStream { session, kind, stream }).await;
@@ -855,6 +874,7 @@ mod tests {
                     capabilities: Default::default(),
                     device_name: None,
                 },
+                None,
             )),
             rx,
             grants,
@@ -864,7 +884,10 @@ mod tests {
     fn transport_for_peer(local: &Endpoint, remote: &Endpoint, connections: Arc<Connections>,
         config: watch::Sender<Arc<Config>>) -> Arc<super::super::NativeTransport> {
         Arc::new(super::super::NativeTransport {
+            directory: crate::directory::Directory::start(std::path::Path::new("unused"), Some(&[]), false),
             endpoint: local.clone(),
+            relay_status: watch::Sender::new(Vec::new()),
+            turn_probes: Default::default(),
             connections,
             config,
             peers: std::sync::RwLock::new(BTreeMap::from([("peer".into(), remote.addr())])),
@@ -1028,7 +1051,7 @@ mod tests {
             pb.local_info.send_replace(android.clone());
             remote_info.wait_for(|all| all.get(&id) == Some(&android)).await?;
             let upgraded = DeviceInfo {
-                capabilities: paxri_config::DeviceCapabilities { shell: true, exec: true, managed_terminals: true, terminal_heartbeat: true, terminal_forwarding: true, terminal_forwarding_info: true, forward_rules: Some(true), create_forward_rules: true, udp_forwarding: true, dual_forwarding: true, bulk_paths: true },
+                capabilities: paxri_config::DeviceCapabilities { shell: true, exec: true, managed_terminals: true, terminal_heartbeat: true, terminal_forwarding: true, terminal_forwarding_info: true, forward_rules: Some(true), create_forward_rules: true, udp_forwarding: true, dual_forwarding: true, bulk_paths: true, ..Default::default() },
                 ..android
             };
             pb.local_info.send_replace(upgraded.clone());
