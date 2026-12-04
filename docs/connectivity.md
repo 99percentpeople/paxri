@@ -2,6 +2,8 @@
 
 paxri authenticates a device by its public key. An endpoint ticket provides its identity, relay hints, and IP candidates. When the default public infrastructure is enabled, the gateway can also look up the peer’s current address. A relay gives the two endpoints an initial path. iroh checks direct IPv4 and IPv6 UDP paths while the same encrypted connection carries traffic.
 
+When a one-shot gateway needs a new pairing code, it waits up to 20 seconds for its first address candidate. With relays enabled, it gives the home relay up to 8 seconds to connect before using a direct address. Both waits share the 20-second limit. With relays disabled, the first direct address is enough. The code’s 60-second lifetime starts when the gateway issues it. A valid saved invitation keeps its original expiry.
+
 ## TURN candidates
 
 Desktop and Android enable **Settings → Network → Allow TURN relay** by default. If the primary connection needs a relay, each gateway requests a short-lived login from a configured directory that advertises its selected TURN server. The peers exchange allocated addresses over their authenticated connection. Either gateway can turn off TURN and restart. `--no-relay` also disables TURN.

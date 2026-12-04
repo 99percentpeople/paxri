@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, Watcher,
     endpoint::{Connection, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
@@ -155,14 +155,30 @@ pub fn listen(endpoint: Endpoint, allowed_peer: EndpointId) -> Router {
         .spawn()
 }
 
-pub async fn ticket(endpoint: &Endpoint, no_relay: bool) -> Result<EndpointTicket> {
+async fn prefer_home_relay(endpoint: &Endpoint, no_relay: bool) {
     if !no_relay {
         // A LAN or already reachable IP can work even when the relay is unavailable.
         let _ = timeout(Duration::from_secs(8), endpoint.online()).await;
     }
-    let addr = endpoint.addr();
-    ensure!(!addr.is_empty(), "no reachable address candidates yet");
-    Ok(EndpointTicket::new(addr))
+}
+
+pub async fn ticket(endpoint: &Endpoint, no_relay: bool) -> Result<EndpointTicket> {
+    let ready = async {
+        prefer_home_relay(endpoint, no_relay).await;
+        let mut candidates = endpoint.watch_addr().map(|addr| (!addr.is_empty()).then_some(addr));
+        candidates.initialized().await
+    };
+    tokio::select! {
+        biased;
+        _ = endpoint.closed() => anyhow::bail!("Endpoint closed while waiting for address candidates"),
+        result = timeout(CONNECT_TIMEOUT, ready) => {
+            let addr = result.map_err(|_| anyhow::anyhow!(
+                "No address candidates after {}s. Check the network interface{}.",
+                CONNECT_TIMEOUT.as_secs(), if no_relay { "" } else { " or relay connection" },
+            ))?;
+            Ok(EndpointTicket::new(addr))
+        }
+    }
 }
 
 /// Bootstrap a paired connection through the peer's known home relay.

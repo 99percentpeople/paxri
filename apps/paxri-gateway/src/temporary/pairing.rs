@@ -156,7 +156,18 @@ pub(super) async fn serve_issuer(
     let session = async {
         let mut command = first;
         loop {
-            let result = issuer_request(&gateway, command).await;
+            let mut disconnected = false;
+            let closed = async {
+                // Leave a pipelined command buffered for the next exchange.
+                if matches!(reader.fill_buf().await, Ok(buf) if !buf.is_empty()) {
+                    std::future::pending::<()>().await;
+                }
+                disconnected = true;
+            };
+            let result = issuer_request(&gateway, command, closed).await;
+            if disconnected {
+                break;
+            }
             paxri_control::respond(&mut writer, result).await?;
             if reader.fill_buf().await?.is_empty() {
                 break;
@@ -176,7 +187,9 @@ pub(super) async fn serve_issuer(
     result
 }
 
-async fn issuer_request(gateway: &Mutex<Gateway>, command: Command) -> Result<PairingStatus> {
+async fn issuer_request(
+    gateway: &Mutex<Gateway>, command: Command, closed: impl Future<Output = ()>,
+) -> Result<PairingStatus> {
     let refresh = matches!(command, Command::RefreshPairingCode);
     match command {
         Command::Status | Command::RefreshPairingCode => {}
@@ -189,7 +202,13 @@ async fn issuer_request(gateway: &Mutex<Gateway>, command: Command) -> Result<Pa
         }
         _ => bail!("Expected a pairing status, refresh or request-specific answer"),
     }
-    Gateway::ensure_invitation(gateway, refresh).await?;
+    Gateway::ensure_invitation_with(gateway, refresh, async move |transport, direct_only| {
+        tokio::select! {
+            biased;
+            _ = closed => bail!("Pairing listener disconnected"),
+            result = transport.initial_pairing_ticket(direct_only) => result,
+        }
+    }).await?;
     let mut g = gateway.lock().await;
     let config = g.config.clone();
     Ok(g.pairing.status(&config))

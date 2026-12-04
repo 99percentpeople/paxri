@@ -4,7 +4,10 @@ use paxri_control::{PAIRING_CODE_LIFETIME, PairingPeer, PairingStatus};
 use paxri_core::connection::unix_time_ms;
 use paxri_native::{
     EndpointTicket,
-    gateway::pairing::{APPROVAL_TIMEOUT, Contact, Decision, Invitation, JoinRequest},
+    gateway::{
+        NativeTransport,
+        pairing::{APPROVAL_TIMEOUT, Contact, Decision, Invitation, JoinRequest},
+    },
 };
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::{
@@ -297,6 +300,17 @@ impl Pairings {
 
 impl Gateway {
     pub(super) async fn ensure_invitation(gateway: &Mutex<Self>, refresh: bool) -> Result<()> {
+        // Resident status requests can sample again on the next IPC call.
+        Self::ensure_invitation_with(gateway, refresh, async |transport, direct_only| {
+            transport.prefer_home_relay(direct_only).await;
+            Ok(transport.current_ticket())
+        }).await
+    }
+
+    pub(super) async fn ensure_invitation_with(
+        gateway: &Mutex<Self>, refresh: bool,
+        first_ticket: impl AsyncFnOnce(&NativeTransport, bool) -> Result<EndpointTicket>,
+    ) -> Result<()> {
         if !refresh && gateway.lock().await.pairing.code.as_ref().is_some_and(PairingCode::valid) {
             return Ok(());
         }
@@ -324,9 +338,9 @@ impl Gateway {
                 let current = transport.current_ticket();
                 if current.endpoint_addr().is_empty() { old } else { current }
             }
-            None => transport.initial_pairing_ticket(direct_only).await?,
+            None => first_ticket(&transport, direct_only).await?,
         };
-        ensure!(!direct_only || !ticket.endpoint_addr().is_empty(), "No address available for the pairing code");
+        ensure!(!ticket.endpoint_addr().is_empty(), "No address available for the pairing code");
         let record = paxri_config::file::InvitationRecord {
             ticket: ticket.to_string(), nonce: random_id()?,
             expires_at_ms: unix_time_ms().saturating_add(PAIRING_CODE_LIFETIME.as_millis() as i64),

@@ -1,4 +1,4 @@
-use std::net::Ipv4Addr;
+use std::{net::Ipv4Addr, time::Duration};
 
 use anyhow::Result;
 use iroh::{Endpoint, RelayMode, SecretKey, endpoint::presets};
@@ -15,6 +15,52 @@ fn existing_keys_are_preserved_including_unreadable_formats() -> Result<()> {
     std::fs::write(&path, b"damaged")?;
     assert!(identity::init(&path).is_err());
     assert_eq!(std::fs::read(path)?, b"damaged");
+    Ok(())
+}
+
+async fn endpoint_without_candidates() -> Result<Endpoint> {
+    // Keep the relay transport bound with no relay or local IP to advertise.
+    Ok(Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Custom(iroh::RelayMap::empty()))
+        .clear_ip_transports()
+        .bind().await?)
+}
+
+#[tokio::test(start_paused = true)]
+async fn ticket_waits_for_the_first_address() -> Result<()> {
+    for no_relay in [true, false] {
+        let endpoint = endpoint_without_candidates().await?;
+        let waiting = ticket(&endpoint, no_relay);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        // The IP can appear after the eight-second relay preference has expired.
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+
+        let addr = "192.0.2.1:4242".parse()?;
+        endpoint.add_external_addr(addr).await;
+        let issued = tokio::time::timeout(Duration::from_secs(2), waiting).await??;
+        assert_eq!(issued.endpoint_addr().id, endpoint.id());
+        assert!(issued.endpoint_addr().ip_addrs().any(|ip| *ip == addr));
+        endpoint.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_and_address_discovery_share_one_deadline() -> Result<()> {
+    let endpoint = endpoint_without_candidates().await?;
+    let waiting = ticket(&endpoint, false);
+    tokio::pin!(waiting);
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    tokio::time::advance(Duration::from_secs(19)).await;
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let std::task::Poll::Ready(Err(error)) = futures_util::poll!(&mut waiting) else {
+        anyhow::bail!("expected address discovery to time out at 20 seconds");
+    };
+    assert!(error.to_string().contains("No address candidates"));
+    endpoint.close().await;
     Ok(())
 }
 

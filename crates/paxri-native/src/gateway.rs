@@ -203,6 +203,10 @@ impl NativeTransport {
         signature.to_bytes()[..16].iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    pub async fn prefer_home_relay(&self, direct_only: bool) {
+        crate::prefer_home_relay(&self.endpoint, direct_only).await;
+    }
+
     pub async fn initial_pairing_ticket(&self, direct_only: bool) -> Result<EndpointTicket> {
         crate::ticket(&self.endpoint, direct_only).await
     }
