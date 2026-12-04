@@ -12,7 +12,7 @@ use iroh::{
     endpoint::{Connection, RecvStream, SendStream},
 };
 use paxri_config::DeviceCapabilities;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -35,6 +35,8 @@ const BACKUP_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub(super) struct Session {
+    policy: super::paths::Policy,
+    pub(super) measurements_changed: tokio::sync::Notify,
     network: Network,
     endpoint: Endpoint,
     conn: Connection,
@@ -44,9 +46,15 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn new(network: Network, endpoint: Endpoint, conn: Connection) -> Arc<Self> {
+    pub(super) fn carrier(&self, addr: &iroh_base::CustomAddr) -> Option<paxri_config::Url> {
+        self.network.carrier(self.conn.remote_id(), addr)
+    }
+
+    pub(super) fn new(network: Network, endpoint: Endpoint, conn: Connection, policy: super::paths::Policy) -> Arc<Self> {
         let this = Arc::new(Self {
             network,
+            policy,
+            measurements_changed: Default::default(),
             endpoint,
             conn,
             remote: watch::channel(None).0,
@@ -86,18 +94,17 @@ impl Session {
         sleep(Duration::from_secs(3)).await;
         let mut paths = std::pin::pin!(self.conn.paths_stream());
         let mut directory = self.network.servers.directory.clone();
+        let mut measurements = self.policy.subscribe();
         loop {
             let caps = *remote.borrow_and_update();
-            let uses_relay = self
-                .conn
-                .paths()
-                .iter()
-                .any(|p| p.is_selected() && !p.is_ip()
-                    && !matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == super::direct::ID));
-            if uses_relay
-                && caps.is_some_and(|c| c.turn_paths && self.initiates(c))
-                && self.network.servers.can_allocate()
-            {
+            let current = self.conn.paths();
+            let selected = current.iter().find(|p| p.is_selected());
+            let worthwhile = selected.is_some_and(|p| {
+                let direct = super::paths::kind(p.remote_addr()) == paxri_core::connection::PathKind::Direct;
+                self.network.servers.can_allocate(|url| !direct || self.policy.turn_estimate(self.conn.stable_id(), url)
+                    .is_some_and(|sum| super::paths::beats_direct(sum, p.rtt())))
+            });
+            if worthwhile && caps.is_some_and(|c| c.turn_paths && self.initiates(c)) {
                 let started = Instant::now();
                 let attempt = async {
                     let (mut tx, mut rx) = self.conn.open_bi().await?;
@@ -128,6 +135,8 @@ impl Session {
                 tokio::time::sleep_until(started + RETRY).await;
             } else {
                 tokio::select! {
+                    _ = self.measurements_changed.notified() => {},
+                    changed = measurements.changed() => if changed.is_err() { return; },
                     changed = remote.changed() => if changed.is_err() { return; },
                     update = paths.next() => if update.is_none() { return; },
                     changed = async { match &mut directory {
@@ -167,10 +176,14 @@ impl Session {
     }
 
     async fn prepare(&self, tx: &mut SendStream, rx: &mut RecvStream) -> Result<Prepared> {
-        let allocation = self.network.servers.allocate().await?;
+        let allocation = self.network.servers.allocate(|url| self.policy.turn_estimate(self.conn.stable_id(), url)).await?;
         let local = Candidate::new(allocation.socket.local_addr()?)?;
-        write(tx, &local).await?;
-        let peer: Candidate = read(rx).await?;
+        let carrier = super::paths::fingerprint(allocation.endpoint.url().as_str());
+        let host = super::paths::fingerprint(&allocation.endpoint.host);
+        let share = self.remote.borrow().is_some_and(|c| c.relay_rtts);
+        write(tx, &Offer { candidate: local, node: share.then(|| (host.clone(), carrier.clone())) }).await?;
+        let offer: Offer = read(rx).await?;
+        let peer = offer.candidate;
         let valid = peer.valid();
         #[cfg(test)]
         let valid = valid || self.network.servers.fixture && peer.address.ip().is_loopback();
@@ -179,7 +192,11 @@ impl Session {
             "invalid peer TURN candidate"
         );
         transport::validate(&allocation, peer).await?;
-        let route = self.network.register(self.conn.remote_id(), peer)?;
+        let peer_carrier = offer.node.and_then(|(other_host, key)| {
+            (share && host == other_host && local.address.ip() == peer.address.ip() && key.len() == 32)
+                .then(|| other_host + &key)
+        });
+        let route = self.network.register(self.conn.remote_id(), peer, allocation.endpoint.url(), (host + &carrier, peer_carrier))?;
         Ok(Prepared {
             route,
             allocation,
@@ -191,15 +208,19 @@ impl Session {
     // Only the QUIC client can open it, so both gateways watch their own admission.
     async fn maintain_path(&self, target: &TransportAddr) -> Result<()> {
         let mut changes = std::pin::pin!(self.conn.paths_stream());
+        let mut measurements = self.policy.subscribe();
         let mut attempts = 0;
         let mut retry_at = Instant::now();
         let mut compare_at = Instant::now() + BACKUP_PROBE_INTERVAL;
         loop {
             let paths = self.conn.paths();
-            let direct = !self.network.servers.routes.enabled() && paths.iter().any(|p| p.is_selected() && p.is_ip());
+            let direct = paths.iter().find(|p| p.is_selected()
+                && super::paths::kind(p.remote_addr()) == paxri_core::connection::PathKind::Direct);
             let candidate = paths.iter().find(|p| p.remote_addr() == target);
-            let missing = !direct && candidate.is_none();
-            let backup = !direct && candidate.is_some_and(|p| !p.is_selected());
+            let worthwhile = direct.as_ref().is_none_or(|p| self.policy.turn_path_sum(self.conn.stable_id(), target)
+                .is_some_and(|sum| super::paths::beats_direct(sum, p.rtt())));
+            let missing = worthwhile && candidate.is_none();
+            let backup = direct.is_none() && candidate.is_some_and(|p| !p.is_selected());
             if !missing {
                 attempts = 0;
                 retry_at = Instant::now();
@@ -208,6 +229,11 @@ impl Session {
                 compare_at = Instant::now() + BACKUP_PROBE_INTERVAL;
             }
             tokio::select! {
+                _ = self.measurements_changed.notified() => continue,
+                changed = measurements.changed() => {
+                    if changed.is_err() { return Ok(()); }
+                    continue;
+                }
                 changed = changes.next() => {
                     if changed.is_none() { return Ok(()); }
                     continue;
@@ -271,6 +297,14 @@ impl Session {
             .await;
         result
     }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Offer {
+    #[serde(flatten)]
+    candidate: Candidate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node: Option<(String, String)>,
 }
 
 struct Prepared {

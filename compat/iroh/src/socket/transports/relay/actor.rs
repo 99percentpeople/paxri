@@ -929,6 +929,7 @@ pub(super) enum RelayActorMessage {
     MaybeCloseRelaysOnRebind,
     HomeRelay(Option<RelayUrl>),
     TryHomeRelays,
+    ConnectPathRelay(RelayUrl),
     /// Trigger an immediate health check on all relay connections.
     ///
     /// Sent after a major network change to detect broken connections faster
@@ -1253,6 +1254,10 @@ impl RelayActor {
                     self.home_dials.idle.remove(url);
                 }
                 self.update_home_relay(home).await;
+            }
+            RelayActorMessage::ConnectPathRelay(url) => {
+                self.home_dials.idle.remove(&url);
+                self.active_relay_handle(url);
             }
             RelayActorMessage::TryHomeRelays => {
                 if self.connected_home().is_none() {

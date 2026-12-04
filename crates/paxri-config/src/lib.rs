@@ -177,6 +177,8 @@ pub struct DeviceCapabilities {
     pub turn_issuer: bool,
     /// Can acquire its own credentials for a TURN allocation.
     pub turn_local: bool,
+    /// Exchanges fresh relay measurements on the authenticated admission.
+    pub relay_rtts: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

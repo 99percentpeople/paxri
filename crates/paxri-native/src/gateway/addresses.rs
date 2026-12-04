@@ -44,10 +44,20 @@ pub(super) async fn dial(ep: &Endpoint, saved: EndpointAddr, alpn: &[u8]) -> Res
             }
             None
         };
-        if let Ok(Some(addr)) = timeout(Duration::from_millis(850), lookup).await
-            && let Ok(Ok(conn)) = timeout(Duration::from_secs(5), ep.connect(addr, alpn)).await
-        {
-            return Ok(conn);
+        let mut dial = std::pin::pin!(ep.connect(saved.clone(), alpn));
+        let mut refresh = std::pin::pin!(timeout(Duration::from_millis(850), lookup));
+        tokio::select! {
+            conn = &mut dial => return match conn {
+                Ok(conn) => Ok(conn),
+                Err(err) => match refresh.await {
+                    Ok(Some(addr)) => Ok(ep.connect(addr, alpn).await?),
+                    _ => Err(err.into()),
+                },
+            },
+            result = &mut refresh => {
+                if let Ok(Some(addr)) = result { ep.add_remote_hints(addr).await; }
+                return Ok(dial.await?);
+            }
         }
     }
     Ok(ep.connect(saved, alpn).await?)

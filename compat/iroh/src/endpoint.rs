@@ -837,23 +837,6 @@ impl Builder {
         self
     }
 
-    /// Use the default selector, ranking this custom relay alongside native relays.
-    #[cfg(feature = "unstable-custom-transports")]
-    pub fn default_selector_with_custom_relay(self, id: u64) -> Self {
-        use crate::socket::biased_rtt_path_selector::TransportBias;
-        self.path_selector(Arc::new(BiasedRttPathSelector::default()
-            .with_bias(transports::AddrKind::Custom(id), TransportBias::backup())))
-    }
-
-    /// Compare validated IP, relay and custom paths by measured RTT with switching hysteresis.
-    #[cfg(feature = "unstable-custom-transports")]
-    pub fn measured_path_selector(self) -> Self {
-        use crate::socket::biased_rtt_path_selector::TransportBias;
-        self.path_selector(Arc::new(BiasedRttPathSelector::default()
-            .with_bias(transports::AddrKind::IpV6, TransportBias::primary())
-            .with_bias(transports::AddrKind::Relay, TransportBias::primary())))
-    }
-
     /// Sets a custom [`PathSelector`] for this endpoint.
     ///
     /// The path selector decides which path to use among the candidate paths to a
@@ -1702,6 +1685,17 @@ impl Endpoint {
             return None;
         }
         self.inner.remote_info(endpoint_id).await
+    }
+
+    /// Supply newly discovered addresses to a dial already in progress.
+    pub async fn add_remote_hints(&self, addr: EndpointAddr) {
+        let _ = self.inner.resolve_remote(addr).await;
+    }
+
+    /// Open the ordinary authenticated connection to an additional relay for a
+    /// peer path check. An unused connection expires under the usual idle timer.
+    pub async fn connect_path_relay(&self, relay: RelayUrl) {
+        self.inner.connect_path_relay(relay).await;
     }
 
     /// Prefer a remote transport address on just this connection. Other connections keep

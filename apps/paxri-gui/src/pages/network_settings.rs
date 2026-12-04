@@ -1,22 +1,23 @@
 use super::settings_catalog as catalog;
 use crate::components::SettingsGroup;
-use crate::{
-    Dashboard,
-    components::{ButtonVariant::Secondary, Ui, row},
-    theme,
-};
+use crate::{Dashboard, components::Ui};
 use gpui::{prelude::*, *};
-use paxri_client::gateway::Action;
 use paxri_config::NativeChange;
 use paxri_control::Command;
-use paxri_ui::settings::NetworkOverview;
+use paxri_ui::settings::{NetworkOverview, NetworkPeer, network_restart_hint};
 
 impl Dashboard {
     pub(super) fn network_overview(&self, ui: Ui) -> SettingsGroup {
         let Some(status) = &self.status else { return NetworkOverview::default().group(ui) };
         let relays = status.relays.as_ref();
         let peers = status.peer_connections.as_ref().map(|all| {
-            all.iter().map(|(alias, paths)| (status.peer_display_name(alias), paths.as_slice())).collect()
+            let mut devices = std::collections::BTreeSet::new();
+            all.iter().filter_map(|(alias, connections)| {
+                let id = status.peers.get(alias).unwrap_or(alias);
+                devices.insert(id).then(|| NetworkPeer {
+                    key: alias, name: status.peer_display_name(alias), connections,
+                })
+            }).collect()
         });
         NetworkOverview {
             peers,
@@ -50,18 +51,11 @@ impl Dashboard {
             notice = notice.child(
                 ui.muted("This gateway must be updated before network settings can be changed."),
             );
-            notice = if status.user_managed {
-                notice.child(
-                    ui.button(
-                        Secondary,
-                        "upgrade-network-gateway",
-                        "Restart with this version",
-                    )
-                    .on_click(cx.listener(|v, _, _, cx| v.manage(Action::Restart, cx))),
-                )
+            notice = notice.child(ui.muted(if status.user_managed {
+                "Open Settings → Gateway and choose Restart to use this version."
             } else {
-                notice.child(ui.muted("Update it through the service manager."))
-            };
+                "Update it through the service manager."
+            }));
         }
         let settings = self
             .status
@@ -144,25 +138,7 @@ impl Dashboard {
         if let Some(status) = &self.status
             && status.network_restart_required
         {
-            let message = if status.user_managed {
-                "Restart the gateway to apply saved changes."
-            } else {
-                "Restart the gateway through its service manager to apply saved changes."
-            };
-            let mut note = row().w_full().child(ui.muted(message));
-            if status.user_managed {
-                note = note.child(
-                    ui.button(Secondary, "apply-network", "Restart gateway")
-                        .on_click(cx.listener(|v, _, _, cx| v.manage(Action::Restart, cx))),
-                );
-            }
-            group.footer = Some(note.into_any_element());
-        } else {
-            group.footer = Some(
-                ui.caption("Directory changes apply immediately. Restart the gateway after changing transport settings.")
-                    .pt(theme::SPACE_1)
-                    .into_any_element(),
-            );
+            group.footer = Some(network_restart_hint(ui, status.user_managed));
         }
         group
     }

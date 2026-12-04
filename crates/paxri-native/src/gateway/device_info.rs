@@ -11,6 +11,17 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+use super::paths::{Observations, Report};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct Message {
+    #[serde(flatten)]
+    info: DeviceInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_rtts: Option<Report>,
+}
+
 const MAX_INFO: usize = 4096;
 
 pub(super) fn record(
@@ -20,7 +31,9 @@ pub(super) fn record(
 ) {
     let key = id.to_string();
     peers.send_if_modified(|peers| {
-        if peers.get(&key) == Some(&info) { return false; }
+        if peers.get(&key) == Some(&info) {
+            return false;
+        }
         peers.insert(key, info);
         true
     });
@@ -29,20 +42,36 @@ pub(super) fn record(
 pub(super) async fn publish(
     mut tx: impl AsyncWrite + Unpin,
     mut local: watch::Receiver<DeviceInfo>,
+    mut samples: watch::Receiver<Observations>,
+    mut sharing: watch::Receiver<bool>,
 ) -> Result<()> {
     loop {
-        let bytes = serde_json::to_vec(&*local.borrow_and_update())?;
+        let info = local.borrow_and_update().clone();
+        let enabled = *sharing.borrow_and_update() && info.capabilities.relay_rtts;
+        let message = Message {
+            info,
+            relay_rtts: enabled.then(|| {
+                samples
+                    .borrow_and_update()
+                    .report(paxri_core::connection::unix_time_ms())
+            }),
+        };
+        let bytes = serde_json::to_vec(&message)?;
         ensure!(bytes.len() <= MAX_INFO, "Device information too large");
         tx.write_u16(bytes.len() as u16).await?;
         tx.write_all(&bytes).await?;
         tx.flush().await?;
-        local.changed().await?;
+        tokio::select! {
+            res = local.changed() => res?,
+            res = sharing.changed() => res?,
+            res = samples.changed(), if enabled => res?,
+        }
     }
 }
 
 pub(super) async fn receive(
     mut rx: impl AsyncRead + Unpin,
-    mut update: impl FnMut(DeviceInfo),
+    mut update: impl FnMut(DeviceInfo, Option<Report>),
 ) -> Result<()> {
     loop {
         let len = rx.read_u16().await? as usize;
@@ -52,10 +81,14 @@ pub(super) async fn receive(
         );
         let mut buf = vec![0; len];
         timeout(crate::CONNECT_TIMEOUT, rx.read_exact(&mut buf)).await??;
-        let mut info: DeviceInfo = serde_json::from_slice(&buf)?;
-        info.device_name = info.device_name.filter(|n|
-            !n.trim().is_empty() && n.len() <= 256 && !n.chars().any(char::is_control));
-        update(info);
+        let Message {
+            mut info,
+            relay_rtts,
+        } = serde_json::from_slice(&buf)?;
+        info.device_name = info
+            .device_name
+            .filter(|n| !n.trim().is_empty() && n.len() <= 256 && !n.chars().any(char::is_control));
+        update(info, relay_rtts);
         sleep(Duration::from_millis(250)).await;
     }
 }

@@ -113,17 +113,17 @@ impl Servers {
             .collect()
     }
 
-    pub(super) fn can_allocate(&self) -> bool {
+    pub(super) fn can_allocate(&self, mut eligible: impl FnMut(&Url) -> bool) -> bool {
         #[cfg(test)]
         if !self.local.is_empty() {
-            return true;
+            return self.local.keys().any(eligible);
         }
         let endpoints = self.endpoints();
         self.directory.as_ref().is_some_and(|d| {
             let state = d.borrow();
             endpoints
                 .iter()
-                .any(|ep| state.turn_credentials.contains_key(&ep.url()))
+                .any(|ep| state.turn_credentials.contains_key(&ep.url()) && eligible(&ep.url()))
         })
     }
 }
@@ -147,6 +147,7 @@ impl Drop for ClientGuard {
 }
 
 pub(super) struct Allocation {
+    pub endpoint: TurnEndpoint,
     pub socket: Socket,
     _client: ClientGuard,
     pub interface: InterfaceWatch,
@@ -164,13 +165,16 @@ impl Allocation {
 }
 
 impl Servers {
-    pub async fn allocate(&self) -> Result<Allocation> {
+    pub async fn allocate(&self, mut paired_rtt: impl FnMut(&Url) -> Option<Duration>) -> Result<Allocation> {
         let mut endpoints = self.endpoints();
         super::probes::rank(
             &mut endpoints,
             &self.probes.borrow(),
             paxri_core::connection::unix_time_ms(),
         );
+        // Shared nodes with two fresh legs get the first attempts. Keep the local
+        // RTT ordering and staggered fallbacks when the peer has no observation.
+        endpoints.sort_by_cached_key(|ep| paired_rtt(&ep.url()).unwrap_or(Duration::MAX));
         #[cfg(test)]
         if !self.local.is_empty() {
             return self
@@ -257,6 +261,7 @@ impl Servers {
         let socket: Socket = Arc::new(client.client.allocate().await?);
         client.relay = Some(socket.clone());
         Ok(Allocation {
+            endpoint: ep.clone(),
             socket,
             _client: client,
             interface,

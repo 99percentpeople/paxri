@@ -19,7 +19,7 @@ pub struct EgressRtts {
     pub selected: Option<EgressRoute>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EgressRoute { System, Bypass }
 
@@ -115,8 +115,26 @@ pub struct PeerConnection {
     pub path: PathKind,
     pub address: Option<String>,
     pub rtt_ms: Option<u64>,
+    /// Open QUIC paths on this physical connection, including validated backups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_candidates: Vec<ConnectionPath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic: Option<ConnectionTraffic>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConnectionPath {
+    pub kind: PathKind,
+    pub address: String,
+    pub selected: bool,
+    pub rtt_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_ip: Option<std::net::IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_route: Option<EgressRoute>,
+    /// Local allocated carrier. The remote allocation socket remains in `address`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_url: Option<paxri_config::Url>,
 }
 
 /// Transport bytes from the local gateway's perspective since the shared connection opened.
@@ -163,7 +181,7 @@ pub fn format_bytes(bytes: u64) -> String {
     unreachable!()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PathKind {
     Direct,

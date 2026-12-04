@@ -876,6 +876,7 @@ impl State {
                     targets.push(transports::FourTuple::from_remote(addr.clone()));
                 }
             }
+            self.path_selector.sort_initial_paths(&mut targets);
             // This message is received *before* a connection is added.  So we do
             // not yet have a connection to holepunch.  Instead we trigger
             // holepunching when AddConnection is received.
@@ -1492,6 +1493,15 @@ impl<'a> PathSelectionData<'a> {
         }
     }
 
+    /// Stable local connection ID that owns the measurement.
+    pub fn connection_id(&self) -> Option<usize> {
+        match &self.source {
+            StatsSource::Live { conn, .. } => Some(conn.stable_id()),
+            #[cfg(test)]
+            StatsSource::Test(_) => None,
+        }
+    }
+
     /// The network path of the candidate path.
     pub fn network_path(&self) -> &transports::FourTuple {
         self.network_path
@@ -1512,6 +1522,9 @@ impl<'a> PathSelectionData<'a> {
 /// Most users do not need to provide their own selector.
 #[cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub))]
 pub trait PathSelector: Send + Sync + std::fmt::Debug + 'static {
+    /// Order initial datagram attempts. All known addresses are still raced.
+    fn sort_initial_paths(&self, _paths: &mut [transports::FourTuple]) {}
+
     /// Pick the selected path to carry application data among the currently
     /// open network paths to the remote endpoint.
     ///

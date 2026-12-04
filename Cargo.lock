@@ -5994,6 +5994,7 @@ version = "0.0.0-dev"
 dependencies = [
  "anyhow",
  "async-trait",
+ "blake3",
  "crab_nat",
  "futures-util",
  "getrandom 0.4.3",

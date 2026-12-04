@@ -243,12 +243,12 @@ async fn new_allocation_tries_the_measured_entry_first_and_retains_fallbacks() -
         })
         .collect();
     servers.probes.send_replace(probes);
-    let allocation = servers.allocate().await?;
+    let allocation = servers.allocate(|_| None).await?;
     assert!(a.get_allocations_info(None).await?.is_empty());
     assert_eq!(b.get_allocations_info(None).await?.len(), 1);
     drop(allocation);
     b.close().await?;
-    let _fallback = servers.allocate().await?;
+    let _fallback = servers.allocate(|_| None).await?;
     assert_eq!(a.get_allocations_info(None).await?.len(), 1);
     a.close().await?;
     timeout(Duration::from_secs(4), issuer).await???;
@@ -341,13 +341,13 @@ async fn bootstrap() -> Result<(
     Ok((server, url, gate, task))
 }
 
-async fn endpoint(net: &Network, relay: RelayUrl) -> Result<Endpoint> {
+async fn endpoint(net: &Network, relay: RelayUrl, policy: &super::super::paths::Policy) -> Result<Endpoint> {
     let ep = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()
         .relay_interface(net.servers.test_interface.clone().unwrap_or_default())
         .relay_mode(RelayMode::custom([relay]))
         .add_custom_transport(Arc::new(net.clone()))
-        .default_selector_with_custom_relay(ID)
+        .path_selector(Arc::new(policy.clone()))
         .bind()
         .await?;
     timeout(Duration::from_secs(6), ep.online()).await?;
@@ -358,6 +358,7 @@ fn paired(
     local: &Endpoint,
     peer: &Endpoint,
     net: Network,
+    policy: super::super::paths::Policy,
 ) -> Result<(
     Arc<Connections>,
     mpsc::Receiver<IncomingStream<NativeSession>>,
@@ -389,6 +390,7 @@ fn paired(
         info,
         Some(net),
         None,
+        policy,
     ));
     let router = Router::builder(local.clone())
         .accept(PROTOCOL, pool.clone())
@@ -495,9 +497,34 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
     };
     let (bootstrap, url, gate, proxy) = bootstrap().await?;
     let relay_port = url.port().unwrap();
-    let (a, b) = tokio::try_join!(endpoint(&net_a, url.clone()), endpoint(&net_b, url))?;
-    let (pa, _rx_a, ra) = paired(&a, &b, net_a)?;
-    let (pb, mut rx_b, rb) = paired(&b, &a, net_b)?;
+    let policy_a = super::super::paths::Policy::new(Some(net_a.clone()));
+    let policy_b = super::super::paths::Policy::new(Some(net_b.clone()));
+    let (a, b) = tokio::try_join!(endpoint(&net_a, url.clone(), &policy_a), endpoint(&net_b, url.clone(), &policy_b))?;
+    // Exercise the production selector with observations specific to each active
+    // carrier. The two ends use UDP and TLS on the same relay host and address.
+    let relay_rows = watch::Sender::new(vec![paxri_core::connection::RelayNodeStatus {
+        url: url.into(), connected: true,
+        checked_at_ms: Some(paxri_core::connection::unix_time_ms()), rtt_ms: Some(55), routes: None,
+    }]);
+    if !local_logins {
+        for (ep, net, policy) in [(&a, &net_a, &policy_a), (&b, &net_b, &policy_b)] {
+            let probes = net.servers.selected_urls().iter().map(|url| {
+                (paxri_config::nodes::NodeList::Turn.key(url), paxri_core::connection::TurnProbe {
+                    checked_at_ms: Some(paxri_core::connection::unix_time_ms()), rtt_ms: Some(2),
+                    routes: None,
+                })
+            }).collect();
+            net.servers.probes.send_replace(probes);
+            policy.monitor(ep.clone(), relay_rows.subscribe(), net.servers.probes.subscribe());
+        }
+    }
+    let b_carriers = net_b.servers.probes.clone();
+    let (pa, _rx_a, ra) = paired(&a, &b, net_a, policy_a)?;
+    let (pb, mut rx_b, rb) = paired(&b, &a, net_b, policy_b)?;
+    if !local_logins {
+        pa.local_info.send_modify(|i| i.capabilities.relay_rtts = true);
+        pb.local_info.send_modify(|i| i.capabilities.relay_rtts = true);
+    }
     // Withhold the receiving peer's support, regardless of which endpoint won the election.
     let receiver_caps = if b.id() < a.id() {
         &pa.local_info
@@ -523,6 +550,22 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
         wait_path(&main, PathKind::Turn, SETUP),
         wait_path(&peer, PathKind::Turn, SETUP)
     )?;
+    for (session, port) in [(&main, udp_port), (&peer, tls_port)] {
+        let status = session.status();
+        let selected = status.path_candidates.iter().find(|p| p.selected).context("selected TURN route")?;
+        let carrier = selected.turn_url.as_ref().context("local TURN carrier")?;
+        assert_eq!(paxri_config::nodes::TurnEndpoint::parse(carrier).unwrap().port, port);
+        assert_eq!(Some(&selected.address), status.address.as_ref());
+        assert!(status.path_candidates.iter().any(|p| !p.selected && p.kind == PathKind::Relay));
+    }
+    if !local_logins {
+        for (ms, path) in [(200, PathKind::Relay), (2, PathKind::Turn)] {
+            b_carriers.send_modify(|rows| {
+                for sample in rows.values_mut() { sample.rtt_ms = Some(ms); }
+            });
+            tokio::try_join!(wait_path(&main, path, SETUP), wait_path(&peer, path, SETUP))?;
+        }
+    }
     if let Some(issued) = issued {
         issued.await??;
     }
@@ -641,10 +684,13 @@ fn routes_are_owned_by_one_pair_and_expire_with_the_lease() -> Result<()> {
     let candidate = Candidate::new("1.1.1.1:40404".parse()?)?;
     assert!(candidate.valid());
     let addr = candidate.custom();
-    let lease = network.register(a, candidate)?;
+    let url = "turn:relay.example:3478?transport=udp".parse::<paxri_config::Url>()?;
+    let lease = network.register(a, candidate, url.clone(), Default::default())?;
+    assert_eq!(network.carrier(a, &candidate.custom()), Some(url.clone()));
+    assert_eq!(network.carrier(b, &candidate.custom()), None);
     assert!(network.active(a, &addr));
     assert!(!network.active(b, &addr));
-    assert!(network.register(b, candidate).is_err());
+    assert!(network.register(b, candidate, url, Default::default()).is_err());
     drop(lease);
     assert!(!network.active(a, &addr));
     Ok(())
@@ -698,7 +744,7 @@ async fn turns_rejects_an_untrusted_server_certificate() -> Result<()> {
     assert!(
         servers
             .with_fixture_login("device-0")
-            .allocate()
+            .allocate(|_| None)
             .await
             .is_err()
     );

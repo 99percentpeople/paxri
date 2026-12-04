@@ -17,6 +17,7 @@ use paxri_core::{
 use crate::EndpointTicket;
 pub type PeerDeviceInfo = BTreeMap<String, DeviceInfo>;
 mod addresses;
+mod paths;
 mod device_info;
 pub(crate) mod direct;
 mod connections;
@@ -216,6 +217,7 @@ impl NativeTransport {
             capabilities.turn_paths = info.capabilities.turn_paths;
             capabilities.turn_issuer = info.capabilities.turn_issuer;
             capabilities.turn_local = info.capabilities.turn_local;
+            capabilities.relay_rtts = info.capabilities.relay_rtts;
             if info.capabilities == capabilities { return false; }
             info.capabilities = capabilities;
             true
@@ -361,15 +363,17 @@ pub async fn start(
     capabilities.turn_paths = turn.is_some();
     capabilities.turn_local = turn.is_some();
     capabilities.turn_issuer = false;
+    capabilities.relay_rtts = true;
+    let policy = paths::Policy::new(turn.clone());
     let bind = |reuse_saved: bool| -> Result<_> {
         let discovery = crate::Discovery::PublishAndResolve;
-        let mut builder = crate::builder(key.clone(), &config.native, discovery, relays.as_ref());
+        let mut builder = crate::builder(key.clone(), &config.native, discovery, relays.as_ref())
+            .path_selector(Arc::new(policy.clone()));
         if let Some(network) = &turn {
-            builder = builder.add_custom_transport(Arc::new(network.clone()))
-                .default_selector_with_custom_relay(turn::ID);
+            builder = builder.add_custom_transport(Arc::new(network.clone()));
         }
         if let Some(direct) = &direct {
-            builder = builder.add_custom_transport(Arc::new(direct.clone())).measured_path_selector();
+            builder = builder.add_custom_transport(Arc::new(direct.clone()));
             // The roaming controller owns both physical LAN and default-router leases.
             builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
         }
@@ -404,6 +408,7 @@ pub async fn start(
     }
     let relay_status = relays.map_or_else(|| watch::Sender::new(Vec::new()), |pool| pool.monitor_directory(endpoint.clone(), configured_relays.is_none().then(|| directory.subscribe())));
     let turn_probes = turn.as_ref().map(|network| network.monitor_probes(endpoint.clone())).unwrap_or_default();
+    policy.monitor(endpoint.clone(), relay_status.subscribe(), turn_probes.subscribe());
     let mapping = routes.enabled().then(|| LanMapping::start(endpoint.clone(), config.native.upnp, routes.clone(), direct.clone()));
     let (config, settings) = watch::channel(config);
     let connections = Arc::new(connections::Connections::new(
@@ -414,6 +419,7 @@ pub async fn start(
         DeviceInfo { platform: DevicePlatform::current(), capabilities, device_name: None },
         turn,
         direct,
+        policy,
     ));
     let router = Router::builder(endpoint.clone())
         .accept(pairing::PROTOCOL, pairing::PairingHandler::new(incoming))

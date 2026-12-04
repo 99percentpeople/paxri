@@ -180,14 +180,14 @@ impl Bulk {
             .filter(|l| l.conn.close_reason().is_none())
     }
 
-    pub(super) fn status(&self) -> Option<PeerConnection> {
+    pub(super) fn status(&self, primary: &NativeSession) -> Option<PeerConnection> {
         let link = self.live()?;
         let n = link.usage.lock().expect("bulk stream count").count;
         let streams = (n > 0)
             .then_some((StreamKind::Files, n))
             .into_iter()
             .collect();
-        Some(NativeSession::physical_status(
+        Some(primary.physical_status(
             &link.conn,
             link.since,
             "File transfer connection",
@@ -216,7 +216,7 @@ impl Bulk {
                         && (loopback || !sock.ip().is_loopback())
                 }
                 TransportAddr::Relay(_) => true,
-                TransportAddr::Custom(a) if a.id() == crate::gateway::direct::ID =>
+                TransportAddr::Custom(_) if crate::gateway::paths::kind(addr) == paxri_core::connection::PathKind::Direct =>
                     paths.iter().any(|p| p.remote_addr() == addr),
                 TransportAddr::Custom(a) => self.turn.as_ref().is_some_and(|net| net.active(primary.remote_id(), a)),
                 _ => false,
@@ -225,7 +225,7 @@ impl Bulk {
         // Try live, validated alternatives before spending the comparison budget on old hints.
         addrs.sort_by_key(|addr| (
             !paths.iter().any(|p| p.remote_addr() == addr),
-            !matches!(addr, TransportAddr::Ip(_)),
+            crate::gateway::paths::kind(addr) != paxri_core::connection::PathKind::Direct,
             addr.clone(),
         ));
         addrs

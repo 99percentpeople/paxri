@@ -387,6 +387,7 @@ mod tests {
     #[test]
     fn rates_use_elapsed_time_and_expire_with_the_history() {
         let mut path = PeerConnection {
+            path_candidates: Vec::new(),
             protocol: "test".into(),
             connection_id: None,
             streams: Default::default(),
@@ -564,6 +565,7 @@ mod reconnect_tests {
     #[test]
     fn reconnect_toast_formats_path_and_latency() {
         let mut conn = PeerConnection {
+            path_candidates: Vec::new(),
             protocol: "Shared connection".into(),
             connection_id: None,
             path: PathKind::Direct,

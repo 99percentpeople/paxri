@@ -81,6 +81,8 @@ struct Packet {
 #[derive(Debug)]
 struct Destination {
     peer: iroh::EndpointId,
+    carrier: paxri_config::Url,
+    keys: (String, Option<String>),
     packets: mpsc::Sender<Vec<u8>>,
 }
 
@@ -127,14 +129,24 @@ impl Network {
             .is_some_and(|d| d.peer == peer)
     }
 
-    pub(super) fn register(&self, peer: iroh::EndpointId, candidate: Candidate) -> Result<Route> {
+    pub(in crate::gateway) fn measurement_keys(&self, addr: &CustomAddr) -> Option<(String, Option<String>)> {
+        self.routes.lock().expect("TURN routes").get(addr).map(|r| r.keys.clone())
+    }
+
+    pub(super) fn carrier(&self, peer: iroh::EndpointId, addr: &CustomAddr) -> Option<paxri_config::Url> {
+        self.routes.lock().expect("TURN routes").get(addr)
+            .filter(|route| route.peer == peer).map(|route| route.carrier.clone())
+    }
+
+    pub(super) fn register(&self, peer: iroh::EndpointId, candidate: Candidate, carrier: paxri_config::Url,
+        keys: (String, Option<String>)) -> Result<Route> {
         let addr = candidate.custom();
         let (tx, rx) = mpsc::channel(QUEUE);
         let mut routes = self.routes.lock().expect("TURN routes");
         let Entry::Vacant(entry) = routes.entry(addr.clone()) else {
             anyhow::bail!("duplicate TURN candidate");
         };
-        entry.insert(Destination { peer, packets: tx });
+        entry.insert(Destination { peer, carrier, keys, packets: tx });
         Ok(Route {
             network: self.clone(),
             remote: addr,

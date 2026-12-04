@@ -3,8 +3,8 @@ use paxri_config::{NativeChange, file, gui::GuiChange, startup::GatewayChange};
 use paxri_ui::components::{ButtonVariant, Icon, ListView, actions};
 use paxri_ui::settings::controls::theme_cards;
 use paxri_ui::{
-    settings::{SettingsGroup, SettingsLayout, SettingsPage, SettingsSection, catalog},
-    theme::{self, Appearance, SPACE_1, SPACE_2, SPACE_3},
+    settings::{SettingsGroup, SettingsLayout, SettingsPage, SettingsSection, catalog, network_restart_hint},
+    theme::{self, Appearance, SPACE_2, SPACE_3},
 };
 use std::path::{Path, PathBuf};
 
@@ -83,12 +83,7 @@ impl Mobile {
         };
         if let Some(client) = &self.client { client.set_directories(native.directory_urls.as_deref()); }
         if native != self.saved_native {
-            let message = if self.gateway_status.native().is_some_and(|active| active.transport_changed(&native)) {
-                "Network settings saved. Restart the gateway to apply."
-            } else {
-                "Network settings saved"
-            };
-            Toast::show(message, self.window, cx);
+            Toast::show("Network settings saved", self.window, cx);
         }
         self.saved_native = native;
         self.sync_relay_editor(cx);
@@ -435,43 +430,14 @@ impl Mobile {
                 }));
             }
             if self.gateway_status.native().is_some_and(|active| active.transport_changed(&self.saved_native)) {
-                network.footer = Some(
-                    paxri_ui::components::row()
-                        .w_full()
-                        .pt(SPACE_1)
-                        .gap_x(SPACE_3)
-                        .gap_y(SPACE_2)
-                        .child(
-                            ui.caption("Restart the gateway to apply saved network changes.")
-                                .min_w_0()
-                                .flex_1()
-                                .flex_basis(px(220.)),
-                        )
-                        .child(
-                            div().ml_auto().flex_none().child(
-                                ui.button(
-                                    ButtonVariant::Secondary,
-                                    "network-restart-gateway",
-                                    "Restart gateway",
-                                )
-                                .on_click(cx.listener(|_, _, _, _| GATEWAY.restart())),
-                            ),
-                        )
-                        .into_any_element(),
-                );
-            } else {
-                network.footer = Some(
-                    ui.caption("Network changes take effect at the next gateway start.")
-                        .pt(SPACE_1)
-                        .into_any_element(),
-                );
+                network.footer = Some(network_restart_hint(ui, true));
             }
             groups.push(network);
             let live = self.client.as_ref().filter(|_| self.gateway_status.is_running())
                 .and(self.presence.directory.as_ref());
             groups.push(paxri_ui::settings::NetworkOverview {
                 peers: live.map(|_| self.presence.paths.iter().filter_map(|(id, paths)| {
-                    Some((self.peers.get(id)?.name.as_str(), paths.as_slice()))
+                    Some(paxri_ui::settings::NetworkPeer { key: id, name: &self.peers.get(id)?.name, connections: paths })
                 }).collect()),
                 relays: live.map(|_| self.presence.relays.as_slice()),
                 directory: live,

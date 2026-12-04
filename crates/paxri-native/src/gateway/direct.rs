@@ -162,6 +162,12 @@ impl DirectUdp {
             .collect()
     }
 
+    pub(super) fn local_ip(&self, addr: &CustomAddr) -> Option<IpAddr> {
+        let (token, _) = decode(addr)?;
+        self.sockets.lock().expect("direct UDP sockets").sockets.iter()
+            .find(|socket| socket.token == token).map(|socket| socket.local.ip())
+    }
+
     pub(super) fn monitor_peer(&self, endpoint: Endpoint, conn: Connection) {
         let mut changes = self.changed.subscribe();
         let network = self.clone();
@@ -334,7 +340,7 @@ mod tests {
         };
         let a = builder()?
             .add_custom_transport(Arc::new(direct.clone()))
-            .measured_path_selector()
+            .path_selector(Arc::new(crate::gateway::paths::Policy::default()))
             .bind()
             .await?;
         let b = builder()?

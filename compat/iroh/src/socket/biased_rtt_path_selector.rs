@@ -108,7 +108,7 @@ impl Default for BiasedRttPathSelector {
 
 impl BiasedRttPathSelector {
     /// Returns a new selector with the given bias added or updated for `kind`.
-    #[cfg(feature = "unstable-custom-transports")]
+    #[cfg(all(feature = "unstable-custom-transports", any(test, feature = "test-utils")))]
     pub(crate) fn with_bias(self, kind: AddrKind, bias: TransportBias) -> Self {
         let mut map = (*self.biases).clone();
         map.insert(kind, bias);

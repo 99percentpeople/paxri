@@ -11,8 +11,9 @@ The gateway uses these extensions to the native endpoint.
 - `Endpoint::watch_network_interfaces` shares the endpoint's OS network notifications. `Endpoint::set_ipv4_source` selects a physical source for new IPv4 paths on the wildcard UDP socket and refreshes address discovery. QUIC can retain its endpoint, existing authenticated connections and explicit path source addresses.
 - `Builder::relay_interface` shares the current native interface with active relay actors. Each actor subscribes to its own relay URL so a route change redials just the affected relay.
 - `Endpoint::prefer_connection_path` selects a validated transport address for one auxiliary connection. Other connections keep the default selector. Its candidates exclude pinned connections.
-- `Endpoint::probe_connection_path` opens an authenticated session's additional candidate for QUIC validation. Repeating the probe on an open path sends a ping and re-evaluates the measured paths with the normal selector. `Builder::default_selector_with_custom_relay` ranks a custom relay in the same RTT tier as native relays, below direct paths.
-- `Builder::measured_path_selector` compares native IP, relay and custom transports in the same RTT tier. It keeps the existing switching hysteresis.
+- `Endpoint::probe_connection_path` opens an authenticated session's additional candidate for QUIC validation. Repeating the probe on an open path sends a ping and re-evaluates the measured paths with the normal selector.
+- `PathSelector::sort_initial_paths` orders the concurrent handshake sends. `PathSelectionData::connection_id` lets the gateway use measurements scoped to an admitted connection.
+- `Endpoint::connect_path_relay` opens a non-home relay actor for a path probe. `Endpoint::add_remote_hints` supplies refreshed candidates during an existing dial.
 - Android address lookup and network-report HTTP clients consult the same platform proxy selector as relay dials.
 - `Endpoint::withdraw_remote_path` retires expired allocations on the peer's connections and clears any file connection preference for that address.
 

@@ -15,7 +15,7 @@ use paxri_config::{Config, DeviceInfo};
 use paxri_core::{
     PeerSession, StreamKind,
     connection::{
-        ConnectionEvent, ConnectionPhase, ConnectionTraffic, PathKind, PeerConnection, unix_time_ms,
+        ConnectionEvent, ConnectionPath, ConnectionPhase, ConnectionTraffic, EgressRoute, PathKind, PeerConnection, unix_time_ms,
     },
     session::{IncomingStream, PROTOCOL, StreamRequest},
 };
@@ -38,6 +38,7 @@ pub struct NativeSession {
     token: [u8; 16],
     bulk: Arc<bulk::Bulk>,
     turn: Option<Arc<super::turn::Session>>,
+    direct: Option<super::direct::DirectUdp>,
     connected_at_ms: i64,
     activity: Arc<Mutex<BTreeMap<StreamKind, usize>>>,
     probe: Arc<Mutex<Option<watch::Receiver<Option<bool>>>>>,
@@ -183,38 +184,59 @@ impl NativeSession {
         }
     }
     pub fn status(&self) -> PeerConnection {
-        Self::physical_status(&self.conn, self.connected_at_ms, "Shared connection",
+        self.physical_status(&self.conn, self.connected_at_ms, "Shared connection",
             self.activity.lock().expect("session activity").clone())
     }
 
     pub fn connection_statuses(&self) -> Vec<PeerConnection> {
-        std::iter::once(self.status()).chain(self.bulk.status()).collect()
+        std::iter::once(self.status()).chain(self.bulk.status(self)).collect()
     }
 
-    fn physical_status(conn: &Connection, since: i64, protocol: &str, streams: BTreeMap<StreamKind, usize>) -> PeerConnection {
-        let paths = conn.paths();
-        let (path, address, rtt_ms) = match paths.iter().find(|p| p.is_selected()) {
-            Some(p) => {
-                let (kind, address) = match p.remote_addr() {
-                    TransportAddr::Ip(a) => (PathKind::Direct, a.to_string()),
-                    TransportAddr::Relay(u) => (PathKind::Relay, u.to_string()),
-                    TransportAddr::Custom(a) if let Some(socket) = super::direct::address(a) =>
-                        (PathKind::Direct, socket.to_string()),
-                    TransportAddr::Custom(a) if let Some(socket) = super::turn::address(a) =>
-                        (PathKind::Turn, socket.to_string()),
-                    other => (PathKind::Other, other.to_string()),
-                };
-                (kind, Some(address), Some(p.rtt().as_millis() as u64))
-            }
-            None => (PathKind::Selecting, None, None),
+    fn describe_path(&self, path: iroh::endpoint::Path<'_>) -> ConnectionPath {
+        let remote = path.remote_addr();
+        let mut row = ConnectionPath {
+            kind: super::paths::kind(remote),
+            selected: path.is_selected(),
+            address: String::new(),
+            rtt_ms: path.rtt().as_millis() as u64,
+            local_ip: None,
+            direct_route: None,
+            turn_url: None,
         };
+        row.address = match remote {
+            TransportAddr::Ip(a) => {
+                if let iroh::endpoint::LocalTransportAddr::Ip(ip) = path.local_addr() {
+                    row.local_ip = *ip;
+                }
+                row.direct_route = Some(EgressRoute::System);
+                a.to_string()
+            }
+            TransportAddr::Relay(url) => url.to_string(),
+            TransportAddr::Custom(a) if row.kind == PathKind::Direct => {
+                row.direct_route = Some(EgressRoute::Bypass);
+                row.local_ip = self.direct.as_ref().and_then(|net| net.local_ip(a));
+                super::direct::address(a).map(|ip| ip.to_string()).unwrap_or_default()
+            }
+            TransportAddr::Custom(a) if row.kind == PathKind::Turn => {
+                row.turn_url = self.turn.as_ref().and_then(|turn| turn.carrier(a));
+                super::turn::address(a).map(|ip| ip.to_string()).unwrap_or_default()
+            }
+            _ => remote.to_string(),
+        };
+        row
+    }
+
+    fn physical_status(&self, conn: &Connection, since: i64, protocol: &str, streams: BTreeMap<StreamKind, usize>) -> PeerConnection {
+        let path_candidates: Vec<_> = conn.paths().iter().map(|p| self.describe_path(p)).collect();
+        let selected = path_candidates.iter().find(|p| p.selected);
         let stats = conn.stats();
         PeerConnection {
             protocol: protocol.into(),
             connection_id: Some(conn.stable_id() as u64),
-            path,
-            address,
-            rtt_ms,
+            path: selected.map_or(PathKind::Selecting, |p| p.kind),
+            address: selected.map(|p| p.address.clone()),
+            rtt_ms: selected.map(|p| p.rtt_ms),
+            path_candidates,
             traffic: Some(ConnectionTraffic {
                 connected_at_ms: since,
                 sent_bytes: stats.udp_tx.bytes,
@@ -460,6 +482,7 @@ pub(super) struct Connections {
     bulk_budget: Arc<Semaphore>,
     turn: Option<super::turn::Network>,
     direct: Option<super::direct::DirectUdp>,
+    policy: super::paths::Policy,
 }
 impl Connections {
     pub(super) fn new(
@@ -470,10 +493,12 @@ impl Connections {
         local_info: DeviceInfo,
         turn: Option<super::turn::Network>,
         direct: Option<super::direct::DirectUdp>,
+        policy: super::paths::Policy,
     ) -> Self {
         Self {
             endpoint,
             direct,
+            policy,
             turn,
             peer_addresses,
             slots: Default::default(),
@@ -717,23 +742,71 @@ impl Connections {
         let conn = conn.clone();
         let local = self.local_info.subscribe();
         let peers = self.peer_info.clone();
-        let local_bulk = local.borrow().capabilities.bulk_paths;
+        let current_info = local.clone();
+        let policy = self.policy.clone();
+        let endpoint = self.endpoint.clone();
         tokio::spawn(async move {
-            let receive = super::device_info::receive(rx, |info| {
+            let (share, sharing) = watch::channel(false);
+            let refresh = tokio::sync::Notify::new();
+            let receive = super::device_info::receive(rx, |info, report| {
                 // Only the currently selected connection may update this identity.
                 if let Some(session) = slot.live()
                     && session.id() == conn.stable_id()
                 {
-                    session.bulk.set_supported(local_bulk && info.capabilities.bulk_paths);
+                    let local_caps = current_info.borrow().capabilities;
+                    session.bulk.set_supported(local_caps.bulk_paths && info.capabilities.bulk_paths);
+                    let enabled = local_caps.relay_rtts && info.capabilities.relay_rtts;
+                    share.send_if_modified(|old| {
+                        let changed = *old != info.capabilities.relay_rtts;
+                        *old = info.capabilities.relay_rtts;
+                        changed
+                    });
+                    let changed = match (enabled, report) {
+                        (true, Some(report)) => {
+                            policy.update(session.id(), super::paths::received(report, unix_time_ms()));
+                            true
+                        }
+                        (false, _) => policy.forget(session.id()),
+                        (true, None) => false,
+                    };
+                    if changed {
+                        refresh.notify_one();
+                        if let Some(turn) = &session.turn {
+                            turn.measurements_changed.notify_one();
+                        }
+                    }
                     if let Some(turn) = &session.turn { turn.capabilities(info.capabilities); }
                     super::device_info::record(&peers, conn.remote_id(), info);
                 }
             });
+            let check = async {
+                let mut measurements = policy.subscribe();
+                let mut attempt: usize = 0;
+                loop {
+                    let paths = conn.paths();
+                    // Refresh idle direct RTTs more often while a relay carries the data.
+                    let relayed = paths.iter().any(|p| p.is_selected() && super::paths::kind(p.remote_addr()) != PathKind::Direct);
+                    let direct = paths.iter().any(|p| super::paths::kind(p.remote_addr()) == PathKind::Direct);
+                    let seconds = if relayed && direct { 2 } else { 10 };
+                    let report_changed = tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(seconds)) => false,
+                        _ = refresh.notified() => true,
+                        res = measurements.changed() => { if res.is_err() { return; } false },
+                    };
+                    if report_changed || (*sharing.borrow() && current_info.borrow().capabilities.relay_rtts) {
+                        policy.recheck(&endpoint, &conn, attempt).await;
+                        attempt = attempt.wrapping_add(1);
+                    }
+                }
+            };
             tokio::select! {
                 _ = conn.closed() => {}
-                _ = super::device_info::publish(tx, local) => {}
+                _ = check => {}
+                _ = super::device_info::publish(tx, local, policy.subscribe(), sharing.clone()) => {}
                 _ = receive => {}
             }
+            policy.forget(conn.stable_id());
+            if conn.close_reason().is_none() { policy.recheck(&endpoint, &conn, 0).await; }
         });
     }
 
@@ -754,7 +827,8 @@ impl Connections {
             "peer no longer paired"
         );
         let session = NativeSession {
-            turn: self.turn.clone().map(|net| super::turn::Session::new(net, self.endpoint.clone(), conn.clone())),
+            direct: self.direct.clone(),
+            turn: self.turn.clone().map(|net| super::turn::Session::new(net, self.endpoint.clone(), conn.clone(), self.policy.clone())),
             conn,
             token,
             bulk: Arc::new(bulk::Bulk::new(self.endpoint.clone(), self.incoming.clone(),
@@ -896,6 +970,7 @@ mod tests {
                 },
                 None,
                 None,
+                Default::default(),
             )),
             rx,
             grants,
@@ -915,6 +990,82 @@ mod tests {
             presence_refresh: Default::default(),
             query_limits: Default::default(),
         })
+    }
+
+    #[tokio::test]
+    async fn admitted_peers_promote_a_common_non_home_relay_on_the_same_stream() -> Result<()> {
+        use crate::gateway::paths::Policy;
+        use iroh::RelayUrl;
+        use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+        use paxri_core::connection::RelayNodeStatus;
+
+        async fn relay() -> Result<(Server, RelayUrl)> {
+            let mut config = ServerConfig::default();
+            config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+            let server = Server::spawn(config).await?;
+            let url = format!("http://{}", server.http_addr().unwrap()).parse()?;
+            Ok((server, url))
+        }
+
+        let (first, home) = relay().await?;
+        let (second, shared) = relay().await?;
+        let policy_a = Policy::default();
+        let policy_b = Policy::default();
+        let bind = |policy: &Policy| Endpoint::builder(presets::Minimal)
+            .clear_ip_transports().relay_mode(RelayMode::custom([home.clone()]))
+            .path_selector(Arc::new(policy.clone())).bind();
+        let (a, b) = tokio::try_join!(bind(&policy_a), bind(&policy_b))?;
+        timeout(Duration::from_secs(8), async { tokio::join!(a.online(), b.online()) }).await?;
+        let (mut pa, _rx_a, config_a) = pool(&a, &b);
+        let (mut pb, mut rx_b, _gb) = pool(&b, &a);
+        let rows = |near: u64, far: u64| [(&home, near), (&shared, far)].map(|(url, ms)| RelayNodeStatus {
+            url: url.clone().into(), connected: false, checked_at_ms: Some(unix_time_ms()),
+            rtt_ms: Some(ms), routes: None,
+        }).to_vec();
+        let local_a = watch::Sender::new(rows(2, 20));
+        let local_b = watch::Sender::new(rows(150, 15));
+        let turn = watch::Sender::new(Default::default());
+        policy_a.monitor(a.clone(), local_a.subscribe(), turn.subscribe());
+        policy_b.monitor(b.clone(), local_b.subscribe(), turn.subscribe());
+        Arc::get_mut(&mut pa).unwrap().policy = policy_a;
+        Arc::get_mut(&mut pb).unwrap().policy = policy_b;
+        pa.local_info.send_modify(|i| i.capabilities.relay_rtts = true);
+        let ra = Router::builder(a.clone()).accept(PROTOCOL, pa.clone()).spawn();
+        let rb = Router::builder(b.clone()).accept(PROTOCOL, pb.clone()).spawn();
+        let session = pa.get(&a, b.addr()).await?;
+        let mut stream = session.open(StreamKind::Terminal).await?;
+        stream.write_u8(7).await?;
+        let mut peer = rx_b.recv().await.context("missing stream")?.stream;
+        assert_eq!(peer.read_u8().await?, 7);
+        assert_eq!(session.status().address, Some(home.to_string()));
+        // A legacy capability set can serve traffic. New measurements become usable live.
+        pb.local_info.send_modify(|i| i.capabilities.relay_rtts = true);
+        async fn wait_for_relay(session: &NativeSession, url: &RelayUrl) -> Result<()> {
+            use futures_util::StreamExt;
+            let addr = TransportAddr::Relay(url.clone());
+            let mut paths = std::pin::pin!(session.conn.paths_stream());
+            timeout(Duration::from_secs(16), async {
+                while let Some(paths) = paths.next().await {
+                    if paths.iter().any(|p| p.is_selected() && p.remote_addr() == &addr) { return Ok(()); }
+                }
+                anyhow::bail!("connection closed")
+            }).await?
+        }
+        wait_for_relay(&session, &shared).await.context("both legs favor the standby relay")?;
+        peer.write_u8(8).await?;
+        assert_eq!(stream.read_u8().await?, 8);
+        // The desktop's periodic shell-capability refresh must preserve transport capabilities.
+        let transport = transport_for_peer(&a, &b, pa.clone(), config_a);
+        transport.set_capabilities(Default::default());
+        assert!(pa.local_info.borrow().capabilities.relay_rtts);
+        local_b.send_replace(rows(4, 180));
+        wait_for_relay(&session, &home).await.context("updated peer leg favors home")?;
+        stream.write_u8(9).await?;
+        assert_eq!(peer.read_u8().await?, 9);
+        tokio::try_join!(ra.shutdown(), rb.shutdown())?;
+        first.shutdown().await?;
+        second.shutdown().await?;
+        Ok(())
     }
 
     #[tokio::test]

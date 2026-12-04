@@ -5,13 +5,22 @@ pub mod relays;
 pub mod controls;
 pub mod terminal;
 pub mod shortcuts;
-pub use network_overview::NetworkOverview;
+pub use network_overview::{NetworkOverview, NetworkPeer};
 use crate::components::{Icon, Ui, actions, row};
 use crate::theme::{SPACE_1, SPACE_2, SPACE_3, SPACE_4, TextRole, TypographyExt};
 use catalog::page_for;
 use gpui::{prelude::*, *};
 
 pub const MAX_WIDTH: Pixels = px(840.);
+
+pub fn network_restart_hint(ui: Ui, user_managed: bool) -> AnyElement {
+    let message = if user_managed {
+        "Open Settings → Gateway and choose Restart to apply your network changes."
+    } else {
+        "Restart the gateway through its service manager to apply your network changes."
+    };
+    ui.caption(message).pb(SPACE_4).into_any_element()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SettingsLayout {
