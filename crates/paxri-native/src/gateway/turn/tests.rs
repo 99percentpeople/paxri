@@ -83,13 +83,13 @@ impl AuthHandler for Auth {
     }
 }
 
-async fn turn_server(socket: Socket) -> Result<Server> {
+async fn turn_server(socket: Socket, relay_ip: Ipv4Addr) -> Result<Server> {
     Ok(Server::new(ServerConfig {
         conn_configs: vec![ConnConfig {
             conn: socket,
             relay_addr_generator: Box::new(RelayAddressGeneratorStatic {
-                relay_address: Ipv4Addr::LOCALHOST.into(),
-                address: "127.0.0.1".into(),
+                relay_address: relay_ip.into(),
+                address: relay_ip.to_string(),
                 net: Arc::new(Net::new(None)),
             }),
         }],
@@ -159,7 +159,7 @@ async fn binding_probes_use_each_carrier_without_creating_allocations() -> Resul
     use paxri_config::nodes::TurnEndpoint;
     let udp = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
     let port = udp.local_addr()?.port();
-    let server = turn_server(udp).await?;
+    let server = turn_server(udp, Ipv4Addr::LOCALHOST).await?;
     let probe = Servers::fixture(&[port], None, None);
     let ep = TurnEndpoint::parse(&probe.selected_urls()[0]).map_err(anyhow::Error::msg)?;
     timeout(Duration::from_secs(4), probe.measure(&ep)).await??;
@@ -184,7 +184,7 @@ async fn binding_probes_use_each_carrier_without_creating_allocations() -> Resul
             } else {
                 Arc::new(Framed::new(tcp, local, remote))
             };
-            let server = turn_server(socket).await?;
+            let server = turn_server(socket, Ipv4Addr::LOCALHOST).await?;
             check.await?;
             assert!(server.get_allocations_info(None).await?.is_empty());
             server.close().await?;
@@ -207,8 +207,8 @@ async fn new_allocation_tries_the_measured_entry_first_and_retains_fallbacks() -
     let a = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
     let b = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
     let ports = [a.local_addr()?.port(), b.local_addr()?.port()];
-    let a = turn_server(a).await?;
-    let b = turn_server(b).await?;
+    let a = turn_server(a, Ipv4Addr::LOCALHOST).await?;
+    let b = turn_server(b, Ipv4Addr::LOCALHOST).await?;
     let mut servers = Servers::fixture(&ports, None, None);
     let (source, issuer) =
         node_directory(servers.selected_urls(), 1, Duration::from_millis(450)).await?;
@@ -427,20 +427,26 @@ async fn paired_session_uses_custom_turn_with_independent_logins() -> Result<()>
 async fn mixed_turn_path(local_logins: bool) -> Result<()> {
     let udp = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
     let udp_port = udp.local_addr()?.port();
-    let udp_server = turn_server(udp).await?;
+    let udp_server = turn_server(udp, Ipv4Addr::LOCALHOST).await?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let tls_port = listener.local_addr()?.port();
     let (certs, server_tls) = iroh_relay::server::testing::self_signed_tls_certs_and_config();
     let roots = iroh_relay::tls::CaTlsConfig::custom_roots(certs)
         .client_config(iroh_relay::tls::default_provider())?;
     let (cut, stop) = oneshot::channel();
+    // Linux routes 127/8 to loopback, so the two TURN servers can allocate on separate IPs.
+    let tls_relay_ip = if cfg!(target_os = "linux") {
+        Ipv4Addr::new(127, 0, 0, 2)
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
     let tls_server = tokio::spawn(async move {
         let (tcp, remote) = listener.accept().await?;
         tcp.set_nodelay(true)?;
         let local = tcp.local_addr()?;
         let tls = TlsAcceptor::from(Arc::new(server_tls)).accept(tcp).await?;
         let socket: Socket = Arc::new(Framed::new(tls, local, remote));
-        let server = turn_server(socket.clone()).await?;
+        let server = turn_server(socket.clone(), tls_relay_ip).await?;
         let _ = stop.await;
         socket.close().await?;
         server.close().await?;
@@ -501,7 +507,7 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
     let policy_b = super::super::paths::Policy::new(Some(net_b.clone()));
     let (a, b) = tokio::try_join!(endpoint(&net_a, url.clone(), &policy_a), endpoint(&net_b, url.clone(), &policy_b))?;
     // Exercise the production selector with observations specific to each active
-    // carrier. The two ends use UDP and TLS on the same relay host and address.
+    // carrier. Both ends use the same TURN hostname, one over UDP and one over TLS.
     let relay_rows = watch::Sender::new(vec![paxri_core::connection::RelayNodeStatus {
         url: url.into(), connected: true,
         checked_at_ms: Some(paxri_core::connection::unix_time_ms()), rtt_ms: Some(55), routes: None,
@@ -550,11 +556,15 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
         wait_path(&main, PathKind::Turn, SETUP),
         wait_path(&peer, PathKind::Turn, SETUP)
     )?;
-    for (session, port) in [(&main, udp_port), (&peer, tls_port)] {
+    for (session, port, peer_ip) in [
+        (&main, udp_port, tls_relay_ip),
+        (&peer, tls_port, Ipv4Addr::LOCALHOST),
+    ] {
         let status = session.status();
         let selected = status.path_candidates.iter().find(|p| p.selected).context("selected TURN route")?;
         let carrier = selected.turn_url.as_ref().context("local TURN carrier")?;
         assert_eq!(paxri_config::nodes::TurnEndpoint::parse(carrier).unwrap().port, port);
+        assert_eq!(selected.address.parse::<SocketAddr>()?.ip(), std::net::IpAddr::V4(peer_ip));
         assert_eq!(Some(&selected.address), status.address.as_ref());
         assert!(status.path_candidates.iter().any(|p| !p.selected && p.kind == PathKind::Relay));
     }

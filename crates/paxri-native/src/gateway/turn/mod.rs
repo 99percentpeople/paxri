@@ -193,7 +193,9 @@ impl Session {
         );
         transport::validate(&allocation, peer).await?;
         let peer_carrier = offer.node.and_then(|(other_host, key)| {
-            (share && host == other_host && local.address.ip() == peer.address.ip() && key.len() == 32)
+            // A single TURN service can allocate on different IPs. The validated
+            // QUIC RTT includes forwarding between those allocations.
+            (share && host == other_host && key.len() == 32)
                 .then(|| other_host + &key)
         });
         let route = self.network.register(self.conn.remote_id(), peer, allocation.endpoint.url(), (host + &carrier, peer_carrier))?;
