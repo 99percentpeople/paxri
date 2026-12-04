@@ -16,6 +16,12 @@ pub enum NetworkAction {
 
 #[derive(Args)]
 pub struct GatewayOptions {
+    /// Run one exec --pipe or connect operation through a temporary gateway
+    #[arg(long, global = true, conflicts_with = "ipc")]
+    pub oneshot: bool,
+    /// Select the temporary gateway's node.toml (device.key is beside it)
+    #[arg(long, global = true, requires = "oneshot", value_name = "FILE")]
+    pub profile: Option<PathBuf>,
     /// Gateway socket path on Unix or local pipe name on Windows
     #[arg(long, global = true)]
     pub ipc: Option<PathBuf>,
@@ -147,7 +153,7 @@ pub enum GatewayAction {
     Restart,
     /// Show whether the selected gateway is running
     Status,
-    /// Read or change startup (manual, gui, login, system)
+    /// Read or change startup (manual, gui, temporary, login, system)
     Startup { mode: Option<Startup> },
 }
 

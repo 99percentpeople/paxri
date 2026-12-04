@@ -34,6 +34,8 @@ pub enum Command {
     Status,
     PeerStatus { peer: String, check: bool },
     WatchPeerConnections,
+    /// The desktop owns this subscription until its last window closes.
+    WatchDesktop,
     ListForwards,
     ManagePeerForward { owner: String, action: PeerForward },
     ReconnectPeer {
@@ -127,6 +129,9 @@ pub struct Request {
     /// Older clients cannot decode a combined protocol in a rule directory.
     #[serde(default)]
     pub dual_forwarding: bool,
+    /// The client can decode the temporary startup policy in status replies.
+    #[serde(default)]
+    pub temporary_startup: bool,
     #[serde(flatten)]
     pub command: Command,
 }
@@ -260,6 +265,9 @@ pub struct RelaySettingsStatus {
 pub struct Status {
     #[serde(default)]
     pub peer_presence: bool,
+    /// The gateway accepts desktop ownership subscriptions.
+    #[serde(default)]
+    pub desktop_lifetime: bool,
     /// The local gateway accepts a protocol field in forwarding rules.
     #[serde(default)]
     pub udp_forwarding: bool,
@@ -342,7 +350,10 @@ fn read_status_gui<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Status {
-    pub fn for_client(mut self, dual_forwarding: bool) -> Self {
+    pub fn for_client(mut self, dual_forwarding: bool, temporary_startup: bool) -> Self {
+        if self.startup == paxri_config::startup::Startup::Temporary && !temporary_startup {
+            self.startup = paxri_config::startup::Startup::Manual;
+        }
         if !dual_forwarding {
             forwarding::omit_dual_rules(&mut self.forwards);
             if let Some(directory) = &mut self.peer_forwards {
@@ -623,7 +634,7 @@ pub async fn receive(socket: &mut Stream) -> Result<Command> {
     Ok(receive_request(socket).await?.command)
 }
 
-pub async fn receive_request(socket: &mut Stream) -> Result<Request> {
+pub async fn receive_request(socket: &mut (impl AsyncRead + Unpin)) -> Result<Request> {
     let req: Request = tokio::time::timeout(DEADLINE, read(socket)).await??;
     ensure!(
         req.version == VERSION,
@@ -633,7 +644,7 @@ pub async fn receive_request(socket: &mut Stream) -> Result<Request> {
     Ok(req)
 }
 
-pub async fn respond<T: Serialize>(socket: &mut Stream, result: Result<T>) -> Result<()> {
+pub async fn respond<T: Serialize>(socket: &mut (impl AsyncWrite + Unpin), result: Result<T>) -> Result<()> {
     let reply = Reply {
         version: VERSION,
         terminal_rejected: result.as_ref().is_err_and(|e| e.is::<terminal::managed::Rejected>()),
@@ -651,13 +662,27 @@ async fn begin<T: DeserializeOwned>(
         let mut stream = connect_local(path)
             .await
             .with_context(|| format!("connect to gateway at {}", path.display()))?;
-        let request = Request { version: VERSION, dual_forwarding: true, command };
-        write(&mut stream, &request).await?;
-        let reply: Reply<T> = read(&mut stream).await?;
-        Ok((stream, reply.into_result(&request.command)?))
+        let reply = handshake(&mut stream, command).await?;
+        Ok((stream, reply))
     })
     .await
     .context("gateway request timed out")?
+}
+
+/// Exchange the versioned management request before upgrading the byte stream.
+pub async fn handshake<T: DeserializeOwned>(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    command: Command,
+) -> Result<T> {
+    let request = Request { version: VERSION, dual_forwarding: true, temporary_startup: true, command };
+    write(stream, &request).await?;
+    let reply: Reply<T> = read(stream).await?;
+    reply.into_result(&request.command)
+}
+
+pub async fn watch_desktop(path: &Path) -> Result<Stream> {
+    let (stream, ()) = begin(path, Command::WatchDesktop, DEADLINE).await?;
+    Ok(stream)
 }
 
 /// The gateway sends a byte on subscription and each time shared peer connections change.
@@ -814,7 +839,7 @@ pub async fn open_pipe(
 /// Bridge an upgraded IPC connection. A zero-length frame closes one direction,
 /// including on Windows named pipes which have no native half-close operation.
 pub async fn bridge(
-    socket: Stream,
+    socket: impl AsyncRead + AsyncWrite + Unpin,
     mut source: impl AsyncRead + Unpin,
     destination: impl AsyncWrite + Unpin,
 ) -> Result<()> {
@@ -887,6 +912,17 @@ mod tests {
             assert_eq!(error.is::<terminal::managed::Rejected>(), rejected);
             assert_eq!(error.to_string(), message);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_status_request_can_read_temporary_profiles() -> Result<()> {
+        let old: Request = serde_json::from_value(serde_json::json!({"version": VERSION, "command": "status"}))?;
+        let status: Status = serde_json::from_value(serde_json::json!({
+            "device_id": "desk", "ticket": "addr", "peers": {}, "forwards": {}, "startup": "temporary",
+        }))?;
+        assert!(!old.temporary_startup);
+        assert_eq!(status.for_client(old.dual_forwarding, old.temporary_startup).startup, paxri_config::startup::Startup::Manual);
         Ok(())
     }
 

@@ -13,7 +13,7 @@ Network settings belong in `[network]` and `[network.turn]`. Existing profiles u
 | `version` | Integer `1` |
 | `device_name` | Display name, defaulting to the computer name |
 | `peers.<alias>.pairing_id` | Approval request ID for pairings established by two gateways with unpair support |
-| `gateway.startup` | `manual`, `gui`, `login`, or `system`. Use the GUI or CLI to also update OS registration |
+| `gateway.startup` | `manual`, `gui`, `temporary`, `login`, or `system`. Use the GUI or CLI to also update OS registration |
 | `gateway.session_keep_alive` | How long hosted terminal sessions survive after their device disconnects: `5m` (default), `30m`, `1h`, `6h`, `24h`, or `forever`. Changes apply to running sessions |
 | `gateway.background_service` | Keep the embedded mobile gateway running in a background foreground service when switching apps or closing the window (default `true`) |
 | `gateway.screen_off_keep_alive` | Hold CPU and low-latency Wi-Fi locks while the embedded mobile gateway runs so screen-off does not drop connections (default `true`) |
@@ -144,6 +144,8 @@ UTF-8 characters and escape sequences may span frames. The CLI uses the host ter
 ## Gateway-managed terminals
 
 A host advertises `managed_terminals` when it can host persistent shells. Type 9 starts with a big-endian u16 length and a JSON request (up to 4 KiB). The request is `"List"`, `{"Create":[key,size]}`, `{"Attach":[key,size]}`, or `{"End":key}`. A key includes a display number and a random 64-bit nonce. The host scopes each lookup to the authenticated initiating endpoint. The response uses the same framing and contains `{"Ok":[keys...]}` or `{"Err":"reason"}`. Only List returns keys.
+
+A user-managed gateway advertises `desktop_lifetime` in local status. An updated desktop sends `watch_desktop` to subscribe to presence and hold the gateway open in temporary mode. A client sends `temporary_startup: true` in the request envelope to receive the new startup value. Older clients see `manual` for that policy. The one-shot stdio entry point uses the same versioned local framing for a single `exec_pipe` or `connect` request. After the reply, it uses the existing pipe-exec frames or length-prefixed TCP chunks with a zero-length frame for half-close.
 
 The local IPC gateway preserves a peer’s definitive terminal rejection in the optional `terminal_rejected` reply field. A desktop viewer ends a rejected attachment and retries transient stream failures. It also recognizes the missing-session reply from older local gateways.
 

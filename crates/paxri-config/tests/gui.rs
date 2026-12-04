@@ -164,12 +164,12 @@ fn gateway_merges_local_preferences_but_detects_external_node_edits() {
     let initial = "# head\nversion = 1";
     fs::write(&file, initial).unwrap();
     set_gui(&file, GuiChange::Scheme(TerminalScheme::Midnight), false).unwrap();
-    set_startup(&file, Startup::Login).unwrap();
+    set_startup(&file, Startup::Temporary).unwrap();
     let merged = save_gateway(&file, initial, format!("{initial}\ndevice_name='Lab'\n")).unwrap();
     let config = parse(&merged).unwrap();
     assert_eq!(config.gui.terminal.scheme, TerminalScheme::Midnight);
     assert_eq!(config.device_name.as_deref(), Some("Lab"));
-    assert_eq!(config.gateway.startup, Startup::Login);
+    assert_eq!(config.gateway.startup, Startup::Temporary);
     let disk_edit = merged.replace("'Lab'", "'Office'");
     fs::write(&file, &disk_edit).unwrap();
     set_gui(&file, GuiChange::BlinkCursor(true), false).unwrap();

@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -8,6 +8,7 @@ use paxri_client::gateway;
 mod copy;
 mod gateway_command;
 mod management;
+mod oneshot;
 mod output;
 mod shell;
 mod status;
@@ -33,6 +34,8 @@ fn main() -> anyhow::Result<()> {
 
 /// Run a command in the calling terminal, forwarding a remote program's exit status.
 fn run(args: Command, options: GatewayOptions) -> Result<()> {
+    anyhow::ensure!(!options.oneshot || matches!(args, Command::Exec { pipe: true, .. } | Command::Connect { .. }),
+        "--oneshot supports exec --pipe and connect");
     if matches!(args, Command::Probe { .. }) {
         return paxri_client::run_sibling("paxri-gateway");
     }
@@ -41,8 +44,7 @@ fn run(args: Command, options: GatewayOptions) -> Result<()> {
         Command::Shell { .. } | Command::Exec { .. } | Command::Connect { .. }
     );
     let runtime = tokio::runtime::Runtime::new()?;
-    let ipc = options.ipc;
-    let result = runtime.block_on(dispatch(args, ipc));
+    let result = runtime.block_on(dispatch(args, options));
     if uses_stdio {
         // A canceled Tokio stdin read may still be blocking on the terminal.
         runtime.shutdown_background();
@@ -54,7 +56,11 @@ fn run(args: Command, options: GatewayOptions) -> Result<()> {
     Ok(())
 }
 
-async fn dispatch(command: Command, selected: Option<PathBuf>) -> Result<u32> {
+async fn dispatch(command: Command, options: GatewayOptions) -> Result<u32> {
+    let selected = options.ipc;
+    if options.oneshot {
+        return oneshot::run(options.profile, command).await;
+    }
     if let Command::Gateway { action, config } = command {
         gateway_command::run(action, selected.as_deref(), config).await?;
         return Ok(0);
@@ -85,7 +91,10 @@ async fn dispatch(command: Command, selected: Option<PathBuf>) -> Result<u32> {
                 | Command::Forward { .. }
         );
     let active = if auto_start {
-        Some(gateway::ensure_running(None, None).await?)
+        match gateway::open_for_command(None, None).await? {
+            Some(status) => Some(status),
+            None => return oneshot::run(None, command).await,
+        }
     } else if discover {
         let found = gateway::discover(None, None).await?;
         if found.is_none() && gateway::is_manual_startup(None) {
@@ -107,17 +116,7 @@ async fn dispatch(command: Command, selected: Option<PathBuf>) -> Result<u32> {
         Command::Cp(args) => return copy::run(args, &ipc).await,
         Command::Shell { peer, options } => return shell::run(&ipc, peer, None, options).await,
         Command::Exec { peer, script, argv, pipe } => {
-            use paxri_control::terminal::exec::Invocation;
-            let command = match script {
-                Some(script) => Invocation::Shell { script },
-                None => {
-                    let mut args = argv.into_iter();
-                    Invocation::Program {
-                        program: args.next().context("missing remote program")?,
-                        args: args.collect(),
-                    }
-                }
-            };
+            let command = invocation(script, argv)?;
             if pipe {
                 return shell::pipe(&ipc, peer, command).await;
             }
@@ -168,6 +167,17 @@ async fn dispatch(command: Command, selected: Option<PathBuf>) -> Result<u32> {
         Command::Probe { .. } => unreachable!(),
     }
     Ok(0)
+}
+
+fn invocation(script: Option<String>, argv: Vec<String>) -> Result<paxri_control::terminal::exec::Invocation> {
+    use paxri_control::terminal::exec::Invocation;
+    Ok(match script {
+        Some(script) => Invocation::Shell { script },
+        None => {
+            let mut args = argv.into_iter();
+            Invocation::Program { program: args.next().context("missing remote program")?, args: args.collect() }
+        }
+    })
 }
 
 async fn connect_stdio(ipc: &Path, peer: String, target: String) -> Result<()> {

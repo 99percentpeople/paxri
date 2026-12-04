@@ -95,7 +95,7 @@ pub fn profile_path(path: Option<PathBuf>) -> Result<PathBuf> {
     )?)
 }
 
-fn gateway_exe() -> Result<PathBuf> {
+pub fn gateway_exe() -> Result<PathBuf> {
     crate::sibling_exe("paxri-gateway")
 }
 
@@ -313,6 +313,8 @@ pub async fn apply(
             }
         }
         Action::Startup { mode: Some(mode) } => {
+            ensure!(mode != Startup::Temporary || current.as_ref().is_none_or(|s| s.desktop_lifetime),
+                "Update the running gateway before selecting temporary startup");
             let target = ipc
                 .map(Path::to_owned)
                 .or_else(paxri_control::ipc_from_env);
@@ -347,14 +349,19 @@ pub async fn open(ipc: Option<&Path>, config: Option<PathBuf>) -> Result<Option<
     apply(Action::Start, ipc, Some(config)).await
 }
 
-/// Ensure a local gateway is running for CLI commands. Honors `gateway.startup = "manual"`
-/// by refusing to auto-launch and returning an actionable message instead.
-pub async fn ensure_running(ipc: Option<&Path>, config: Option<PathBuf>) -> Result<Status> {
-    match open(ipc, config).await? {
-        Some(status) => Ok(status),
-        None => bail!(
+/// Use an existing gateway first. A stopped temporary profile gives the command
+/// ownership of its own stdio gateway and never starts a resident process here.
+pub async fn open_for_command(ipc: Option<&Path>, config: Option<PathBuf>) -> Result<Option<Status>> {
+    if let Some(active) = discover(ipc, config.as_deref()).await? {
+        return Ok(Some(active));
+    }
+    let config = profile_path(config)?;
+    match file::startup(&config)? {
+        Startup::Temporary => Ok(None),
+        Startup::Manual => bail!(
             "Gateway is not running (startup is set to manual). Run `paxri gateway start` first."
         ),
+        _ => apply(Action::Start, ipc, Some(config)).await,
     }
 }
 
@@ -376,7 +383,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn ensure_running_rejects_auto_start_when_startup_is_manual() -> Result<()> {
+    async fn cli_rejects_auto_start_when_startup_is_manual() -> Result<()> {
         let dir = tempfile::Builder::new().prefix("paxri-cli-manual-").tempdir()?;
         let config = dir.path().join("node.toml");
         fs::write(&config, "version = 1\n[gateway]\nstartup = \"manual\"\n")?;
@@ -386,7 +393,7 @@ mod tests {
         let ipc = PathBuf::from(format!("paxri-test-{}", dir.path().file_name().unwrap().to_string_lossy()));
 
         assert!(is_manual_startup(Some(config.clone())));
-        let error = ensure_running(Some(&ipc), Some(config)).await.unwrap_err();
+        let error = open_for_command(Some(&ipc), Some(config)).await.unwrap_err();
         let message = error.to_string();
         assert!(
             message.contains("startup is set to manual")

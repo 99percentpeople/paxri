@@ -47,7 +47,7 @@ pub async fn bind_probe_with_directory(
     if let Some(pool) = &mut relays {
         pool.rank().await;
     }
-    let mut builder = builder(key, config, false, relays.as_ref());
+    let mut builder = builder(key, config, Discovery::Disabled, relays.as_ref());
     if relay_only {
         builder = builder.clear_ip_transports();
     }
@@ -78,16 +78,26 @@ fn mapping_protocols(upnp: bool) -> portmapper::Config {
     portmapper::Config { enable_upnp: upnp, ..Default::default() }
 }
 
+#[derive(Clone, Copy)]
+enum Discovery {
+    Disabled,
+    Resolve,
+    PublishAndResolve,
+}
+
 fn builder(
     key: SecretKey,
     config: &Native,
-    discovery: bool,
+    discovery: Discovery,
     relays: Option<&relay::RelayPool>,
 ) -> iroh::endpoint::Builder {
-    let preset = if discovery && config.relay_url.is_none() && relays.is_some_and(relay::RelayPool::uses_public_relay) {
-        Endpoint::builder(presets::N0)
-    } else {
-        Endpoint::builder(presets::Minimal)
+    let public = config.relay_url.is_none() && relays.is_some_and(relay::RelayPool::uses_public_relay);
+    let preset = match discovery {
+        Discovery::PublishAndResolve if public => Endpoint::builder(presets::N0),
+        Discovery::Resolve if public => Endpoint::builder(presets::Minimal)
+            .address_lookup(iroh::address_lookup::PkarrResolver::n0_dns())
+            .address_lookup(iroh::address_lookup::DnsAddressLookup::n0_dns()),
+        _ => Endpoint::builder(presets::Minimal),
     };
     let builder = preset.relay_mode(relays.map_or(RelayMode::Disabled, relay::RelayPool::mode));
     let builder = match relays {

@@ -342,8 +342,8 @@ sys.exit(37)
     print("Native PTYs passed detach, replay, shell state, peer reconnect, explicit end and process cleanup checks.")
 
 
-def check_pipe(cli, ipc):
-    cmd = [cli, "--ipc", ipc("client"), "exec", "--pipe", "host"]
+def check_pipe(client):
+    cmd = [*client, "exec", "--pipe", "host"]
     payload = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4097
     errors = bytes(reversed(range(256))) * 351
     program = """
@@ -1408,6 +1408,7 @@ def main():
     parser.add_argument("--native-terminal", action="store_true", help="exercise a native PTY between two local Linux gateways")
     parser.add_argument("--terminal-forwarding", action="store_true", help="test CLI reattachment, native X11 windows and SSH agent signatures on Linux")
     parser.add_argument("--session-tools", action="store_true", help="check the tool environment between two unprivileged gateways")
+    parser.add_argument("--oneshot", action="store_true", help="exercise temporary gateways over stdio")
     parser.add_argument("--pipe-exec", action="store_true", help="check binary command I/O between two unprivileged gateways")
     parser.add_argument("--file-copy", action="store_true", help="copy files and directories between two isolated gateways")
     parser.add_argument("--forwarding", action="store_true", help="exercise shared forwarding and management from both endpoints")
@@ -1465,7 +1466,7 @@ def main():
 
         keys = {node: call(node, "identity", str(root / (node + ".key"))) for node in ("client", "host")}
 
-        def start(node):
+        def start(node, key=None):
             log = stack.enter_context((root / (node + ".log")).open("a+", encoding="utf-8"))
             env = None
             if args.native_terminal or args.terminal_forwarding:
@@ -1474,7 +1475,7 @@ def main():
                 for name in ("SSH_AUTH_SOCK", "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"):
                     env.pop(name, None)
             process = subprocess.Popen([gateway, "--no-relay", "--config", str(root / (node + ".toml")),
-                                        "--key", str(root / (node + ".key")), "--ipc", ipc(node)], stderr=log, env=env)
+                                        "--key", str(key or root / (node + ".key")), "--ipc", ipc(node)], stderr=log, env=env)
 
             def stop():
                 if process.poll() is None:
@@ -1525,6 +1526,48 @@ ticket="{ticket}"
 '''
         if args.terminal_forwarding:
             client_config += "\n[gui.controls]\nssh_agent_forwarding=true\n"
+        if args.oneshot:
+            profile = root / "client.toml"
+            profile.write_text(client_config + '\n[gateway]\nstartup="temporary"\n[network]\nrelay_urls=[]\ndirectory_urls=[]\n')
+            key = root / "device.key"
+            (root / "client.key").rename(key)
+            temporary = [cli, "--oneshot", "--profile", str(profile)]
+            check_pipe(temporary)
+            data = bytes(range(256)) * 1024
+            echo = subprocess.run([*temporary, "connect", "host", str(target.server_address[1])],
+                                  input=data, capture_output=True, timeout=20)
+            assert echo.returncode == 0 and echo.stdout == b"ready\n" + data[::-1], echo.stderr
+            for _ in range(6):
+                finish_first.received.clear()
+                asyncio.run(check_remote_eof([*temporary, "connect", keys["host"][:8], str(finish_first.server_address[1])]))
+                assert finish_first.received.wait(5), "one-shot exit lost bytes sent after remote FIN"
+            # Exercise automatic selection with an isolated default user profile and socket.
+            if sys.platform.startswith("linux") and not Path("/run/paxri/gateway.sock").exists():
+                user = root / "paxri"
+                user.mkdir()
+                shutil.copyfile(profile, user / "node.toml")
+                os.link(key, user / "device.key")
+                env = {**os.environ, "XDG_CONFIG_HOME": str(root), "XDG_RUNTIME_DIR": str(root)}
+                env.pop("PAXRI_IPC", None)
+                def auto():
+                    return subprocess.run([cli, "exec", "--pipe", "host", "--", sys.executable, "-c", "print(42)"],
+                                          env=env, capture_output=True, timeout=30)
+                result = auto()
+                assert result.returncode == 0 and result.stdout.strip() == b"42", result
+                assert not (root / ".paxri" / "gateway.sock").exists()
+                # A live GUI gateway is also available to normal CLI commands.
+                subprocess.run([cli, "gateway", "start"], env=env, check=True, capture_output=True, timeout=40)
+                try:
+                    result = auto()
+                    assert result.returncode == 0 and result.stdout.strip() == b"42", result
+                finally:
+                    subprocess.run([cli, "gateway", "stop"], env=env, check=True, capture_output=True, timeout=20)
+            # A forced one-shot command cannot steal an externally managed gateway's identity.
+            start("client", key=key)
+            conflict = subprocess.run([*temporary, "connect", "host", "22"], capture_output=True, timeout=8)
+            assert conflict.returncode and b"Another gateway is using this device key" in conflict.stderr, conflict
+            print("PASS: temporary TCP half-close, short device ID, identity exclusion and reuse")
+            return
         (root / "client.toml").write_text(client_config)
         direct, status = start("client")
         assert not status["forwards"] and not host["forwards"]
@@ -1539,7 +1582,7 @@ ticket="{ticket}"
             return check_session_tools(root, keys, call, cli)
         if args.pipe_exec:
             wait("client", lambda s: s["peer_connections"].get("host"))
-            return check_pipe(cli, ipc)
+            return check_pipe([cli, "--ipc", ipc("client")])
         if args.file_copy:
             return check_file_copy(root, cli, ipc, keys["host"][:8])
         command = [cli, "--ipc", ipc("client"), "connect", "host"]

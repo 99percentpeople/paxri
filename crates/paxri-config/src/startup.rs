@@ -117,17 +117,19 @@ pub enum Startup {
     Manual,
     #[default]
     Gui,
+    Temporary,
     Login,
     System,
 }
 
 impl Startup {
-    pub const ALL: [Self; 4] = [Self::Manual, Self::Gui, Self::Login, Self::System];
+    pub const ALL: [Self; 5] = [Self::Manual, Self::Gui, Self::Temporary, Self::Login, Self::System];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Manual => "manual",
             Self::Gui => "gui",
+            Self::Temporary => "temporary",
             Self::Login => "login",
             Self::System => "system",
         }
@@ -137,6 +139,7 @@ impl Startup {
         match self {
             Self::Manual => "Manually",
             Self::Gui => "When the app opens",
+            Self::Temporary => "While the app is open",
             Self::Login => "At sign-in",
             Self::System => "At system startup",
         }
@@ -150,6 +153,6 @@ impl std::str::FromStr for Startup {
         Self::ALL
             .into_iter()
             .find(|s| s.as_str() == value)
-            .ok_or("choose manual, gui, login or system")
+            .ok_or("choose manual, gui, temporary, login or system")
     }
 }

@@ -37,7 +37,7 @@ Keep the gateway account’s configuration directory on persistent storage so th
 
 ## Desktop and per-user gateway
 
-Extract the complete archive. On Windows double-click `paxri-gui.exe`. On macOS open `paxri.app`. The macOS application is ad-hoc signed and distributed outside the App Store. On Linux run `bin/paxri-gui` in a graphical session. The GUI starts a per-user gateway if needed. Closing it leaves that gateway running. Keep the CLI, GUI, and gateway together so the clients can find the gateway executable.
+Extract the complete archive. On Windows double-click `paxri-gui.exe`. On macOS open `paxri.app`. The macOS application is ad-hoc signed and distributed outside the App Store. On Linux run `bin/paxri-gui` in a graphical session. The GUI starts a per-user gateway if needed. The default startup policy keeps it running after the desktop closes. Keep the CLI, GUI, and gateway together so the clients can find the gateway executable.
 
 For a headless per-user installation, run `paxri gateway start`. Use `gateway status`, `stop`, or `restart` to manage it. Commands below assume the directory containing the binaries is on PATH. In PowerShell you can use `.\paxri.exe` in the extracted directory. In a Unix archive you can use `./bin/paxri`.
 
@@ -52,8 +52,11 @@ paxri gateway startup gui
 | --- | --- |
 | `manual` | Start explicitly with `paxri gateway start` or from the desktop; CLI commands exit with a reminder when stopped |
 | `gui` | Start on demand when the desktop app opens or a CLI command runs, the default |
+| `temporary` | **While the app is open** runs the full gateway until the last desktop exits. With the desktop closed, `exec --pipe` and `connect` start a gateway for one command |
 | `login` | Start when the current user signs in |
 | `system` | Start at boot with the configured user identity and OS registration privileges |
+
+For a script, run `paxri --oneshot exec --pipe PEER -- PROGRAM` or `paxri --oneshot connect PEER TARGET`. Add `--profile FILE` to select a paired profile with its own sibling `device.key`. Keep the gateway executable beside the CLI. The child communicates over stdin and stdout. A busy key reports an error, including when another one-shot command owns it. For concurrent commands, open the desktop or use a resident gateway. Pair a new device through the desktop or a resident gateway first.
 
 In desktop settings, switches and selections save as soon as you change them. The device name saves when you press Enter or leave the field. Network server selections save when you toggle a suggestion, remove a tag or add a custom URL. You can rename the device while its gateway is stopped. The gateway uses the saved name the next time it starts. Clear the device name to use the computer name. Choose **Reset** in the relay dropdown to restore automatic selection.
 

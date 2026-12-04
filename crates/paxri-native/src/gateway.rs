@@ -304,8 +304,34 @@ pub async fn start(
     profile: &Path,
     config: Arc<Config>,
     no_relay: bool,
-    mut capabilities: DeviceCapabilities,
+    capabilities: DeviceCapabilities,
     incoming: mpsc::Sender<pairing::Incoming>,
+    streams: mpsc::Sender<IncomingStream<NativeSession>>,
+    peer_addresses: mpsc::Sender<EndpointTicket>,
+) -> Result<(NativeTransport, Router, Option<LanMapping>)> {
+    start_transport(key, profile, config, no_relay, capabilities, Some(incoming), streams, peer_addresses).await
+}
+
+/// Dial a paired device without registering incoming protocols or hosting application streams.
+pub async fn start_outgoing(
+    key: SecretKey,
+    profile: &Path,
+    config: Arc<Config>,
+) -> Result<(NativeTransport, Router, Option<LanMapping>)> {
+    let (streams, mut requests) = mpsc::channel(1);
+    // The connection driver observes receiver closure as gateway shutdown.
+    tokio::spawn(async move { while requests.recv().await.is_some() {} });
+    let capabilities = DeviceCapabilities { forward_rules: Some(false), ..Default::default() };
+    start_transport(key, profile, config, false, capabilities, None, streams, mpsc::channel(1).0).await
+}
+
+async fn start_transport(
+    key: SecretKey,
+    profile: &Path,
+    config: Arc<Config>,
+    no_relay: bool,
+    mut capabilities: DeviceCapabilities,
+    incoming: Option<mpsc::Sender<pairing::Incoming>>,
     streams: mpsc::Sender<IncomingStream<NativeSession>>,
     peer_addresses: mpsc::Sender<EndpointTicket>,
 ) -> Result<(NativeTransport, Router, Option<LanMapping>)> {
@@ -328,7 +354,7 @@ pub async fn start(
         peers.insert(name.clone(), address);
     }
     // Reusing the LAN socket port also keeps a router mapping useful across gateway restarts.
-    let reuse_ports = no_relay || config.native.allow_proxy_bypass;
+    let reuse_ports = incoming.is_some() && (no_relay || config.native.allow_proxy_bypass);
     let saved = if reuse_ports {
         let path = profile.to_owned();
         tokio::task::spawn_blocking(move || paxri_config::file::local_address_hint(&path))
@@ -347,8 +373,8 @@ pub async fn start(
     capabilities.turn_local = turn.is_some();
     capabilities.turn_issuer = false;
     let bind = |reuse_saved: bool| -> Result<_> {
-        let mut builder =
-            crate::builder(key.clone(), &config.native, true, relays.as_ref());
+        let discovery = if incoming.is_some() { crate::Discovery::PublishAndResolve } else { crate::Discovery::Resolve };
+        let mut builder = crate::builder(key.clone(), &config.native, discovery, relays.as_ref());
         if let Some(network) = &turn {
             builder = builder.add_custom_transport(Arc::new(network.clone()))
                 .default_selector_with_custom_relay(turn::ID);
@@ -400,11 +426,13 @@ pub async fn start(
         turn,
         direct,
     ));
-    let router = Router::builder(endpoint.clone())
-        .accept(pairing::PROTOCOL, pairing::PairingHandler::new(incoming))
-        .accept(PROTOCOL, connections.clone())
-        .accept(connections::BULK_PROTOCOL, connections.clone())
-        .spawn();
+    let mut router = Router::builder(endpoint.clone());
+    if let Some(incoming) = incoming {
+        router = router.accept(pairing::PROTOCOL, pairing::PairingHandler::new(incoming))
+            .accept(PROTOCOL, connections.clone())
+            .accept(connections::BULK_PROTOCOL, connections.clone());
+    }
+    let router = router.spawn();
     Ok((
         NativeTransport {
             presence_refresh: Default::default(),

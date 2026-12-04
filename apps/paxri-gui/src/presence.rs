@@ -25,8 +25,14 @@ impl Dashboard {
         }
         let (notify, events) = async_channel::bounded(1);
         let path = address.clone();
+        let desktop_lifetime = status.desktop_lifetime;
         self.runtime.spawn(async move {
-            let Ok(mut stream) = paxri_control::watch_peer_connections(&path).await else {
+            let subscription = if desktop_lifetime {
+                paxri_control::watch_desktop(&path).await
+            } else {
+                paxri_control::watch_peer_connections(&path).await
+            };
+            let Ok(mut stream) = subscription else {
                 return;
             };
             loop {

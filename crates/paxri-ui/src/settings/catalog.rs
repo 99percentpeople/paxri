@@ -56,8 +56,8 @@ pub const DEVICE_NAME: SettingSpec = SettingSpec::new(
 pub const STARTUP: SettingSpec = SettingSpec::new(
     "startup",
     "Startup behavior",
-    "Choose when the gateway starts on this computer.",
-    "manual gui login system boot sign-in",
+    "Choose when the gateway starts. Select “While the app is open” to stop it when the last desktop window closes.",
+    "manual gui temporary login system boot sign-in",
 );
 pub const SESSION_KEEP_ALIVE: SettingSpec = SettingSpec::new(
     "session_keep_alive",

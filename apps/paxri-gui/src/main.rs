@@ -283,9 +283,11 @@ impl Dashboard {
                     return state(gateway::open(selected.as_deref(), selected_config).await?);
                 }
                 Operation::Manage(action) => {
-                    return state(
-                        gateway::apply(action, selected.as_deref(), offline_path.clone()).await?,
-                    );
+                    let active = gateway::apply(action, selected.as_deref(), offline_path.clone()).await?;
+                    if active.is_none() && matches!(action, GatewayAction::Startup { mode: Some(Startup::Temporary) }) {
+                        return state(gateway::open(selected.as_deref(), offline_path.clone()).await?);
+                    }
+                    return state(active);
                 }
             };
             enum Edit {
@@ -638,6 +640,7 @@ fn main() -> anyhow::Result<()> {
         return paxri_client::run_sibling("paxri");
     }
 
+    anyhow::ensure!(!options.gateway.oneshot, "--oneshot requires exec --pipe or connect");
     #[cfg(windows)]
     release_launch_console();
     let runtime = tokio::runtime::Runtime::new().context("create desktop IPC runtime")?;

@@ -11,6 +11,7 @@ use paxri_core::reverse::PortListeners;
 mod account;
 mod pairing;
 mod probe;
+mod temporary;
 mod forward_management;
 mod forward_listener;
 use forward_listener::LocalListener;
@@ -27,7 +28,14 @@ use reverse::{BindingState, RemoteForward, Routes};
 const STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Subcommand)]
-enum Diagnostic {
+enum GatewayCommand {
+    /// Serve one outgoing exec --pipe or connect request on stdin/stdout
+    Stdio {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+    },
     /// Test an authenticated native connection in the foreground
     Probe {
         #[command(subcommand)]
@@ -96,6 +104,7 @@ impl Listener {
 }
 
 struct Gateway {
+    desktops: tokio::sync::watch::Sender<temporary::Lifetime>,
     active_native: paxri_config::Native,
     user_managed: bool,
     pairing: pairing::Pairings,
@@ -568,6 +577,9 @@ impl Gateway {
             .flatten();
         let mut gateway = gateway.lock().await;
         let renewal = gateway.renew_pairing_code();
+        if let Some(local) = &local {
+            gateway.desktops.send_if_modified(|state| state.set_startup(local.gateway.startup));
+        }
         let mut status = gateway.status_with_local(local);
         if let Err(error) = renewal {
             status.pairing.message = Some(format!("Pairing code unavailable: {error:#}"));
@@ -581,6 +593,7 @@ impl Gateway {
         let native = local.as_ref().map_or(&config.native, |p| &p.native);
         Status {
             peer_presence: true,
+            desktop_lifetime: self.user_managed,
             udp_forwarding: true,
             dual_forwarding: true,
             adaptive_proxy_bypass: true,
@@ -732,7 +745,7 @@ async fn handle_client(
         Err(e) => return paxri_control::respond::<()>(&mut socket, Err(e)).await,
     };
     let respond_status = async |socket: &mut ControlStream, result: Result<Status>| {
-        paxri_control::respond(socket, result.map(|s| s.for_client(request.dual_forwarding))).await
+        paxri_control::respond(socket, result.map(|s| s.for_client(request.dual_forwarding, request.temporary_startup))).await
     };
     let mut command = request.command;
     // Resolve only outgoing local requests. Transport authentication and incoming
@@ -796,7 +809,7 @@ async fn handle_client(
             };
             paxri_control::respond(&mut socket, snapshot).await
         }
-        Command::WatchPeerConnections => {
+        Command::WatchPeerConnections | Command::WatchDesktop => {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let state = gateway.lock().await;
             let mut changes = state.transport.subscribe_peer_changes();
@@ -805,12 +818,18 @@ async fn handle_client(
             let mut directory = state.transport.directory.subscribe();
             let mut info = state.transport.subscribe_device_info();
             let mut config = state.transport.subscribe_config();
-            let subscription = state.streams.clone().try_acquire_owned();
+            let desktop = matches!(command, Command::WatchDesktop).then(|| state.desktops.clone());
+            let subscription = if desktop.is_some() {
+                Ok(management_slot)
+            } else {
+                drop(management_slot);
+                state.streams.clone().try_acquire_owned()
+            };
             drop(state);
             let Ok(_subscription) = subscription else {
                 return paxri_control::respond::<()>(&mut socket, Err(anyhow::anyhow!("gateway stream limit reached"))).await;
             };
-            drop(management_slot);
+            let _desktop = desktop.map(temporary::Desktop::attach);
             paxri_control::respond(&mut socket, Ok(())).await?;
             let (mut reader, mut writer) = tokio::io::split(socket);
             tokio::select! {
@@ -1146,26 +1165,10 @@ async fn run(
     let profile = std::path::absolute(&options.config)?;
     let profile_dir = profile.parent().context("Missing profile directory")?;
     let tools = terminal::SessionTools::new(path.clone(), profile_dir);
-    let _profile_lock = if options.user_managed {
-        let parent = options
-            .config
-            .parent()
-            .context("Missing profile directory")?;
-        std::fs::create_dir_all(parent)?;
-        let mut name = options.key.as_os_str().to_owned();
-        name.push(".gateway.lock");
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(name)?;
-        lock.try_lock()
-            .context("Another background gateway is using this device key")?;
+    if options.user_managed {
+        std::fs::create_dir_all(profile_dir)?;
         paxri_config::file::init(&options.config)?;
-        Some(lock)
-    } else {
-        None
-    };
+    }
     let (text, config) = paxri_config::file::read_gateway(&options.config)?;
     let config = Arc::new(config);
     let key = if options.user_managed {
@@ -1173,6 +1176,7 @@ async fn run(
     } else {
         paxri_native::identity::load(&options.key)?
     };
+    let _profile_lock = temporary::lock_identity(&options.key)?;
     let (pair_tx, mut pair_requests) = tokio::sync::mpsc::channel(16);
     let (stream_tx, stream_rx) = tokio::sync::mpsc::channel(64);
     let (address_tx, mut peer_addresses) = tokio::sync::mpsc::channel(32);
@@ -1194,7 +1198,11 @@ async fn run(
     let mut peer_changes = transport.subscribe_peer_changes();
     peer_changes.mark_changed();
     let mut device_info = transport.subscribe_device_info();
+    let (desktops, owners) = tokio::sync::watch::channel(temporary::Lifetime::new(config.gateway.startup));
+    let desktop_closed = temporary::last_desktop_closed(owners);
+    tokio::pin!(desktop_closed);
     let gateway = Arc::new(Mutex::new(Gateway {
+        desktops,
         active_native: config.native.clone(),
         user_managed: options.user_managed,
         pairing: Default::default(),
@@ -1292,6 +1300,7 @@ async fn run(
     let (result, reply) = loop {
         tokio::select! {
             result = &mut stop => break (result, None),
+            () = &mut desktop_closed, if options.user_managed => break (Ok(()), None),
             Some(client) = requests.recv(), if shutdown.is_some() => break (Ok(()), Some(client)),
             Some(request) = pair_requests.recv() => {
                 use paxri_native::gateway::pairing::Incoming;
@@ -1374,12 +1383,20 @@ fn main() -> Result<()> {
             .with_ansi(false)
             .try_init();
     }
-    let mut matches = Diagnostic::augment_subcommands(Options::command())
+    let mut matches = GatewayCommand::augment_subcommands(Options::command())
         .subcommand_negates_reqs(true)
         .get_matches();
     if matches.subcommand().is_some() {
-        let Diagnostic::Probe { command } = Diagnostic::from_arg_matches_mut(&mut matches)?;
-        return tokio::runtime::Runtime::new()?.block_on(probe::run(command));
+        let runtime = tokio::runtime::Runtime::new()?;
+        return match GatewayCommand::from_arg_matches_mut(&mut matches)? {
+            GatewayCommand::Probe { command } => runtime.block_on(probe::run(command)),
+            GatewayCommand::Stdio { config, key } => {
+                let result = runtime.block_on(temporary::serve(&config, &key));
+                // A canceled read from Tokio stdin may still be blocking on its OS thread.
+                runtime.shutdown_background();
+                result
+            }
+        };
     }
     let options = Options::from_arg_matches_mut(&mut matches)?;
     #[cfg(windows)]

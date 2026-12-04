@@ -76,6 +76,16 @@ pub struct NativeStream {
     kind: StreamKind,
     bulk: Option<bulk::Lease>,
 }
+impl NativeStream {
+    /// Wait for all transmitted bytes and the FIN before retiring a one-shot endpoint.
+    pub async fn wait_for_delivery(&self) -> Result<()> {
+        let stopped = timeout(CONNECT_TIMEOUT, self.io.writer().stopped())
+            .await.context("Timed out waiting for the peer to acknowledge the TCP stream")??;
+        anyhow::ensure!(stopped.is_none(), "The peer stopped reading the TCP stream");
+        Ok(())
+    }
+}
+
 impl Drop for NativeStream {
     fn drop(&mut self) {
         if self.bulk.is_some() { return; }
@@ -765,11 +775,13 @@ impl Connections {
             old.conn.close(0u32.into(), b"replaced session")
         }
         drop(grants);
-        super::addresses::exchange(
-            self.endpoint.clone(),
-            session.conn.clone(),
-            self.peer_addresses.clone(),
-        );
+        // A dial-only gateway has no address receiver. Its ephemeral socket must
+        // not replace the peer's saved address for the resident gateway.
+        if !self.peer_addresses.is_closed() {
+            super::addresses::exchange(
+                self.endpoint.clone(), session.conn.clone(), self.peer_addresses.clone(),
+            );
+        }
         let incoming = self.incoming.clone();
         let headers = self.headers.clone();
         let changes = self.changes.clone();

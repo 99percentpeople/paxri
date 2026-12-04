@@ -28,6 +28,10 @@ pub(super) fn terminal_size() -> Option<Size> {
 
 pub async fn pipe(ipc: &Path, peer: String, invocation: Invocation) -> Result<u32> {
     let stream = paxri_control::open_pipe(ipc, peer, invocation).await?;
+    pipe_io(stream).await
+}
+
+pub(super) async fn pipe_io(stream: impl tokio::io::AsyncRead + AsyncWrite + Unpin) -> Result<u32> {
     let stdout: Box<dyn AsyncWrite + Unpin> = if std::io::stdout().is_terminal() {
         Box::new(tokio::io::stdout())
     } else {
