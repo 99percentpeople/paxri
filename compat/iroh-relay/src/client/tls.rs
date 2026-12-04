@@ -34,6 +34,7 @@ pub(super) struct MaybeTlsStreamBuilder {
     url: Url,
     dns_resolver: DnsResolver,
     proxy_url: Option<Url>,
+    pub(super) proxy_authorization: Option<http::HeaderValue>,
     prefer_ipv6: bool,
     interface: Option<Arc<dyn DialInterface>>,
     tls_config: rustls::ClientConfig,
@@ -49,6 +50,7 @@ impl MaybeTlsStreamBuilder {
             url,
             dns_resolver,
             proxy_url: None,
+            proxy_authorization: None,
             prefer_ipv6: false,
             interface: None,
             tls_config,
@@ -143,7 +145,7 @@ impl MaybeTlsStreamBuilder {
         tls_connector: &tokio_rustls::TlsConnector,
     ) -> Result<util::Chain<std::io::Cursor<Bytes>, MaybeTlsStream<tokio::net::TcpStream>>, DialError>
     {
-        debug!(%self.url, %proxy_url, "dial url via proxy");
+        debug!(target = %self.url, proxy_host = ?proxy_url.host_str(), "dial url via proxy");
 
         let tcp_stream =
             dial_happy_eyeballs(&self.dns_resolver, &proxy_url, self.prefer_ipv6, None)
@@ -189,7 +191,9 @@ impl MaybeTlsStreamBuilder {
             .method("CONNECT")
             .header("Host", target_host)
             .header("Proxy-Connection", "Keep-Alive");
-        if !proxy_url.username().is_empty() {
+        if let Some(auth) = &self.proxy_authorization {
+            req_builder = req_builder.header("Proxy-Authorization", auth);
+        } else if !proxy_url.username().is_empty() {
             // Passthrough authorization
             // https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Proxy-Authorization
             debug!(
@@ -207,7 +211,7 @@ impl MaybeTlsStreamBuilder {
             .body(Empty::<Bytes>::new())
             .expect("fixed config");
 
-        debug!("Sending proxy request: {:?}", req);
+        debug!("Sending proxy CONNECT request");
 
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await

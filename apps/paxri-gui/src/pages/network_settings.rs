@@ -82,6 +82,7 @@ impl Dashboard {
         if legacy.is_some() {
             group.notice = Some(notice.into_any_element());
         }
+        let bypass_supported = self.status.as_ref().is_none_or(|s| s.adaptive_proxy_bypass);
         for (spec, enabled, change) in [
             (
                 catalog::UPNP,
@@ -89,15 +90,15 @@ impl Dashboard {
                 NativeChange::Upnp as fn(bool) -> NativeChange,
             ),
             (
-                catalog::LAN_MAPPING,
-                settings.lan_port_mapping,
-                NativeChange::LanPortMapping,
+                catalog::PROXY_BYPASS,
+                settings.allow_proxy_bypass,
+                NativeChange::AllowProxyBypass,
             ),
         ] {
             let control = ui.setting_toggle(
                 spec.key,
                 enabled,
-                legacy.is_none(),
+                legacy.is_none() && (spec.key != catalog::PROXY_BYPASS.key || bypass_supported),
                 cx.listener(move |v, on, _, cx| {
                     v.send(
                         Command::SetNative {
@@ -107,6 +108,9 @@ impl Dashboard {
                     );
                 }),
             );
+            let spec = if spec.key == catalog::PROXY_BYPASS.key && !bypass_supported {
+                spec.description("Update the gateway to compare proxy and direct paths.")
+            } else { spec };
             group.setting(spec, control);
         }
 

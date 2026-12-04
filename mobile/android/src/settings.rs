@@ -426,7 +426,7 @@ impl Mobile {
                 network.setting(spec, div()).details = Some(editor.clone().into_any_element());
             }
             for (spec, value, change) in [
-                (catalog::LAN_MAPPING, self.saved_native.lan_port_mapping, NativeChange::LanPortMapping as fn(bool) -> NativeChange),
+                (catalog::PROXY_BYPASS, self.saved_native.allow_proxy_bypass, NativeChange::AllowProxyBypass as fn(bool) -> NativeChange),
                 (catalog::TURN_ENABLED, self.saved_native.turn.enabled, NativeChange::TurnEnabled),
             ] {
                 let view = cx.entity().downgrade();

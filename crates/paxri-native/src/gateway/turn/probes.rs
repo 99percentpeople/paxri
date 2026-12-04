@@ -1,6 +1,8 @@
 //! Local TURN carrier RTTs. A Binding request uses the selected socket without creating an allocation.
 use super::{Network, allocation::Servers, credentials::Credentials};
 use anyhow::Result;
+use crate::gateway::egress::Routes;
+use iroh_relay::client::InterfaceWatch;
 use futures_util::{StreamExt, stream};
 use iroh::{Endpoint, Watcher};
 use paxri_config::nodes::TurnEndpoint;
@@ -34,8 +36,7 @@ impl Network {
 impl Servers {
     async fn monitor(&self, endpoint: &Endpoint) {
         let mut directory = self.directory.clone().filter(|_| self.urls.is_none());
-        let mut interface = self.interface.clone();
-        interface.current();
+        let mut interfaces = self.routes.changes();
         let mut networks = endpoint.watch_network_interfaces();
         networks.get();
         let mut reset = true;
@@ -67,14 +68,15 @@ impl Servers {
             let round = async {
                 let mut probes = stream::iter(endpoints)
                     .map(|ep| async move {
-                        let rtt_ms = timeout(PROBE_TIMEOUT, self.measure(&ep))
-                            .await
-                            .ok()
-                            .and_then(Result::ok);
+                        let rtt_ms = self.routes.measure(&ep.url(), |route| {
+                            let sample = self.measure_on(&ep, route);
+                            async move { timeout(PROBE_TIMEOUT, sample).await.ok()?.ok() }
+                        }).await.map(|rtt| rtt.as_millis() as u64);
                         (
                             ep.url(),
                             TurnProbe {
                                 checked_at_ms: Some(unix_time_ms()),
+                                routes: self.routes.rtts(&ep.url()),
                                 rtt_ms,
                             },
                         )
@@ -97,7 +99,7 @@ impl Servers {
             // Cancel in-flight probes when their interface or candidate list is superseded.
             reset = tokio::select! {
                 _ = round => false,
-                _ = interface.changed() => true,
+                _ = Routes::changed(&mut interfaces) => true,
                 update = networks.updated() => { if update.is_err() { return; } true },
                 updated = async {
                     match &mut directory {
@@ -109,8 +111,13 @@ impl Servers {
         }
     }
 
-    pub(super) async fn measure(&self, ep: &TurnEndpoint) -> Result<u64> {
-        let (client, _) = self.open_client(ep, Credentials::default()).await?;
+    #[cfg(test)]
+    pub(super) async fn measure(&self, ep: &TurnEndpoint) -> Result<Duration> {
+        self.measure_on(ep, self.routes.selected(&ep.url())).await
+    }
+
+    async fn measure_on(&self, ep: &TurnEndpoint, route: InterfaceWatch) -> Result<Duration> {
+        let client = self.open_client(ep, Credentials::default(), route).await?;
         let mut samples = [Duration::ZERO; 3];
         for sample in &mut samples {
             let start = Instant::now();
@@ -118,7 +125,7 @@ impl Servers {
             *sample = start.elapsed();
         }
         samples.sort_unstable();
-        Ok(samples[1].as_millis() as u64)
+        Ok(samples[1])
     }
 }
 

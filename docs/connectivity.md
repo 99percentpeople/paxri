@@ -84,18 +84,22 @@ A directory can advertise an optional `turn_credentials_url` on its own HTTPS or
 
 The example Worker in `services/node-directory/` exposes `GET /v1/nodes`. Set the Worker secrets `TURN_KEY_ID` and `TURN_KEY_API_TOKEN` to the Cloudflare TURN key ID and its secret, then deploy with `bun run deploy`. The configured Worker also exposes `POST /v1/turn/credentials` to every visitor. Each response contains one-hour TURN credentials and carries `Cache-Control: no-store`. Traffic is charged to the directory operator’s TURN account. Other directories can issue credentials for their own servers using the same response format. Older profiles can keep their legacy issuer settings and files. This version ignores those references. [Cloudflare TURN credentials](https://developers.cloudflare.com/realtime/turn/generate-credentials/)
 
-## Multiple IPv4 exits and roaming
+## System routing and proxy bypass
 
-Operating-system routing applies by default. Enable **Settings → Network → Prefer physical LAN** on each device that should use its physical network. Restart the gateway after changing the switch. The existing config key is:
+Paxri uses the system route by default. In **Settings → Network**, enable **Allow proxy and VPN bypass** and restart the gateway to let paxri also try available Wi-Fi, Ethernet and cellular networks. Configure each device independently. The peer can be on another network.
 
 ```toml
 [network]
-lan_port_mapping = true
+allow_proxy_bypass = true
 ```
 
-The gateway selects an active LAN interface with an on-link IPv4 router. New direct IPv4 paths use its source address. TURN UDP, TCP and TLS connections, native relay connections and their RTT probes bind to the selected interface. They can use the physical network even when the router does not grant a port mapping. Relay hostnames use DNS servers reachable over that LAN and its router. With no eligible LAN the gateway uses normal system routing. Node directory requests, iroh address lookup and an explicitly configured HTTP proxy use the system connection.
+The gateway measures three round trips to each configured relay and TURN carrier over the system route and each eligible network. It compares the medians for the same node. The current route stays selected when its RTT is within 5 ms of the fastest. A failed bypass probe leaves the system route available. A faster VPN or proxy can win on one node while another uses bypass. The **Relay probes** and **TURN candidates** sections of the network overview show **System** and **Bypass** RTTs. The check mark identifies the selected route for that node. A dash means no successful sample. These numbers measure the local leg to the node. **Current connections** shows each peer connection’s end-to-end RTT.
 
-A NAT-PMP router can grant and renew an external UDP mapping for the gateway’s QUIC port. The gateway tracks interface changes, withdraws obsolete addresses and reopens relay connections when its physical network changes. Without a physical NAT-PMP router it can still try the usual PCP, UPnP and NAT-PMP mapper. [NAT-PMP](https://www.rfc-editor.org/rfc/rfc6886.html)
+Native relay and TURN TCP/TLS dials can use an HTTP CONNECT proxy on the system route. On Linux the gateway reads HTTP and HTTPS proxy environment variables and `NO_PROXY`. Windows and macOS also supply system proxy settings. Android uses its platform proxy selector. For a proxied TCP destination, paxri also tries skipping just the HTTP proxy on the current OS route. UDP follows OS routing, including a VPN that carries UDP. Android uses the platform's non-VPN internet networks, per-network DNS and per-socket binding. The VPN must permit bypass for these sockets to work. Desktop gateways bind bypass sockets to the network interface. Operating-system routing and firewall policies still apply. Node directory and credential requests continue to use the system route. [Android VPN bypass](https://developer.android.com/develop/connectivity/vpn#bypass-vpn)
+
+For paired sessions the gateway keeps the ordinary QUIC socket and opens additional UDP sockets on eligible interfaces. It advertises IP addresses and validates the resulting paths on the existing authenticated connection. QUIC compares end-to-end RTT across available paths. A usable direct connection still avoids creating a TURN allocation just for testing. A NAT-PMP router can grant and renew an external mapping. The gateway withdraws expired addresses as networks change. **Allow UPnP** controls UPnP independently.
+
+Existing profiles with `lan_port_mapping` retain their switch value. Editing the setting saves it as `allow_proxy_bypass`.
 
 A machine with a reachable public UDP address can accept direct traffic itself. To forward encrypted traffic between two *other* peers, run a separate iroh relay with a publicly reachable HTTPS endpoint. Creating a port mapping alone does not make a gateway a relay. The gateway can fail over among its configured relay nodes. Established direct paths can continue during a relay outage.
 

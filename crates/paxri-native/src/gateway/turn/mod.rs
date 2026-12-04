@@ -92,7 +92,8 @@ impl Session {
                 .conn
                 .paths()
                 .iter()
-                .any(|p| p.is_selected() && !p.is_ip());
+                .any(|p| p.is_selected() && !p.is_ip()
+                    && !matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == super::direct::ID));
             if uses_relay
                 && caps.is_some_and(|c| c.turn_paths && self.initiates(c))
                 && self.network.servers.can_allocate()
@@ -195,7 +196,7 @@ impl Session {
         let mut compare_at = Instant::now() + BACKUP_PROBE_INTERVAL;
         loop {
             let paths = self.conn.paths();
-            let direct = paths.iter().any(|p| p.is_selected() && p.is_ip());
+            let direct = !self.network.servers.routes.enabled() && paths.iter().any(|p| p.is_selected() && p.is_ip());
             let candidate = paths.iter().find(|p| p.remote_addr() == target);
             let missing = !direct && candidate.is_none();
             let backup = !direct && candidate.is_some_and(|p| !p.is_selected());

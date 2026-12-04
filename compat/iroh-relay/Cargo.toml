@@ -164,6 +164,7 @@ features = [
 
 [dependencies.hyper-util]
 version = "0.1.1"
+features = ["client-proxy", "client-proxy-system"]
 
 [dependencies.iroh-base]
 version = "1.4.1"

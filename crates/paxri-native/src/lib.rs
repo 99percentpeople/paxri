@@ -41,9 +41,8 @@ pub async fn bind_probe_with_directory(
     key: SecretKey, config: &Native, no_relay: bool, relay_only: bool,
     directory: Option<tokio::sync::watch::Receiver<paxri_config::nodes::DirectoryStatus>>,
 ) -> Result<Endpoint> {
-    let physical = gateway::egress::PhysicalNetwork::configured(config.lan_port_mapping).await;
-    let interface = physical.as_ref().map(gateway::egress::PhysicalNetwork::subscribe).unwrap_or_default();
-    let mut relays = relay::RelayPool::configured(config, no_relay, interface);
+    let routes = gateway::egress::Routes::configured(config.allow_proxy_bypass).await;
+    let mut relays = relay::RelayPool::configured(config, no_relay, routes.clone());
     ensure!(!relay_only || relays.is_some(), "A relay-only probe requires an enabled relay");
     if let Some(pool) = &mut relays {
         pool.rank().await;
@@ -52,13 +51,20 @@ pub async fn bind_probe_with_directory(
     if relay_only {
         builder = builder.clear_ip_transports();
     }
-    if physical.is_some() { builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled); }
+    if routes.enabled() { builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled); }
     let endpoint = builder.bind().await?;
-    if let Some(p) = physical { gateway::LanMapping::start(endpoint.clone(), config.upnp, p).until_endpoint_closes(); }
+    if routes.enabled() { gateway::LanMapping::start(endpoint.clone(), config.upnp, routes, None).until_endpoint_closes(); }
     if let Some(pool) = relays {
         pool.monitor_directory(endpoint.clone(), directory.filter(|_| config.configured_relays().is_none()));
     }
     Ok(endpoint)
+}
+
+/// Network callbacks supplied by the Android host.
+#[cfg(target_os = "android")]
+pub mod android_network {
+    pub use crate::gateway::egress::android::{set_lookup, system_changed, update};
+    pub use iroh_relay::client::set_android_proxy_selector;
 }
 
 pub fn default_relay_urls() -> Vec<paxri_config::Url> {
@@ -82,7 +88,7 @@ fn builder(
     };
     let builder = preset.relay_mode(relays.map_or(RelayMode::Disabled, relay::RelayPool::mode));
     let builder = match relays {
-        Some(relays) => builder.net_report_config(relays.discovery()).relay_interface(relays.interface.clone()),
+        Some(relays) => builder.net_report_config(relays.discovery()).relay_interface(relays.routes.relay_watch()),
         None => builder,
     };
     builder

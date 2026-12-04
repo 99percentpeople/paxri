@@ -35,7 +35,7 @@ Network settings belong in `[network]` and `[network.turn]`. Existing profiles u
 | `network.relay_urls` | Up to 64 distinct HTTP(S) relay URLs without embedded credentials or fragments. Omit to use official and discovered nodes. An empty array disables native relays. Use HTTPS for public deployments. |
 | `network.relay_url` | Existing single-relay setting. Use one of these two keys per profile. |
 | `network.upnp` | Allow UPnP discovery and UDP mappings on the default router (desktop default `true`, Android default `false`). PCP and NAT-PMP remain enabled |
-| `network.lan_port_mapping` | Prefer the physical LAN for direct IPv4, TURN, native relays and relay probes. Request and renew a NAT-PMP lease where supported |
+| `network.allow_proxy_bypass` | Compare the system route and available non-VPN routes by RTT. Defaults to false. Reads the older `lan_port_mapping` key |
 | `network.turn.urls` | Optional pinned TURN URIs. An empty array disables TURN. Omit to follow the selected directories. |
 | `network.turn.enabled` | Allow TURN candidates from either paired gateway (default `true`). `--no-relay` disables them. |
 | `peers.<alias>.endpoint_id`, `ticket` | 64 hex digits identifying the device and an optional user-supplied bootstrap ticket |

@@ -266,6 +266,9 @@ pub struct Status {
     /// The local gateway accepts forwarding rules that listen on both socket types.
     #[serde(default)]
     pub dual_forwarding: bool,
+    /// The local gateway can compare system and bypass routes.
+    #[serde(default)]
+    pub adaptive_proxy_bypass: bool,
     /// Absent on gateways that predate editable network settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<paxri_config::Native>,

@@ -202,6 +202,7 @@ impl Bulk {
         let Some(info) = self.endpoint.remote_info(primary.remote_id()).await else {
             return vec![];
         };
+        let paths = primary.paths();
         let loopback = matches!(&current, TransportAddr::Ip(main) if main.ip().is_loopback());
         let mut addrs: Vec<_> = info
             .into_addrs()
@@ -215,12 +216,13 @@ impl Bulk {
                         && (loopback || !sock.ip().is_loopback())
                 }
                 TransportAddr::Relay(_) => true,
+                TransportAddr::Custom(a) if a.id() == crate::gateway::direct::ID =>
+                    paths.iter().any(|p| p.remote_addr() == addr),
                 TransportAddr::Custom(a) => self.turn.as_ref().is_some_and(|net| net.active(primary.remote_id(), a)),
                 _ => false,
             })
             .collect();
         // Try live, validated alternatives before spending the comparison budget on old hints.
-        let paths = primary.paths();
         addrs.sort_by_key(|addr| (
             !paths.iter().any(|p| p.remote_addr() == addr),
             !matches!(addr, TransportAddr::Ip(_)),

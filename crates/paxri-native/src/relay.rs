@@ -1,5 +1,6 @@
 //! Choose a home relay using the same authenticated transport that carries data.
 use anyhow::{Context, Result};
+use crate::gateway::egress::Routes;
 use futures_util::{SinkExt, StreamExt};
 use iroh::{Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey, Watcher, dns::DnsResolver};
 use iroh_relay::{
@@ -44,19 +45,17 @@ async fn measure(url: RelayUrl, dns: DnsResolver, key: SecretKey, interface: Int
     Ok(samples[1])
 }
 
-async fn latencies(map: &RelayMap, dns: DnsResolver, interface: &InterfaceWatch) -> BTreeMap<RelayUrl, Duration> {
+async fn latencies(map: &RelayMap, dns: DnsResolver, routes: &Routes) -> BTreeMap<RelayUrl, Duration> {
     let mut probes = JoinSet::new();
     // A probe must never displace the real gateway's registration at a relay.
-    let key = SecretKey::generate();
     for url in map.urls::<Vec<_>>() {
         let dns = dns.clone();
-        let key = key.clone();
-        let interface = interface.clone();
+        let routes = routes.clone();
         probes.spawn(async move {
-            let rtt = timeout(PROBE_TIMEOUT, measure(url.clone(), dns, key, interface))
-                .await
-                .ok()?
-                .ok()?;
+            let rtt = routes.measure(&url, |interface| {
+                let attempt = measure(url.clone(), dns.clone(), SecretKey::generate(), interface);
+                async move { timeout(PROBE_TIMEOUT, attempt).await.ok()?.ok() }
+            }).await?;
             Some((url, rtt))
         });
     }
@@ -82,7 +81,7 @@ fn fastest(times: &BTreeMap<RelayUrl, Duration>, current: Option<&RelayUrl>) -> 
 }
 
 pub(crate) struct RelayPool {
-    pub(crate) interface: InterfaceWatch,
+    pub(crate) routes: Routes,
     candidates: RelayMap,
     selected: Option<RelayUrl>,
 }
@@ -94,7 +93,7 @@ impl RelayPool {
         config
     }
 
-    pub(crate) fn configured(config: &paxri_config::Native, no_relay: bool, interface: InterfaceWatch) -> Option<Self> {
+    pub(crate) fn configured(config: &paxri_config::Native, no_relay: bool, routes: Routes) -> Option<Self> {
         if no_relay {
             return None;
         }
@@ -103,7 +102,7 @@ impl RelayPool {
             Some([]) => return None,
             Some(urls) => Self::map(urls),
         };
-        Some(Self { candidates, selected: None, interface })
+        Some(Self { candidates, selected: None, routes })
     }
 
     fn map(urls: &[paxri_config::Url]) -> RelayMap {
@@ -124,7 +123,7 @@ impl RelayPool {
     }
 
     pub(crate) async fn rank(&mut self) {
-        let times = latencies(&self.candidates, DnsResolver::new(), &self.interface).await;
+        let times = latencies(&self.candidates, DnsResolver::new(), &self.routes).await;
         self.selected = fastest(&times, None);
     }
 
@@ -155,6 +154,7 @@ impl RelayPool {
                     connected: false,
                     checked_at_ms: None,
                     rtt_ms: None,
+                    routes: None,
                 })
                 .collect::<Vec<_>>(),
         );
@@ -175,8 +175,7 @@ impl RelayPool {
                 });
             };
             let mut interfaces = ep.watch_network_interfaces();
-            let mut egress = self.interface.clone();
-            egress.current();
+            let mut egress = self.routes.changes();
             let mut reports = ep.net_report();
             let mut last_observations = None;
             let mut rank_now = self.selected.is_none();
@@ -202,7 +201,7 @@ impl RelayPool {
                     tokio::select! {
                         _ = ep.closed() => return,
                         _ = sleep_until(deadline) => break,
-                        _ = egress.changed() => break,
+                        _ = Routes::changed(&mut egress) => break,
                         update = async {
                             match &mut directory {
                                 Some(rx) => rx.changed().await.map(|()| rx.borrow_and_update().relays.clone()).ok(),
@@ -224,7 +223,7 @@ impl RelayPool {
                                 let old = std::mem::take(rows);
                                 *rows = self.candidates.urls::<Vec<_>>().into_iter().map(|url| {
                                     old.iter().find(|r| r.url == *url).cloned().unwrap_or(RelayNodeStatus {
-                                        url: url.into(), connected: false, checked_at_ms: None, rtt_ms: None,
+                                        url: url.into(), connected: false, checked_at_ms: None, rtt_ms: None, routes: None,
                                     })
                                 }).collect();
                             });
@@ -259,12 +258,13 @@ impl RelayPool {
                 let Ok(dns) = ep.dns_resolver() else { return };
                 let times = tokio::select! {
                     _ = ep.closed() => return,
-                    times = latencies(&self.candidates, dns.clone(), &self.interface) => times,
+                    times = latencies(&self.candidates, dns.clone(), &self.routes) => times,
                 };
                 let checked_at = unix_time_ms();
                 updates.send_modify(|nodes| {
                     for node in nodes {
                         node.checked_at_ms = Some(checked_at);
+                        node.routes = self.routes.rtts(&node.url);
                         node.rtt_ms = times
                             .get(&RelayUrl::from(node.url.clone()))
                             .map(|rtt| rtt.as_millis() as u64);
@@ -384,7 +384,7 @@ mod tests {
                 Some(false) => {}
             }
             let ranked = RelayPool {
-                interface: Default::default(),
+                routes: Default::default(),
                 candidates: RelayMap::from_iter([primary.clone(), secondary]),
                 selected: Some(home.url.clone()),
             };
@@ -450,7 +450,7 @@ mod tests {
             "both real relay connections must answer pings"
         );
         let ranked = RelayPool {
-            interface: Default::default(),
+            routes: Default::default(),
             candidates,
             selected: Some(a.clone()),
         };
@@ -545,7 +545,7 @@ mod tests {
         let live: RelayUrl = format!("http://{}", server.http_addr().unwrap()).parse()?;
         let dead: RelayUrl = "http://127.0.0.1:1".parse()?;
         let pool = RelayPool {
-            interface: Default::default(),
+            routes: Default::default(),
             candidates: RelayMap::from_iter([dead.clone()]),
             selected: None,
         };

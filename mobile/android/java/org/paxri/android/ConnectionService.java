@@ -64,6 +64,15 @@ public final class ConnectionService extends Service {
         }
     }
 
+    public static void monitorBypassNetworks(boolean enabled) {
+        Context context;
+        synchronized (LOCK) { context = appContext; }
+        if (context != null) BypassNetworks.monitor(context.getSystemService(ConnectivityManager.class), enabled);
+    }
+
+    public static String resolveOnNetwork(long handle, String host) { return BypassNetworks.resolve(handle, host); }
+    public static String systemProxy(String url) { return BypassNetworks.proxy(url); }
+
     public static void setActivityVisible(PaxriActivity activity, boolean visible) {
         synchronized (LOCK) {
             activityVisible = visible;

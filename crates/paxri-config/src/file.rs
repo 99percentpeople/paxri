@@ -420,7 +420,7 @@ fn set_value(table: &mut dyn TableLike, key: &str, value: Option<toml_edit::Valu
     }
 }
 
-fn set_relay_value(native: &mut dyn TableLike, key: &str, previous: &str, value: Option<toml_edit::Value>) {
+fn set_renamed_value(native: &mut dyn TableLike, key: &str, previous: &str, value: Option<toml_edit::Value>) {
     let decor = native.get_key_value(key).or_else(|| native.get_key_value(previous))
         .and_then(|(k, item)| Some((k.leaf_decor().clone(), item.as_value()?.decor().clone())));
     native.remove(previous);
@@ -489,15 +489,16 @@ pub fn set_native(path: &Path, change: crate::NativeChange, create: bool) -> Res
                 }
                 toml_edit::Value::Array(array)
             });
-            if list == NodeList::Relays { set_relay_value(table, key, "relay_url", array); }
+            if list == NodeList::Relays { set_renamed_value(table, key, "relay_url", array); }
             else { set_value(table, key, array); }
             return Ok(());
         }
         let native = network_table(doc)?;
         let (key, value) = match change {
             NativeChange::Upnp(enabled) => ("upnp", Some(toml_edit::Value::from(enabled))),
-            NativeChange::LanPortMapping(enabled) => {
-                ("lan_port_mapping", Some(toml_edit::Value::from(enabled)))
+            NativeChange::AllowProxyBypass(enabled) => {
+                set_renamed_value(native, "allow_proxy_bypass", "lan_port_mapping", Some(enabled.into()));
+                return Ok(());
             }
             NativeChange::RelayUrl(url) => {
                 let validated = url
@@ -506,7 +507,7 @@ pub fn set_native(path: &Path, change: crate::NativeChange, create: bool) -> Res
                     .transpose()
                     .map_err(anyhow::Error::msg)?;
                 let value = validated.map(|u| toml_edit::Value::from(u.as_str()));
-                set_relay_value(native, "relay_url", "relay_urls", value);
+                set_renamed_value(native, "relay_url", "relay_urls", value);
                 return Ok(());
             }
             NativeChange::TurnEnabled(enabled) => {
@@ -682,7 +683,7 @@ mod network_tests {
         );
         assert_eq!(fs::read_to_string(&path)?, before);
         let native = crate::parse(&before).unwrap().native;
-        assert!(!native.upnp && native.lan_port_mapping);
+        assert!(!native.upnp && native.allow_proxy_bypass);
         assert_eq!(native.relay_url.unwrap().as_str(), url);
         assert_eq!(native.turn.urls, Some(vec![]));
         assert!(
@@ -690,6 +691,25 @@ mod network_tests {
                 .relay_url
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bypass_preserves_legacy_profiles_comments_and_status_wire_format() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("node.toml");
+        fs::write(&path, "version=1\n[native]\nlan_port_mapping = true # routing\n")?;
+        let previous = read_local(&path)?.native;
+        assert!(previous.allow_proxy_bypass);
+        let updated = set_native(&path, NativeChange::AllowProxyBypass(false), false)?;
+        assert!(!updated.allow_proxy_bypass && previous.transport_changed(&updated));
+        let saved = fs::read_to_string(&path)?;
+        assert!(saved.contains("allow_proxy_bypass = false # routing") && !saved.contains("lan_port_mapping"));
+        assert!(!read_local(&path)?.native.allow_proxy_bypass);
+        let wire = serde_json::to_value(&previous)?;
+        assert_eq!(wire["lan_port_mapping"], true);
+        assert!(wire.get("allow_proxy_bypass").is_none());
+        assert!(serde_json::from_value::<crate::Native>(wire)?.allow_proxy_bypass);
         Ok(())
     }
 

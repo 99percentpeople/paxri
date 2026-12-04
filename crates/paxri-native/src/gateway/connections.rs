@@ -143,7 +143,7 @@ impl NativeSession {
             self.conn
                 .paths()
                 .iter()
-                .filter(|path| !matches!(path.remote_addr(), TransportAddr::Custom(a) if a.id() == super::turn::ID))
+                .filter(|path| !matches!(path.remote_addr(), TransportAddr::Custom(a) if matches!(a.id(), super::turn::ID | super::direct::ID)))
                 .map(|path| path.remote_addr().clone()),
         );
     }
@@ -188,6 +188,8 @@ impl NativeSession {
                 let (kind, address) = match p.remote_addr() {
                     TransportAddr::Ip(a) => (PathKind::Direct, a.to_string()),
                     TransportAddr::Relay(u) => (PathKind::Relay, u.to_string()),
+                    TransportAddr::Custom(a) if let Some(socket) = super::direct::address(a) =>
+                        (PathKind::Direct, socket.to_string()),
                     TransportAddr::Custom(a) if let Some(socket) = super::turn::address(a) =>
                         (PathKind::Turn, socket.to_string()),
                     other => (PathKind::Other, other.to_string()),
@@ -447,6 +449,7 @@ pub(super) struct Connections {
     headers: Arc<Semaphore>,
     bulk_budget: Arc<Semaphore>,
     turn: Option<super::turn::Network>,
+    direct: Option<super::direct::DirectUdp>,
 }
 impl Connections {
     pub(super) fn new(
@@ -456,9 +459,11 @@ impl Connections {
         peer_addresses: mpsc::Sender<EndpointTicket>,
         local_info: DeviceInfo,
         turn: Option<super::turn::Network>,
+        direct: Option<super::direct::DirectUdp>,
     ) -> Self {
         Self {
             endpoint,
+            direct,
             turn,
             peer_addresses,
             slots: Default::default(),
@@ -748,6 +753,9 @@ impl Connections {
             activity: Default::default(),
             probe: Default::default(),
         };
+        if let Some(direct) = &self.direct {
+            direct.monitor_peer(self.endpoint.clone(), session.conn.clone());
+        }
         let old = slot.state.send_replace(SlotState::Connected(session.clone()));
         if old.live().is_none() {
             self.changes.record(session.conn.remote_id());
@@ -874,6 +882,7 @@ mod tests {
                     capabilities: Default::default(),
                     device_name: None,
                 },
+                None,
                 None,
             )),
             rx,

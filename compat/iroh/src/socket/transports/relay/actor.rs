@@ -341,7 +341,7 @@ impl ActiveRelayActor {
         let mut backoff = Self::build_backoff();
 
         #[cfg(not(wasm_browser))]
-        let mut interface = self.relay_interface.clone();
+        let mut interface = self.relay_interface.for_relay(&self.url);
         loop {
             #[cfg(not(wasm_browser))]
             let outcome = {

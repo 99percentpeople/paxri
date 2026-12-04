@@ -398,6 +398,7 @@ impl MobileGateway {
             self.inner.lock().unwrap().policy = GatewayPolicy::from(&profile.gateway);
             crate::DEVICE_NAME.send_modify(|names| names.custom = profile.device_name.clone().unwrap_or_default());
             let native = profile.native.clone();
+            crate::bridge::monitor_bypass_networks(native.allow_proxy_bypass);
             let client = Client::start(&dir, profile, sink.clone(), |paired, connected| {
                 GATEWAY.on_connections_changed(paired, connected);
             }).await?;
@@ -417,6 +418,7 @@ impl MobileGateway {
                 sink.send(Update::Ready(client, peers)).await;
             }
             Err(error) => {
+                crate::bridge::monitor_bypass_networks(false);
                 let message = format!("{error:#}");
                 self.publish_status(GatewayStatus::Failed(message.clone()));
                 sink.send(Update::Error(message)).await;
@@ -435,6 +437,7 @@ impl MobileGateway {
             self.publish_status(GatewayStatus::Stopping);
             client.shutdown().await;
         }
+        crate::bridge::monitor_bypass_networks(false);
         self.publish_status(GatewayStatus::Stopped);
         sink.send(Update::GatewayStopped).await;
     }

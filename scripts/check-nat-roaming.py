@@ -65,7 +65,7 @@ def run(paxri):
     a = [paxri, "--ipc", str(Path("a.sock").resolve())]
     b = [paxri, "--ipc", str(Path("b.sock").resolve())]
     config = Path("b.toml")
-    config.write_text(config.read_text().replace("[network]", "[network]\nlan_port_mapping=true"))
+    config.write_text(config.read_text().replace("[network]", "[network]\nallow_proxy_bypass=true"))
 
     with ExitStack() as stack:
         def start(ns, *args, **options):

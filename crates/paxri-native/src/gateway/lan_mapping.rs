@@ -1,9 +1,10 @@
 //! Opt-in direct IPv4 through a physical LAN router, independent of a VPN's default route.
-use super::egress::{Adapter, PhysicalNetwork, Routers};
+use super::{direct::DirectUdp, egress::Routes};
 use anyhow::{Result, ensure};
 use crab_nat::{InternetProtocol, PortMapping, PortMappingOptions, TimeoutConfig, natpmp};
 use iroh::{Endpoint, Watcher};
 use std::{
+    collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     num::NonZeroU16,
     sync::Arc,
@@ -16,12 +17,20 @@ use tokio::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct LanRouter {
+struct LanRouter {
     pub(super) local: Ipv4Addr,
     pub(super) gateway: Ipv4Addr,
     pub(super) interface: u32,
     gateway_mac: [u8; 6],
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Adapter {
+    physical: bool,
+    default: bool,
+}
+
+type Routers = BTreeMap<LanRouter, Adapter>;
 
 fn retry() -> Option<TimeoutConfig> {
     Some(TimeoutConfig {
@@ -42,7 +51,7 @@ fn outgoing_source(destination: SocketAddr) -> std::io::Result<IpAddr> {
     Ok(socket.local_addr()?.ip())
 }
 
-pub(super) fn candidates() -> Routers {
+fn candidates() -> Routers {
     let mut routers = Routers::new();
     for interface in netdev::get_interfaces() {
         if !interface.is_up()
@@ -70,27 +79,6 @@ pub(super) fn candidates() -> Routers {
                     .iter()
                     .any(|net| net.addr() == local && net.contains(&gateway))
             {
-                // Some VPNs intercept an adapter's advertised DNS IPs and synthesize
-                // unreachable addresses. Only query resolvers routed over this LAN.
-                let dns = interface
-                    .dns_servers
-                    .iter()
-                    .copied()
-                    .filter(|ip| {
-                        if ip.is_loopback() || ip.is_unspecified() {
-                            return false;
-                        }
-                        match outgoing_source((*ip, 53).into()) {
-                            Ok(IpAddr::V4(source)) => {
-                                interface.ipv4.iter().any(|net| net.addr() == source)
-                            }
-                            Ok(IpAddr::V6(source)) => {
-                                interface.ipv6.iter().any(|net| net.addr() == source)
-                            }
-                            Err(_) => false,
-                        }
-                    })
-                    .collect();
                 routers.insert(
                     LanRouter {
                         local,
@@ -101,7 +89,6 @@ pub(super) fn candidates() -> Routers {
                     Adapter {
                         physical,
                         default: interface.default,
-                        dns,
                     },
                 );
             }
@@ -315,11 +302,11 @@ pub struct LanMapping {
 }
 
 impl LanMapping {
-    pub(crate) fn start(ep: Endpoint, upnp: bool, physical: PhysicalNetwork) -> Self {
+    pub(crate) fn start(ep: Endpoint, upnp: bool, routes: Routes, direct: Option<DirectUdp>) -> Self {
         let (stop, stopping) = oneshot::channel();
         Self {
             stop,
-            task: tokio::spawn(Self::supervise(ep, stopping, upnp, physical)),
+            task: tokio::spawn(Self::supervise(ep, stopping, upnp, routes, direct)),
         }
     }
 
@@ -327,13 +314,25 @@ impl LanMapping {
         ep: Endpoint,
         mut stop: oneshot::Receiver<()>,
         upnp: bool,
-        mut physical: PhysicalNetwork,
+        routes: Routes,
+        direct: Option<DirectUdp>,
     ) {
         let mut interfaces = ep.watch_network_interfaces();
         let mut active: Option<MappingWorker> = None;
         let mut notified = true;
         let mut previous_network = None;
+        let mut advertised = std::collections::BTreeSet::new();
+        #[cfg(target_os = "android")]
+        let mut android_networks = super::egress::android::changes();
         loop {
+            routes.refresh().await;
+            if let Some(direct) = &direct {
+                direct.refresh();
+                let next = direct.addresses();
+                for addr in next.difference(&advertised) { ep.add_external_addr(*addr).await; }
+                for addr in advertised.difference(&next) { ep.remove_external_addr(addr).await; }
+                advertised = next;
+            }
             let routers = match tokio::task::spawn_blocking(candidates).await {
                 Ok(routers) => routers,
                 Err(_) => break,
@@ -366,13 +365,13 @@ impl LanMapping {
                     })
                 })
             });
-            // Outbound data does not require an inbound NAT-PMP lease.
-            ep.set_ipv4_source(physical.update(&routers, router)).await;
-            let port = ep
+            let mapped_port = router.and_then(|r| advertised.iter().find(|a| a.ip() == IpAddr::V4(r.local)))
+                .and_then(|a| NonZeroU16::new(a.port()));
+            let port = mapped_port.or_else(|| ep
                 .bound_sockets()
                 .iter()
                 .find(|addr| addr.is_ipv4())
-                .and_then(|addr| NonZeroU16::new(addr.port()));
+                .and_then(|addr| NonZeroU16::new(addr.port())));
             let same = active.as_ref().is_some_and(|worker| {
                 worker.router == router
                     && Some(worker.port) == port
@@ -399,10 +398,17 @@ impl LanMapping {
                 biased;
                 _ = &mut stop => break,
                 _ = ep.closed() => break,
-                update = interfaces.updated() => { if update.is_err() { break; } true },
+                update = interfaces.updated() => { if update.is_err() { break; } routes.system_changed(); true },
+                _ = async {
+                    #[cfg(target_os = "android")]
+                    { let _ = android_networks.changed().await; }
+                    #[cfg(not(target_os = "android"))]
+                    std::future::pending::<()>().await;
+                } => { routes.system_changed(); true },
                 _ = sleep(Duration::from_secs(30)) => false,
             };
         }
+        for addr in advertised { ep.remove_external_addr(&addr).await; }
         if let Some(old) = active {
             let present = tokio::task::spawn_blocking(candidates)
                 .await
@@ -410,7 +416,6 @@ impl LanMapping {
             let release = old_route_reachable(old.router, &present, false);
             old.finish(release).await;
         }
-        ep.set_ipv4_source(None).await;
     }
 
     pub(crate) fn until_endpoint_closes(self) {
@@ -433,53 +438,6 @@ fn old_route_reachable(old: Option<LanRouter>, routers: &Routers, changed: bool)
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn egress_without_a_lease_tracks_the_physical_adapter() -> Result<()> {
-        let mut network = PhysicalNetwork::configured(false).await;
-        assert!(network.is_none());
-        network = PhysicalNetwork::configured(true).await;
-        let mut network = network.unwrap();
-        let mut watch = network.subscribe();
-        let one = LanRouter {
-            local: "192.0.2.2".parse()?,
-            gateway: "192.0.2.1".parse()?,
-            interface: 30,
-            gateway_mac: [1; 6],
-        };
-        let two = LanRouter {
-            local: "198.51.100.2".parse()?,
-            gateway: "198.51.100.1".parse()?,
-            interface: 31,
-            gateway_mac: [2; 6],
-        };
-        let adapter = Adapter {
-            physical: true,
-            default: false,
-            dns: vec![],
-        };
-        let mut routers = Routers::from([
-            (one, adapter.clone()),
-            (
-                two,
-                Adapter {
-                    physical: false,
-                    default: true,
-                    ..adapter.clone()
-                },
-            ),
-        ]);
-        assert_eq!(network.update(&routers, None), Some(one.local));
-        let first = watch.current().unwrap();
-        network.update(&routers, None);
-        assert!(Arc::ptr_eq(&first, &watch.current().unwrap()));
-        routers.remove(&one);
-        assert_eq!(network.update(&routers, None), Some(two.local));
-        assert!(!Arc::ptr_eq(&first, &watch.current().unwrap()));
-        assert_eq!(network.update(&Routers::new(), None), None);
-        assert!(watch.current().is_none());
-        Ok(())
-    }
 
     // A loopback NAT-PMP router grants short leases and changes the external port
     // on renewal. Exercise the same advertiser and release path as the gateway.

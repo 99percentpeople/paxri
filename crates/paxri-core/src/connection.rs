@@ -11,6 +11,18 @@ pub fn unix_time_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// RTTs to the same node on the system route and the selected or fastest available bypass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressRtts {
+    pub system_ms: Option<u64>,
+    pub bypass_ms: Option<u64>,
+    pub selected: Option<EgressRoute>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressRoute { System, Bypass }
+
 /// Local gateway-to-relay observations, independent of the path used by a peer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayNodeStatus {
@@ -18,6 +30,8 @@ pub struct RelayNodeStatus {
     pub connected: bool,
     pub checked_at_ms: Option<i64>,
     pub rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<EgressRtts>,
 }
 
 /// Local round trip on one TURN carrier, keyed by the canonical transport URL.
@@ -27,6 +41,8 @@ pub type TurnProbes = BTreeMap<paxri_config::Url, TurnProbe>;
 pub struct TurnProbe {
     pub checked_at_ms: Option<i64>,
     pub rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<EgressRtts>,
 }
 
 /// Explicit lifecycle phase of a paired peer's shared transport connection.

@@ -1,4 +1,5 @@
 //! A TURN allocation always relays UDP datagrams. The client-to-server leg can use TLS.
+use crate::gateway::egress::Routes;
 use super::credentials::{self, Credentials, Login};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -10,22 +11,19 @@ use paxri_config::{
 use std::{collections::BTreeMap, fmt};
 use std::{
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
 use tokio::sync::watch;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
-    net::{TcpSocket, UdpSocket, lookup_host},
+    net::{UdpSocket, lookup_host},
     sync::Mutex,
     task::JoinSet,
     time::{Instant, sleep_until, timeout},
 };
-use tokio_rustls::{
-    TlsConnector,
-    rustls::{ClientConfig as TlsConfig, pki_types::ServerName},
-};
+use tokio_rustls::rustls::ClientConfig as TlsConfig;
 use turn::client::{Client, ClientConfig};
 use webrtc_util::Conn;
 
@@ -35,7 +33,9 @@ pub(super) type Socket = Arc<dyn Conn + Send + Sync>;
 pub(super) struct Servers {
     pub urls: Option<Vec<Url>>,
     pub directory: Option<watch::Receiver<DirectoryStatus>>,
-    pub interface: InterfaceWatch,
+    pub routes: Routes,
+    #[cfg(test)]
+    pub test_interface: Option<InterfaceWatch>,
     pub(super) probes: watch::Sender<paxri_core::connection::TurnProbes>,
     #[cfg(test)]
     local: BTreeMap<Url, Login>,
@@ -55,12 +55,12 @@ impl Servers {
     pub(super) fn configured(
         config: &paxri_config::turn::TurnSettings,
         directory: watch::Receiver<DirectoryStatus>,
-        interface: InterfaceWatch,
+        routes: Routes,
     ) -> Self {
         Self {
             urls: config.urls.clone(),
             directory: Some(directory),
-            interface,
+            routes,
             ..Default::default()
         }
     }
@@ -249,7 +249,11 @@ impl Servers {
     }
 
     async fn allocate_one(&self, ep: &TurnEndpoint, login: Login) -> Result<Allocation> {
-        let (mut client, interface) = self.open_client(ep, login.credentials).await?;
+        let mut interface = self.routes.selected(&ep.url());
+        #[cfg(test)]
+        if let Some(fixed) = &self.test_interface { interface = fixed.clone(); }
+        interface.current();
+        let mut client = self.open_client(ep, login.credentials, interface.clone()).await?;
         let socket: Socket = Arc::new(client.client.allocate().await?);
         client.relay = Some(socket.clone());
         Ok(Allocation {
@@ -264,53 +268,15 @@ impl Servers {
         &self,
         ep: &TurnEndpoint,
         credentials: Credentials,
-    ) -> Result<(ClientGuard, InterfaceWatch)> {
-        let mut interface = self.interface.clone();
-        let selected = interface.current();
-        let remote = if let Ok(ip) = ep.host.parse::<Ipv4Addr>() {
-            SocketAddr::from((ip, ep.port))
-        } else if let Some(route) = &selected
-            && ep.host != "localhost"
-        {
-            let ip = route
-                .resolver()
-                .lookup_ipv4(&ep.host, Duration::from_secs(3))
-                .await?
-                .next()
-                .context("TURN server has no IPv4 address")?;
-            SocketAddr::new(ip, ep.port)
+        mut interface: InterfaceWatch,
+    ) -> Result<ClientGuard> {
+        let (carrier, remote): (Socket, SocketAddr) = if ep.transport == TurnTransport::Udp {
+            udp_carrier(ep, interface.current()).await?
         } else {
-            lookup_host((ep.host.as_str(), ep.port))
-                .await?
-                .find(SocketAddr::is_ipv4)
-                .context("TURN server has no IPv4 address")?
-        };
-        let bind = |socket: &socket2::Socket| -> io::Result<()> {
-            if let Some(route) = &selected {
-                route.bind(socket, remote)?;
-            }
-            Ok(())
-        };
-        let carrier: Socket = if ep.transport != TurnTransport::Udp {
-            let socket = TcpSocket::new_v4()?;
-            bind(&socket2::SockRef::from(&socket))?;
-            let tcp = socket.connect(remote).await?;
-            tcp.set_nodelay(true)?;
-            let local = tcp.local_addr()?;
-            if ep.transport == TurnTransport::Tls {
-                let name = ServerName::try_from(ep.host.clone())?;
-                let stream = TlsConnector::from(self.tls_config()?)
-                    .connect(name, tcp)
-                    .await?;
-                Arc::new(Framed::new(stream, local, remote))
-            } else {
-                Arc::new(Framed::new(tcp, local, remote))
-            }
-        } else {
-            let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
-            bind(&socket2::SockRef::from(&udp))?;
-            udp.connect(remote).await?;
-            Arc::new(udp)
+            let target = ep.stream_url().context("invalid TURN carrier address")?;
+            let (stream, local, remote) = iroh_relay::client::connect_carrier(target,
+                iroh::dns::DnsResolver::new(), (*self.tls_config()?).clone(), interface).await?;
+            (Arc::new(Framed::new(stream, local, remote)), remote)
         };
         let client = ClientGuard {
             client: Client::new(ClientConfig {
@@ -328,7 +294,7 @@ impl Servers {
             relay: None,
         };
         client.client.listen().await?;
-        Ok((client, interface))
+        Ok(client)
     }
 
     fn tls_config(&self) -> Result<Arc<TlsConfig>> {
@@ -341,6 +307,37 @@ impl Servers {
                 .client_config(iroh_relay::tls::default_provider())?,
         ))
     }
+}
+
+async fn udp_carrier(
+    ep: &TurnEndpoint, route: Option<Arc<dyn iroh_relay::client::DialInterface>>,
+) -> Result<(Socket, SocketAddr)> {
+    let host = ep.host.trim_matches(['[', ']']);
+    let mut addresses: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, ep.port)]
+    } else if let Some(route) = &route && host != "localhost" {
+        route.resolver().lookup_ipv4_ipv6_staggered(host, Duration::from_secs(3), &[100])
+            .await?.map(|ip| SocketAddr::new(ip, ep.port)).collect()
+    } else {
+        lookup_host((host, ep.port)).await?.collect()
+    };
+    addresses.sort_by_key(SocketAddr::is_ipv6);
+    let mut last_error = None;
+    for remote in addresses {
+        let open = async {
+            let local = if remote.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) }
+                else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
+            let udp = UdpSocket::bind((local, 0)).await?;
+            if let Some(route) = &route { route.bind(&socket2::SockRef::from(&udp), remote)?; }
+            udp.connect(remote).await?;
+            Ok::<_, io::Error>(udp)
+        };
+        match open.await {
+            Ok(udp) => return Ok((Arc::new(udp), remote)),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.map(anyhow::Error::from).unwrap_or_else(|| anyhow!("TURN server has no address")))
 }
 
 // RFC 8656 §11.5. A TLS read can contain a partial frame or several frames.

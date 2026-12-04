@@ -573,6 +573,7 @@ impl Gateway {
             peer_presence: true,
             udp_forwarding: true,
             dual_forwarding: true,
+            adaptive_proxy_bypass: true,
             network_restart_required: native.transport_changed(&self.active_native),
             native: Some(native.clone()),
             relays: Some(paxri_control::RelaySettingsStatus {

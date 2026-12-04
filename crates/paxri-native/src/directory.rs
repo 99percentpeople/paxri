@@ -189,8 +189,10 @@ impl Directory {
 pub(crate) fn http() -> Result<reqwest::Client> {
     let tls =
         iroh_relay::tls::CaTlsConfig::system().client_config(iroh_relay::tls::default_provider())?;
-    Ok(reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
+    let builder = reqwest::Client::builder();
+    #[cfg(target_os = "android")]
+    let builder = builder.proxy(reqwest::Proxy::custom(iroh_relay::client::android_http_proxy));
+    Ok(builder.tls_backend_preconfigured(tls)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()?)

@@ -55,6 +55,51 @@ impl GatewayHost for AndroidGatewayHost {
     }
 }
 
+pub(crate) fn monitor_bypass_networks(enabled: bool) {
+    let (Some(vm), Some(service)) = (GATEWAY_JVM.get(), CONNECTION_SERVICE_CLASS.get()) else { return };
+    if let Err(error) = vm.attach_current_thread(|env: &mut jni::Env| {
+        env.call_static_method(service, jni_str!("monitorBypassNetworks"), jni_sig!("(Z)V"), &[enabled.into()])?;
+        Ok::<_, jni::errors::Error>(())
+    }) { log::warn!("Observing Android networks: {error}"); }
+}
+
+fn network_lookup(handle: u64, host: &str) -> Vec<std::net::IpAddr> {
+    let (Some(vm), Some(service)) = (GATEWAY_JVM.get(), CONNECTION_SERVICE_CLASS.get()) else { return Vec::new() };
+    vm.attach_current_thread(|env: &mut jni::Env| {
+        let host = env.new_string(host)?;
+        let value = env.call_static_method(service, jni_str!("resolveOnNetwork"),
+            jni_sig!("(JLjava/lang/String;)Ljava/lang/String;"), &[(handle as i64).into(), (&host).into()])?.l()?;
+        let ips: JString = env.cast_local::<JString>(value)?;
+        Ok::<_, jni::errors::Error>(ips.to_string().lines().filter_map(|s| s.parse().ok()).collect())
+    }).unwrap_or_default()
+}
+
+fn system_proxy(target: &paxri_config::Url) -> Option<paxri_config::Url> {
+    let (vm, service) = (GATEWAY_JVM.get()?, CONNECTION_SERVICE_CLASS.get()?);
+    vm.attach_current_thread(|env: &mut jni::Env| {
+        let url = env.new_string(target.as_str())?;
+        let value = env.call_static_method(service, jni_str!("systemProxy"),
+            jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"), &[(&url).into()])?.l()?;
+        let proxy: JString = env.cast_local::<JString>(value)?;
+        Ok::<_, jni::errors::Error>(proxy.to_string().parse().ok())
+    }).ok().flatten()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_paxri_android_BypassNetworks_systemRouteChanged(_env: EnvUnowned, _class: JClass) {
+    paxri_native::android_network::system_changed();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_paxri_android_BypassNetworks_networksChanged(
+    mut env: EnvUnowned, _class: JClass, networks: JString,
+) {
+    env.with_env(|_| {
+        paxri_native::android_network::update(&networks.to_string());
+        Ok::<_, jni::errors::Error>(())
+    }).resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_paxri_android_PaxriActivity_initGatewayBridge(
     mut env: EnvUnowned,
@@ -62,6 +107,8 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_initGatewayBridge(
     service_class: JClass,
 ) {
     env.with_env(|env| {
+        paxri_native::android_network::set_lookup(network_lookup);
+        paxri_native::android_network::set_android_proxy_selector(system_proxy);
         let vm = env.get_java_vm()?;
         let _ = GATEWAY_JVM.set(vm);
         if CONNECTION_SERVICE_CLASS.get().is_none() {

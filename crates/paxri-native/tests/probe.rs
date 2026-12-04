@@ -20,11 +20,13 @@ fn existing_keys_are_preserved_including_unreadable_formats() -> Result<()> {
 
 #[tokio::test]
 async fn direct_probe_checks_both_peer_identities() -> Result<()> {
-    let client = bind(SecretKey::generate(), &Native::default(), true).await?;
-    let server = listen(
-        bind(SecretKey::generate(), &Native::default(), true).await?,
-        client.id(),
-    );
+    // Byte counters are per path. Pin the fixture so both samples measure the same path.
+    let loopback = || Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0));
+    let client = loopback()?.bind().await?;
+    let server = listen(loopback()?.bind().await?, client.id());
     let dest = ticket(server.endpoint(), true).await?;
     let remote = server.endpoint().id();
     let mut samples = Vec::new();
@@ -49,7 +51,7 @@ async fn direct_probe_checks_both_peer_identities() -> Result<()> {
             .contains("ticket does not match configured peer")
     );
 
-    let stranger = bind(SecretKey::generate(), &Native::default(), true).await?;
+    let stranger = loopback()?.bind().await?;
     let denied = probe(&stranger, dest, remote, 1, |_| {}).await.unwrap_err();
     assert!(
         format!("{denied:#}").contains("peer not allowed"),

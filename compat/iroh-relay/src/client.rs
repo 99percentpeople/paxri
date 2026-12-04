@@ -141,7 +141,14 @@ pub enum DialError {
 #[cfg(not(wasm_browser))]
 mod interface;
 #[cfg(not(wasm_browser))]
-pub use interface::{DialInterface, InterfaceWatch};
+pub use interface::{DialInterface, InterfaceWatch, RelayInterfaces};
+
+#[cfg(not(wasm_browser))]
+mod proxy;
+#[cfg(not(wasm_browser))]
+pub use proxy::{connect_carrier, has_system_proxy};
+#[cfg(target_os = "android")]
+pub use proxy::{android_http_proxy, set_android_proxy_selector};
 
 /// Build a Client.
 #[derive(derive_more::Debug, Clone)]
@@ -303,12 +310,19 @@ impl ClientBuilder {
             .clone()
             .ok_or_else(|| e!(ConnectError::MissingCryptoProvider))?;
 
-        #[allow(unused_mut)]
-        let mut builder =
-            MaybeTlsStreamBuilder::new(dial_url.clone(), self.dns_resolver.clone(), tls_config)
-                .dial_interface(self.interface.clone().current())
-                .prefer_ipv6(self.prefer_ipv6())
-                .proxy_url(self.proxy_url.clone());
+        let mut route = self.interface.for_relay(&self.url);
+        let selected = route.current();
+        let builder = MaybeTlsStreamBuilder::new(dial_url.clone(), self.dns_resolver.clone(), tls_config)
+            .prefer_ipv6(self.prefer_ipv6());
+        let builder = if selected.is_some() {
+            builder.dial_interface(selected)
+        } else if let Some(proxy) = self.proxy_url.clone() {
+            builder.proxy_url(Some(proxy))
+        } else if route.uses_system_proxy() {
+            proxy::configure(builder, &self.url)
+        } else {
+            builder
+        };
 
         let stream = builder.connect().await?;
         let local_addr = stream

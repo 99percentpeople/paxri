@@ -845,6 +845,15 @@ impl Builder {
             .with_bias(transports::AddrKind::Custom(id), TransportBias::backup())))
     }
 
+    /// Compare validated IP, relay and custom paths by measured RTT with switching hysteresis.
+    #[cfg(feature = "unstable-custom-transports")]
+    pub fn measured_path_selector(self) -> Self {
+        use crate::socket::biased_rtt_path_selector::TransportBias;
+        self.path_selector(Arc::new(BiasedRttPathSelector::default()
+            .with_bias(transports::AddrKind::IpV6, TransportBias::primary())
+            .with_bias(transports::AddrKind::Relay, TransportBias::primary())))
+    }
+
     /// Sets a custom [`PathSelector`] for this endpoint.
     ///
     /// The path selector decides which path to use among the candidate paths to a

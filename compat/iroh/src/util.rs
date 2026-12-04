@@ -13,8 +13,10 @@ pub(crate) fn reqwest_client_builder(
 ) -> reqwest::ClientBuilder {
     use self::reqwest_dns_resolver::ReqwestDnsResolver;
 
-    reqwest::Client::builder()
-        .tls_backend_preconfigured(tls_client_config)
+    let builder = reqwest::Client::builder();
+    #[cfg(target_os = "android")]
+    let builder = builder.proxy(reqwest::Proxy::custom(iroh_relay::client::android_http_proxy));
+    builder.tls_backend_preconfigured(tls_client_config)
         .dns_resolver(ReqwestDnsResolver(dns_resolver))
 }
 

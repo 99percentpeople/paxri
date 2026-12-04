@@ -18,6 +18,7 @@ use crate::EndpointTicket;
 pub type PeerDeviceInfo = BTreeMap<String, DeviceInfo>;
 mod addresses;
 mod device_info;
+pub(crate) mod direct;
 mod connections;
 mod presence;
 mod lan_mapping;
@@ -327,7 +328,7 @@ pub async fn start(
         peers.insert(name.clone(), address);
     }
     // Reusing the LAN socket port also keeps a router mapping useful across gateway restarts.
-    let reuse_ports = no_relay || config.native.lan_port_mapping;
+    let reuse_ports = no_relay || config.native.allow_proxy_bypass;
     let saved = if reuse_ports {
         let path = profile.to_owned();
         tokio::task::spawn_blocking(move || paxri_config::file::local_address_hint(&path))
@@ -337,11 +338,11 @@ pub async fn start(
     } else {
         None
     };
-    let physical = egress::PhysicalNetwork::configured(config.native.lan_port_mapping).await;
-    let interface = physical.as_ref().map(egress::PhysicalNetwork::subscribe).unwrap_or_default();
-    let relays = crate::relay::RelayPool::configured(&config.native, no_relay, interface.clone());
+    let routes = egress::Routes::configured(config.native.allow_proxy_bypass).await;
+    let direct = routes.enabled().then(|| direct::DirectUdp::new(routes.clone()));
+    let relays = crate::relay::RelayPool::configured(&config.native, no_relay, routes.clone());
     let directory = crate::directory::Directory::start(profile, config.native.directory_urls.as_deref(), !no_relay);
-    let turn = turn::Network::configured(&config.native.turn, no_relay, directory.subscribe(), interface.clone());
+    let turn = turn::Network::configured(&config.native.turn, no_relay, directory.subscribe(), routes.clone());
     capabilities.turn_paths = turn.is_some();
     capabilities.turn_local = turn.is_some();
     capabilities.turn_issuer = false;
@@ -352,7 +353,8 @@ pub async fn start(
             builder = builder.add_custom_transport(Arc::new(network.clone()))
                 .default_selector_with_custom_relay(turn::ID);
         }
-        if config.native.lan_port_mapping {
+        if let Some(direct) = &direct {
+            builder = builder.add_custom_transport(Arc::new(direct.clone())).measured_path_selector();
             // The roaming controller owns both physical LAN and default-router leases.
             builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
         }
@@ -387,7 +389,7 @@ pub async fn start(
     }
     let relay_status = relays.map_or_else(|| watch::Sender::new(Vec::new()), |pool| pool.monitor_directory(endpoint.clone(), configured_relays.is_none().then(|| directory.subscribe())));
     let turn_probes = turn.as_ref().map(|network| network.monitor_probes(endpoint.clone())).unwrap_or_default();
-    let mapping = physical.map(|p| LanMapping::start(endpoint.clone(), config.native.upnp, p));
+    let mapping = routes.enabled().then(|| LanMapping::start(endpoint.clone(), config.native.upnp, routes.clone(), direct.clone()));
     let (config, settings) = watch::channel(config);
     let connections = Arc::new(connections::Connections::new(
         endpoint.clone(),
@@ -396,6 +398,7 @@ pub async fn start(
         peer_addresses,
         DeviceInfo { platform: DevicePlatform::current(), capabilities, device_name: None },
         turn,
+        direct,
     ));
     let router = Router::builder(endpoint.clone())
         .accept(pairing::PROTOCOL, pairing::PairingHandler::new(incoming))

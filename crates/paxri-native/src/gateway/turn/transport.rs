@@ -109,13 +109,13 @@ impl Network {
         settings: &paxri_config::turn::TurnSettings,
         no_relay: bool,
         directory: tokio::sync::watch::Receiver<paxri_config::nodes::DirectoryStatus>,
-        interface: iroh_relay::client::InterfaceWatch,
+        routes: crate::gateway::egress::Routes,
     ) -> Option<Self> {
         if no_relay || !settings.enabled || settings.urls.as_ref().is_some_and(Vec::is_empty) {
             return None;
         }
         Some(Self::new(Servers::configured(
-            settings, directory, interface,
+            settings, directory, routes,
         )))
     }
 

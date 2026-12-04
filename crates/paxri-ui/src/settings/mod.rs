@@ -77,6 +77,11 @@ pub struct SettingSpec {
 }
 
 impl SettingSpec {
+    pub fn description(mut self, description: &'static str) -> Self {
+        self.description = description;
+        self
+    }
+
     pub const fn new(
         key: &'static str,
         title: &'static str,
@@ -379,26 +384,16 @@ impl SettingsPage {
 
 #[cfg(test)]
 mod tests {
-    use super::{Icon, SettingSpec, SettingsGroup, SettingsSection, SettingsTable};
+    use super::{catalog, SettingSpec, SettingsGroup, SettingsTable};
     #[test]
     fn settings_search_indexes_toml_paths_and_rendered_descriptions() {
-        let mut group = SettingsGroup::new(SettingsSection::new(
-            SettingsTable::Named("network"),
-            "Network",
-            Icon::Globe,
-        ));
-        group.add(
-            "lan_port_mapping",
-            "Physical LAN mapping",
-            "Use the router when a VPN is active.",
-            "nat-pmp",
-            gpui::Empty,
-        );
+        let mut group = SettingsGroup::new(catalog::NETWORK);
+        group.setting(catalog::PROXY_BYPASS, gpui::Empty);
         group.setting(
             SettingSpec::new("upnp", "Allow UPnP", "Discover a router.", ""),
             gpui::Empty,
         );
-        group.filter(&["network", "[network]", "vpn", "network.lan_port_mapping"]);
+        group.filter(&["network", "[network]", "vpn", "network.allow_proxy_bypass"]);
         assert_eq!(group.len(), 1);
         group.filter(&["blink"]);
         assert_eq!(group.len(), 0);
@@ -406,6 +401,6 @@ mod tests {
             SettingsTable::Root.path("device_name").as_deref(),
             Some("device_name")
         );
-        assert!(super::catalog::GATEWAY.table.path("").is_none());
+        assert!(catalog::GATEWAY.table.path("").is_none());
     }
 }

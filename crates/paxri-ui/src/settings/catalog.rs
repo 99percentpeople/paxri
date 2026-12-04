@@ -83,10 +83,10 @@ pub const UPNP: SettingSpec = SettingSpec::new(
     "Allow UPnP router discovery and UDP port requests. PCP and NAT-PMP remain available.",
     "",
 );
-pub const LAN_MAPPING: SettingSpec = SettingSpec::new(
-    "lan_port_mapping", "Prefer physical LAN",
-    "Use the LAN for direct IPv4, TURN and relay connections. Request a UDP port mapping when the router supports it.",
-    "physical lan mapping nat-pmp vpn interface ethernet wi-fi relay",
+pub const PROXY_BYPASS: SettingSpec = SettingSpec::new(
+    "allow_proxy_bypass", "Allow proxy and VPN bypass",
+    "Compare the system route with available direct network paths and use the lower-latency route.",
+    "physical lan proxy vpn bypass wifi ethernet cellular latency rtt",
 );
 pub const RELAY: SettingSpec = SettingSpec::new(
     "relay_url",

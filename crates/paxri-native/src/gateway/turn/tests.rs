@@ -235,6 +235,7 @@ async fn new_allocation_tries_the_measured_entry_first_and_retains_fallbacks() -
             (
                 url,
                 TurnProbe {
+                    routes: None,
                     checked_at_ms: Some(now),
                     rtt_ms: Some(ms),
                 },
@@ -279,6 +280,7 @@ fn turn_ranking_keeps_ties_and_unmeasured_fallbacks_in_configured_order() {
             (
                 ep.url(),
                 TurnProbe {
+                    routes: None,
                     checked_at_ms: Some(checked),
                     rtt_ms,
                 },
@@ -342,7 +344,7 @@ async fn bootstrap() -> Result<(
 async fn endpoint(net: &Network, relay: RelayUrl) -> Result<Endpoint> {
     let ep = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()
-        .relay_interface(net.servers.interface.clone())
+        .relay_interface(net.servers.test_interface.clone().unwrap_or_default())
         .relay_mode(RelayMode::custom([relay]))
         .add_custom_transport(Arc::new(net.clone()))
         .default_selector_with_custom_relay(ID)
@@ -386,6 +388,7 @@ fn paired(
         mpsc::channel(8).0,
         info,
         Some(net),
+        None,
     ));
     let router = Router::builder(local.clone())
         .accept(PROTOCOL, pool.clone())
@@ -451,13 +454,13 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
     ));
     let interface = iroh_relay::client::InterfaceWatch::new(rx);
     let mut servers_a = Servers::fixture(&[udp_port], None, None);
-    servers_a.interface = interface.clone();
+    servers_a.test_interface = Some(interface.clone());
     let mut servers_b = Servers::fixture(
         &[blackhole.local_addr()?.port()],
         Some(tls_port),
         Some(Arc::new(roots)),
     );
-    servers_b.interface = interface;
+    servers_b.test_interface = Some(interface);
     let profiles = tempfile::tempdir()?;
     let mut directories = Vec::new();
     let (net_a, net_b, issued) = if local_logins {

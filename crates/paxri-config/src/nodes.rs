@@ -133,6 +133,16 @@ impl TurnEndpoint {
         })
     }
 
+    /// TCP carrier destination for CONNECT proxy matching and TLS.
+    pub fn stream_url(&self) -> Option<Url> {
+        let scheme = match self.transport {
+            TurnTransport::Udp => return None,
+            TurnTransport::Tcp => "http",
+            TurnTransport::Tls => "https",
+        };
+        format!("{scheme}://{}:{}", self.host, self.port).parse().ok()
+    }
+
     pub fn url(&self) -> Url {
         let (scheme, transport) = match self.transport {
             TurnTransport::Udp => ("turn", "udp"),

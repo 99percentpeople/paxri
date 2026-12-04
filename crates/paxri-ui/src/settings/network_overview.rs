@@ -9,7 +9,7 @@ use paxri_config::{
     nodes::{DirectoryStatus, NodeList, SourceStatus},
 };
 use paxri_core::connection::{
-    PathKind, PeerConnection, RelayNodeStatus, TurnProbe, TurnProbes, unix_time_ms,
+    EgressRoute, EgressRtts, PathKind, PeerConnection, RelayNodeStatus, TurnProbe, TurnProbes, unix_time_ms,
 };
 use std::collections::BTreeMap;
 
@@ -45,7 +45,7 @@ impl NetworkOverview<'_> {
                     .when(node.connected, |d| d.text_color(rgb(ui.colors.success)));
                 let label = named(NodeLabel::new(&node.url).title, state);
                 rows = rows.child(
-                    report_row(label, measurement(node.rtt_ms))
+                    report_row(label, route_measurement(ui, node.routes, measurement(node.rtt_ms)))
                         .id(("overview-relay", i))
                         .tooltip(tooltip(node.url.to_string().into())),
                 );
@@ -94,7 +94,7 @@ impl NetworkOverview<'_> {
                                 .justify_end()
                                 .gap(SPACE_2)
                                 .child(ui.caption(mode))
-                                .child(rtt.min_w(px(64.)).text_right())
+                                .child(route_measurement(ui, sample.and_then(|s| s.routes), rtt).min_w(px(64.)).text_right())
                         }));
                 rows = rows.child(report_row(name(address), values));
             }
@@ -258,6 +258,19 @@ fn named(title: String, detail: Div) -> Div {
         .child(detail.min_w_0())
 }
 
+fn route_measurement(ui: Ui, routes: Option<EgressRtts>, fallback: Div) -> Div {
+    let Some(rtts) = routes else { return fallback };
+    let row = |label: &str, ms, route| {
+        let selected = rtts.selected == Some(route);
+        let mark = if selected { " ✓" } else { "" };
+        let text = format!("{label}{mark}  {}", latency_label(ms));
+        ui.caption(text).when(selected, |d| d.text_color(rgb(ui.colors.success)))
+    };
+    div().flex().flex_col().items_end()
+        .child(row("System", rtts.system_ms, EgressRoute::System))
+        .child(row("Bypass", rtts.bypass_ms, EgressRoute::Bypass))
+}
+
 fn measurement(rtt_ms: Option<u64>) -> Div {
     div()
         .text_role(TextRole::Subtitle)
@@ -334,6 +347,7 @@ mod tests {
     #[test]
     fn distinguish_a_pending_probe_a_failed_probe_and_a_connected_relay() {
         let mut node = RelayNodeStatus {
+            routes: None,
             url: "https://relay.example/".parse().unwrap(),
             checked_at_ms: None,
             connected: false,

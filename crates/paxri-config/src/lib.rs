@@ -56,9 +56,10 @@ pub struct Native {
     pub relay_urls: Option<Vec<Url>>,
     #[serde(default, skip_serializing)]
     pub directory_urls: Option<Vec<Url>>,
-    /// Prefer the physical LAN for direct IPv4, TURN and native relay traffic.
-    #[serde(default)]
-    pub lan_port_mapping: bool,
+    /// Allow measured non-VPN paths alongside normal system routing.
+    /// Older IPC readers use a strict schema. Keep their field name on the wire.
+    #[serde(default, rename(serialize = "lan_port_mapping"), alias = "lan_port_mapping")]
+    pub allow_proxy_bypass: bool,
     /// IPC exposes this in a separate status field for older clients with a strict Native schema.
     #[serde(default, skip_serializing)]
     pub turn: turn::TurnSettings,
@@ -71,7 +72,7 @@ impl Default for Native {
             relay_url: None,
             relay_urls: None,
             directory_urls: None,
-            lan_port_mapping: false,
+            allow_proxy_bypass: false,
             turn: Default::default(),
         }
     }
@@ -79,7 +80,7 @@ impl Default for Native {
 
 impl Native {
     pub fn transport_changed(&self, other: &Self) -> bool {
-        self.upnp != other.upnp || self.lan_port_mapping != other.lan_port_mapping ||
+        self.upnp != other.upnp || self.allow_proxy_bypass != other.allow_proxy_bypass ||
             self.configured_relays() != other.configured_relays() || self.turn != other.turn
     }
 
@@ -93,7 +94,8 @@ impl Native {
 #[serde(rename_all = "snake_case")]
 pub enum NativeChange {
     Upnp(bool),
-    LanPortMapping(bool),
+    #[serde(alias = "lan_port_mapping")]
+    AllowProxyBypass(bool),
     /// None restores automatic public relay selection.
     RelayUrl(Option<String>),
     RelayUrls { expected: Option<Vec<Url>>, urls: Option<Vec<Url>> },
