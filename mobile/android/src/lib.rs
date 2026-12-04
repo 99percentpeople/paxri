@@ -1399,7 +1399,7 @@ fn android_main(android: AndroidApp) {
                 let names = DEVICE_NAME.borrow().clone();
                 let name_input = paxri_ui::components::input::Input::setting(&names.system, cx);
                 name_input.update(cx, |input, cx| input.set_text(&names.custom, cx));
-                let node_editors = paxri_ui::settings::relays::NodeEditors::new(paxri_native::default_relay_urls(), cx);
+                let node_editors = paxri_ui::settings::relays::NodeEditors::new(cx);
                 node_editors.sync(initial_native.directory_urls.as_deref(), initial_native.configured_relays(),
                     initial_native.turn.urls.as_deref(), None, None, cx);
                 for editor in node_editors.all() {

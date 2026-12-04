@@ -1,5 +1,17 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
 use clap::Parser;
-use paxri_cli::{Command, GatewayOptions};
+use paxri_args::{Command, ConfigCommand, GatewayOptions, NetworkAction};
+use paxri_client::gateway;
+
+mod copy;
+mod gateway_command;
+mod management;
+mod output;
+mod shell;
+mod status;
+mod stdio;
 
 #[derive(Parser)]
 #[command(
@@ -16,5 +28,149 @@ struct Cli {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    cli.command.run(cli.gateway)
+    run(cli.command, cli.gateway)
+}
+
+/// Run a command in the calling terminal, forwarding a remote program's exit status.
+fn run(args: Command, options: GatewayOptions) -> Result<()> {
+    if matches!(args, Command::Probe { .. }) {
+        return paxri_client::run_sibling("paxri-gateway");
+    }
+    let uses_stdio = matches!(
+        args,
+        Command::Shell { .. } | Command::Exec { .. } | Command::Connect { .. }
+    );
+    let runtime = tokio::runtime::Runtime::new()?;
+    let ipc = options.ipc;
+    let result = runtime.block_on(dispatch(args, ipc));
+    if uses_stdio {
+        // A canceled Tokio stdin read may still be blocking on the terminal.
+        runtime.shutdown_background();
+    }
+    let code = result?;
+    if code != 0 {
+        std::process::exit(code as i32);
+    }
+    Ok(())
+}
+
+async fn dispatch(command: Command, selected: Option<PathBuf>) -> Result<u32> {
+    if let Command::Gateway { action, config } = command {
+        gateway_command::run(action, selected.as_deref(), config).await?;
+        return Ok(0);
+    }
+    #[cfg(windows)]
+    if let Command::BootGateway { client, node_file } = command {
+        return gateway::boot_gateway(&client, &node_file, selected.as_deref());
+    }
+    if let Command::Status { peer: Some(peer), check, json } = command {
+        status::show_peer(selected.as_deref(), &peer, check, json).await?;
+        return Ok(0);
+    }
+    let discover = selected.is_none()
+        && paxri_control::ipc_from_env().is_none()
+        && !matches!(
+            command,
+            Command::Config { .. } | Command::Identity { .. } | Command::Probe { .. }
+        );
+    let auto_start = discover
+        && matches!(
+            command,
+            Command::Cp(..)
+                | Command::Shell { .. }
+                | Command::Exec { .. }
+                | Command::Connect { .. }
+                | Command::Pair { .. }
+                | Command::Ticket
+                | Command::Forward { .. }
+        );
+    let active = if auto_start {
+        Some(gateway::ensure_running(None, None).await?)
+    } else if discover {
+        let found = gateway::discover(None, None).await?;
+        if found.is_none() && gateway::is_manual_startup(None) {
+            anyhow::bail!(
+                "Gateway is not running (startup is set to manual). Run `paxri gateway start` first."
+            );
+        }
+        found
+    } else {
+        None
+    };
+    let ipc = selected
+        .or_else(|| active.as_ref()?.ipc_path.clone())
+        .unwrap_or_else(paxri_control::default_address);
+    match command {
+        #[cfg(windows)]
+        Command::BootGateway { .. } => unreachable!(),
+        Command::Gateway { .. } => unreachable!(),
+        Command::Cp(args) => return copy::run(args, &ipc).await,
+        Command::Shell { peer, options } => return shell::run(&ipc, peer, None, options).await,
+        Command::Exec { peer, script, argv, pipe } => {
+            use paxri_control::terminal::exec::Invocation;
+            let command = match script {
+                Some(script) => Invocation::Shell { script },
+                None => {
+                    let mut args = argv.into_iter();
+                    Invocation::Program {
+                        program: args.next().context("missing remote program")?,
+                        args: args.collect(),
+                    }
+                }
+            };
+            if pipe {
+                return shell::pipe(&ipc, peer, command).await;
+            }
+            return shell::run(&ipc, peer, Some(command), Default::default()).await;
+        }
+        Command::Connect { peer, target } => {
+            connect_stdio(&ipc, peer, target).await?;
+        }
+        Command::Status { json, .. } => {
+            let status = match active {
+                Some(status) => status,
+                None => {
+                    paxri_control::request(&ipc, paxri_control::Command::Status).await?
+                }
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                print!("{}", output::status(&status));
+            }
+        }
+        Command::Network { action: NetworkAction::Refresh } => {
+            let status = paxri_control::request(&ipc, paxri_control::Command::Status).await?;
+            anyhow::ensure!(status.relays.and_then(|r| r.directory).is_some(), "Update the gateway to refresh node directories.");
+            paxri_control::request(&ipc, paxri_control::Command::RefreshNodeDirectories).await?;
+            println!("Node directory refresh requested.");
+        }
+        Command::Pair { action } => management::pair(action, &ipc).await?,
+        Command::Ticket => println!(
+            "{}",
+            paxri_control::request(&ipc, paxri_control::Command::Status)
+                .await?
+                .ticket
+        ),
+        Command::Forward { action, owner } => management::forward(action, &ipc, owner).await?,
+        Command::Config {
+            command: ConfigCommand::Check { file },
+        } => {
+            let config = paxri_config::file::read_config(&file)?;
+            println!(
+                "{}: OK ({} peers, {} forwards)",
+                file.display(),
+                config.peers.len(),
+                config.forwards.len()
+            );
+        }
+        Command::Identity { key } => println!("{}", paxri_identity::init(&key)?.public()),
+        Command::Probe { .. } => unreachable!(),
+    }
+    Ok(0)
+}
+
+async fn connect_stdio(ipc: &Path, peer: String, target: String) -> Result<()> {
+    let socket = paxri_control::connect(ipc, peer, target).await?;
+    paxri_control::bridge(socket, stdio::input()?, stdio::output()?).await
 }

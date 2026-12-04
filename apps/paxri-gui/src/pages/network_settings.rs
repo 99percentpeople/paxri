@@ -6,7 +6,7 @@ use crate::{
     theme,
 };
 use gpui::{prelude::*, *};
-use paxri_cli::gateway::Action;
+use paxri_client::gateway::Action;
 use paxri_config::NativeChange;
 use paxri_control::Command;
 use paxri_ui::settings::NetworkOverview;

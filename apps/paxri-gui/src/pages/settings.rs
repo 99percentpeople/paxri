@@ -10,7 +10,7 @@ use crate::{
 use paxri_ui::settings::{controls::theme_cards, shortcuts};
 use gpui::{prelude::*, *};
 use paxri_config::gui::TabPlacement;
-use paxri_cli::gateway::Action;
+use paxri_client::gateway::Action;
 use paxri_config::startup::{GatewayChange, SessionKeepAlive, Startup};
 use paxri_control::{Command, GuiChange};
 
@@ -54,7 +54,7 @@ impl Dashboard {
         let status_hint = if self
             .status
             .as_ref()
-            .and_then(paxri_cli::gateway::other_installation)
+            .and_then(paxri_client::gateway::other_installation)
             .is_some()
         {
             "Running from a different installation."
@@ -165,7 +165,7 @@ impl Dashboard {
             if let Some(image) = self
                 .status
                 .as_ref()
-                .and_then(paxri_cli::gateway::running_image)
+                .and_then(paxri_client::gateway::running_image)
             {
                 lines.push(image);
             }

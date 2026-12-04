@@ -6,9 +6,9 @@ use paxri_control::terminal::{Frame, Size, exec::Invocation};
 mod capture;
 mod history;
 mod modes;
-pub mod forwarding;
+use paxri_client::terminal_forwarding as forwarding;
 mod sessions;
-pub use sessions::Options;
+use paxri_args::ShellOptions;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -42,7 +42,7 @@ pub async fn pipe(ipc: &Path, peer: String, invocation: Invocation) -> Result<u3
     .await
 }
 
-pub async fn run(ipc: &Path, peer: String, invocation: Option<Invocation>, options: Options) -> Result<u32> {
+pub async fn run(ipc: &Path, peer: String, invocation: Option<Invocation>, options: ShellOptions) -> Result<u32> {
     if options.list {
         sessions::list(ipc, &peer).await?;
         return Ok(0);
@@ -61,7 +61,7 @@ pub async fn run(ipc: &Path, peer: String, invocation: Option<Invocation>, optio
     let managed_shell = invocation.is_none();
     let (socket, replay, _forwarding) = match invocation {
         Some(command) => (paxri_control::open_pty(ipc, peer.clone(), size, Some(command)).await?, Vec::new(), None),
-        None => options.open(ipc, &peer, size).await?,
+        None => sessions::open(options, ipc, &peer, size).await?,
     };
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

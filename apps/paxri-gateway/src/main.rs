@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use tokio::{
     sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
@@ -10,6 +10,7 @@ use paxri_config::{Config, Direction, Forward};
 use paxri_core::reverse::PortListeners;
 mod account;
 mod pairing;
+mod probe;
 mod forward_management;
 mod forward_listener;
 use forward_listener::LocalListener;
@@ -25,6 +26,15 @@ mod unpair;
 use reverse::{BindingState, RemoteForward, Routes};
 const STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+#[derive(Subcommand)]
+enum Diagnostic {
+    /// Test an authenticated native connection in the foreground
+    Probe {
+        #[command(subcommand)]
+        command: paxri_args::ProbeCommand<paxri_native::EndpointTicket>,
+    },
+}
+
 #[derive(Parser, Clone)]
 #[command(version, about = "Run the resident paxri gateway")]
 struct Options {
@@ -35,7 +45,7 @@ struct Options {
     #[arg(long)]
     key: PathBuf,
     /// Unix socket path or Windows local pipe name
-    #[arg(long)]
+    #[arg(long, global = true)]
     ipc: Option<PathBuf>,
     /// Allow this background gateway to be managed by the desktop and CLI
     #[arg(long)]
@@ -1364,7 +1374,14 @@ fn main() -> Result<()> {
             .with_ansi(false)
             .try_init();
     }
-    let options = Options::parse();
+    let mut matches = Diagnostic::augment_subcommands(Options::command())
+        .subcommand_negates_reqs(true)
+        .get_matches();
+    if matches.subcommand().is_some() {
+        let Diagnostic::Probe { command } = Diagnostic::from_arg_matches_mut(&mut matches)?;
+        return tokio::runtime::Runtime::new()?.block_on(probe::run(command));
+    }
+    let options = Options::from_arg_matches_mut(&mut matches)?;
     #[cfg(windows)]
     if options.windows_service {
         return windows::dispatch();

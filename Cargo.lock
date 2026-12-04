@@ -5790,6 +5790,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "paxri-args"
+version = "0.0.0-dev"
+dependencies = [
+ "clap",
+ "paxri-config",
+]
+
+[[package]]
 name = "paxri-cli"
 version = "0.0.0-dev"
 dependencies = [
@@ -5797,18 +5805,32 @@ dependencies = [
  "anstream",
  "anyhow",
  "clap",
- "dirs",
- "getrandom 0.4.3",
+ "paxri-args",
+ "paxri-client",
  "paxri-config",
  "paxri-control",
- "paxri-native",
+ "paxri-identity",
  "qrcode",
  "rustix",
  "serde_json",
+ "tokio",
+ "unicode-width",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "paxri-client"
+version = "0.0.0-dev"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "getrandom 0.4.3",
+ "paxri-args",
+ "paxri-config",
+ "paxri-control",
+ "rustix",
  "tempfile",
  "tokio",
- "tracing-subscriber",
- "unicode-width",
  "windows-sys 0.61.2",
 ]
 
@@ -5877,6 +5899,7 @@ dependencies = [
  "clap",
  "gethostname",
  "getrandom 0.4.3",
+ "paxri-args",
  "paxri-config",
  "paxri-control",
  "paxri-core",
@@ -5912,10 +5935,10 @@ dependencies = [
  "gpui-pre-windows",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
- "paxri-cli",
+ "paxri-args",
+ "paxri-client",
  "paxri-config",
  "paxri-control",
- "paxri-native",
  "paxri-ui",
  "portable-pty",
  "qrcode",
@@ -5926,6 +5949,15 @@ dependencies = [
  "unicode-segmentation",
  "windows-sys 0.61.2",
  "x11rb",
+]
+
+[[package]]
+name = "paxri-identity"
+version = "0.0.0-dev"
+dependencies = [
+ "anyhow",
+ "iroh-base",
+ "tempfile",
 ]
 
 [[package]]
@@ -5949,6 +5981,7 @@ dependencies = [
  "noq-udp",
  "paxri-config",
  "paxri-core",
+ "paxri-identity",
  "portmapper",
  "reqwest",
  "serde",

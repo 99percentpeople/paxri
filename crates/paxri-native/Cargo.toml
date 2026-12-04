@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+paxri-identity = { path = "../paxri-identity" }
 socket2 = { version = "0.6", features = ["all"] }
 futures-util = { version = "0.3", features = ["sink"] }
 log = "0.4"

@@ -7,7 +7,7 @@ use crate::theme::{CONTROL_RADIUS, SPACE_1, SPACE_2, TextRole, TypographyExt};
 use gpui::{prelude::*, *};
 use paxri_config::{
     NativeChange, Url,
-    nodes::{DirectoryStatus, NodeList, TurnEndpoint, TurnTransport, default_sources},
+    nodes::{DirectoryStatus, NodeList, TurnEndpoint, TurnTransport, default_relay_urls, default_sources},
     relay_url_key,
 };
 use paxri_core::connection::RelayNodeStatus;
@@ -20,10 +20,10 @@ pub struct NodeEditors {
 }
 
 impl NodeEditors {
-    pub fn new(official: Vec<Url>, cx: &mut App) -> Self {
+    pub fn new(cx: &mut App) -> Self {
         Self {
             sources: NodeEditor::new(NodeList::Sources, default_sources(), cx),
-            relays: NodeEditor::new(NodeList::Relays, official, cx),
+            relays: NodeEditor::new(NodeList::Relays, default_relay_urls(), cx),
             turn: NodeEditor::new(NodeList::Turn, vec![], cx),
         }
     }

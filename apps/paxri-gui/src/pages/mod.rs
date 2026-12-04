@@ -15,7 +15,7 @@ mod terminal_settings;
 
 use crate::{Dashboard, GatewayOffline, components::{Icon, Ui}, theme::SPACE_4};
 use gpui::{prelude::*, *};
-use paxri_cli::gateway::Action;
+use paxri_client::gateway::Action;
 use paxri_ui::components::ListState;
 
 fn overview() -> Div {

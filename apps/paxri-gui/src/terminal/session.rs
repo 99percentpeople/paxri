@@ -109,7 +109,7 @@ impl Session {
                         forwarding
                     };
                     if forwarding.enabled() {
-                        let (stream, lease) = paxri_cli::terminal_forwarding::connect(
+                        let (stream, lease) = paxri_client::terminal_forwarding::connect(
                             &address, peer.clone(), key, size.into(), attach, forwarding.agent, forwarding.x11,
                         ).await?;
                         Ok((stream, Some(lease)))

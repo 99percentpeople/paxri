@@ -1,0 +1,9 @@
+[package]
+name = "paxri-args"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+paxri-config = { path = "../paxri-config" }

@@ -11,8 +11,10 @@ paxri pairs computers and opens shells, copies files, and forwards TCP ports bet
 | Path | Contents |
 | --- | --- |
 | `apps/paxri-gateway` | Gateway daemon: pairing, access checks, PTY hosting, forwarding listeners, settings, IPC server |
-| `apps/paxri-cli` | `paxri` binary. Its command definitions are shared with the GUI |
+| `apps/paxri-cli` | `paxri` binary, IPC commands and terminal I/O |
 | `apps/paxri-gui` | Desktop GPUI app: dock and tabs, pages (`src/pages`), settings, terminal views |
+| `crates/paxri-args`, `crates/paxri-client` | Shared command definitions, local gateway lifecycle and desktop terminal forwarding |
+| `crates/paxri-identity` | Local device key generation and storage |
 | `crates/paxri-config` | TOML schema, editing (`file.rs`), GUI and gateway preferences, shortcuts |
 | `crates/paxri-control` | IPC framing, the `Command` enum and the `Status` struct |
 | `crates/paxri-core` | Transport-independent sessions, streams, forwarding |
@@ -41,7 +43,7 @@ python3 scripts/check-gateway.py --pipe-exec
 target/debug/paxri config check examples/home.toml
 ```
 
-Other `check-gateway.py` modes: `--pairing-only`, `--unpair`, `--native-terminal`, `--session-tools`, `--forwarding`, `--lifecycle`. Run the ones that cover your change.
+Other `check-gateway.py` modes: `--probe` (Unix foreground probe and Ctrl-C), `--pairing-only`, `--unpair`, `--native-terminal`, `--session-tools`, `--forwarding`, `--lifecycle`. Run the ones that cover your change.
 
 Android shares the root `Cargo.lock` but is not a default workspace member. From the repository root, run `python3 mobile/android/build.py` (needs JDK 17, SDK 35, NDK, and `cargo-ndk` or an explicit Android linker). The script selects `-p paxri-android` for `aarch64-linux-android` and uses `android-dev` by default or `android-release` with `--unsigned-release`. Desktop and Android build `crates/paxri-ui` against the same `gpui-pre` core version pinned in the root manifest. Keep `cfg` for actual platform behaviors, and make sure both clients compile.
 

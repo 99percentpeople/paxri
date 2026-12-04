@@ -6,21 +6,7 @@ use paxri_control::{
 };
 use std::path::Path;
 
-#[derive(clap::Args, Debug, Default)]
-pub struct Options {
-    /// List this device's managed shells on the peer
-    #[arg(long, conflicts_with_all = ["attach", "x11", "agent"])]
-    pub(super) list: bool,
-    /// Resume a shell by its session number or full ID
-    #[arg(long, value_name = "SESSION")]
-    attach: Option<String>,
-    /// Forward this desktop's X11 display with untrusted authorization
-    #[arg(short = 'X', long)]
-    x11: bool,
-    /// Forward this user's SSH agent for listing keys and signing
-    #[arg(short = 'A', long)]
-    agent: bool,
-}
+use paxri_args::ShellOptions;
 
 fn session_id(key: Key) -> String {
     format!("{}-{:016x}", key.number, key.nonce)
@@ -64,43 +50,41 @@ pub(super) async fn list(ipc: &Path, peer: &str) -> Result<()> {
     Ok(())
 }
 
-impl Options {
-    pub(super) async fn open(
-        self,
-        ipc: &Path,
-        peer: &str,
-        size: Size,
-    ) -> Result<(ControlStream, Vec<u8>, Option<forwarding::ForwardingLease>)> {
-        let forwarded = self.agent || self.x11;
-        if self.attach.is_some() || forwarded {
-            let (id, available) = directory(ipc, peer).await?;
-            let attach = self.attach.is_some();
-            let key = match &self.attach {
-                Some(selector) => select_key(&available, selector)?,
-                None => Key::new(
-                    available
-                        .iter()
-                        .map(|k| k.number)
-                        .max()
-                        .unwrap_or(0)
-                        .checked_add(1)
-                        .context("Session numbers exhausted")?,
-                )?,
-            };
-            let (mut socket, lease) = if forwarded {
-                let (stream, lease) = forwarding::connect(ipc, id, key, size, attach, self.agent, self.x11).await?;
-                (stream, Some(lease))
-            } else {
-                (paxri_control::managed_terminal(ipc, id, Request::Attach(key, size)).await?.0, None)
-            };
-            let replay = managed::read_history(&mut socket).await?;
-            Ok((socket, replay, lease))
+pub(super) async fn open(
+    args: ShellOptions,
+    ipc: &Path,
+    peer: &str,
+    size: Size,
+) -> Result<(ControlStream, Vec<u8>, Option<forwarding::ForwardingLease>)> {
+    let forwarded = args.agent || args.x11;
+    if args.attach.is_some() || forwarded {
+        let (id, available) = directory(ipc, peer).await?;
+        let attach = args.attach.is_some();
+        let key = match &args.attach {
+            Some(selector) => select_key(&available, selector)?,
+            None => Key::new(
+                available
+                    .iter()
+                    .map(|k| k.number)
+                    .max()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .context("Session numbers exhausted")?,
+            )?,
+        };
+        let (mut socket, lease) = if forwarded {
+            let (stream, lease) = forwarding::connect(ipc, id, key, size, attach, args.agent, args.x11).await?;
+            (stream, Some(lease))
         } else {
-            Ok((
-                paxri_control::open_terminal(ipc, peer.to_owned(), size).await?,
-                Vec::new(), None,
-            ))
-        }
+            (paxri_control::managed_terminal(ipc, id, Request::Attach(key, size)).await?.0, None)
+        };
+        let replay = managed::read_history(&mut socket).await?;
+        Ok((socket, replay, lease))
+    } else {
+        Ok((
+            paxri_control::open_terminal(ipc, peer.to_owned(), size).await?,
+            Vec::new(), None,
+        ))
     }
 }
 

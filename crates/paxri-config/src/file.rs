@@ -21,6 +21,14 @@ pub struct LocalSettings {
     pub gui: GuiSettings,
 }
 
+/// Read and validate a standalone TOML document, including its inline peer definitions.
+pub fn read_config(path: &Path) -> Result<crate::Config> {
+    let data = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    crate::parse(&data)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("parse {}", path.display()))
+}
+
 pub fn read_local(path: &Path) -> Result<LocalSettings> {
     match fs::read_to_string(path) {
         Ok(text) => {

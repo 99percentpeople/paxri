@@ -194,7 +194,7 @@ fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
 
-pub(crate) fn start(client: &Path, config: &Path, ipc: Option<&Path>) -> Result<u32> {
+pub fn start(client: &Path, config: &Path, ipc: Option<&Path>) -> Result<u32> {
     run_client(user_token()?, client, ipc, "start", Some(config))
 }
 

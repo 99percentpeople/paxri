@@ -1,7 +1,7 @@
 //! Native iroh transport and standalone authenticated connectivity probes.
 pub mod gateway;
 pub mod directory;
-pub mod identity;
+pub use paxri_identity as identity;
 mod relay;
 
 use std::time::{Duration, Instant};
@@ -67,8 +67,11 @@ pub mod android_network {
     pub use iroh_relay::client::set_android_proxy_selector;
 }
 
-pub fn default_relay_urls() -> Vec<paxri_config::Url> {
-    RelayMode::Default.relay_map().urls::<Vec<_>>().into_iter().map(Into::into).collect()
+#[test]
+fn offline_relay_list_matches_iroh() {
+    let official: Vec<paxri_config::Url> = RelayMode::Default.relay_map()
+        .urls::<Vec<_>>().into_iter().map(Into::into).collect();
+    assert_eq!(paxri_config::nodes::default_relay_urls(), official);
 }
 
 fn mapping_protocols(upnp: bool) -> portmapper::Config {

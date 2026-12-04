@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     time::Duration,
 };
-use paxri_cli::gateway::{self, Action as GatewayAction};
+use paxri_client::gateway::{self, Action as GatewayAction};
 use paxri_config::{
     Native, NativeChange,
     startup::{GatewayChange, GatewaySettings, SessionKeepAlive, Startup},
@@ -35,12 +35,12 @@ use workspace::Workspace;
 )]
 struct Options {
     #[command(flatten)]
-    gateway: paxri_cli::GatewayOptions,
+    gateway: paxri_args::GatewayOptions,
     /// Node TOML for the background gateway and offline desktop settings
     #[arg(long)]
     config: Option<PathBuf>,
     #[command(subcommand)]
-    command: Option<paxri_cli::Command>,
+    command: Option<paxri_args::Command>,
 }
 
 type OnComplete = Box<dyn FnOnce(Result<(), String>, &mut App)>;
@@ -519,7 +519,7 @@ impl Dashboard {
         runtime: tokio::runtime::Handle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let node_editors = paxri_ui::settings::relays::NodeEditors::new(paxri_native::default_relay_urls(), cx);
+        let node_editors = paxri_ui::settings::relays::NodeEditors::new(cx);
         for editor in node_editors.all() {
             cx.subscribe(editor, |view, _, change: &NativeChange, cx| {
                 view.send(Command::SetNative { change: change.clone() }, cx);
@@ -620,7 +620,7 @@ impl Dashboard {
 
 fn main() -> anyhow::Result<()> {
     let options = Options::parse();
-    if let Some(command) = options.command {
+    if options.command.is_some() {
         if options.config.is_some() {
             Options::command()
                 .error(
@@ -629,7 +629,13 @@ fn main() -> anyhow::Result<()> {
                 )
                 .exit();
         }
-        return command.run(options.gateway);
+        // A Windows boot task runs a protected copy before opening any portable executable.
+        #[cfg(windows)]
+        if let Some(paxri_args::Command::BootGateway { client, node_file }) = options.command {
+            let code = gateway::boot_gateway(&client, &node_file, options.gateway.ipc.as_deref())?;
+            std::process::exit(code as i32);
+        }
+        return paxri_client::run_sibling("paxri");
     }
 
     #[cfg(windows)]

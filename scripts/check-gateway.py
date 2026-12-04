@@ -78,6 +78,44 @@ async def check_remote_eof(command):
             await process.wait()
 
 
+async def check_foreground_probe(cli):
+    with tempfile.TemporaryDirectory(prefix="paxri probe ") as directory:
+        root = Path(directory)
+        keys = {name: root / (name + ".key") for name in ("listener", "sender")}
+        ids = {name: subprocess.check_output([cli, "identity", key], text=True).strip()
+               for name, key in keys.items()}
+
+        def args(name, peer):
+            config = root / (name + ".toml")
+            config.write_text(f'version=1\n[peers.other]\nendpoint_id="{ids[peer]}"\n')
+            return ["--key", keys[name], "--config", config, "--peer", "other", "--no-relay"]
+
+        server = await asyncio.create_subprocess_exec(
+            cli, "probe", "listen", *args("listener", "sender"), stdout=asyncio.subprocess.PIPE)
+        try:
+            line = await asyncio.wait_for(server.stdout.readline(), 30)
+            assert line.startswith(b"ticket="), line
+            ticket = line.decode().strip().removeprefix("ticket=")
+            client = await asyncio.create_subprocess_exec(
+                cli, "--ipc", str(root / "unused.sock"), "probe", "connect", *args("sender", "listener"),
+                "--ticket", ticket, "--count", "2", stdout=asyncio.subprocess.PIPE)
+            try:
+                out, _ = await asyncio.wait_for(client.communicate(), 45)
+                samples = [line.split()[0] for line in out.splitlines()]
+                assert client.returncode == 0 and samples == [b"seq=1", b"seq=2"], out
+            finally:
+                if client.returncode is None:
+                    client.kill()
+                    await client.wait()
+            server.send_signal(signal.SIGINT)
+            assert await asyncio.wait_for(server.wait(), 15) == 0
+        finally:
+            if server.returncode is None:
+                server.kill()
+                await server.wait()
+        print("PASS: standalone direct probe returned two echoes and stopped on Ctrl-C")
+
+
 def check_native_terminal(root, keys, call, start, cli, ipc, wait):
     import errno
     import fcntl
@@ -1364,6 +1402,7 @@ def main():
     parser.add_argument("--bin-dir", type=Path, default=Path("target/debug"))
     parser.add_argument("--client", choices=("paxri", "paxri-gui"), default="paxri",
                         help="client executable to use for gateway commands")
+    parser.add_argument("--probe", action="store_true", help="test a foreground probe and Ctrl-C on Unix")
     parser.add_argument("--unpair", action="store_true", help="revoke an online or offline device and its active forwards")
     parser.add_argument("--pairing-only", action="store_true", help="exercise expiring pairing codes, rotation and bilateral approval")
     parser.add_argument("--native-terminal", action="store_true", help="exercise a native PTY between two local Linux gateways")
@@ -1380,6 +1419,10 @@ def main():
     suffix = ".exe" if os.name == "nt" else ""
     cli, gateway = (str(bins / (n + suffix)) for n in (args.client, "paxri-gateway"))
 
+    if args.probe:
+        if os.name != "posix":
+            parser.error("--probe checks Unix process replacement and SIGINT")
+        return asyncio.run(check_foreground_probe(cli))
     if args.lifecycle:
         return check_lifecycle(cli)
 

@@ -1,6 +1,6 @@
 //! Local lifecycle shared by both clients. Only the gateway owns network listeners.
 use anyhow::{Context, Result, bail, ensure};
-use clap::Subcommand;
+pub use paxri_args::GatewayAction as Action;
 use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
@@ -11,22 +11,10 @@ use tokio::time::{Instant, sleep};
 use paxri_config::{file, startup::Startup};
 use paxri_control::Status;
 #[cfg(windows)]
-pub(crate) mod boot;
+mod boot;
+#[cfg(windows)]
+pub use boot::start as boot_gateway;
 mod startup;
-
-#[derive(Clone, Copy, Debug, Subcommand)]
-pub enum Action {
-    /// Start the gateway in the background
-    Start,
-    /// Stop the background gateway
-    Stop,
-    /// Restart using the same node identity and configuration
-    Restart,
-    /// Show whether the selected gateway is running
-    Status,
-    /// Read or change startup (manual, gui, login, system)
-    Startup { mode: Option<Startup> },
-}
 
 async fn status(ipc: &Path) -> Result<Option<Status>> {
     match paxri_control::request(ipc, paxri_control::Command::Status).await {
@@ -100,7 +88,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
             .is_some_and(|(a, b)| a == b)
 }
 
-fn profile(path: Option<PathBuf>) -> Result<PathBuf> {
+pub fn profile_path(path: Option<PathBuf>) -> Result<PathBuf> {
     Ok(std::path::absolute(
         path.or_else(file::user_config)
             .context("Cannot find the user configuration directory")?,
@@ -108,8 +96,7 @@ fn profile(path: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 fn gateway_exe() -> Result<PathBuf> {
-    Ok(std::env::current_exe()?
-        .with_file_name(format!("paxri-gateway{}", std::env::consts::EXE_SUFFIX)))
+    crate::sibling_exe("paxri-gateway")
 }
 
 fn prepare_dir(config: &Path) -> Result<()> {
@@ -138,7 +125,7 @@ fn launcher_lock(config: &Path) -> Result<File> {
 }
 
 async fn lock_launcher(config: Option<&Path>) -> Result<File> {
-    let path = profile(file::user_config().or_else(|| config.map(Path::to_owned)))?;
+    let path = profile_path(file::user_config().or_else(|| config.map(Path::to_owned)))?;
     tokio::task::spawn_blocking(move || launcher_lock(&path)).await?
 }
 
@@ -314,7 +301,7 @@ pub async fn apply(
             "This gateway is managed by its external launcher"
         );
     }
-    let config = profile(config.or_else(|| current.as_ref().and_then(|s| s.config_path.clone())))?;
+    let config = profile_path(config.or_else(|| current.as_ref().and_then(|s| s.config_path.clone())))?;
 
     match action {
         Action::Stop | Action::Restart => {
@@ -353,7 +340,7 @@ pub async fn open(ipc: Option<&Path>, config: Option<PathBuf>) -> Result<Option<
     if let Some(s) = discover(ipc, config.as_deref()).await? {
         return Ok(Some(s));
     }
-    let config = profile(config)?;
+    let config = profile_path(config)?;
     if file::startup(&config)? == Startup::Manual {
         return Ok(None);
     }
@@ -371,8 +358,8 @@ pub async fn ensure_running(ipc: Option<&Path>, config: Option<PathBuf>) -> Resu
     }
 }
 
-pub(crate) fn is_manual_startup(config: Option<PathBuf>) -> bool {
-    profile(config)
+pub fn is_manual_startup(config: Option<PathBuf>) -> bool {
+    profile_path(config)
         .ok()
         .and_then(|path| file::startup(&path).ok())
         .is_some_and(|mode| mode == Startup::Manual)
@@ -382,44 +369,6 @@ pub(crate) fn is_manual_startup(config: Option<PathBuf>) -> bool {
 pub fn startup_report(path: &Path) -> Vec<String> {
     startup::inspect(path)
         .unwrap_or_else(|err| vec![format!("Windows Task Scheduler unavailable: {err:#}")])
-}
-
-pub async fn cli(action: Action, ipc: Option<&Path>, config: Option<PathBuf>) -> Result<()> {
-    let active = apply(action, ipc, config.clone()).await?;
-    let preferred = ipc
-        .map(Path::to_owned)
-        .unwrap_or_else(paxri_control::default_address);
-    if !matches!(action, Action::Startup { .. }) {
-        if let Some(s) = &active {
-            let address = s.ipc_path.as_deref().unwrap_or(&preferred);
-            println!(
-                "Gateway running ({}) at {}",
-                if s.user_managed {
-                    "background"
-                } else {
-                    "externally managed"
-                },
-                address.display()
-            );
-            if let Some(image) = running_image(s) {
-                println!("{image}");
-            }
-        } else if matches!(action, Action::Stop) {
-            println!("Gateway stopped");
-        } else {
-            println!("Gateway stopped at {}", preferred.display());
-        }
-    }
-    if matches!(action, Action::Startup { .. } | Action::Status) {
-        let path = profile(config.or_else(|| active.and_then(|s| s.config_path)))?;
-        let mode = file::startup(&path)?;
-        println!("Startup: {}", mode.as_str());
-        #[cfg(windows)]
-        for line in startup_report(&path) {
-            println!("{line}");
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

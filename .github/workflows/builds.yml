@@ -31,8 +31,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
+      - run: python3 scripts/check-binary-deps.py
       - run: cargo test --locked -p paxri-config -p paxri-core -p paxri-files -p paxri-native -p paxri-terminal --lib
       - run: cargo build --locked -p paxri-cli -p paxri-gateway
+      - run: python3 scripts/check-gateway.py --probe
       - run: python3 scripts/check-gateway.py --file-copy
       - run: python3 scripts/check-gateway.py --pipe-exec
 

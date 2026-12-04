@@ -155,6 +155,16 @@ impl TurnEndpoint {
     }
 }
 
+/// Official relays shown when editing settings offline, in iroh RelayMap order.
+pub fn default_relay_urls() -> Vec<Url> {
+    [
+        "https://aps1-1.relay.n0.iroh.link./",
+        "https://euc1-1.relay.n0.iroh.link./",
+        "https://use1-1.relay.n0.iroh.link./",
+        "https://usw1-1.relay.n0.iroh.link./",
+    ].map(|url| url.parse().expect("valid built-in relay URL")).into()
+}
+
 pub fn default_sources() -> Vec<Url> {
     vec![DEFAULT_SOURCE.parse().expect("built-in directory URL")]
 }

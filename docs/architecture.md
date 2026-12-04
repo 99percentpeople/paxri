@@ -14,15 +14,20 @@ CLI or GPUI → local IPC → gateway A ⇄ authenticated peer session ⇄ gatew
 | Package | Responsibility |
 | --- | --- |
 | `apps/paxri-gateway` | Pairing approvals, listeners, access checks, child processes, persistent settings, and IPC |
-| `apps/paxri-cli` | The `paxri` binary, command definitions shared with the GUI, gateway management, and terminal I/O |
+| `apps/paxri-cli` | The `paxri` binary, IPC command dispatch, local configuration checks, and terminal I/O |
 | `crates/paxri-ui` | Shared GPUI controls, device and session views, terminal emulator, ANSI painting, cursor and key encoding |
 | `mobile/android` | Android GPUI host, pairing and transport, touch navigation and system keyboard |
-| `apps/paxri-gui` | GPUI application, device management, dockable terminal sessions, and shared CLI dispatch |
+| `apps/paxri-gui` | GPUI application, device management, dockable terminal sessions, and command-line handoff to the companion CLI |
+| `crates/paxri-args` | Command-line definitions for the CLI, desktop and gateway probe |
+| `crates/paxri-client` | Desktop gateway lifecycle, companion executable launch, and local X11 and SSH agent forwarding |
+| `crates/paxri-identity` | Device key generation and file storage using iroh base key types |
 | `crates/paxri-core` | Transport-independent session and stream types, forwarding, half-close, and reverse listeners |
 | `crates/paxri-native` | iroh identities, peer discovery, relay selection, direct paths, and connection reuse |
 | `crates/paxri-control` | Local IPC framing and gateway status |
 | `crates/paxri-config` | TOML, aliases and short IDs, GUI preferences, and startup settings |
 | `crates/paxri-terminal`, `crates/paxri-files` | PTY and file-transfer framing and implementation |
+
+The CLI and desktop have no dependency on the native transport. The desktop launches the adjacent CLI for terminal commands. The CLI launches the adjacent gateway in foreground probe mode for `paxri probe`. The Windows boot helper handles its protected launch locally before opening the portable client under the standard user token. Android links the native transport into its own process.
 
 The native adapter exposes one logical session per paired device. It multiplexes independent streams on a primary iroh connection and can add one measured file connection for that session. Business code opens streams with `PeerSession::open`. A file request may supply its direction and a lazy size hint. The native session decides whether to evaluate that hint, open a candidate, or use the primary. Both connections deliver streams through the same application queue. New file streams can use the auxiliary connection. Open streams keep their original connection until they finish. QUIC can migrate that connection between network paths. If the connection closes, its open streams receive an error or EOF. A managed terminal can reattach by its session ID. Presence, terminal attachment ownership and revocation follow the primary admission. A future transport such as WebRTC can implement the same session and stream interfaces, including independent write-side EOF. A browser client and automatic relay promotion are future work. [Protocol](native-protocol.md)
 
@@ -79,7 +84,7 @@ Managed shell attachments can also own X11 and SSH agent reverse routes. The ini
 
 ## Desktop workspace
 
-The desktop runs one GUI per graphical session. Before creating a window, a graphical launch claims a local IPC endpoint or asks its owner to activate the last used window. On Linux the endpoint is scoped to the display, on macOS to the user, and on Windows to the login session. The running GUI keeps its gateway, configuration and open tabs. A closed or crashed GUI releases ownership so the next launch can start a new workspace. GUI subcommands run directly in the calling process.
+The desktop runs one GUI per graphical session. Before creating a window, a graphical launch claims a local IPC endpoint or asks its owner to activate the last used window. On Linux the endpoint is scoped to the display, on macOS to the user, and on Windows to the login session. The running GUI keeps its gateway, configuration and open tabs. A closed or crashed GUI releases ownership so the next launch can start a new workspace. GUI subcommands run through the companion CLI before the desktop claims its graphical session.
 
 The Devices workspace combines a searchable paired-device sidebar, pairing requests, and connection details. Its Sessions view lists open terminal views and the initiating device’s shells on connected peer gateways. Desktop and Android merge local views and gateway entries into one filtered list. The header count, rows, launch targets and refresh notices use the same result. Each peer list request has an ID. Only the current request can update the list or prune saved titles. Its Port forwarding table lists locally stored rules and rules involving this device on connected peers. Either endpoint can manage a rule. The creating gateway stores and applies changes, including pause and resume, and checks the requesting device against the rule’s peer identity. The GUI subscribes to peer connection changes on the local management socket. New terminal sessions require an online shell host. A disconnected terminal keeps its output until its tab is closed. The gateway checks advertised shell and command-execution support for CLI requests. Desktop peers that predate capability exchange retain their existing shell entry points. All windows share one management controller. Pairing, rule creation and editing, and removal confirmation open in borderless native child windows owned by the initiating workspace. Each dialog uses a fixed size for its form, a draggable title with a close button, and a fixed action bar below its scrollable content. Pairing is modeless so the workspace stays usable while waiting for a peer. Forwarding rule forms and removal confirmations are modal. Their owner shows a dimmed backdrop and accepts input again when the dialog closes. The title-bar close button and the footer dismiss button perform the same action.
 

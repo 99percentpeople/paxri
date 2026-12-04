@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use iroh::SecretKey;
+use iroh_base::SecretKey;
 use tempfile::NamedTempFile;
 
 pub fn load(path: &Path) -> Result<SecretKey> {
