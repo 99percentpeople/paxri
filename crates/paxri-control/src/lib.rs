@@ -25,6 +25,7 @@ pub use paxri_files as files;
 pub use paxri_terminal as terminal;
 
 const VERSION: u16 = 1;
+const LENGTH_BYTES: usize = size_of::<u32>();
 const MAX_FRAME: usize = 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -613,21 +614,24 @@ async fn read<T: DeserializeOwned>(socket: &mut (impl AsyncRead + Unpin)) -> Res
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(value)?;
-    ensure!(bytes.len() <= MAX_FRAME, "management response too large");
-    Ok(bytes)
+fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&[0; LENGTH_BYTES]);
+    serde_json::to_writer(&mut frame, value)?;
+    let size = frame.len() - LENGTH_BYTES;
+    ensure!(size <= MAX_FRAME, "management response too large");
+    frame[..LENGTH_BYTES].copy_from_slice(&(size as u32).to_be_bytes());
+    Ok(frame)
 }
 
-async fn write_bytes(socket: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()> {
-    socket.write_u32(bytes.len() as u32).await?;
-    socket.write_all(bytes).await?;
+async fn write_frame(socket: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> Result<()> {
+    socket.write_all(frame).await?;
     socket.flush().await?;
     Ok(())
 }
 
 async fn write<T: Serialize>(socket: &mut (impl AsyncWrite + Unpin), value: &T) -> Result<()> {
-    write_bytes(socket, &encode(value)?).await
+    write_frame(socket, &encode_frame(value)?).await
 }
 
 pub async fn receive(socket: &mut Stream) -> Result<Command> {
@@ -845,11 +849,11 @@ pub async fn bridge(
 ) -> Result<()> {
     let (mut incoming, mut outgoing) = tokio::io::split(socket);
     let send = async {
-        let mut buf = vec![0; STREAM_CHUNK];
+        let mut frame = vec![0; LENGTH_BYTES + STREAM_CHUNK];
         loop {
-            let size = source.read(&mut buf).await?;
-            outgoing.write_u32(size as u32).await?;
-            outgoing.write_all(&buf[..size]).await?;
+            let size = source.read(&mut frame[LENGTH_BYTES..]).await?;
+            frame[..LENGTH_BYTES].copy_from_slice(&(size as u32).to_be_bytes());
+            outgoing.write_all(&frame[..LENGTH_BYTES + size]).await?;
             outgoing.flush().await?;
             if size == 0 {
                 return Ok::<_, anyhow::Error>(());
@@ -896,6 +900,17 @@ async fn receive_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn management_frame_limit_counts_only_the_json_payload() -> Result<()> {
+        let mut value = "a".repeat(MAX_FRAME - 2); // JSON adds the two quote bytes.
+        let frame = encode_frame(&value)?;
+        assert_eq!(&frame[..LENGTH_BYTES], &(MAX_FRAME as u32).to_be_bytes());
+        assert_eq!(frame.len(), LENGTH_BYTES + MAX_FRAME);
+        value.push('a');
+        assert!(encode_frame(&value).is_err());
+        Ok(())
+    }
 
     #[test]
     fn legacy_missing_shell_reply_is_definitive_only_for_terminal_requests() -> Result<()> {

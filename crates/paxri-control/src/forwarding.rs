@@ -1,5 +1,5 @@
 //! Only forwarding operations are accepted on a peer management stream.
-use super::{Direction, ForwardProtocol, ForwardStatus, encode, read, write, write_bytes};
+use super::{Direction, ForwardProtocol, ForwardStatus, encode_frame, read, write, write_frame};
 use anyhow::{Context, Result};
 use paxri_core::{PeerSession, StreamKind, request::{self, QueryTransport}};
 use serde::{Deserialize, Serialize};
@@ -99,11 +99,11 @@ async fn change_once(session: impl PeerSession, op: &PeerForward) -> Result<Rule
     use tokio::time::{Instant, timeout_at};
 
     let deadline = Instant::now() + Duration::from_secs(8);
-    let bytes = encode(op)?;
+    let frame = encode_frame(op)?;
     let mut stream = timeout_at(deadline, session.open(StreamKind::ForwardRules))
         .await.context("Peer forwarding request timed out before sending")??;
     let reply: Result<Rules, String> = timeout_at(deadline, async {
-        write_bytes(&mut stream, &bytes).await?;
+        write_frame(&mut stream, &frame).await?;
         read(&mut stream).await
     }).await.context("Peer forwarding request timed out").and_then(|r| r)
         .context("Remote forwarding outcome unknown. Refresh the rules before retrying")?;

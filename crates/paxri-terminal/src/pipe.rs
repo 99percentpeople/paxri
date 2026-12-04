@@ -36,24 +36,28 @@ pub async fn client(
 ) -> Result<u32> {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let upload = async {
-        let mut buf = vec![0; MAX_DATA];
+        let mut frame = vec![0; 2 + MAX_DATA];
         loop {
-            let n = stdin.read(&mut buf).await?;
-            if let Err(error) = write_chunk(&mut writer, &buf[..n]).await {
+            let n = stdin.read(&mut frame[2..]).await?;
+            frame[..2].copy_from_slice(&(n as u16).to_be_bytes());
+            let sent = async {
+                writer.write_all(&frame[..2 + n]).await?;
+                writer.flush().await
+            }
+            .await;
+            if let Err(error) = sent {
                 // A short-lived command can exit while the caller is still uploading.
                 // Read its final output and status if the gateway closed its input.
-                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                    matches!(
-                        e.kind(),
-                        std::io::ErrorKind::BrokenPipe
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::ConnectionAborted
-                            | std::io::ErrorKind::NotConnected
-                    )
-                }) {
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::NotConnected
+                ) {
                     return Ok(());
                 }
-                return Err(error);
+                return Err(error.into());
             }
             if n == 0 {
                 return Ok::<(), anyhow::Error>(());

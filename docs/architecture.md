@@ -69,6 +69,8 @@ The next migrations are receipt support for remote forwarding mutations and comm
 
 ## Gateway lifecycle
 
+Local management requests and replies carry UTF-8 JSON with a four-byte big-endian length prefix. This applies to both named IPC endpoints and the one-shot gateway's stdio pipes. Once a stream opens, terminal I/O and TCP data use binary frames. File transfers use JSON for metadata and binary chunks for contents. A presence subscription sends a single byte per notification.
+
 Linux and macOS use Unix domain sockets. Windows uses a local named pipe. `--ipc` or `PAXRI_IPC` selects an explicit endpoint. Access to the local management endpoint grants control over this node. Desktop and Android serialize profile edits with the same file lock. User settings, peer grants and forwarding rules live in `node.toml`. Learned addresses, peer history and queued withdrawals live in `state.db`, a SQLite database shared by the profiles in that directory. Each row belongs to a profile filename. A change to one peer updates its own rows. An edit affecting both stores first records the changed rows and expected grants in SQLite, then atomically replaces the TOML file. Recovery compares every affected identity and pairing generation against the current grants before publishing the staged rows. The private key is a separate file held by the gateway.
 
 - **Per user.** A desktop can start its sibling gateway, attach to a running gateway, or manage startup policy. The login mode starts it when the user signs in. The CLI can do this on headless systems.
