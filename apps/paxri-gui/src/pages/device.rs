@@ -60,7 +60,7 @@ impl Dashboard {
         Toast::show(format!("Reconnecting to {display_name}…"), target_window, cx);
         let path = self
             .active_address()
-            .unwrap_or_else(paxri_control::default_address);
+            .unwrap_or_else(paxri_ipc::default_endpoint);
         let request_peer = peer.clone();
         let job = self.runtime.spawn(async move {
             paxri_control::request(&path, Command::ReconnectPeer { peer: request_peer }).await
@@ -82,7 +82,7 @@ impl Dashboard {
                         if status.peer_forwards.is_none()
                             && let Some(old) = &mut view.status
                             && old.device_id == status.device_id
-                            && old.ipc_path == status.ipc_path
+                            && old.local_endpoint == status.local_endpoint
                             && old.peers == status.peers
                         {
                             status.peer_forwards = old.peer_forwards.take();

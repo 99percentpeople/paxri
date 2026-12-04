@@ -56,8 +56,14 @@ pub const DEVICE_NAME: SettingSpec = SettingSpec::new(
 pub const STARTUP: SettingSpec = SettingSpec::new(
     "startup",
     "Startup behavior",
-    "Choose when the gateway starts. Select “While the app is open” to stop it when the last desktop window closes.",
+    "“While the app is open” uses a private gateway until the last window closes. Resident modes share the gateway with the CLI.",
     "manual gui temporary login system boot sign-in",
+);
+pub const IPC_TRANSPORT: SettingSpec = SettingSpec::new(
+    "ipc_transport",
+    "Resident IPC transport",
+    "Choose how local clients connect the next time the resident gateway starts.",
+    "socket fifo named pipe",
 );
 pub const SESSION_KEEP_ALIVE: SettingSpec = SettingSpec::new(
     "session_keep_alive",

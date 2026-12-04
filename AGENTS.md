@@ -4,7 +4,7 @@ Guidance for coding agents working in this repository. Read [README.md](README.m
 
 ## Project at a glance
 
-paxri pairs computers and opens shells, copies files, and forwards TCP ports between them over authenticated iroh connections. On desktop and servers, every device runs one **gateway** (`paxri-gateway`), and the CLI (`paxri`) and GPUI desktop app (`paxri-gui`) talk to it over local IPC (a Unix domain socket, or a named pipe on Windows); settings live in one TOML file (`node.toml`) and the private key in a separate file. The Android client embeds the iroh transport in-process without a separate gateway daemon and stores its settings in its private `files/node.toml`.
+paxri pairs computers and opens shells, copies files, and forwards TCP ports between them over authenticated iroh connections. On desktop and servers, every device runs one **gateway** (`paxri-gateway`), and the CLI (`paxri`) and GPUI desktop app (`paxri-gui`) use a shared Unix socket, Unix FIFO directory or Windows named pipe for a resident gateway, or private named pipes for a client-owned gateway. A standalone gateway can serve preconfigured peers with `--no-ipc`. Settings live in one TOML file (`node.toml`) and the private key in a separate file. The Android client embeds the iroh transport in-process without a separate gateway daemon and stores its settings in its private `files/node.toml`.
 
 ## Repository layout
 
@@ -16,7 +16,8 @@ paxri pairs computers and opens shells, copies files, and forwards TCP ports bet
 | `crates/paxri-args`, `crates/paxri-client` | Shared command definitions, local gateway lifecycle and desktop terminal forwarding |
 | `crates/paxri-identity` | Local device key generation and storage |
 | `crates/paxri-config` | TOML schema, editing (`file.rs`), GUI and gateway preferences, shortcuts |
-| `crates/paxri-control` | IPC framing, the `Command` enum and the `Status` struct |
+| `crates/paxri-control` | Transport-independent IPC commands, replies, framing, and stream interfaces |
+| `crates/paxri-ipc` | Desktop IPC discovery and concrete socket, FIFO and private pipe adapters |
 | `crates/paxri-core` | Transport-independent sessions, streams, forwarding |
 | `crates/paxri-native` | iroh identities, discovery, relays, direct paths |
 | `crates/paxri-terminal`, `crates/paxri-files` | PTY and file-transfer protocols |
@@ -35,7 +36,7 @@ The toolchain is Rust 1.98.1 (edition 2024, resolver 3), the same version CI and
 ```sh
 cargo build --locked                       # headless CLI + gateway (default members)
 cargo build --locked -p paxri-gui          # desktop app (needs Fontconfig/FreeType/XKB/Wayland/X11/Vulkan dev libs on Linux)
-cargo test --locked -p paxri-config -p paxri-core -p paxri-files -p paxri-native -p paxri-terminal --lib   # CI unit tests
+cargo test --locked -p paxri-config -p paxri-control -p paxri-ipc -p paxri-core -p paxri-files -p paxri-native -p paxri-terminal --lib   # CI unit tests
 cargo test --locked -p paxri-config --tests   # config & example integration tests (skipped by --lib)
 cargo test --locked -p paxri-ui --lib      # shared terminal and UI unit tests
 python3 scripts/check-gateway.py --file-copy   # integration checks; need target/debug binaries

@@ -20,6 +20,7 @@ paxri-config = { path = "../../crates/paxri-config" }
 paxri-args = { path = "../../crates/paxri-args" }
 paxri-client = { path = "../../crates/paxri-client" }
 paxri-control = { path = "../../crates/paxri-control" }
+paxri-ipc = { path = "../../crates/paxri-ipc" }
 serde_json = "1"
 unicode-width = "0.2"
 

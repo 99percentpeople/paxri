@@ -13,6 +13,7 @@ gethostname = "1"
 fontdb = "0.23"
 tokio = { version = "1", features = ["io-util", "rt-multi-thread", "sync", "time"] }
 paxri-control = { path = "../../crates/paxri-control" }
+paxri-ipc = { path = "../../crates/paxri-ipc" }
 paxri-args = { path = "../../crates/paxri-args" }
 paxri-client = { path = "../../crates/paxri-client" }
 paxri-config = { path = "../../crates/paxri-config" }

@@ -1,8 +1,9 @@
-"""Check the normal Cargo dependency graph for each desktop executable."""
+"""Check the dependency boundaries for the desktop binaries and control protocol."""
 import subprocess
 
 TRANSPORT = {"paxri-native", "iroh", "iroh-relay", "noq", "turn"}
 FORBIDDEN = {
+    "paxri-control": TRANSPORT | {"paxri-ipc", "interprocess", "yamux"},
     "paxri-cli": TRANSPORT | {"gpui-pre"},
     "paxri-gui": TRANSPORT | {"paxri-cli"},
     "paxri-gateway": {"paxri-cli", "paxri-client", "gpui-pre"},

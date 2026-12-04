@@ -116,6 +116,16 @@ impl Dashboard {
             )
         };
         group.setting(catalog::STARTUP, policy);
+        #[cfg(unix)]
+        if self.status.as_ref().is_none_or(|s| s.configured_ipc_transport.is_some()) {
+            use paxri_config::startup::IpcTransport;
+            group.setting(catalog::IPC_TRANSPORT, ui.setting_choice(
+                "gateway-ipc-transport", self.ipc_transport, IpcTransport::ALL, IpcTransport::label,
+                cx.listener(|view, choice: &IpcTransport, _, cx| {
+                    view.send(Command::SetGateway { change: GatewayChange::IpcTransport(*choice) }, cx)
+                }),
+            ));
+        }
         group.setting(
             catalog::SESSION_KEEP_ALIVE,
             ui.setting_choice(
@@ -171,11 +181,14 @@ impl Dashboard {
             }
             #[cfg(windows)]
             lines.extend(self.startup_report.iter().cloned());
+            #[cfg(unix)]
+            if let Some(kind) = self.status.as_ref().and_then(|s| s.ipc_transport) {
+                lines.push(format!("Active IPC transport · {}", kind.label()));
+            }
             lines.push(format!(
                 "Local IPC · {}",
                 self.active_address()
-                    .unwrap_or_else(paxri_control::default_address)
-                    .display()
+                    .unwrap_or_else(paxri_ipc::default_endpoint)
             ));
             if let Some(path) = &self.config_path {
                 lines.push(format!("Configuration · {}", path.display()));

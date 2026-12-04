@@ -11,7 +11,7 @@ use paxri_native::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::{
-    sync::{Mutex, oneshot},
+    sync::{Mutex, oneshot, watch},
     time::Instant,
 };
 
@@ -111,12 +111,18 @@ impl Pending {
 
 struct Outgoing {
     id: String,
-    cancellation: Option<Cancellation>,
+    cancel: Option<oneshot::Sender<()>>,
+    result: PairingResult,
 }
 
-struct Cancellation {
-    signal: oneshot::Sender<()>,
-    finished: oneshot::Receiver<Result<(), String>>,
+#[derive(Clone)]
+pub(super) struct PairingResult(watch::Receiver<Option<Result<Option<String>, String>>>);
+
+impl PairingResult {
+    pub(super) async fn wait(mut self) -> Result<Option<String>> {
+        let result = self.0.wait_for(Option::is_some).await.context("Pairing task stopped")?;
+        result.as_ref().expect("completed pairing").clone().map_err(anyhow::Error::msg)
+    }
 }
 
 #[derive(Default)]
@@ -256,11 +262,17 @@ impl Pairings {
         }
     }
 
-    pub(super) fn cancel(&mut self) -> Result<oneshot::Receiver<Result<(), String>>> {
+    pub(super) fn cancel(&mut self) -> Result<PairingResult> {
         let outgoing = self.outgoing.as_mut().context("No outgoing pairing request")?;
-        let cancellation = outgoing.cancellation.take().context("Pairing cancellation already requested")?;
-        cancellation.signal.send(()).map_err(|_| anyhow::anyhow!("The pairing decision has already been received"))?;
-        Ok(cancellation.finished)
+        let signal = outgoing.cancel.take().context("Pairing cancellation already requested")?;
+        signal.send(()).map_err(|_| anyhow::anyhow!("The pairing decision has already been received"))?;
+        Ok(outgoing.result.clone())
+    }
+
+    pub(super) fn finish_on_shutdown(&mut self) -> Option<PairingResult> {
+        let outgoing = self.outgoing.as_mut()?;
+        if let Some(signal) = outgoing.cancel.take() { let _ = signal.send(()); }
+        Some(outgoing.result.clone())
     }
 
     pub(super) fn withdraw(&mut self, id: &str, generation: Option<&str>) {
@@ -462,7 +474,7 @@ impl Gateway {
         Ok(())
     }
 
-    pub(super) fn join_pairing(&mut self, code: &str, gateway: &Arc<Mutex<Self>>) -> Result<()> {
+    pub(super) fn join_pairing(&mut self, code: &str, gateway: &Arc<Mutex<Self>>) -> Result<PairingResult> {
         ensure!(
             self.pairing.outgoing.is_none(),
             "Already waiting for a pairing request"
@@ -475,10 +487,12 @@ impl Gateway {
         let gateway = gateway.clone();
         let request_id = random_id()?;
         let (cancel, canceled) = oneshot::channel();
-        let (done, finished) = oneshot::channel();
+        let (done, result) = watch::channel(None);
+        let result = PairingResult(result);
         self.pairing.outgoing = Some(Outgoing {
             id: id.clone(),
-            cancellation: Some(Cancellation { signal: cancel, finished }),
+            cancel: Some(cancel),
+            result: result.clone(),
         });
         self.pairing.message = None;
         tokio::spawn(async move {
@@ -494,9 +508,9 @@ impl Gateway {
                 Ok(None) => "Pairing request canceled.".into(),
                 Err(e) => format!("Pairing failed: {e:#}"),
             });
-            let _ = done.send(saved.map(|_| ()).map_err(|e| format!("{e:#}")));
+            done.send_replace(Some(saved.map_err(|e| format!("{e:#}"))));
         });
-        Ok(())
+        Ok(result)
     }
 }
 

@@ -1,16 +1,15 @@
 //! Versioned local management protocol shared by the gateway, CLI and desktop.
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
-pub use interprocess::local_socket::tokio::Stream as ControlStream;
-use interprocess::local_socket::{
-    ListenerOptions, Name,
-    tokio::{Listener, Stream, prelude::*},
-};
+mod endpoint;
+#[cfg(test)]
+mod tcp_tests;
+pub use endpoint::{ControlIo, ControlStream, Endpoint, StreamAcceptor, StreamConnector};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub use paxri_config::{
@@ -44,6 +43,8 @@ pub enum Command {
     },
     Shutdown,
     RefreshPairingCode,
+    PairingInvitation { refresh: bool },
+    JoinPairingAndWait { code: String },
     RefreshNodeDirectories,
     CancelPairing,
     Unpair {
@@ -121,6 +122,8 @@ pub enum Command {
     Connect {
         peer: String,
         target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_ack: Option<bool>,
     },
 }
 
@@ -292,10 +295,18 @@ pub struct Status {
     pub executable: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipc_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub local_endpoint: Option<Endpoint>,
     #[serde(default)]
     pub user_managed: bool,
     #[serde(default)]
     pub startup: paxri_config::startup::Startup,
+    /// The transport serving this request (private children also use pipes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipc_transport: Option<paxri_config::startup::IpcTransport>,
+    /// Configured transport on the next resident start. Absent on older gateways.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_ipc_transport: Option<paxri_config::startup::IpcTransport>,
     #[serde(default)]
     pub session_keep_alive: paxri_config::startup::SessionKeepAlive,
     #[serde(default)]
@@ -468,141 +479,6 @@ impl<T> Reply<T> {
     }
 }
 
-pub fn ipc_from_env() -> Option<PathBuf> {
-    std::env::var_os("PAXRI_IPC").map(PathBuf::from)
-}
-
-pub fn default_address() -> PathBuf {
-    if let Some(address) = ipc_from_env() {
-        return address;
-    }
-    #[cfg(windows)]
-    return PathBuf::from("paxri-gateway");
-    #[cfg(unix)]
-    {
-        #[cfg(target_os = "linux")]
-        let system = Path::new("/run/paxri/gateway.sock");
-        #[cfg(target_os = "macos")]
-        let system = Path::new("/Library/Application Support/paxri/run/gateway.sock");
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if system.exists() {
-            return system.into();
-        }
-        let base = std::env::var_os("XDG_RUNTIME_DIR").or_else(|| std::env::var_os("HOME"));
-        base.map(PathBuf::from)
-            .unwrap_or_default()
-            .join(".paxri/gateway.sock")
-    }
-}
-
-fn socket_name(path: &Path) -> Result<Name<'_>> {
-    #[cfg(unix)]
-    return Ok(path.to_fs_name::<interprocess::local_socket::GenericFilePath>()?);
-    #[cfg(windows)]
-    {
-        ensure!(
-            path.components().count() == 1 && !path.as_os_str().is_empty(),
-            "use a local pipe name"
-        );
-        Ok(path
-            .as_os_str()
-            .to_ns_name::<interprocess::local_socket::GenericNamespaced>()?)
-    }
-}
-
-/// Connect to a local socket or named pipe without starting a gateway request.
-pub async fn connect_local(path: &Path) -> Result<ControlStream> {
-    Ok(Stream::connect(socket_name(path)?).await?)
-}
-
-pub struct ControlListener {
-    listener: Listener,
-    // Keep the advisory lock until after the listener has unlinked its socket.
-    #[cfg(unix)]
-    _lock: std::fs::File,
-}
-
-impl ControlListener {
-    pub async fn bind(path: &Path) -> Result<Self> {
-        let options = ListenerOptions::new().name(socket_name(path)?);
-        #[cfg(unix)]
-        {
-            use std::{
-                fs,
-                io::ErrorKind,
-                os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
-            };
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .context("IPC requires a dedicated socket directory")?;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
-            let meta = fs::symlink_metadata(parent)?;
-            ensure!(
-                meta.is_dir()
-                    && meta.uid() == rustix::process::geteuid().as_raw()
-                    && meta.mode() & 0o027 == 0,
-                "IPC directory must be owned by the current account with mode 0700 or 0750: {}",
-                parent.display()
-            );
-            let mut lock_name = path.as_os_str().to_owned();
-            lock_name.push(".lock");
-            let lock = fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(lock_name)?;
-            lock.try_lock()
-                .context("another process owns this IPC address")?;
-            match fs::symlink_metadata(path) {
-                Ok(meta) if meta.file_type().is_socket() => {
-                    match tokio::time::timeout(
-                        Duration::from_secs(1),
-                        tokio::net::UnixStream::connect(path),
-                    )
-                    .await?
-                    {
-                        Ok(_) => anyhow::bail!("IPC address already has a listener"),
-                        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
-                            fs::remove_file(path)?
-                        }
-                        Err(e) if e.kind() == ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                Ok(_) => anyhow::bail!("IPC path is occupied by a non-socket file"),
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-            let listener = options.create_tokio()?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
-            Ok(Self {
-                listener,
-                _lock: lock,
-            })
-        }
-        #[cfg(windows)]
-        {
-            use interprocess::os::windows::{
-                local_socket::ListenerOptionsExt, security_descriptor::SecurityDescriptor,
-            };
-            let acl = SecurityDescriptor::deserialize(widestring::u16cstr!(
-                "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)"
-            ))?;
-            Ok(Self {
-                listener: options.security_descriptor(acl).create_tokio()?,
-            })
-        }
-    }
-
-    pub async fn accept(&self) -> Result<Stream> {
-        Ok(self.listener.accept().await?)
-    }
-}
-
 async fn read<T: DeserializeOwned>(socket: &mut (impl AsyncRead + Unpin)) -> Result<T> {
     let size = socket.read_u32().await? as usize;
     ensure!(
@@ -634,7 +510,7 @@ async fn write<T: Serialize>(socket: &mut (impl AsyncWrite + Unpin), value: &T) 
     write_frame(socket, &encode_frame(value)?).await
 }
 
-pub async fn receive(socket: &mut Stream) -> Result<Command> {
+pub async fn receive(socket: &mut (impl AsyncRead + Unpin)) -> Result<Command> {
     Ok(receive_request(socket).await?.command)
 }
 
@@ -658,14 +534,14 @@ pub async fn respond<T: Serialize>(socket: &mut (impl AsyncWrite + Unpin), resul
 }
 
 async fn begin<T: DeserializeOwned>(
-    path: &Path,
+    endpoint: &Endpoint,
     command: Command,
     deadline: Duration,
-) -> Result<(Stream, T)> {
+) -> Result<(ControlStream, T)> {
     tokio::time::timeout(deadline, async {
-        let mut stream = connect_local(path)
+        let mut stream = endpoint.open_stream()
             .await
-            .with_context(|| format!("connect to gateway at {}", path.display()))?;
+            .with_context(|| format!("connect to gateway at {endpoint}"))?;
         let reply = handshake(&mut stream, command).await?;
         Ok((stream, reply))
     })
@@ -684,25 +560,41 @@ pub async fn handshake<T: DeserializeOwned>(
     reply.into_result(&request.command)
 }
 
-pub async fn watch_desktop(path: &Path) -> Result<Stream> {
-    let (stream, ()) = begin(path, Command::WatchDesktop, DEADLINE).await?;
+/// A framed unit reply, used for startup and negotiated TCP delivery.
+pub async fn read_ack(stream: &mut (impl AsyncRead + Unpin)) -> Result<()> {
+    let reply: Reply<()> = read(stream).await?;
+    reply.into_result(&Command::Status)
+}
+
+pub async fn pairing_invitation(endpoint: &Endpoint, refresh: bool) -> Result<PairingStatus> {
+    let (_, status) = begin(endpoint, Command::PairingInvitation { refresh }, Duration::from_secs(30)).await?;
+    Ok(status)
+}
+
+pub async fn join_pairing_and_wait(endpoint: &Endpoint, code: String) -> Result<String> {
+    let (_, alias) = begin(endpoint, Command::JoinPairingAndWait { code }, Duration::from_secs(150)).await?;
+    Ok(alias)
+}
+
+pub async fn watch_desktop(endpoint: &Endpoint) -> Result<ControlStream> {
+    let (stream, ()) = begin(endpoint, Command::WatchDesktop, DEADLINE).await?;
     Ok(stream)
 }
 
 /// The gateway sends a byte on subscription and each time shared peer connections change.
-pub async fn watch_peer_connections(path: &Path) -> Result<Stream> {
-    let (stream, ()) = begin(path, Command::WatchPeerConnections, DEADLINE).await?;
+pub async fn watch_peer_connections(endpoint: &Endpoint) -> Result<ControlStream> {
+    let (stream, ()) = begin(endpoint, Command::WatchPeerConnections, DEADLINE).await?;
     Ok(stream)
 }
 
-pub async fn peer_status(path: &Path, peer: &str, check: bool) -> Result<PeerStatus> {
+pub async fn peer_status(endpoint: &Endpoint, peer: &str, check: bool) -> Result<PeerStatus> {
     let command = Command::PeerStatus { peer: peer.to_owned(), check };
     let deadline = if check { Duration::from_secs(30) } else { DEADLINE };
-    let (_, snapshot) = begin(path, command, deadline).await?;
+    let (_, snapshot) = begin(endpoint, command, deadline).await?;
     Ok(snapshot)
 }
 
-pub async fn request(path: &Path, command: Command) -> Result<Status> {
+pub async fn request(endpoint: &Endpoint, command: Command) -> Result<Status> {
     let deadline = match &command {
         Command::ListForwards | Command::ManagePeerForward { action: PeerForward::List, .. } =>
             paxri_core::request::QUERY_TIMEOUT + DEADLINE,
@@ -712,14 +604,17 @@ pub async fn request(path: &Path, command: Command) -> Result<Status> {
         | Command::ManagePeerForward { .. } => Duration::from_secs(30),
         _ => DEADLINE,
     };
-    let (_stream, mut status) = begin::<Status>(path, command, deadline).await?;
-    status.ipc_path = Some(path.to_owned());
+    // A fresh private profile may still be acquiring its first relay address.
+    let deadline = deadline.max(endpoint.status_timeout_floor);
+    let (_stream, mut status) = begin::<Status>(endpoint, command, deadline).await?;
+    status.ipc_path = endpoint.address().map(ToOwned::to_owned);
+    status.local_endpoint = Some(endpoint.clone());
     Ok(status)
 }
 
 /// The gateway acknowledges after closing its listeners and transport.
-pub async fn shutdown(path: &Path) -> Result<()> {
-    begin::<()>(path, Command::Shutdown, Duration::from_secs(30)).await?;
+pub async fn shutdown(endpoint: &Endpoint) -> Result<()> {
+    begin::<()>(endpoint, Command::Shutdown, Duration::from_secs(30)).await?;
     Ok(())
 }
 
@@ -732,15 +627,39 @@ pub fn is_offline(error: &anyhow::Error) -> bool {
     })
 }
 
-pub async fn connect(path: &Path, peer: String, target: String) -> Result<Stream> {
-    // Allow the network dial and remote OPEN handshake to finish.
-    let (socket, ()) = begin(
-        path,
-        Command::Connect { peer, target },
+/// An explicit Connect request receives this in the successful opening reply.
+/// Gateways predating negotiation returned a unit (JSON null) here.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct ConnectReady {
+    delivery_ack: bool,
+}
+
+/// Reply to a successful Connect and return whether to send a delivery trailer.
+pub async fn accept_tcp(
+    stream: &mut (impl AsyncWrite + Unpin),
+    requested: Option<bool>,
+    legacy_delivery_ack: bool,
+) -> Result<bool> {
+    // Clients predating negotiation require a unit opening reply.
+    let ready = requested.map(|delivery_ack| ConnectReady { delivery_ack });
+    respond(stream, Ok(ready)).await?;
+    Ok(requested.unwrap_or(legacy_delivery_ack))
+}
+
+pub async fn connect_tcp(
+    endpoint: &Endpoint, peer: String, target: String, delivery_ack: bool,
+    source: impl AsyncRead + Unpin, destination: impl AsyncWrite + Unpin,
+) -> Result<()> {
+    let (mut stream, ready) = begin::<Option<ConnectReady>>(
+        endpoint,
+        Command::Connect { peer, target, delivery_ack: Some(delivery_ack) },
         Duration::from_secs(50),
-    )
-    .await?;
-    Ok(socket)
+    ).await?;
+    let confirmed = ready.map_or(endpoint.legacy_delivery_ack, |ready| ready.delivery_ack);
+    ensure!(!delivery_ack || confirmed, "Gateway does not support TCP delivery confirmation");
+    bridge(&mut stream, source, destination).await?;
+    if confirmed { read_ack(&mut stream).await?; }
+    Ok(())
 }
 
 /// Open one logical file stream. The transport can request a download's size if needed.
@@ -766,7 +685,7 @@ pub async fn file_stream<S: paxri_core::PeerSession>(
 
 /// Open a binary file stream and run the same transfer for a CLI or desktop caller.
 pub async fn copy_files(
-    path: &Path,
+    endpoint: &Endpoint,
     peer: &str,
     copy: files::Copy<'_>,
     options: files::Options,
@@ -779,7 +698,7 @@ pub async fn copy_files(
         files::Copy::Download { source, .. } => (None, Some((*source).to_owned())),
     };
     let (socket, ()) = begin(
-        path,
+        endpoint,
         Command::OpenFiles { peer: peer.into(), upload_size, download_source },
         Duration::from_secs(50),
     )
@@ -787,32 +706,32 @@ pub async fn copy_files(
     files::copy(socket, copy, options, require_directory, report).await
 }
 
-pub async fn managed_terminal(path: &Path, peer: String, action: terminal::managed::Request) -> Result<(Stream, Vec<terminal::managed::Key>)> {
+pub async fn managed_terminal(endpoint: &Endpoint, peer: String, action: terminal::managed::Request) -> Result<(ControlStream, Vec<terminal::managed::Key>)> {
     let deadline = if matches!(action, terminal::managed::Request::List) {
         paxri_core::request::QUERY_TIMEOUT + DEADLINE
     } else {
         Duration::from_secs(25)
     };
-    begin(path, Command::ManagedTerminal { peer, action }, deadline).await
+    begin(endpoint, Command::ManagedTerminal { peer, action }, deadline).await
 }
 
-pub async fn terminal_forwarding_features(path: &Path, peer: String, key: terminal::managed::Key) -> Result<terminal::managed::ForwardingFeatures> {
+pub async fn terminal_forwarding_features(endpoint: &Endpoint, peer: String, key: terminal::managed::Key) -> Result<terminal::managed::ForwardingFeatures> {
     let command = Command::ManagedTerminal { peer, action: terminal::managed::Request::Forwarding(key) };
-    let (_, features) = begin(path, command, paxri_core::request::QUERY_TIMEOUT + DEADLINE).await?;
+    let (_, features) = begin(endpoint, command, paxri_core::request::QUERY_TIMEOUT + DEADLINE).await?;
     Ok(features)
 }
 
 /// Open a native interactive terminal. After the reply, IPC carries terminal frames directly.
-pub async fn open_terminal(path: &Path, peer: String, size: terminal::Size) -> Result<Stream> {
-    open_pty(path, peer, size, None).await
+pub async fn open_terminal(endpoint: &Endpoint, peer: String, size: terminal::Size) -> Result<ControlStream> {
+    open_pty(endpoint, peer, size, None).await
 }
 
 pub async fn open_pty(
-    path: &Path,
+    endpoint: &Endpoint,
     peer: String,
     size: terminal::Size,
     invocation: Option<terminal::exec::Invocation>,
-) -> Result<Stream> {
+) -> Result<ControlStream> {
     let size = size.validate()?;
     let command = match invocation {
         Some(invocation) => Command::Exec {
@@ -822,17 +741,17 @@ pub async fn open_pty(
         },
         None => Command::OpenTerminal { peer, size },
     };
-    let (socket, ()) = begin(path, command, Duration::from_secs(50)).await?;
+    let (socket, ()) = begin(endpoint, command, Duration::from_secs(50)).await?;
     Ok(socket)
 }
 
 pub async fn open_pipe(
-    path: &Path,
+    endpoint: &Endpoint,
     peer: String,
     invocation: terminal::exec::Invocation,
-) -> Result<Stream> {
+) -> Result<ControlStream> {
     let (socket, ()) = begin(
-        path,
+        endpoint,
         Command::ExecPipe { peer, invocation },
         Duration::from_secs(50),
     )

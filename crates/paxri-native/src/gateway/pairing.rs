@@ -58,16 +58,7 @@ impl Invitation {
     }
 
     pub fn parse(code: &str) -> Result<Self> {
-        ensure!(code.len() <= MAX_FRAME, "Pairing code is too long");
-        let (ticket, token) = code
-            .trim()
-            .strip_prefix("paxri1.")
-            .and_then(|rest| rest.split_once('.'))
-            .context("Invalid pairing code. Paste the entire code from the other device.")?;
-        ensure!(
-            token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Invalid pairing code"
-        );
+        let (ticket, token) = paxri_config::peer_id::invitation_parts(code)?;
         Ok(Self {
             ticket: ticket
                 .parse()
@@ -133,15 +124,13 @@ pub struct JoinRequest {
 pub(super) struct PairingHandler {
     incoming: mpsc::Sender<Incoming>,
     slots: Semaphore,
-    drain_on_shutdown: bool,
 }
 
 impl PairingHandler {
-    pub(super) fn new(incoming: mpsc::Sender<Incoming>, drain_on_shutdown: bool) -> Self {
+    pub(super) fn new(incoming: mpsc::Sender<Incoming>) -> Self {
         Self {
             incoming,
             slots: Semaphore::new(16),
-            drain_on_shutdown,
         }
     }
 
@@ -203,9 +192,7 @@ impl ProtocolHandler for PairingHandler {
     async fn shutdown(&self) {
         // A one-shot issuer can exit immediately after the operator's answer.
         // Let active handlers finish their QUIC replies before the router closes them.
-        if self.drain_on_shutdown {
-            let _ = timeout(CONNECT_TIMEOUT, self.slots.acquire_many(16)).await;
-        }
+        let _ = timeout(CONNECT_TIMEOUT, self.slots.acquire_many(16)).await;
     }
 
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {

@@ -40,7 +40,7 @@ pub(super) fn configure(config: &Path, ipc: Option<&Path>, mode: Startup) -> Res
     let old = file::startup(config)?;
     let id = task_id(config)?;
     #[cfg(unix)]
-    let default_ipc = paxri_control::default_address();
+    let default_ipc = paxri_ipc::default_address();
     #[cfg(unix)]
     let ipc = ipc.unwrap_or(&default_ipc);
     #[cfg(unix)]

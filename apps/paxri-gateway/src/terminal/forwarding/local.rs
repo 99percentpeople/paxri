@@ -4,7 +4,8 @@ use crate::{
     reverse::{Registration, Routes},
 };
 use anyhow::{Context, Result, ensure};
-use paxri_control::shell_forwarding::{Display, DisplayAddress, LocalForwards, X11_AUTH, agent};
+use paxri_control::shell_forwarding::{Display, DisplayAddress, LocalForwards, X11_AUTH};
+use paxri_ipc::ssh_agent;
 use paxri_terminal::managed::{Cookie, Forwards, X11Forward};
 use std::{
     path::PathBuf,
@@ -55,7 +56,7 @@ impl Routes {
         };
         let mut forwards = Forwards::default();
         if let Some(path) = local.agent {
-            agent::validate_path(&path)?;
+            ssh_agent::validate_path(&path)?;
             forwards.agent = Some(register(Endpoint::Agent(path))?);
         }
         if let Some(display) = local.x11 {
@@ -89,7 +90,7 @@ impl Endpoint {
     pub(crate) async fn serve(self, mut stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
         match self {
             Self::Agent(path) => {
-                let local = timeout(STREAM_TIMEOUT, agent::connect(&path)).await??;
+                let local = timeout(STREAM_TIMEOUT, ssh_agent::connect(&path)).await??;
                 forward_agent(stream, local).await
             }
             Self::X11 {

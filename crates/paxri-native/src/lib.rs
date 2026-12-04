@@ -82,7 +82,6 @@ fn mapping_protocols(upnp: bool) -> portmapper::Config {
 #[derive(Clone, Copy)]
 enum Discovery {
     Disabled,
-    Resolve,
     PublishAndResolve,
 }
 
@@ -95,9 +94,6 @@ fn builder(
     let public = config.relay_url.is_none() && relays.is_some_and(relay::RelayPool::uses_public_relay);
     let preset = match discovery {
         Discovery::PublishAndResolve if public => Endpoint::builder(presets::N0),
-        Discovery::Resolve if public => Endpoint::builder(presets::Minimal)
-            .address_lookup(iroh::address_lookup::PkarrResolver::n0_dns())
-            .address_lookup(iroh::address_lookup::DnsAddressLookup::n0_dns()),
         _ => Endpoint::builder(presets::Minimal),
     };
     let builder = preset.relay_mode(relays.map_or(RelayMode::Disabled, relay::RelayPool::mode));

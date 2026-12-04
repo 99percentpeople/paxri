@@ -1,6 +1,7 @@
 //! Elect one GUI before initializing GPUI. The gateway and CLI have independent lifetimes.
 use anyhow::{Context, Result, ensure};
-use paxri_control::{ControlListener, ControlStream};
+use paxri_config::startup::IpcTransport;
+use paxri_control::StreamAcceptor;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -75,7 +76,7 @@ pub(super) struct Activation {
     complete: oneshot::Sender<bool>,
 }
 
-pub(super) async fn start() -> Result<Option<ControlListener>> {
+pub(super) async fn start() -> Result<Option<Box<dyn StreamAcceptor>>> {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let token = match gpui::guess_compositor() {
         "Wayland" => std::env::var("XDG_ACTIVATION_TOKEN").unwrap_or_default(),
@@ -120,10 +121,20 @@ fn interrupted_handoff(error: &anyhow::Error) -> bool {
     )
 }
 
-async fn acquire(path: &Path, token: &str) -> Result<Option<ControlListener>> {
+async fn acquire(path: &Path, token: &str) -> Result<Option<Box<dyn StreamAcceptor>>> {
     timeout(STARTUP, async {
         loop {
-            match ControlListener::bind(path).await {
+            let bound = paxri_ipc::bind_shared(path, IpcTransport::Socket).await;
+            // Some desktop sandboxes allow connecting to the display but forbid
+            // binding AF_UNIX. Keep single-instance activation available there.
+            #[cfg(unix)]
+            let bound = match bound {
+                Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| matches!(
+                    e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+                )) => paxri_ipc::bind_shared(path, IpcTransport::Fifo).await,
+                other => other,
+            };
+            match bound {
                 Ok(listener) => return Ok(Some(listener)),
                 Err(e) if contested(&e) => {}
                 Err(e) => return Err(e).context("claim desktop instance"),
@@ -143,7 +154,7 @@ async fn acquire(path: &Path, token: &str) -> Result<Option<ControlListener>> {
 }
 
 async fn notify(path: &Path, token: &str) -> Result<bool> {
-    let mut socket = paxri_control::connect_local(path).await?;
+    let mut socket = paxri_ipc::connect_shared(path).await?;
     let _owner_pid = socket.read_u32().await?;
     #[cfg(windows)]
     unsafe {
@@ -161,7 +172,7 @@ async fn notify(path: &Path, token: &str) -> Result<bool> {
     Ok(socket.read_u8().await? == 1)
 }
 
-async fn receive(socket: &mut ControlStream) -> Result<String> {
+async fn receive(socket: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) -> Result<String> {
     socket.write_u32(std::process::id()).await?;
     socket.flush().await?;
     let len = usize::from(socket.read_u16().await?);
@@ -171,10 +182,11 @@ async fn receive(socket: &mut ControlStream) -> Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
-pub(super) async fn serve(listener: ControlListener, requests: async_channel::Sender<Activation>) {
+pub(super) async fn serve(mut listener: Box<dyn StreamAcceptor>, requests: async_channel::Sender<Activation>) {
     loop {
-        let mut socket = match listener.accept().await {
-            Ok(socket) => socket,
+        let mut socket = match listener.accept_stream().await {
+            Ok(Some(socket)) => socket,
+            Ok(None) => return,
             Err(error) => {
                 eprintln!("accept desktop activation: {error}");
                 sleep(Duration::from_millis(250)).await;

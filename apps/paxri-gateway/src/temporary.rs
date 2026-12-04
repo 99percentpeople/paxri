@@ -1,20 +1,13 @@
-//! Lifetime of GUI-owned gateways and the single-request stdio entry point.
-mod pairing;
-
-use anyhow::{Context, Result, bail, ensure};
+//! Device key ownership and socket lifetime for older desktop clients.
+use anyhow::{Context, Result};
 use paxri_config::startup::Startup;
-use paxri_control::Command;
-use paxri_core::Transport;
-use std::{fs::File, path::Path, sync::Arc, time::Duration};
-use tokio::{
-    io::{self, AsyncReadExt},
-    sync::watch,
-};
+use std::{fs::File, path::Path};
+use tokio::sync::watch;
 
 const BUSY_KEY: &str =
     "Another gateway is using this device key. Use its IPC address or a separate profile.";
 
-pub(super) fn lock_identity(key: &Path) -> Result<(File, Option<File>)> {
+fn lock_identity(key: &Path) -> Result<(File, Option<File>)> {
     let file = File::open(key).with_context(|| format!("open device key {}", key.display()))?;
     #[cfg(unix)]
     file.try_lock().context(BUSY_KEY)?;
@@ -65,6 +58,27 @@ pub(super) fn lock_identity(key: &Path) -> Result<(File, Option<File>)> {
     Ok((file, sidecar))
 }
 
+pub(super) async fn acquire_identity(key: &Path, private: bool) -> Result<(File, Option<File>)> {
+    // With independent log handles a killed CLI's caller can start its next
+    // command before the old gateway finishes withdrawing and closing QUIC.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match lock_identity(key) {
+            Err(error) if private && lock_busy(&error) && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn lock_busy(error: &anyhow::Error) -> bool {
+    #[cfg(windows)]
+    if error.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error())
+        == Some(windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION as i32) { return true; }
+    matches!(error.downcast_ref::<std::fs::TryLockError>(), Some(std::fs::TryLockError::WouldBlock))
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Lifetime {
     startup: Startup,
@@ -94,7 +108,7 @@ impl Lifetime {
     }
 
     fn should_stop(&self) -> bool {
-        self.startup == Startup::Temporary && self.owners == 0
+        self.startup == Startup::Temporary && self.had_owner && self.owners == 0
     }
 }
 
@@ -117,120 +131,15 @@ impl Drop for Desktop {
 }
 
 pub(super) async fn last_desktop_closed(mut owners: watch::Receiver<Lifetime>) {
-    loop {
-        match owners.wait_for(Lifetime::should_stop).await {
-            Ok(state) if !state.had_owner => {}
-            _ => return,
-        }
-        // The GUI discovers the IPC address before opening its ownership connection.
-        // Bound this interval in case the launcher exits before subscribing.
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(35)) => {
-                if owners.borrow().should_stop() { return; }
-            },
-            result = owners.changed() => if result.is_err() { return; },
-        }
-    }
-}
-
-pub(super) async fn serve(config: &Path, key: &Path) -> Result<()> {
-    let mut socket = io::join(io::stdin(), io::stdout());
-    let request = match paxri_control::receive_request(&mut socket).await {
-        Ok(request) => request.command,
-        Err(error) => return paxri_control::respond::<()>(&mut socket, Err(error)).await,
-    };
-    if matches!(request, Command::Status | Command::RefreshPairingCode) {
-        return pairing::serve_issuer(config, key, socket, request).await;
-    }
-    if let Command::JoinPairing { code } = request {
-        let canceled = async {
-            tokio::select! { _ = socket.read_u8() => {}, Ok(()) = crate::signal() => {} }
-        };
-        let result = pairing::join(config, key, &code, canceled).await;
-        return paxri_control::respond(&mut socket, result).await;
-    }
-    let tcp = matches!(request, Command::Connect { .. });
-    let open = async {
-        let selector = match &request {
-            Command::ExecPipe { peer, .. } | Command::Connect { peer, .. } => peer,
-            _ => bail!("Temporary gateway supports pair code/listen/join/refresh, exec --pipe and connect"),
-        };
-        let lock = lock_identity(key)?;
-        let (_, mut profile) = paxri_config::file::read_gateway(config)?;
-        let (name, peer) = profile.resolve_peer(selector)?;
-        if !tcp {
-            ensure!(
-                peer.capabilities.is_none_or(|caps| caps.exec),
-                "{name} does not host command execution"
-            );
-        }
-        let name = name.clone();
-        profile.peers.retain(|alias, _| alias == &name);
-        profile.forwards.clear();
-        profile.pending_unpairs.clear();
-        let key = paxri_native::identity::load(key)?;
-        let (transport, router, mapping) =
-            paxri_native::gateway::start_outgoing(key, config, Arc::new(profile)).await?;
-        Ok((lock, name, transport, router, mapping))
-    };
-    let result = tokio::select! {
-        result = open => result,
-        _ = socket.read_u8() => return Ok(()),
-    };
-    let (_lock, name, transport, router, mapping) = match result {
-        Ok(opened) => opened,
-        Err(error) => return paxri_control::respond::<()>(&mut socket, Err(error)).await,
-    };
-    let result = serve_stream(socket, &transport, &name, request).await;
-    if let Some(mapping) = mapping {
-        mapping.stop().await;
-    }
-    router.shutdown().await?;
-    result
-}
-
-async fn serve_stream(
-    mut socket: impl io::AsyncRead + io::AsyncWrite + Unpin,
-    transport: &paxri_native::gateway::NativeTransport,
-    name: &str,
-    request: Command,
-) -> Result<()> {
-    let tcp = matches!(request, Command::Connect { .. });
-    let dial = async {
-        match request {
-            Command::Connect { target, .. } => paxri_core::open_tcp(transport, name, &target).await,
-            Command::ExecPipe { invocation, .. } => {
-                paxri_terminal::open(transport.session(name).await?, None, invocation).await
-            }
-            _ => unreachable!(),
-        }
-    };
-    let mut stream = tokio::select! {
-        result = dial => match result {
-            Ok(stream) => stream,
-            Err(error) => return paxri_control::respond::<()>(&mut socket, Err(error)).await,
-        },
-        _ = socket.read_u8() => return Ok(()),
-    };
-    paxri_control::respond(&mut socket, Ok(())).await?;
-    let (mut recv, mut send) = io::split(&mut stream);
-    if tcp {
-        paxri_control::bridge(socket, recv, send).await?;
-        stream.wait_for_delivery().await
-    } else {
-        let (mut input, mut output) = io::split(socket);
-        tokio::select! {
-            result = io::copy(&mut input, &mut send) => result,
-            result = io::copy(&mut recv, &mut output) => result,
-        }
-        .map(|_| ())
-        .map_err(Into::into)
-    }
+    // Current clients own private gateway children. Only an explicit legacy desktop
+    // subscription can acquire lifetime ownership of a socket gateway.
+    let _ = owners.wait_for(Lifetime::should_stop).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[tokio::test(start_paused = true)]
     async fn desktop_exit_follows_current_policy_and_last_owner() {
@@ -259,13 +168,13 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn abandoned_launch_releases_gateway() {
-        let (_tx, rx) = watch::channel(Lifetime::new(Startup::Temporary));
+    async fn explicit_socket_gateway_stays_up_until_an_owner_attaches() {
+        let (tx, rx) = watch::channel(Lifetime::new(Startup::Temporary));
         let monitor = tokio::spawn(last_desktop_closed(rx));
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(34)).await;
+        tokio::time::advance(Duration::from_secs(60)).await;
         assert!(!monitor.is_finished());
-        tokio::time::advance(Duration::from_secs(1)).await;
+        drop(Desktop::attach(tx));
         monitor.await.unwrap();
     }
 }

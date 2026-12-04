@@ -10,9 +10,10 @@ use std::{
 use paxri_client::gateway::{self, Action as GatewayAction};
 use paxri_config::{
     Native, NativeChange,
-    startup::{GatewayChange, GatewaySettings, SessionKeepAlive, Startup},
+    startup::{GatewayChange, GatewaySettings, IpcTransport, SessionKeepAlive, Startup},
 };
-use paxri_control::{Command, GuiChange, Status};
+use paxri_control::{Command, Endpoint, GuiChange, Status};
+type DesktopGateway = std::sync::Arc<tokio::sync::Mutex<gateway::DesktopGateway>>;
 use paxri_ui::components::directory::{DeviceFilters, SessionFilters};
 use paxri_ui::connections::ConnectionHistory;
 mod chrome;
@@ -71,7 +72,8 @@ enum GatewayOffline {
 }
 
 struct Dashboard {
-    presence_watch: Option<(PathBuf, Task<()>)>,
+    gateway: DesktopGateway,
+    presence_watch: Option<(Endpoint, Task<()>)>,
     refresh_presence: bool,
     listing_forwards: bool,
     reconnecting_peers: std::collections::BTreeSet<String>,
@@ -105,6 +107,7 @@ struct Dashboard {
     local_name: SharedString,
     status: Option<Status>,
     startup: Startup,
+    ipc_transport: IpcTransport,
     session_keep_alive: SessionKeepAlive,
     offline: Option<GatewayOffline>,
     busy: bool,
@@ -121,11 +124,11 @@ impl Dashboard {
         }
     }
 
-    fn active_address(&self) -> Option<PathBuf> {
+    fn active_address(&self) -> Option<Endpoint> {
         self.status
             .as_ref()
-            .and_then(|s| s.ipc_path.clone())
-            .or_else(|| self.address.clone())
+            .and_then(|s| s.local_endpoint.clone())
+            .or_else(|| self.address.clone().map(paxri_ipc::shared_endpoint))
     }
 
     #[cfg(windows)]
@@ -237,11 +240,12 @@ impl Dashboard {
         if !metrics {
             cx.notify();
         }
+        let gateway = self.gateway.clone();
         let selected = self.address.clone();
         let selected_config = self.selected_config.clone();
         let path = self
             .active_address()
-            .unwrap_or_else(paxri_control::default_address);
+            .unwrap_or_else(paxri_ipc::default_endpoint);
         #[cfg(windows)]
         let startup_changed = matches!(command, Operation::Manage(GatewayAction::Startup { .. }));
         let offline_path = self.config_path.clone();
@@ -271,22 +275,19 @@ impl Dashboard {
                     return Ok(RequestResult::Peer(snapshot));
                 }
                 Operation::Api(Command::Status) => {
-                    return state(gateway::discover(selected.as_deref(), selected_config.as_deref()).await?);
+                    return state(gateway.lock().await.status(selected.as_deref(), selected_config.as_deref()).await?);
                 }
                 Operation::Api(Command::SetDeviceName { name }) => {
-                    return state(gateway::set_device_name(
+                    return state(gateway.lock().await.set_device_name(
                         selected.as_deref(), offline_path.as_deref(), name,
                     ).await?);
                 }
                 Operation::Api(command) => command,
                 Operation::Open => {
-                    return state(gateway::open(selected.as_deref(), selected_config).await?);
+                    return state(gateway.lock().await.open(selected.as_deref(), selected_config).await?);
                 }
                 Operation::Manage(action) => {
-                    let active = gateway::apply(action, selected.as_deref(), offline_path.clone()).await?;
-                    if active.is_none() && matches!(action, GatewayAction::Startup { mode: Some(Startup::Temporary) }) {
-                        return state(gateway::open(selected.as_deref(), offline_path.clone()).await?);
-                    }
+                    let active = gateway.lock().await.manage(action, selected.as_deref(), offline_path.clone()).await?;
                     return state(active);
                 }
             };
@@ -354,6 +355,7 @@ impl Dashboard {
                         view.presence_watch = None;
                         let name = local.as_ref().and_then(|s| s.device_name.as_deref());
                         view.sync_device_name(name, &gethostname::gethostname().to_string_lossy(), cx);
+                        view.ipc_transport = local.as_ref().map(|s| s.gateway.ipc_transport).unwrap_or_default();
                         view.startup = local.as_ref().map(|s| s.gateway.startup).unwrap_or_default();
                         view.session_keep_alive = local
                             .as_ref()
@@ -365,6 +367,7 @@ impl Dashboard {
                     }
                     Ok(RequestResult::OfflineGateway(settings)) => {
                         view.presence_watch = None;
+                        view.ipc_transport = settings.ipc_transport;
                         view.startup = settings.startup;
                         view.session_keep_alive = settings.session_keep_alive;
                         view.status = None;
@@ -381,12 +384,12 @@ impl Dashboard {
                     }
                     Ok(RequestResult::Gateway(mut status, legacy)) => {
                         if status.peer_forwards.is_none() && let Some(old) = &mut view.status
-                            && old.device_id == status.device_id && old.ipc_path == status.ipc_path && old.peers == status.peers
+                            && old.device_id == status.device_id && old.local_endpoint == status.local_endpoint && old.peers == status.peers
                         {
                             status.peer_forwards = old.peer_forwards.take();
                         }
                         if view.status.as_ref().is_none_or(|old| {
-                            old.device_id != status.device_id || old.ipc_path != status.ipc_path
+                            old.device_id != status.device_id || old.local_endpoint != status.local_endpoint
                         }) {
                             view.connection_history = Default::default();
                         } else if let Some(message) = &status.pairing.message
@@ -447,6 +450,7 @@ impl Dashboard {
                             .cloned()
                             .map(SharedString::from)
                             .collect();
+                        view.ipc_transport = status.configured_ipc_transport.unwrap_or_default();
                         view.startup = status.startup;
                         view.session_keep_alive = status.session_keep_alive;
                         view.status = Some(*status);
@@ -515,6 +519,7 @@ impl Dashboard {
     }
 
     fn new(
+        gateway: DesktopGateway,
         address: Option<PathBuf>,
         selected_config: Option<PathBuf>,
         config_path: Option<PathBuf>,
@@ -559,6 +564,7 @@ impl Dashboard {
             gateway_action: None,
             address,
             selected_config,
+            gateway,
             #[cfg(windows)]
             startup_report: Vec::new(),
             #[cfg(windows)]
@@ -571,6 +577,7 @@ impl Dashboard {
                 .into(),
             status: None,
             startup: Startup::default(),
+            ipc_transport: IpcTransport::default(),
             session_keep_alive: SessionKeepAlive::default(),
             offline: None,
             busy: false,
@@ -640,7 +647,7 @@ fn main() -> anyhow::Result<()> {
         return paxri_client::run_sibling("paxri");
     }
 
-    anyhow::ensure!(!options.gateway.oneshot, "--oneshot requires pair code/listen/join/refresh, exec --pipe or connect");
+    anyhow::ensure!(!options.gateway.oneshot, "--oneshot requires a CLI command. Select While the app is open in desktop settings for a private GUI gateway.");
     #[cfg(windows)]
     release_launch_console();
     let runtime = tokio::runtime::Runtime::new().context("create desktop IPC runtime")?;
@@ -652,7 +659,7 @@ fn main() -> anyhow::Result<()> {
     let ipc = options.gateway.ipc;
     let config = theme::offline_path(
         options.config.clone(),
-        ipc.is_some() || paxri_control::ipc_from_env().is_some(),
+        ipc.is_some() || paxri_ipc::ipc_from_env().is_some(),
     );
     let handle = runtime.handle().clone();
     #[cfg(not(windows))]
@@ -666,6 +673,8 @@ fn main() -> anyhow::Result<()> {
     app.on_reopen(|cx| {
         instance::activate("", cx);
     });
+    let gateway = DesktopGateway::default();
+    let owner = gateway.clone();
     app.run(move |cx: &mut App| {
         let motion = cx.background_executor().spawn(async { system_reduces_motion() });
         cx.spawn(async move |cx| {
@@ -673,12 +682,13 @@ fn main() -> anyhow::Result<()> {
             cx.update(|cx| cx.set_reduce_motion(reduced));
         }).detach();
         theme::init(config.as_deref(), cx);
-        let dashboard = cx.new(|cx| Dashboard::new(ipc, options.config, config, handle, cx));
+        let dashboard = cx.new(|cx| Dashboard::new(owner, ipc, options.config, config, handle, cx));
         Workspace::open_home(dashboard, cx).expect("open gateway window");
         cx.activate(true);
         instance::listen(activations, cx);
     });
     server.abort();
+    runtime.block_on(async { gateway.lock().await.stop_private().await })?;
     Ok(())
 }
 

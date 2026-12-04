@@ -52,7 +52,7 @@ paxri gateway startup gui
 | --- | --- |
 | `manual` | Start explicitly with `paxri gateway start` or from the desktop; CLI commands exit with a reminder when stopped |
 | `gui` | Start on demand when the desktop app opens or a CLI command runs, the default |
-| `temporary` | **While the app is open** runs the full gateway until the last desktop exits. With the desktop closed, `pair code`, `pair refresh`, `pair listen`, `pair join`, `exec --pipe` and `connect` start a gateway for one command |
+| `temporary` | **While the app is open** gives the GUI a private gateway until its last window closes. A CLI command can own the same profile after the GUI exits |
 | `login` | Start when the current user signs in |
 | `system` | Start at boot with the configured user identity and OS registration privileges |
 
@@ -60,7 +60,7 @@ For a temporary issuer, run `paxri --oneshot --profile FILE pair listen`. To pri
 
 To pair a fresh profile, run `paxri --oneshot --profile FILE pair join "PAIRING_CODE"` and approve on the issuing device. The command creates the profile and its sibling `device.key` if needed, waits for approval and prints the saved alias.
 
-For a script, run `paxri --oneshot exec --pipe PEER -- PROGRAM` or `paxri --oneshot connect PEER TARGET`. Add `--profile FILE` to select a paired profile with its own sibling `device.key`. Keep the gateway executable beside the CLI. The child communicates over stdin and stdout. A busy key reports an error, including when another one-shot command owns it. For concurrent commands, open the desktop or use a resident gateway.
+For a script, run `paxri --oneshot exec --pipe PEER -- PROGRAM` or `paxri --oneshot connect PEER TARGET`. Add `--profile FILE` to select a paired profile with its own sibling `device.key`. Keep the gateway executable beside the CLI. The child uses a private pair of Unix FIFOs or a single Windows named pipe. The launcher creates and removes the FIFO names automatically. Its stdout and stderr go to the profile’s `gateway.log`. The CLI’s standard streams carry command input and output. A busy key reports an error, including when another one-shot command owns it. For independent CLI processes or a CLI and GUI using the same profile concurrently, use a resident gateway.
 
 In desktop settings, switches and selections save as soon as you change them. The device name saves when you press Enter or leave the field. Network server selections save when you toggle a suggestion, remove a tag or add a custom URL. You can rename the device while its gateway is stopped. The gateway uses the saved name the next time it starts. Clear the device name to use the computer name. Choose **Reset** in the relay dropdown to restore automatic selection.
 
@@ -68,13 +68,37 @@ In **Settings → Network**, node directory changes take effect immediately. Cha
 
 Windows supports the ordinary-user installation without an administrator account. Boot-time registration requires elevation, uses Task Scheduler and stores the startup helper under Program Files. A Windows S4U task has limited access to user-encrypted files and authenticated network shares. On Windows, `paxri gateway status` and **Settings → Gateway → Gateway details** show the running executable and check the actual Task Scheduler registration, even when the gateway is stopped. The report identifies disabled or missing tasks and startup paths pointing to another installation. A client opened from a new folder reuses the running gateway for the same profile. To switch the running executable, use `paxri gateway restart` from the desired folder. To update the login or boot task, select the startup mode again or run `paxri gateway startup login` or `paxri gateway startup system` there. On Linux the app uses desktop autostart or systemd, and on macOS it uses LaunchAgents or LaunchDaemons. A gateway running as root or an elevated administrator rejects remote PTY and file operations.
 
+## Resident IPC transport
+
+On Linux and macOS, choose **Settings → Gateway → Resident IPC transport** or run the following commands. The preference applies at the next resident start. Restarting disconnects active sessions.
+
+```sh
+paxri gateway ipc-transport fifo
+paxri gateway restart
+paxri gateway status
+```
+
+On Unix, `paxri gateway status` shows the active transport. Run `paxri gateway ipc-transport` to read the saved choice. Use `socket` to restore the default. The preference is stored as `ipc_transport = "fifo"` or `"socket"` in `[gateway]`. For an externally launched gateway, `paxri-gateway --ipc-transport fifo --config ./node.toml --key ./device.key` overrides the preference for that run. Use the service manager to restart an installed service.
+
+The same `--ipc PATH` or `PAXRI_IPC` selects either transport. In FIFO mode this path is a gateway-owned directory, even when its name ends in `.sock`. Independent clients can connect simultaneously. The parent directory must allow the gateway to create FIFOs. A mode-0750 parent can grant the gateway's group access. Windows uses its native local named pipe. Temporary gateways use private pipes.
+
+## Standalone gateway
+
+Pair the device first, for example with `paxri --oneshot --profile ./node.toml pair listen`. Stop the provisioning gateway. Start the standalone executable with the same profile and key.
+
+```sh
+paxri-gateway --no-ipc --config ./node.toml --key ./device.key
+```
+
+The gateway runs in the foreground. It starts configured forwarding rules and serves authenticated terminal, file and forwarding requests from paired devices. It skips the local socket or named pipe and ignores `PAXRI_IPC`. New pairing requests are declined, including those using a previously issued code. Stop it with Ctrl+C or the service manager before reopening the profile for management.
+
 ## Remote terminal tools
 
 On Windows, the default PowerShell opened by paxri uses UTF-8 for console input, console output and text sent to native programs. This applies to interactive shells and `exec -c`, including `--pipe`. A program started explicitly with `exec -- PROGRAM` uses its own encoding. Binary pipe output passes through unchanged.
 
-GUI terminals, `paxri shell`, and both forms of `paxri exec` share the host gateway’s session environment. The gateway adds the directory containing its companion CLI and then the profile’s `tools/bin/` directory to the child’s command search path. The system PATH and shell configuration files stay untouched. A gateway-only installation can still host shells and use tools already on its PATH.
+GUI terminals, `paxri shell`, and both forms of `paxri exec` share the host gateway’s session environment. A resident gateway with shared IPC adds the directory containing its companion CLI and then the profile’s `tools/bin/` directory to the child’s command search path. The system PATH and shell configuration files stay untouched. A gateway-only installation can still host shells and use tools already on its PATH.
 
-- `PAXRI_IPC` identifies the host gateway’s Unix socket or Windows pipe, including when multiple gateways run on the same computer.
+- Gateways with shared IPC set `PAXRI_IPC`. Private and standalone gateways clear it for hosted commands. The value identifies the host gateway’s Unix socket, FIFO directory or Windows pipe, including when multiple gateways run on the same computer.
 - `PAXRI_CALLER_ID` is the full paired device ID of the computer that opened this session. Inside a Unix terminal, `paxri cp ./build.log "${PAXRI_CALLER_ID}:Downloads/"` sends a file back to that computer. In PowerShell, use `paxri cp .\build.log "${env:PAXRI_CALLER_ID}:Downloads/"`.
 
 To add a tool, place a native executable (or an executable script with a shebang on Unix) in `tools/bin/` next to the host’s active `node.toml`. Create this directory if needed. Open a new session to pick it up. For example, an independently installed `paxri-inspect` or `paxri-inspect.exe` can be called as `paxri exec home -- paxri-inspect`. Arguments and the tool’s exit status follow the normal `exec` behavior.

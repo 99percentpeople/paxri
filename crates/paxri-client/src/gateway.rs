@@ -15,9 +15,11 @@ mod boot;
 #[cfg(windows)]
 pub use boot::start as boot_gateway;
 mod startup;
+mod private;
+pub use private::{DesktopGateway, PrivateGateway};
 
 async fn status(ipc: &Path) -> Result<Option<Status>> {
-    match paxri_control::request(ipc, paxri_control::Command::Status).await {
+    match paxri_control::request(&paxri_ipc::shared_endpoint(ipc), paxri_control::Command::Status).await {
         Ok(s) => Ok(Some(s)),
         Err(e) if paxri_control::is_offline(&e) => Ok(None),
         Err(e) => Err(e),
@@ -27,8 +29,15 @@ async fn status(ipc: &Path) -> Result<Option<Status>> {
 pub async fn discover(ipc: Option<&Path>, config: Option<&Path>) -> Result<Option<Status>> {
     let preferred = ipc
         .map(Path::to_owned)
-        .unwrap_or_else(paxri_control::default_address);
-    let primary = status(&preferred).await?;
+        .unwrap_or_else(paxri_ipc::default_address);
+    let explicit = ipc.is_some() || paxri_ipc::ipc_from_env().is_some();
+    // A restricted client may still reach this profile's recorded FIFO even
+    // when its ordinary socket address belongs to a different installation.
+    let (primary, primary_error) = match status(&preferred).await {
+        Ok(active) => (active, None),
+        Err(error) if !explicit => (None, Some(error)),
+        Err(error) => return Err(error),
+    };
     let mismatch = primary
         .as_ref()
         .zip(config)
@@ -36,17 +45,13 @@ pub async fn discover(ipc: Option<&Path>, config: Option<&Path>) -> Result<Optio
     if primary.is_some() && mismatch.is_none() {
         return Ok(primary);
     }
-    if ipc.is_some() || paxri_control::ipc_from_env().is_some() {
+    if explicit {
         return mismatch.map_or(Ok(None), Err);
     }
-    let Some(profile) = config
-        .map(Path::to_owned)
-        .or_else(file::user_config)
-        .and_then(|p| p.canonicalize().ok())
-    else {
-        return Ok(None);
-    };
-    if let Some(candidate) = file::gateway_address(&profile)
+    let profile = config.map(Path::to_owned).or_else(file::user_config)
+        .and_then(|p| p.canonicalize().ok());
+    if let Some(profile) = profile
+        && let Some(candidate) = file::gateway_address(&profile)
         && candidate != preferred
         && let Ok(Some(active)) = status(&candidate).await
         && active
@@ -58,7 +63,7 @@ pub async fn discover(ipc: Option<&Path>, config: Option<&Path>) -> Result<Optio
     {
         return Ok(Some(active));
     }
-    Ok(None)
+    primary_error.map_or(Ok(None), Err)
 }
 
 pub fn other_installation(status: &Status) -> Option<PathBuf> {
@@ -125,7 +130,7 @@ pub async fn set_device_name(
     let rename = |status: Status| {
         let command = paxri_control::Command::SetDeviceName { name: name.clone() };
         async move {
-            let address = status.ipc_path.context("Missing gateway IPC address")?;
+            let address = status.local_endpoint.context("Missing gateway IPC endpoint")?;
             paxri_control::request(&address, command).await.map(Some)
         }
     };
@@ -242,7 +247,7 @@ pub async fn apply(
     ipc: Option<&Path>,
     config: Option<PathBuf>,
 ) -> Result<Option<Status>> {
-    if matches!(action, Action::Status | Action::Startup { mode: None }) {
+    if matches!(action, Action::Status | Action::Startup { mode: None } | Action::IpcTransport { mode: None }) {
         return discover(ipc, config.as_deref()).await;
     }
     // An administrator may open Settings to register a boot task. Keep a manual
@@ -277,9 +282,20 @@ pub async fn apply(
     // Serialize local mutations across independent GUI/CLI processes, including first launch.
     let _lock = lock_launcher(config.as_deref()).await?;
     let current = discover(ipc, config.as_deref()).await?;
+    if let Action::IpcTransport { mode: Some(mode) } = action {
+        let change = paxri_config::startup::GatewayChange::IpcTransport(mode);
+        if let Some(active) = &current {
+            ensure!(active.configured_ipc_transport.is_some(), "Update the gateway to select its IPC transport");
+            let address = active.local_endpoint.as_ref().context("Missing gateway IPC endpoint")?;
+            return paxri_control::request(address, paxri_control::Command::SetGateway { change }).await.map(Some);
+        }
+        let path = profile_path(config)?;
+        tokio::task::spawn_blocking(move || file::set_gateway(&path, change, true)).await??;
+        return Ok(None);
+    }
     let preferred = ipc
         .map(Path::to_owned)
-        .unwrap_or_else(paxri_control::default_address);
+        .unwrap_or_else(paxri_ipc::default_address);
     if let Some(s) = current.as_ref() {
         if matches!(action, Action::Start) {
             return Ok(current);
@@ -294,7 +310,7 @@ pub async fn apply(
     match action {
         Action::Stop | Action::Restart => {
             if let Some(address) = current.as_ref().and_then(|s| s.ipc_path.as_ref()) {
-                paxri_control::shutdown(address).await?;
+                paxri_control::shutdown(&paxri_ipc::shared_endpoint(address)).await?;
             }
             if matches!(action, Action::Stop) {
                 return Ok(None);
@@ -305,14 +321,14 @@ pub async fn apply(
                 "Update the running gateway before selecting temporary startup");
             let target = ipc
                 .map(Path::to_owned)
-                .or_else(paxri_control::ipc_from_env);
+                .or_else(paxri_ipc::ipc_from_env);
             let path = config.clone();
             tokio::task::spawn_blocking(move || startup::configure(&path, target.as_deref(), mode))
                 .await??;
             return discover(ipc, Some(&config)).await;
         }
         Action::Start => {}
-        Action::Status | Action::Startup { mode: None } => return Ok(current),
+        Action::Status | Action::Startup { mode: None } | Action::IpcTransport { .. } => return Ok(current),
     }
     if current.is_none() && let Some(other) = status(&preferred).await? {
         check_profile(&other, &config)?;
@@ -338,13 +354,21 @@ pub async fn open(ipc: Option<&Path>, config: Option<PathBuf>) -> Result<Option<
 }
 
 /// Use an existing gateway first. A stopped temporary profile gives the command
-/// ownership of its own stdio gateway and never starts a resident process here.
+/// ownership of its own private gateway and never starts a resident process here.
 pub async fn open_for_command(ipc: Option<&Path>, config: Option<PathBuf>) -> Result<Option<Status>> {
-    if let Some(active) = discover(ipc, config.as_deref()).await? {
-        return Ok(Some(active));
-    }
+    let found = discover(ipc, config.as_deref()).await;
+    if let Ok(Some(active)) = found { return Ok(Some(active)); }
     let config = profile_path(config)?;
-    match file::startup(&config)? {
+    let mode = file::startup(&config)?;
+    if let Err(error) = found {
+        // A restricted host may reject socket() even when no socket path exists.
+        let restricted = error.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported));
+        if mode != Startup::Temporary || !restricted || ipc.is_some() || paxri_ipc::ipc_from_env().is_some() {
+            return Err(error);
+        }
+    }
+    match mode {
         Startup::Temporary => Ok(None),
         Startup::Manual => bail!(
             "Gateway is not running (startup is set to manual). Run `paxri gateway start` first."

@@ -35,9 +35,9 @@ impl Dashboard {
         if self.listing_forwards { return; }
         self.listing_forwards = true;
         let gateway = status.device_id.clone();
-        let ipc = status.ipc_path.clone();
+        let ipc = status.local_endpoint.clone();
         let peers = status.peers.clone();
-        let path = self.active_address().unwrap_or_else(paxri_control::default_address);
+        let path = self.active_address().unwrap_or_else(paxri_ipc::default_endpoint);
         let job = self.runtime.spawn(async move {
             paxri_control::request(&path, Command::ListForwards).await
         });
@@ -46,7 +46,7 @@ impl Dashboard {
             let _ = this.update(cx, |v, cx| {
                 v.listing_forwards = false;
                 let Some(current) = &mut v.status else { return };
-                if current.device_id != gateway || current.ipc_path != ipc || current.peers != peers { return; }
+                if current.device_id != gateway || current.local_endpoint != ipc || current.peers != peers { return; }
                 match result {
                     Ok(snapshot) if snapshot.device_id == gateway && snapshot.peers == peers => {
                         current.peer_forwards = snapshot.peer_forwards;

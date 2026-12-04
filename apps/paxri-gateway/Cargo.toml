@@ -19,6 +19,7 @@ paxri-config = { path = "../../crates/paxri-config" }
 paxri-native = { path = "../../crates/paxri-native" }
 paxri-core = { path = "../../crates/paxri-core" }
 paxri-control = { path = "../../crates/paxri-control" }
+paxri-ipc = { path = "../../crates/paxri-ipc" }
 
 paxri-terminal = { path = "../../crates/paxri-terminal" }
 

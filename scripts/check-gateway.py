@@ -955,6 +955,19 @@ def check_lifecycle(client):
             assert again["pairing"]["code"] == initial["pairing"]["code"]
             assert again["pairing"]["code_expires_at_ms"] == initial["pairing"]["code_expires_at_ms"]
             assert file_snapshot(Path(config)) == settings
+            if os.name == "posix":
+                manage("ipc-transport", "fifo")
+                before = json.loads(call("status", "--json"))
+                assert before["ipc_transport"] == "socket" and before["configured_ipc_transport"] == "fifo"
+                manage("restart")
+                assert (Path(ipc) / "paxri-connect-v1").is_fifo()
+                with ThreadPoolExecutor(6) as pool:
+                    snapshots = list(pool.map(lambda _: json.loads(call("status", "--json")), range(12)))
+                assert all(s["ipc_transport"] == "fifo" and s["device_id"] == initial["device_id"] for s in snapshots)
+                assert manage("ipc-transport").strip().endswith("fifo")
+                manage("ipc-transport", "socket")
+                manage("restart")
+                assert Path(ipc).is_socket() and json.loads(call("status", "--json"))["ipc_transport"] == "socket"
             assert "Gateway stopped" in manage("stop")
             assert "Gateway stopped" in manage("status")
             if os.name == "nt":
@@ -1574,6 +1587,7 @@ def check_unpair(root, keys, call, start, wait, echo_port):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/debug"))
+    parser.add_argument("--ipc-transport", choices=("socket", "fifo"), help="override IPC for the two foreground gateways")
     parser.add_argument("--client", choices=("paxri", "paxri-gui"), default="paxri",
                         help="client executable to use for gateway commands")
     parser.add_argument("--probe", action="store_true", help="test a foreground probe and Ctrl-C on Unix")
@@ -1583,7 +1597,8 @@ def main():
     parser.add_argument("--terminal-forwarding", action="store_true", help="test CLI reattachment, native X11 windows and SSH agent signatures on Linux")
     parser.add_argument("--session-tools", action="store_true", help="check the tool environment between two unprivileged gateways")
     parser.add_argument("--pair-listen", action="store_true", help="exercise temporary invitation issuers and listeners")
-    parser.add_argument("--oneshot", action="store_true", help="exercise temporary gateways over stdio")
+    parser.add_argument("--no-ipc", action="store_true", help="serve provisioned peers without a local control socket")
+    parser.add_argument("--oneshot", action="store_true", help="exercise temporary gateways over private named pipes")
     parser.add_argument("--pipe-exec", action="store_true", help="check binary command I/O between two unprivileged gateways")
     parser.add_argument("--file-copy", action="store_true", help="copy files and directories between two isolated gateways")
     parser.add_argument("--forwarding", action="store_true", help="exercise shared forwarding and management from both endpoints")
@@ -1651,7 +1666,8 @@ def main():
             if args.terminal_forwarding:
                 for name in ("SSH_AUTH_SOCK", "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"):
                     env.pop(name, None)
-            process = subprocess.Popen([gateway, "--no-relay", "--config", str(root / (node + ".toml")),
+            transport_args = ["--ipc-transport", args.ipc_transport] if args.ipc_transport else []
+            process = subprocess.Popen([gateway, *transport_args, "--no-relay", "--config", str(root / (node + ".toml")),
                                         "--key", str(key or root / (node + ".key")), "--ipc", ipc(node)], stderr=log, env=env)
 
             def stop():
@@ -1691,7 +1707,7 @@ device_name="host"
 [peers.client]
 endpoint_id="{keys['client']}"
 ''')
-        _, host = start("host")
+        host_process, host = start("host")
         assert host["device_id"] == keys["host"]
         ticket = call("host", "ticket")
         with socket.socket() as reserve:
@@ -1711,6 +1727,17 @@ ticket="{ticket}"
             key = root / "device.key"
             (root / "client.key").rename(key)
             temporary = [cli, "--oneshot", "--profile", str(profile)]
+            snapshot = subprocess.run([*temporary, "status", "--json"], check=True, capture_output=True,
+                                      timeout=30)
+            assert json.loads(snapshot.stdout)["peers"] == {"host": keys["host"]}
+            source = root / "fifo-upload.bin"
+            remote = root / "fifo-received.bin"
+            downloaded = root / "fifo-downloaded.bin"
+            source.write_bytes(bytes(range(256)) * 4096)
+            for src, dst in [(str(source), f"host:{remote}"), (f"host:{remote}", str(downloaded))]:
+                subprocess.run([*temporary, "cp", src, dst], check=True, capture_output=True, timeout=30)
+            assert source.read_bytes() == downloaded.read_bytes()
+            print("PASS: command-owned status and file uploads/downloads")
             check_pipe(temporary)
             data = bytes(range(256)) * 1024
             echo = subprocess.run([*temporary, "connect", "host", str(target.server_address[1])],
@@ -1744,7 +1771,7 @@ ticket="{ticket}"
                 result = auto()
                 assert result.returncode == 0 and result.stdout.strip() == b"42", result
                 assert not (root / ".paxri" / "gateway.sock").exists()
-                # A live GUI gateway is also available to normal CLI commands.
+                # An explicitly started socket gateway is shared by normal CLI commands.
                 subprocess.run([cli, "gateway", "start"], env=env, check=True, capture_output=True, timeout=40)
                 try:
                     result = auto()
@@ -1760,6 +1787,42 @@ ticket="{ticket}"
         (root / "client.toml").write_text(client_config)
         direct, status = start("client")
         assert not status["forwards"] and not host["forwards"]
+        if args.no_ipc:
+            invitation = call("host", "pair", "code")
+            host_process.terminate()
+            host_process.wait(15)
+            path = root / "host.toml"
+            path.write_text(f'version=1\n[peers.client]\nendpoint_id="{keys["client"]}"\nticket="{status["ticket"]}"\n'
+                            f'[forwards.test]\npeer="client"\nlisten="127.0.0.1:{listen_port}"\n'
+                            f'target="127.0.0.1:{target.server_address[1]}"\n')
+            unused = root / "unused" / "gateway.sock"
+            args_host = [gateway, "--no-ipc", "--no-relay", "--config", path, "--key", root / "host.key"]
+            log_path = root / "standalone.log"
+            log = stack.enter_context(log_path.open("wb"))
+            host = subprocess.Popen(args_host, env={**os.environ, "PAXRI_IPC": str(unused)}, stderr=log)
+            try:
+                deadline = time.monotonic() + 15
+                while b"local IPC disabled" not in log_path.read_bytes():
+                    assert host.poll() is None and time.monotonic() < deadline, log_path.read_text()
+                    time.sleep(.1)
+                cmd = 'import os; assert "PAXRI_IPC" not in os.environ; print(os.environ["PAXRI_CALLER_ID"])'
+                assert call("client", "exec", "--pipe", "host", "--", sys.executable, "-c", cmd) == keys["client"]
+                with socket.create_connection(("127.0.0.1", listen_port), timeout=12) as sock:
+                    sock.sendall(b"paired gateway")
+                    sock.shutdown(socket.SHUT_WR)
+                    assert sock.makefile("rb").read() == b"ready\nyawetag deriap"
+                fresh = root / "guest" / "node.toml"
+                fresh.parent.mkdir()
+                fresh.write_text('version=1\n[network]\nrelay_urls=[]\ndirectory_urls=[]\n')
+                denied = subprocess.run([cli, "--oneshot", "--profile", fresh, "pair", "join", invitation],
+                                        capture_output=True, timeout=25)
+                assert denied.returncode and b"New pairing is disabled" in denied.stderr, denied.stderr
+                assert not unused.parent.exists()
+            finally:
+                host.terminate()
+                host.wait(15)
+            print("PASS: standalone exec, caller environment, configured forward and rejection of a valid invitation")
+            return
         if args.terminal_forwarding:
             wait("client", lambda s: s.get("peer_capabilities", {}).get("host", {}).get("terminal_forwarding"))
             helper = Path(__file__).with_name("check-terminal-forwarding.py")

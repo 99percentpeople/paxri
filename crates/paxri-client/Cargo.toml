@@ -9,6 +9,7 @@ anyhow = "1"
 paxri-args = { path = "../paxri-args" }
 paxri-config = { path = "../paxri-config" }
 paxri-control = { path = "../paxri-control" }
+paxri-ipc = { path = "../paxri-ipc" }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "time"] }
 

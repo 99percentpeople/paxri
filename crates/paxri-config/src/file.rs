@@ -283,6 +283,7 @@ pub fn set_gateway(
     let config = edit_settings(path, create, |doc| {
         let gateway = subtable(doc.as_table_mut(), "gateway")?;
         let (key, mut value) = match change {
+            crate::startup::GatewayChange::IpcTransport(kind) => ("ipc_transport", toml_edit::Value::from(kind.as_str())),
             crate::startup::GatewayChange::SessionKeepAlive(mode) => (
                 "session_keep_alive",
                 toml_edit::Value::from(mode.as_str()),
@@ -745,6 +746,13 @@ mod network_tests {
             read_local(&path)?.gateway.session_keep_alive,
             SessionKeepAlive::Minutes5
         );
+        use crate::startup::IpcTransport;
+        assert_eq!(read_local(&path)?.gateway.ipc_transport, IpcTransport::Socket);
+        for kind in IpcTransport::ALL {
+            let saved = set_gateway(&path, GatewayChange::IpcTransport(kind), false)?;
+            assert_eq!(saved.ipc_transport, kind);
+            assert_eq!(read_local(&path)?.gateway.ipc_transport, kind);
+        }
         for mode in SessionKeepAlive::ALL {
             let updated = set_gateway(&path, GatewayChange::SessionKeepAlive(mode), false)?;
             assert_eq!(updated.session_keep_alive, mode);
@@ -758,6 +766,8 @@ mod network_tests {
             SessionKeepAlive::Forever
         );
         assert!(crate::parse(&saved.replace("forever", "invalid")).is_err());
+        assert_eq!(crate::parse(&saved).unwrap().gateway.ipc_transport, IpcTransport::Fifo);
+        assert!(crate::parse(&saved.replace("fifo", "invalid")).is_err());
 
         assert!(read_local(&path)?.gateway.background_service);
         assert!(read_local(&path)?.gateway.screen_off_keep_alive);

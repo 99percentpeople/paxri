@@ -20,7 +20,7 @@ pub struct ForwardingLease {
 }
 
 pub async fn connect(
-    ipc: &Path,
+    ipc: &paxri_control::Endpoint,
     peer: String,
     key: Key,
     size: Size,
@@ -29,7 +29,7 @@ pub async fn connect(
     x11: bool,
 ) -> Result<(ControlStream, ForwardingLease)> {
     let agent = if agent {
-        Some(paxri_control::shell_forwarding::agent::local_path().await?)
+        Some(paxri_ipc::ssh_agent::local_path().await?)
     } else {
         None
     };

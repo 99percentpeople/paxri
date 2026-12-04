@@ -21,7 +21,7 @@ impl Process {
             .split_first()
             .context("missing pipe program")?;
         let mut cmd = Command::new(program);
-        cmd.args(args)
+        cmd.env_remove("PAXRI_IPC").args(args)
             .envs(builder.iter_full_env_as_str())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

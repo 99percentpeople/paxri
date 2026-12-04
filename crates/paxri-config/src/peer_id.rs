@@ -182,6 +182,16 @@ pub fn short_ids(peers: &BTreeMap<String, String>) -> BTreeMap<&str, String> {
         .collect()
 }
 
+/// Validate the invitation envelope before a client creates a device profile.
+pub fn invitation_parts(code: &str) -> anyhow::Result<(&str, &str)> {
+    anyhow::ensure!(code.len() <= 16 * 1024, "Pairing code is too long");
+    let (ticket, token) = code.trim().strip_prefix("paxri1.").and_then(|s| s.split_once('.'))
+        .filter(|(ticket, _)| !ticket.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Invalid pairing code. Paste the entire code from the other device."))?;
+    anyhow::ensure!(token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid pairing code");
+    Ok((ticket, token))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

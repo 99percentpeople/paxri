@@ -30,7 +30,7 @@ impl<'a> Operand<'a> {
     }
 }
 
-pub async fn run(args: CopyArgs, ipc: &Path) -> Result<u32> {
+pub async fn run(args: CopyArgs, ipc: &paxri_control::Endpoint) -> Result<u32> {
     let sources = &args.sources;
     let dest = Operand::parse(&args.destination);
     let opts = Options {

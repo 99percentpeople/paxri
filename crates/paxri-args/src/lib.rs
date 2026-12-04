@@ -16,13 +16,13 @@ pub enum NetworkAction {
 
 #[derive(Args)]
 pub struct GatewayOptions {
-    /// Run pair code/listen/join/refresh, exec --pipe or connect through a temporary gateway
+    /// Run this gateway operation through a private gateway child and exit
     #[arg(long, global = true, conflicts_with = "ipc")]
     pub oneshot: bool,
     /// Select the temporary gateway's node.toml (device.key is beside it)
     #[arg(long, global = true, requires = "oneshot", value_name = "FILE")]
     pub profile: Option<PathBuf>,
-    /// Gateway socket path on Unix or local pipe name on Windows
+    /// Gateway socket or FIFO directory on Unix, or local pipe name on Windows
     #[arg(long, global = true)]
     pub ipc: Option<PathBuf>,
 }
@@ -153,6 +153,8 @@ pub enum GatewayAction {
     Restart,
     /// Show whether the selected gateway is running
     Status,
+    /// Read or select the IPC transport for the next resident start (socket or fifo)
+    IpcTransport { mode: Option<paxri_config::startup::IpcTransport> },
     /// Read or change startup (manual, gui, temporary, login, system)
     Startup { mode: Option<Startup> },
 }

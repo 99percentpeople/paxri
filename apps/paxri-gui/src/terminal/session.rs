@@ -3,7 +3,6 @@ use paxri_control::terminal::{
     self as wire,
     pty::{self, PtySize},
 };
-use std::path::Path;
 use tokio::{runtime::Handle, task::JoinHandle};
 
 pub use pty::Output;
@@ -73,14 +72,13 @@ impl Session {
         key: Key,
         attach: bool,
         forwarding: ForwardingFeatures,
-        ipc: Option<&Path>,
+        ipc: Option<&paxri_control::Endpoint>,
         runtime: &Handle,
     ) -> (Self, Receiver<SessionEvent>) {
         let (io, keys, sizes) = pty::Session::channels();
         let (output, events) = async_channel::bounded(32);
         let address = ipc
-            .map(Path::to_owned)
-            .unwrap_or_else(paxri_control::default_address);
+            .cloned().unwrap_or_else(paxri_ipc::default_endpoint);
         let peer = peer.to_owned();
         let (end, mut stop) = tokio::sync::oneshot::channel();
         let task = runtime.spawn(async move {
@@ -216,20 +214,20 @@ mod tests {
 
     #[tokio::test]
     async fn attach_preserves_host_rejection_and_retries_transport_failure() -> anyhow::Result<()> {
-        use paxri_control::{ControlListener, receive, respond};
+        use paxri_control::{receive, respond};
         let dir = tempfile::Builder::new().prefix("paxri-attach-").tempdir()?;
         #[cfg(unix)]
         let ipc = dir.path().join("ipc/gateway.sock");
         #[cfg(windows)]
         let ipc = std::path::PathBuf::from(dir.path().file_name().unwrap());
-        let gateway = ControlListener::bind(&ipc).await?;
+        let mut gateway = paxri_ipc::bind_shared(&ipc, paxri_config::startup::IpcTransport::Socket).await?;
         let key = Key::new(1)?;
         for (reason, rejected) in [("Attachment refused", true), ("Route interrupted", false)] {
             let (mut session, events) = Session::start(
-                "pi", key, true, ForwardingFeatures::default(), Some(&ipc), &Handle::current(),
+                "pi", key, true, ForwardingFeatures::default(), Some(&paxri_ipc::shared_endpoint(&ipc)), &Handle::current(),
             );
             session.resize(PtySize::default());
-            let mut stream = gateway.accept().await?;
+            let mut stream = gateway.accept_stream().await?.expect("shared listener closed");
             assert!(matches!(receive(&mut stream).await?, paxri_control::Command::ManagedTerminal {
                 action: Request::Attach(received, _), ..
             } if received == key));
@@ -253,7 +251,7 @@ mod tests {
 
     #[tokio::test]
     async fn first_layout_sizes_the_shell_and_enter_is_forwarded_once() -> anyhow::Result<()> {
-        use paxri_control::{Command, ControlListener, receive, respond};
+        use paxri_control::{Command, receive, respond};
         use std::time::Duration;
         use tokio::time::timeout;
 
@@ -264,11 +262,11 @@ mod tests {
         let ipc = dir.path().join("ipc/gateway.sock");
         #[cfg(windows)]
         let ipc = std::path::PathBuf::from(dir.path().file_name().unwrap());
-        let gateway = ControlListener::bind(&ipc).await?;
+        let mut gateway = paxri_ipc::bind_shared(&ipc, paxri_config::startup::IpcTransport::Socket).await?;
         let (mut session, _output) =
-            Session::start("pi", Key::new(1)?, false, ForwardingFeatures::default(), Some(&ipc), &Handle::current());
+            Session::start("pi", Key::new(1)?, false, ForwardingFeatures::default(), Some(&paxri_ipc::shared_endpoint(&ipc)), &Handle::current());
         let quiet = Duration::from_millis(50);
-        assert!(timeout(quiet, gateway.accept()).await.is_err());
+        assert!(timeout(quiet, gateway.accept_stream()).await.is_err());
 
         timeout(Duration::from_secs(5), async {
             let initial = PtySize {
@@ -277,7 +275,7 @@ mod tests {
                 ..PtySize::default()
             };
             session.resize(initial);
-            let mut stream = gateway.accept().await?;
+            let mut stream = gateway.accept_stream().await?.expect("shared listener closed");
             let command = receive(&mut stream).await?;
             assert!(matches!(command, Command::ManagedTerminal { peer, action: Request::Create(_, size) }
                 if peer == "pi" && size == initial.into()));

@@ -1,4 +1,4 @@
-use std::path::Path;
+use paxri_control::Endpoint;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -69,17 +69,20 @@ async fn dispatch(command: Command, options: GatewayOptions) -> Result<u32> {
     if let Command::BootGateway { client, node_file } = command {
         return gateway::boot_gateway(&client, &node_file, selected.as_deref());
     }
-    if let Command::Status { peer: Some(peer), check, json } = command {
-        status::show_peer(selected.as_deref(), &peer, check, json).await?;
-        return Ok(0);
-    }
     let discover = selected.is_none()
-        && paxri_control::ipc_from_env().is_none()
+        && paxri_ipc::ipc_from_env().is_none()
         && !matches!(
             command,
             Command::Config { .. } | Command::Identity { .. } | Command::Probe { .. }
         );
-    let auto_start = discover
+    let temporary = discover && gateway::profile_path(None).ok()
+        .and_then(|profile| paxri_config::file::startup(&profile).ok())
+        == Some(paxri_config::startup::Startup::Temporary);
+    if !temporary && let Command::Status { peer: Some(peer), check, json } = command {
+        status::show_peer(selected.as_deref(), &peer, check, json).await?;
+        return Ok(0);
+    }
+    let auto_start = temporary || discover
         && matches!(
             command,
             Command::Cp(..)
@@ -108,7 +111,11 @@ async fn dispatch(command: Command, options: GatewayOptions) -> Result<u32> {
     };
     let ipc = selected
         .or_else(|| active.as_ref()?.ipc_path.clone())
-        .unwrap_or_else(paxri_control::default_address);
+        .unwrap_or_else(paxri_ipc::default_address);
+    run_connected(command, paxri_ipc::shared_endpoint(ipc), active).await
+}
+
+async fn run_connected(command: Command, ipc: Endpoint, active: Option<paxri_control::Status>) -> Result<u32> {
     match command {
         #[cfg(windows)]
         Command::BootGateway { .. } => unreachable!(),
@@ -123,7 +130,11 @@ async fn dispatch(command: Command, options: GatewayOptions) -> Result<u32> {
             return shell::run(&ipc, peer, Some(command), Default::default()).await;
         }
         Command::Connect { peer, target } => {
-            connect_stdio(&ipc, peer, target).await?;
+            connect_stdio(&ipc, peer, target, false).await?;
+        }
+        Command::Status { peer: Some(peer), check, json } => {
+            let snapshot = paxri_control::peer_status(&ipc, &peer, check).await?;
+            status::print_peer(snapshot, json)?;
         }
         Command::Status { json, .. } => {
             let status = match active {
@@ -144,7 +155,7 @@ async fn dispatch(command: Command, options: GatewayOptions) -> Result<u32> {
             paxri_control::request(&ipc, paxri_control::Command::RefreshNodeDirectories).await?;
             println!("Node directory refresh requested.");
         }
-        Command::Pair { action } => management::pair(action, &ipc).await?,
+        Command::Pair { action } => management::pair(action, &ipc, false).await?,
         Command::Ticket => println!(
             "{}",
             paxri_control::request(&ipc, paxri_control::Command::Status)
@@ -180,7 +191,6 @@ fn invocation(script: Option<String>, argv: Vec<String>) -> Result<paxri_control
     })
 }
 
-async fn connect_stdio(ipc: &Path, peer: String, target: String) -> Result<()> {
-    let socket = paxri_control::connect(ipc, peer, target).await?;
-    paxri_control::bridge(socket, stdio::input()?, stdio::output()?).await
+async fn connect_stdio(ipc: &Endpoint, peer: String, target: String, delivery_ack: bool) -> Result<()> {
+    paxri_control::connect_tcp(ipc, peer, target, delivery_ack, stdio::input()?, stdio::output()?).await
 }

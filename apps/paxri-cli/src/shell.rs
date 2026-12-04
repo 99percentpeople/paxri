@@ -1,6 +1,6 @@
 //! Interactive local console for a gateway-hosted PTY.
 use anyhow::{Context, Result, bail, ensure};
-use std::{io::IsTerminal, path::Path};
+use std::io::IsTerminal;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use paxri_control::terminal::{Frame, Size, exec::Invocation};
 mod capture;
@@ -26,7 +26,7 @@ pub(super) fn terminal_size() -> Option<Size> {
     platform::size().ok()
 }
 
-pub async fn pipe(ipc: &Path, peer: String, invocation: Invocation) -> Result<u32> {
+pub async fn pipe(ipc: &paxri_control::Endpoint, peer: String, invocation: Invocation) -> Result<u32> {
     let stream = paxri_control::open_pipe(ipc, peer, invocation).await?;
     pipe_io(stream).await
 }
@@ -46,7 +46,7 @@ pub(super) async fn pipe_io(stream: impl tokio::io::AsyncRead + AsyncWrite + Unp
     .await
 }
 
-pub async fn run(ipc: &Path, peer: String, invocation: Option<Invocation>, options: ShellOptions) -> Result<u32> {
+pub async fn run(ipc: &paxri_control::Endpoint, peer: String, invocation: Option<Invocation>, options: ShellOptions) -> Result<u32> {
     if options.list {
         sessions::list(ipc, &peer).await?;
         return Ok(0);

@@ -1,4 +1,4 @@
-//! Interactive issuer shared by resident IPC and a private stdio gateway.
+//! Interactive issuer shared by resident IPC and a private gateway.
 use anyhow::{Context, Result};
 use paxri_args::PairListen;
 use paxri_control::{Command, PairingPeer, PairingStatus};

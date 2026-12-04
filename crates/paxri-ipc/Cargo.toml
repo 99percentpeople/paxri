@@ -1,0 +1,26 @@
+[package]
+name = "paxri-ipc"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+paxri-control = { path = "../paxri-control" }
+paxri-config = { path = "../paxri-config" }
+anyhow = "1"
+async-trait = "0.1"
+interprocess = { version = "2.4", features = ["tokio"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+yamux = "0.14.1"
+getrandom = "0.4"
+tokio-util = { version = "0.7", features = ["compat"] }
+
+[target.'cfg(unix)'.dependencies]
+futures-util = "0.3"
+tempfile = "3"
+nix = { version = "0.28", default-features = false, features = ["fs"] }
+rustix = { version = "1", features = ["process", "fs"] }
+
+[target.'cfg(windows)'.dependencies]
+widestring = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }

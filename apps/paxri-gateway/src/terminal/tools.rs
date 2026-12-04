@@ -7,15 +7,14 @@ use std::{
 
 #[derive(Debug)]
 pub(crate) struct SessionTools {
-    ipc: PathBuf,
+    ipc: Option<PathBuf>,
     companion: Option<PathBuf>,
     extensions: PathBuf,
 }
 
 impl SessionTools {
-    pub(crate) fn new(ipc: PathBuf, profile_dir: &Path) -> Self {
-        let companion = env::current_exe()
-            .ok()
+    pub(crate) fn new(ipc: Option<PathBuf>, profile_dir: &Path) -> Self {
+        let companion = ipc.as_ref().and_then(|_| env::current_exe().ok())
             .map(|exe| exe.with_file_name(format!("paxri{}", env::consts::EXE_SUFFIX)));
         Self {
             ipc,
@@ -48,7 +47,11 @@ impl SessionTools {
         {
             *program = cli.as_os_str().to_owned();
         }
-        cmd.env("PAXRI_IPC", &self.ipc);
+        if let Some(path) = &self.ipc {
+            cmd.env("PAXRI_IPC", path);
+        } else {
+            cmd.env_remove("PAXRI_IPC");
+        }
         cmd.env("PAXRI_CALLER_ID", caller_id);
     }
 }

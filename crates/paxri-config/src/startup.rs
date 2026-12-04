@@ -9,6 +9,7 @@ fn default_true() -> bool {
 #[serde(default, deny_unknown_fields)]
 pub struct GatewaySettings {
     pub startup: Startup,
+    pub ipc_transport: IpcTransport,
     pub session_keep_alive: SessionKeepAlive,
     #[serde(default = "default_true")]
     pub background_service: bool,
@@ -21,6 +22,7 @@ impl Default for GatewaySettings {
     fn default() -> Self {
         Self {
             startup: Startup::default(),
+            ipc_transport: IpcTransport::default(),
             session_keep_alive: SessionKeepAlive::default(),
             background_service: true,
             screen_off_keep_alive: true,
@@ -32,9 +34,45 @@ impl Default for GatewaySettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GatewayChange {
+    IpcTransport(IpcTransport),
     SessionKeepAlive(SessionKeepAlive),
     BackgroundService(bool),
     ScreenOffKeepAlive(bool),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IpcTransport {
+    #[default]
+    Socket,
+    Fifo,
+}
+
+impl IpcTransport {
+    pub const ALL: [Self; 2] = [Self::Socket, Self::Fifo];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Socket => "socket",
+            Self::Fifo => "fifo",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Socket => "Socket",
+            Self::Fifo => "FIFO",
+        }
+    }
+}
+
+impl std::str::FromStr for IpcTransport {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
+            .ok_or("choose socket or fifo")
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

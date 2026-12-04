@@ -10,7 +10,7 @@ use paxri_ui::{
 #[derive(Default)]
 pub(crate) struct PeerSessions {
     pub(crate) title_scope: String,
-    ipc: Option<PathBuf>,
+    ipc: Option<paxri_control::Endpoint>,
     last_number: usize,
     pub(crate) hosted: Vec<SessionKey>,
     pub(crate) listing: SessionListRequest<u64>,
@@ -23,11 +23,11 @@ pub(crate) struct PeerSessions {
 
 impl PeerSessions {
     pub(crate) fn new(status: &paxri_control::Status, peer_id: &str) -> Self {
-        Self { title_scope: format!("{}/{peer_id}", status.device_id), ipc: status.ipc_path.clone(), ..Self::default() }
+        Self { title_scope: format!("{}/{peer_id}", status.device_id), ipc: status.local_endpoint.clone(), ..Self::default() }
     }
 
     fn belongs_to(&self, status: &paxri_control::Status, peer: &str) -> bool {
-        self.ipc == status.ipc_path && status.peers.get(peer)
+        self.ipc == status.local_endpoint && status.peers.get(peer)
             .is_some_and(|id| self.title_scope == format!("{}/{id}", status.device_id))
     }
 
@@ -85,7 +85,7 @@ impl Dashboard {
     ) {
         let path = self
             .active_address()
-            .unwrap_or_else(paxri_control::default_address);
+            .unwrap_or_else(paxri_ipc::default_endpoint);
         let Some(sessions) = self.terminal_sessions.get_mut(peer) else {
             return;
         };
@@ -325,7 +325,7 @@ impl Workspace {
             supports_forwarding,
             connection_id,
             &runtime,
-            ipc.as_deref(),
+            ipc.as_ref(),
             w,
             cx,
         );

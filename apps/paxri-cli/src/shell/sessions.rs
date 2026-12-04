@@ -4,7 +4,6 @@ use paxri_control::{
     ControlStream,
     terminal::managed::{self, Key, Request},
 };
-use std::path::Path;
 
 use paxri_args::ShellOptions;
 
@@ -27,7 +26,7 @@ fn select_key(keys: &[Key], selector: &str) -> Result<Key> {
     Ok(*key)
 }
 
-async fn directory(ipc: &Path, peer: &str) -> Result<(String, Vec<Key>)> {
+async fn directory(ipc: &paxri_control::Endpoint, peer: &str) -> Result<(String, Vec<Key>)> {
     let status = paxri_control::peer_status(ipc, peer, false).await?;
     let id = status.device_id;
     if status.connections.as_ref().is_none_or(Vec::is_empty) {
@@ -37,7 +36,7 @@ async fn directory(ipc: &Path, peer: &str) -> Result<(String, Vec<Key>)> {
     Ok((id, keys))
 }
 
-pub(super) async fn list(ipc: &Path, peer: &str) -> Result<()> {
+pub(super) async fn list(ipc: &paxri_control::Endpoint, peer: &str) -> Result<()> {
     let (_, keys) = directory(ipc, peer).await?;
     if keys.is_empty() {
         println!("No sessions on {peer}");
@@ -52,7 +51,7 @@ pub(super) async fn list(ipc: &Path, peer: &str) -> Result<()> {
 
 pub(super) async fn open(
     args: ShellOptions,
-    ipc: &Path,
+    ipc: &paxri_control::Endpoint,
     peer: &str,
     size: Size,
 ) -> Result<(ControlStream, Vec<u8>, Option<forwarding::ForwardingLease>)> {

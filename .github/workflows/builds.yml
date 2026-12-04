@@ -32,7 +32,7 @@ jobs:
         with:
           cache-bin: false
       - run: python3 scripts/check-binary-deps.py
-      - run: cargo test --locked -p paxri-config -p paxri-core -p paxri-files -p paxri-native -p paxri-terminal --lib
+      - run: cargo test --locked -p paxri-config -p paxri-control -p paxri-ipc -p paxri-core -p paxri-files -p paxri-native -p paxri-terminal --lib
       - run: cargo build --locked -p paxri-cli -p paxri-gateway
       - run: python3 scripts/check-gateway.py --probe
       - run: python3 scripts/check-gateway.py --file-copy

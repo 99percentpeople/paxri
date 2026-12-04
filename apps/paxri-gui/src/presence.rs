@@ -12,7 +12,7 @@ impl Dashboard {
     }
 
     pub(super) fn watch_presence(&mut self, status: &Status, cx: &mut Context<Self>) {
-        let Some(address) = status.ipc_path.as_ref().filter(|_| status.peer_presence) else {
+        let Some(address) = status.local_endpoint.as_ref().filter(|_| status.peer_presence) else {
             self.presence_watch = None;
             return;
         };
@@ -25,13 +25,8 @@ impl Dashboard {
         }
         let (notify, events) = async_channel::bounded(1);
         let path = address.clone();
-        let desktop_lifetime = status.desktop_lifetime;
         self.runtime.spawn(async move {
-            let subscription = if desktop_lifetime {
-                paxri_control::watch_desktop(&path).await
-            } else {
-                paxri_control::watch_peer_connections(&path).await
-            };
+            let subscription = paxri_control::watch_peer_connections(&path).await;
             let Ok(mut stream) = subscription else {
                 return;
             };

@@ -23,6 +23,10 @@ Compose pulls `ghcr.io/99percentpeople/paxri:dev`. You can also pin an image by 
 
 Linux archives come in glibc builds for AMD64 and ARM64 and a musl build for ARM64. All three include the CLI, gateway, and GUI. On an ARM64 router you can extract just the CLI and gateway from the musl archive. [Headless installation](docs/installation.md#headless-arm64-musl-installation)
 
+Linux and macOS resident gateways support a shared Unix socket (default) or named FIFOs. Choose **Settings → Gateway → Resident IPC transport**, or run `paxri gateway ipc-transport fifo` and then `paxri gateway restart`. The CLI and desktop discover the selected transport at the same IPC address. [Gateway setup](docs/installation.md#resident-ipc-transport)
+
+A pre-paired host can run just `paxri-gateway --no-ipc --config node.toml --key device.key`. It serves configured peers and forwarding rules without opening a local management socket. [Standalone gateway](docs/installation.md#standalone-gateway)
+
 ## Pair two computers
 
 Open **paxri** on macOS or run `paxri-gui` on either desktop. In **Devices**, choose **Add Device** at the end of the device list to see the local pairing code or enter one from another device. Enter the first computer’s code on the second, then approve the request on the first. Share the code with the person who controls the other device. Approval grants shell and file access as the gateway account. Paired devices can forward traffic to TCP and UDP addresses reachable by the gateway and bind listening ports with the gateway account’s privileges.
@@ -99,11 +103,11 @@ With the terminal focused, the default zoom shortcuts are **Ctrl++** or **Ctrl+=
 
 **Links and bell.** Hold Ctrl (Command on macOS) and click a URL or OSC 8 hyperlink in a desktop terminal to open it. On Android, tap a link to open or copy it. Only `http`, `https` and `mailto` links open. When a program rings the terminal bell, the desktop plays the system alert sound and briefly shows a bell icon on the tab. Android plays the notification sound. Turn either feature off with **Clickable links** or **Terminal bell** in **Settings → Terminal controls** (`clickable_links` and `terminal_bell` in `[gui.controls]`).
 
-Inside a remote terminal, `paxri status` queries the gateway hosting that terminal. From the initiating computer, `paxri exec home -- paxri status` does the same. Keep the CLI beside the gateway executable. To add commands for this device, put executables in `tools/bin/` beside its `node.toml`. [Session tools and examples](docs/installation.md#remote-terminal-tools)
+Inside a terminal hosted by a gateway with shared IPC, `paxri status` queries that gateway. From the initiating computer, `paxri exec home -- paxri status` does the same. Keep the CLI beside the gateway executable. To add commands for this device, put executables in `tools/bin/` beside its `node.toml`. [Session tools and examples](docs/installation.md#remote-terminal-tools)
 
 Use `exec --pipe` for scripts and binary tools. It streams stdin, stdout and stderr separately, forwards stdin EOF, and returns the remote exit code. Both gateways must support this mode. With a screenshot tool installed on the peer, an application can read its PNG directly from stdout. Use a binary-safe caller such as Python’s `subprocess.run(..., capture_output=True)`.
 
-**Temporary gateway.** Choose **Settings → Gateway → Startup behavior → While the app is open** to keep devices, pairing, terminals and forwarding available until the last desktop window closes. With the app closed, `pair code`, `pair refresh`, `pair listen`, `pair join`, `exec --pipe` and `connect` each start a gateway for that command. To pair a new profile and reuse it from a script, run these commands on the computer receiving the code.
+**Temporary gateway.** Choose **Settings → Gateway → Startup behavior → While the app is open** to run a private gateway over named pipes. Devices, pairing, terminals and forwarding stay available until the last desktop window closes. The CLI can run its own gateway for a single command with `--oneshot`. Each device key has one owner at a time. Choose a resident startup mode to share a gateway between the GUI and CLI. To pair a new profile and reuse it from a script, run these commands on the computer receiving the code.
 
 ```sh
 paxri --oneshot --profile ./travel/node.toml pair join "PAIRING_CODE"
@@ -111,7 +115,7 @@ paxri --oneshot --profile ./travel/node.toml exec --pipe home -- uname -s
 paxri --oneshot --profile ./travel/node.toml connect home 22
 ```
 
-The issuer runs `paxri pair code` and approves the request with `paxri pair accept DEVICE_ID` or in the app. The joining CLI creates the profile and its sibling `device.key` on first use. Approval prints the saved peer alias (here, `home`). Press Ctrl+C while waiting to withdraw the request. A running gateway has exclusive use of that key. Omit `--oneshot` to share the running gateway.
+The issuer runs `paxri pair code` and approves the request with `paxri pair accept DEVICE_ID` or in the app. The joining CLI creates the profile and its sibling `device.key` on first use. Approval prints the saved peer alias (here, `home`). Press Ctrl+C while waiting to withdraw the request. A running gateway has exclusive use of that key. Omit `--oneshot` to use a running resident gateway.
 
 **Files.** `paxri cp` transfers in either direction. `peer:path` is relative to the gateway user’s home directory unless the path is absolute. Use `-r` for directories, `-p` for timestamps and supported Unix permission bits, `-n` to skip existing files, `-v` for per-file reporting, and `-q` for errors only. Multiple sources require an existing destination directory. An interrupted file keeps its previous contents. Completed files in the same transfer remain on disk. When both gateways support it and a regular file is at least 16 MiB, paxri can measure another route and use it for file copies. Your terminal and port forwards keep their existing streams. Run `paxri status PEER` to see the active paths.
 

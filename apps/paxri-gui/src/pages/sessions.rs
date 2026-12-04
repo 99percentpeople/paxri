@@ -23,7 +23,7 @@ impl Dashboard {
         let Some(status) = &self.status else { return };
         let path = self
             .active_address()
-            .unwrap_or_else(paxri_control::default_address);
+            .unwrap_or_else(paxri_ipc::default_endpoint);
         for (peer, id) in &status.peers {
             if !all
                 && !matches!(&self.devices_pane, Some(DevicesPane::Peer(selected)) if selected == peer)
@@ -46,7 +46,7 @@ impl Dashboard {
                 continue;
             };
             let gateway = status.device_id.clone();
-            let ipc = status.ipc_path.clone();
+            let ipc = status.local_endpoint.clone();
             let id = id.clone();
             let peer = peer.clone();
             let job = self.runtime.spawn({
@@ -62,7 +62,7 @@ impl Dashboard {
                 let _ = this.update(cx, |view, cx| {
                     if !view.status.as_ref().is_some_and(|s| {
                         s.device_id == gateway
-                            && s.ipc_path == ipc
+                            && s.local_endpoint == ipc
                             && s.peers.get(&peer) == Some(&id)
                     }) {
                         return;

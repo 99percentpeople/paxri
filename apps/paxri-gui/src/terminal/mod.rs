@@ -22,7 +22,6 @@ use gpui::{prelude::*, *};
 use session::{Output, Session, SessionEvent};
 use std::{
     ops::Range,
-    path::{Path, PathBuf},
 };
 
 /// Shared by terminal views in this process. Window chrome uses the platform DPI.
@@ -102,7 +101,7 @@ pub struct Terminal {
     peer: String,
     key: paxri_control::terminal::managed::Key,
     supports_forwarding: bool,
-    ipc: Option<PathBuf>,
+    ipc: Option<paxri_control::Endpoint>,
     runtime: tokio::runtime::Handle,
     emulator: Emulator,
     lifecycle: PeerLifecycle,
@@ -160,7 +159,7 @@ impl Terminal {
         supports_forwarding: bool,
         connection_id: u64,
         runtime: &tokio::runtime::Handle,
-        ipc: Option<&Path>,
+        ipc: Option<&paxri_control::Endpoint>,
         window: &Window,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -170,7 +169,7 @@ impl Terminal {
         let palette =
             crate::theme::terminal_palette(appearance.scheme, crate::theme::palette(window, cx));
         let peer = peer.to_owned();
-        let ipc = ipc.map(Path::to_owned);
+        let ipc = ipc.cloned();
         let runtime = runtime.clone();
         cx.new(|cx| {
             cx.observe_global::<TerminalZoom>(|_, cx| cx.notify()).detach();
@@ -234,7 +233,7 @@ impl Terminal {
             self.key,
             attach,
             forwarding,
-            self.ipc.as_deref(),
+            self.ipc.as_ref(),
             &self.runtime,
         );
         if self.viewport.size.width > px(0.) && self.viewport.size.height > px(0.) {
@@ -308,7 +307,7 @@ impl Terminal {
         let address = self
             .ipc
             .clone()
-            .unwrap_or_else(paxri_control::default_address);
+            .unwrap_or_else(paxri_ipc::default_endpoint);
         let peer = self.peer.clone();
         let key = self.key;
         let job = self.runtime.spawn(async move {

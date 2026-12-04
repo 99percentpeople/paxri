@@ -65,6 +65,7 @@ fn execute() -> Result<()> {
         .and_then(|rt| {
             rt.block_on(super::run(
                 super::Options::parse(),
+                &mut None,
                 async {
                     stop.wait_for(|stopped| *stopped).await?;
                     report(ServiceState::StopPending, 0)?;

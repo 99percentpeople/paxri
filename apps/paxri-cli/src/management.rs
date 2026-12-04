@@ -6,10 +6,9 @@ use paxri_control::{
 };
 use std::{
     io::{self, IsTerminal, Write},
-    path::Path,
 };
 
-pub async fn forward(mut args: ForwardAction, ipc: &Path, owner: Option<String>) -> Result<()> {
+pub async fn forward(mut args: ForwardAction, ipc: &paxri_control::Endpoint, owner: Option<String>) -> Result<()> {
     let edit = matches!(args, ForwardAction::Edit(_));
     let enabled = matches!(args, ForwardAction::Resume { .. });
     if let ForwardAction::Add(rule) | ForwardAction::Edit(rule) = &mut args
@@ -143,7 +142,7 @@ pub async fn forward(mut args: ForwardAction, ipc: &Path, owner: Option<String>)
     Ok(())
 }
 
-pub async fn pair(args: PairAction, ipc: &Path) -> Result<()> {
+pub async fn pair(args: PairAction, ipc: &paxri_control::Endpoint, wait_for_invitation: bool) -> Result<()> {
     let unpair = matches!(args, PairAction::Remove { .. });
     let qr_svg = match args {
         PairAction::Qr { svg } => Some(svg),
@@ -152,7 +151,7 @@ pub async fn pair(args: PairAction, ipc: &Path) -> Result<()> {
     let show_code = qr_svg.is_some() || matches!(args, PairAction::Code | PairAction::Refresh);
     let command = match args {
         PairAction::Listen(options) => return crate::pair_listen::run(options,
-            async |cmd| Ok(request(ipc, cmd).await?.pairing)).await,
+            async |cmd| pairing_request(ipc, cmd, wait_for_invitation).await).await,
         PairAction::Code | PairAction::Qr { .. } | PairAction::Status => Command::Status,
         PairAction::Refresh => Command::RefreshPairingCode,
         PairAction::Join { code } => Command::JoinPairing { code },
@@ -172,7 +171,7 @@ pub async fn pair(args: PairAction, ipc: &Path) -> Result<()> {
             accept: false,
         },
     };
-    let pairing = request(ipc, command).await?.pairing;
+    let pairing = pairing_request(ipc, command, wait_for_invitation).await?;
     if unpair {
         println!(
             "{}",
@@ -194,6 +193,13 @@ pub async fn pair(args: PairAction, ipc: &Path) -> Result<()> {
     }
     print!("{}", output::pairing(&pairing));
     Ok(())
+}
+
+async fn pairing_request(ipc: &paxri_control::Endpoint, command: Command, wait_for_invitation: bool) -> Result<paxri_control::PairingStatus> {
+    if wait_for_invitation && matches!(command, Command::Status | Command::RefreshPairingCode) {
+        return paxri_control::pairing_invitation(ipc, matches!(command, Command::RefreshPairingCode)).await;
+    }
+    Ok(request(ipc, command).await?.pairing)
 }
 
 fn print_pairing_qr(code: &str, svg: bool) -> Result<()> {

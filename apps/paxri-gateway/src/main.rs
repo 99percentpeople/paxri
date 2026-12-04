@@ -6,7 +6,7 @@ use tokio::{
     sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
 };
-use paxri_config::{Config, Direction, Forward};
+use paxri_config::{Config, Direction, Forward, startup::IpcTransport};
 use paxri_core::reverse::PortListeners;
 mod account;
 mod pairing;
@@ -18,7 +18,7 @@ use forward_listener::LocalListener;
 mod platforms;
 mod settings;
 use settings::SettingsFile;
-use paxri_control::{Command, ControlListener, ControlStream, ForwardStatus, PeerStatus, Status};
+use paxri_control::{Command, ControlStream, ForwardStatus, PeerStatus, Status};
 use paxri_native::gateway::NativeTransport;
 mod reverse;
 mod streams;
@@ -29,13 +29,6 @@ const STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Subcommand)]
 enum GatewayCommand {
-    /// Serve a temporary pairing, exec --pipe or connect operation on stdin/stdout
-    Stdio {
-        #[arg(long)]
-        config: PathBuf,
-        #[arg(long)]
-        key: PathBuf,
-    },
     /// Test an authenticated native connection in the foreground
     Probe {
         #[command(subcommand)]
@@ -52,9 +45,18 @@ struct Options {
     /// Existing private key created with paxri identity
     #[arg(long)]
     key: PathBuf,
-    /// Unix socket path or Windows local pipe name
+    /// Shared IPC address (Unix socket or FIFO directory, Windows local pipe name)
     #[arg(long, global = true)]
     ipc: Option<PathBuf>,
+    /// Override the profile's resident IPC transport (socket or fifo)
+    #[arg(long, conflicts_with_all = ["fifo", "no_ipc"])]
+    ipc_transport: Option<IpcTransport>,
+    /// Connect to a launcher's private FIFO directory (Windows: local named pipe)
+    #[arg(long, conflicts_with_all = ["ipc", "no_ipc"], value_name = "PATH")]
+    fifo: Option<PathBuf>,
+    /// Serve preconfigured peers without a local management socket or named pipe
+    #[arg(long, conflicts_with_all = ["ipc", "user_managed"])]
+    no_ipc: bool,
     /// Allow this background gateway to be managed by the desktop and CLI
     #[arg(long)]
     user_managed: bool,
@@ -63,7 +65,7 @@ struct Options {
     no_relay: bool,
     #[cfg(windows)]
     /// Run under the Windows Service Control Manager
-    #[arg(long)]
+    #[arg(long, conflicts_with = "fifo")]
     windows_service: bool,
 }
 
@@ -106,6 +108,7 @@ impl Listener {
 struct Gateway {
     desktops: tokio::sync::watch::Sender<temporary::Lifetime>,
     active_native: paxri_config::Native,
+    ipc_transport: Option<IpcTransport>,
     user_managed: bool,
     pairing: pairing::Pairings,
     config: Arc<Config>,
@@ -137,30 +140,16 @@ fn effective_device_name(config: &Config) -> String {
 }
 
 impl Gateway {
-    fn new(transport: NativeTransport, file: SettingsFile, config: Arc<Config>, direct_only: bool, user_managed: bool) -> Self {
+    fn new(transport: NativeTransport, file: SettingsFile, config: Arc<Config>, direct_only: bool, user_managed: bool, ipc_transport: Option<IpcTransport>) -> Self {
         transport.set_device_name(effective_device_name(&config));
         Self {
             desktops: tokio::sync::watch::channel(temporary::Lifetime::new(config.gateway.startup)).0,
-            active_native: config.native.clone(), user_managed, pairing: Default::default(),
+            active_native: config.native.clone(), ipc_transport, user_managed, pairing: Default::default(),
             config_io: Arc::new(Mutex::new(())), file, direct_only,
             session_keep_alive: tokio::sync::watch::channel(config.gateway.session_keep_alive).0,
             peer_changes: transport.subscribe_peer_changes(), device_info: transport.subscribe_device_info(),
             transport: Arc::new(transport), listeners: BTreeMap::new(), reverse_routes: Routes::default(),
             streams: Arc::new(Semaphore::new(config.gateway.limits.max_concurrent_streams)), config,
-        }
-    }
-
-    async fn receive_pair_request(gateway: &Mutex<Self>, request: paxri_native::gateway::pairing::Incoming) {
-        use paxri_native::gateway::pairing::Incoming;
-        match request {
-            Incoming::Join(join) => gateway.lock().await.pairing.receive(join),
-            Incoming::Unpair { authenticated_id, pairing_id, reply } => {
-                let result = unpair::receive_unpair(gateway, &authenticated_id, pairing_id.as_deref()).await;
-                let _ = reply.send(result.map_err(|e| {
-                    eprintln!("Unpairing {authenticated_id}: {e:#}");
-                    "Could not save the unpair request".into()
-                }));
-            }
         }
     }
 
@@ -640,6 +629,8 @@ impl Gateway {
             startup: local
                 .as_ref()
                 .map_or(config.gateway.startup, |p| p.gateway.startup),
+            ipc_transport: self.ipc_transport,
+            configured_ipc_transport: Some(local.as_ref().map_or(config.gateway.ipc_transport, |p| p.gateway.ipc_transport)),
             session_keep_alive: local.as_ref().map_or_else(
                 || *self.session_keep_alive.borrow(),
                 |p| p.gateway.session_keep_alive,
@@ -647,6 +638,7 @@ impl Gateway {
             user_managed: self.user_managed,
             executable: std::env::current_exe().ok(),
             ipc_path: None,
+            local_endpoint: None,
             config_path: Some(self.file.path.clone()),
             gui: local.map_or_else(|| config.gui.clone(), |p| p.gui),
             pairing: self.pairing.status(config),
@@ -761,11 +753,12 @@ async fn reconnect_peer(gateway: &Mutex<Gateway>, selector: &str) -> Result<Stat
     Ok(Gateway::status_snapshot(gateway).await)
 }
 
-async fn handle_client(
+async fn serve_client(
     mut socket: ControlStream,
     gateway: Arc<Mutex<Gateway>>,
     management_slot: OwnedSemaphorePermit,
     shutdown: Option<tokio::sync::mpsc::Sender<ControlStream>>,
+    legacy_delivery_ack: bool,
 ) -> Result<()> {
     let request = match paxri_control::receive_request(&mut socket).await {
         Ok(request) => request,
@@ -944,6 +937,24 @@ async fn handle_client(
             let result = unpair::remove(&gateway, &peer, expected_id.as_deref()).await;
             respond_status(&mut socket, result).await
         }
+        Command::PairingInvitation { refresh } => {
+            let result = Gateway::ensure_invitation_with(&gateway, refresh, async |transport, direct_only| {
+                transport.initial_pairing_ticket(direct_only).await
+            }).await;
+            let mut state = gateway.lock().await;
+            let config = state.config.clone();
+            let status = result.map(|()| state.pairing.status(&config));
+            drop(state);
+            paxri_control::respond(&mut socket, status).await
+        }
+        Command::JoinPairingAndWait { code } => {
+            let started = gateway.lock().await.join_pairing(&code, &gateway);
+            let result = async {
+                started?.wait().await?
+                    .context("Pairing request canceled")
+            }.await;
+            paxri_control::respond(&mut socket, result).await
+        }
         Command::RefreshPairingCode
         | Command::CancelPairing
         | Command::JoinPairing { .. }
@@ -952,10 +963,10 @@ async fn handle_client(
                 Command::RefreshPairingCode => Gateway::ensure_invitation(&gateway, true).await,
                 Command::CancelPairing => async {
                     let finished = gateway.lock().await.pairing.cancel()?;
-                    finished.await.context("Pairing task stopped")?.map_err(anyhow::Error::msg)
+                    finished.wait().await.map(drop)
                 }.await,
                 Command::JoinPairing { code } => {
-                    gateway.lock().await.join_pairing(&code, &gateway)
+                    gateway.lock().await.join_pairing(&code, &gateway).map(drop)
                 }
                 Command::AnswerPairing {
                     device_id,
@@ -1108,16 +1119,19 @@ async fn handle_client(
                 .await;
             };
             drop(management_slot);
-            if let Command::Connect { peer, target } = open {
-                let stream = match paxri_core::open_tcp(&*transport, &peer, &target).await {
+            if let Command::Connect { peer, target, delivery_ack } = open {
+                let mut stream = match paxri_core::open_tcp(&*transport, &peer, &target).await {
                     Ok(stream) => stream,
                     Err(e) => return paxri_control::respond::<()>(&mut socket, Err(e)).await,
                 };
-                paxri_control::respond(&mut socket, Ok(())).await?;
-                let (reader, writer) = tokio::io::split(stream);
-                return paxri_control::bridge(socket, reader, writer)
-                    .await
-                    .with_context(|| format!("stream to {peer}/{target}"));
+                let confirm_delivery = paxri_control::accept_tcp(&mut socket, delivery_ack, legacy_delivery_ack).await?;
+                let (reader, writer) = tokio::io::split(&mut stream);
+                paxri_control::bridge(&mut socket, reader, writer).await
+                    .with_context(|| format!("stream to {peer}/{target}"))?;
+                if confirm_delivery {
+                    paxri_control::respond(&mut socket, stream.wait_for_delivery().await).await?;
+                }
+                return Ok(());
             }
             let opened = async {
                 use paxri_core::{PeerSession, Transport};
@@ -1177,30 +1191,40 @@ async fn handle_client(
 
 async fn run(
     options: Options,
+    pipe: &mut Option<ControlStream>,
     stop: impl Future<Output = Result<()>>,
     ready: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let path = options.ipc.unwrap_or_else(paxri_control::default_address);
-    let control = ControlListener::bind(&path)
-        .await
-        .with_context(|| format!("bind IPC {}", path.display()))?;
-    #[cfg(unix)]
-    let path = std::path::absolute(path)?;
+    let private = pipe.is_some();
     let profile = std::path::absolute(&options.config)?;
     let profile_dir = profile.parent().context("Missing profile directory")?;
-    let tools = terminal::SessionTools::new(path.clone(), profile_dir);
-    if options.user_managed {
-        std::fs::create_dir_all(profile_dir)?;
-        paxri_config::file::init(&options.config)?;
-    }
-    let (text, config) = paxri_config::file::read_gateway(&options.config)?;
-    let config = Arc::new(config);
     let key = if options.user_managed {
+        std::fs::create_dir_all(profile_dir)?;
         paxri_native::identity::init(&options.key)?
     } else {
         paxri_native::identity::load(&options.key)?
     };
-    let _profile_lock = temporary::lock_identity(&options.key)?;
+    let _profile_lock = temporary::acquire_identity(&options.key, private).await?;
+    if options.user_managed {
+        paxri_config::file::init(&options.config)?;
+    }
+    let (text, config) = paxri_config::file::read_gateway(&options.config)?;
+    let ipc_transport = if private || cfg!(windows) { IpcTransport::Fifo } else {
+        options.ipc_transport.unwrap_or(config.gateway.ipc_transport)
+    };
+    let (path, mut listener) = if options.no_ipc || private {
+        (None, None)
+    } else {
+        let path = options.ipc.unwrap_or_else(paxri_ipc::default_address);
+        let listener = paxri_ipc::bind_shared(&path, ipc_transport).await
+            .with_context(|| format!("bind IPC {}", path.display()))?;
+        #[cfg(unix)]
+        let path = std::path::absolute(path)?;
+        (Some(path), Some(listener))
+    };
+    let path = path.as_ref();
+    let tools = terminal::SessionTools::new(path.cloned(), profile_dir);
+    let config = Arc::new(config);
     let (pair_tx, mut pair_requests) = tokio::sync::mpsc::channel(16);
     let (stream_tx, stream_rx) = tokio::sync::mpsc::channel(64);
     let (address_tx, mut peer_addresses) = tokio::sync::mpsc::channel(32);
@@ -1217,7 +1241,7 @@ async fn run(
     .await?;
     let mut clients = JoinSet::new();
     let state = Gateway::new(transport, SettingsFile { path: profile.canonicalize()?, text },
-        config.clone(), options.no_relay, options.user_managed);
+        config.clone(), options.no_relay, options.user_managed, (!options.no_ipc).then_some(ipc_transport));
     let routes = state.reverse_routes.clone();
     let stream_config = state.transport.subscribe_config();
     let mut peer_changes = state.peer_changes.clone();
@@ -1226,7 +1250,7 @@ async fn run(
     let desktop_closed = temporary::last_desktop_closed(state.desktops.subscribe());
     tokio::pin!(desktop_closed);
     let gateway = Arc::new(Mutex::new(state));
-    if let Err(e) = Gateway::ensure_invitation(&gateway, false).await {
+    if listener.is_some() && let Err(e) = Gateway::ensure_invitation(&gateway, false).await {
         gateway.lock().await.pairing.message = Some(format!("Pairing code unavailable: {e:#}"));
     }
     for name in config.forwards.keys() {
@@ -1240,7 +1264,7 @@ async fn run(
                 .insert(name.clone(), Listener::Failed(message));
         }
     }
-    if options.user_managed {
+    if let Some(path) = path.filter(|_| options.user_managed) {
         let config_path = gateway.lock().await.file.path.clone();
         let ipc_path = path.clone();
         if let Err(error) = tokio::task::spawn_blocking(move || {
@@ -1257,7 +1281,15 @@ async fn run(
         let g = gateway.lock().await;
         (g.transport.clone(), g.transport.id())
     };
-    eprintln!("gateway {transport_id} ready at {}", path.display());
+    if let Some(mut pipe) = pipe.take() {
+        paxri_control::respond(&mut pipe, Ok(())).await?;
+        listener = Some(Box::new(paxri_ipc::pipe_server(pipe)));
+    }
+    if let Some(path) = path {
+        eprintln!("gateway {transport_id} ready at {}", path.display());
+    } else if options.no_ipc {
+        eprintln!("gateway {transport_id} ready (local IPC disabled)");
+    }
     clients.spawn(terminal::watch_capabilities(transport.clone()));
     clients.spawn(transport.clone().announce_presence());
     clients.spawn(streams::serve(
@@ -1305,26 +1337,38 @@ async fn run(
     let (result, reply) = loop {
         tokio::select! {
             result = &mut stop => break (result, None),
-            () = &mut desktop_closed, if options.user_managed => break (Ok(()), None),
+            () = &mut desktop_closed, if options.user_managed && !private => break (Ok(()), None),
             Some(client) = requests.recv(), if shutdown.is_some() => break (Ok(()), Some(client)),
             Some(request) = pair_requests.recv() => {
-                if matches!(request, paxri_native::gateway::pairing::Incoming::Join(_)) {
-                    Gateway::receive_pair_request(&gateway, request).await;
-                } else {
-                    let gateway = gateway.clone();
-                    clients.spawn(async move { Gateway::receive_pair_request(&gateway, request).await });
+                use paxri_native::gateway::pairing::{Incoming, Decision};
+                match request {
+                    Incoming::Join(join) if options.no_ipc => {
+                        let _ = join.reply.send(Decision::Rejected("New pairing is disabled on this gateway".into()));
+                    }
+                    Incoming::Join(join) => gateway.lock().await.pairing.receive(join),
+                    Incoming::Unpair { authenticated_id, pairing_id, reply } => {
+                        let gateway = gateway.clone();
+                        clients.spawn(async move {
+                            let result = unpair::receive_unpair(&gateway, &authenticated_id, pairing_id.as_deref()).await;
+                            let _ = reply.send(result.map_err(|e| {
+                                eprintln!("Unpairing {authenticated_id}: {e:#}");
+                                "Could not save the unpair request".into()
+                            }));
+                        });
+                    }
                 }
             }
-
             accepted = async {
                 let slot = management.clone().acquire_owned().await?;
-                Ok::<_, anyhow::Error>((control.accept().await?, slot))
-            } => {
-                let (socket, management_slot) = accepted?;
+                let Some(listener) = listener.as_mut() else { return std::future::pending().await };
+                let stream = listener.accept_stream().await?;
+                Ok::<_, anyhow::Error>(stream.map(|stream| (stream, slot)))
+            }, if !options.no_ipc => {
+                let Some((socket, management_slot)) = accepted? else { break (Ok(()), None) };
                 let gateway = gateway.clone();
                 let shutdown = shutdown.clone();
                 clients.spawn(async move {
-                    if let Err(e) = handle_client(socket, gateway, management_slot, shutdown).await {
+                    if let Err(e) = serve_client(socket, gateway, management_slot, shutdown, private).await {
                         eprintln!("IPC client: {e:#}");
                     }
                 });
@@ -1332,6 +1376,10 @@ async fn run(
             _ = clients.join_next(), if !clients.is_empty() => {}
         }
     };
+    let pending_pairing = gateway.lock().await.pairing.finish_on_shutdown();
+    if let Some(result) = pending_pairing { let _ = result.wait().await; }
+    gateway.lock().await.pairing = Default::default();
+    drop(pair_requests);
     clients.shutdown().await;
     if let Some(mapping) = mapping {
         mapping.stop().await;
@@ -1342,7 +1390,7 @@ async fn run(
     }
     drop(gateway);
     drop(_profile_lock);
-    drop(control);
+    drop(listener);
     if let Some(mut client) = reply {
         paxri_control::respond(
             &mut client,
@@ -1387,15 +1435,20 @@ fn main() -> Result<()> {
         let runtime = tokio::runtime::Runtime::new()?;
         return match GatewayCommand::from_arg_matches_mut(&mut matches)? {
             GatewayCommand::Probe { command } => runtime.block_on(probe::run(command)),
-            GatewayCommand::Stdio { config, key } => {
-                let result = runtime.block_on(temporary::serve(&config, &key));
-                // A canceled read from Tokio stdin may still be blocking on its OS thread.
-                runtime.shutdown_background();
-                result
-            }
         };
     }
-    let options = Options::from_arg_matches_mut(&mut matches)?;
+    let mut options = Options::from_arg_matches_mut(&mut matches)?;
+    if let Some(path) = options.fifo.take() {
+        return tokio::runtime::Runtime::new()?.block_on(async {
+            let mut pipe = Some(paxri_ipc::fifo::connect(&path).await
+                .with_context(|| format!("open private gateway pipe {}", path.display()))?);
+            let result = run(options, &mut pipe, std::future::pending(), || Ok(())).await;
+            if let Err(error) = &result && let Some(mut pipe) = pipe {
+                let _ = paxri_control::respond::<()>(&mut pipe, Err(anyhow::anyhow!("{error:#}"))).await;
+            }
+            result
+        });
+    }
     #[cfg(windows)]
     if options.windows_service {
         return windows::dispatch();
@@ -1405,9 +1458,10 @@ fn main() -> Result<()> {
         // Detached processes have no console control handler. Local IPC owns shutdown.
         return tokio::runtime::Runtime::new()?.block_on(run(
             options,
+            &mut None,
             std::future::pending(),
             || Ok(()),
         ));
     }
-    tokio::runtime::Runtime::new()?.block_on(run(options, signal(), || Ok(())))
+    tokio::runtime::Runtime::new()?.block_on(run(options, &mut None, signal(), || Ok(())))
 }

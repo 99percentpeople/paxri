@@ -1,5 +1,4 @@
 //! Local IPC only. Display credentials and agent paths belong to the initiating desktop.
-pub mod agent;
 
 use crate::terminal::{
     Size,
@@ -8,7 +7,7 @@ use crate::terminal::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -45,7 +44,7 @@ pub enum DisplayAddress {
 }
 
 pub async fn open(
-    path: &Path,
+    endpoint: &crate::Endpoint,
     peer: String,
     key: Key,
     size: Size,
@@ -53,7 +52,7 @@ pub async fn open(
     local: LocalForwards,
 ) -> Result<crate::ControlStream> {
     let (socket, _) = crate::begin::<Vec<Key>>(
-        path,
+        endpoint,
         crate::Command::ForwardedTerminal {
             peer,
             key,
