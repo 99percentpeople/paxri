@@ -1,4 +1,6 @@
 //! Live connection paths and recent traffic and latency samples for device details.
+pub(crate) mod route;
+use route::RouteDetails;
 use crate::components::{Ui, heading, single_line, tooltip};
 use crate::theme::{TextRole, TypographyExt};
 use gpui::{prelude::*, *};
@@ -138,7 +140,7 @@ impl ConnectionHistory {
                         "received"
                     }
                 ),
-                None if matches!(metric, Metric::Latency) => "Round-trip time".into(),
+                None if matches!(metric, Metric::Latency) => "End-to-end round-trip time to this device".into(),
                 None => "Traffic statistics unavailable".into(),
             };
             row = row.child(
@@ -175,7 +177,7 @@ impl Metric {
         match self {
             Self::Upload => "Upload",
             Self::Download => "Download",
-            Self::Latency => "Latency",
+            Self::Latency => "Peer RTT",
         }
     }
     fn value(self, sample: &Sample) -> Option<u64> {
@@ -422,17 +424,6 @@ mod tests {
     }
 }
 
-fn connection_host(address: &str) -> String {
-    let Ok(url) = url::Url::parse(address) else {
-        return address.to_owned();
-    };
-    let host = url.host_str().unwrap_or(address);
-    match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_owned(),
-    }
-}
-
 impl ConnectionHistory {
     pub fn connection_section(
         &self,
@@ -473,7 +464,7 @@ impl ConnectionHistory {
                 .child(single_line(heading(title)).max_w(relative(0.65)).flex_none());
             if let Some(path) = path {
                 let streams = path.stream_labels_matching(|kind| kind != StreamKind::Terminal)
-                    .collect::<Vec<_>>().join(" · ");
+                    .collect::<Vec<_>>().join(", ");
                 if !streams.is_empty() {
                     header = header.child(div()
                         .id("path-streams")
@@ -488,7 +479,7 @@ impl ConnectionHistory {
                 .id((SharedString::from(peer_id.to_owned()), i))
                 .child(header)
                 .child(div().min_w_0().flex().flex_col().gap_2()
-                    .child(route.w_full().min_w_0().h_6().flex().items_center().gap_2())
+                    .child(route.w_full().min_w_0())
                     .child(self.metrics(peer_id, path, ui)))
         };
         let Some(paths) = paths.filter(|paths| !paths.is_empty()) else {
@@ -500,20 +491,16 @@ impl ConnectionHistory {
             return list.child(details(0, div().child(ui.muted(label)), None));
         };
         for (i, path) in paths.iter().enumerate() {
-            let route = div()
-                .child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_role(TextRole::Label)
-                        .child(path.path.label()),
-                )
-                .when_some(path.address.as_ref(), |row, address| {
-                    row.child(single_line(ui.muted(connection_host(address)))
-                        .flex_1()
-                        .id("path-address")
-                        .tooltip(tooltip(address.clone().into())))
-                });
+            let (route, address) = route::Route::selected(path);
+            let mut fields = route.fields();
+            if let Some(allocation) = route.remote_allocation(address) {
+                fields.push(("Remote TURN allocation".into(), allocation.to_owned()));
+            }
+            let route = div().child(RouteDetails {
+                id: format!("device-route-{peer_id}-{}-{:?}", path.protocol, path.connection_id).into(),
+                header: route.heading(ui),
+                fields,
+            });
             list = list.when(i > 0, |d| d.child(ui.separator()))
                 .child(details(i, route, Some(path)));
         }

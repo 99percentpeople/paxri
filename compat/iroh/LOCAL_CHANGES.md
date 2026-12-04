@@ -1,6 +1,6 @@
 # Native networking extensions
 
-This directory contains the library sources and normalized Cargo manifest from `iroh 1.4.1` (upstream commit `d6c6963b9602d1b8dd2ba53b6519e7eb19cc7940`). The published crate has SHA-256 `e3689cab508af9bcef7816c1201b403595ec6aa20e7d15e1f9683bb4be4a5b17`. The manifest omits the upstream example and integration-test targets. The upstream licenses accompany the sources.
+The patch applies to `iroh 1.4.1` (upstream commit `d6c6963b9602d1b8dd2ba53b6519e7eb19cc7940`). The published crate has SHA-256 `e3689cab508af9bcef7816c1201b403595ec6aa20e7d15e1f9683bb4be4a5b17`.
 
 The gateway uses these extensions to the native endpoint.
 
@@ -11,10 +11,12 @@ The gateway uses these extensions to the native endpoint.
 - `Endpoint::watch_network_interfaces` shares the endpoint's OS network notifications. `Endpoint::set_ipv4_source` selects a physical source for new IPv4 paths on the wildcard UDP socket and refreshes address discovery. QUIC can retain its endpoint, existing authenticated connections and explicit path source addresses.
 - `Builder::relay_interface` shares the current native interface with active relay actors. Each actor subscribes to its own relay URL so a route change redials just the affected relay.
 - `Endpoint::prefer_connection_path` selects a validated transport address for one auxiliary connection. Other connections keep the default selector. Its candidates exclude pinned connections.
-- `Endpoint::probe_connection_path` opens an authenticated session's additional candidate for QUIC validation. Repeating the probe on an open path sends a ping and re-evaluates the measured paths with the normal selector.
+- `Endpoint::probe_connection_path` opens an authenticated session's additional candidate for QUIC validation. Repeating the probe on an open path sends a ping and re-evaluates the measured paths with the normal selector. The detailed probe API also returns whether the peer must open the path, a QUIC rejection or the pending validation future.
 - `PathSelector::sort_initial_paths` orders the concurrent handshake sends. `PathSelectionData::connection_id` lets the gateway use measurements scoped to an admitted connection.
 - `Endpoint::connect_path_relay` opens a non-home relay actor for a path probe. `Endpoint::add_remote_hints` supplies refreshed candidates during an existing dial.
 - Android address lookup and network-report HTTP clients consult the same platform proxy selector as relay dials.
-- `Endpoint::withdraw_remote_path` retires expired allocations on the peer's connections and clears any file connection preference for that address.
+- `Endpoint::withdraw_remote_path` retires expired allocations on the peer's connections and clears any file connection preference for that address. Either QUIC role can withdraw the exact failed carrier as soon as its local transport detects the failure.
 
 The application tests these APIs in `crates/paxri-native/src/relay.rs`, `crates/paxri-native/src/gateway/turn/tests.rs`, `scripts/check-nat.sh --roam` and `scripts/check-bulk-paths.py`. Compare these extensions against the published crate when updating iroh.
+
+Closed-path events carry the QUIC abandonment reason for transport diagnostics. A connection-wide shutdown closes its paths with no separate abandonment reason.

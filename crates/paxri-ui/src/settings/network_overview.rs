@@ -1,8 +1,8 @@
 //! Read-only observations at the end of the Network settings page.
 mod routes;
-use super::{SettingsGroup, catalog, relays::NodeLabel};
+use super::{SettingsGroup, catalog};
 use crate::components::{Ui, tooltip};
-use crate::connections::latency_label;
+use crate::connections::{latency_label, route::{Route, RouteDetails}};
 use crate::theme::{SPACE_1, SPACE_2, SPACE_3, TextRole, TypographyExt};
 use gpui::{prelude::*, *};
 use paxri_config::{
@@ -13,7 +13,6 @@ use paxri_core::connection::{
     EgressRoute, EgressRtts, PathKind, RelayNodeStatus, TurnProbes, unix_time_ms,
 };
 pub use routes::NetworkPeer;
-use routes::Route;
 
 #[derive(Default)]
 pub struct NetworkOverview<'a> {
@@ -38,13 +37,13 @@ impl NetworkOverview<'_> {
             _ => {}
         }
         for (i, (route, row)) in routes::collect(&self).into_iter().enumerate() {
-            let (title, detail) = route.labels();
+            let mut fields = route.fields();
             let mut block = list().py(SPACE_2);
             if i > 0 {
                 block = block.border_t_1().border_color(rgb(ui.colors.border));
             }
-            let heading = named(title, ui.caption(detail));
-            let mut header = if let Some(probe) = row.probe {
+            let heading = route.heading(ui);
+            let header = if let Some(probe) = row.probe {
                 let label = div()
                     .min_w_0()
                     .child(heading)
@@ -60,14 +59,17 @@ impl NetworkOverview<'_> {
             } else {
                 heading
             };
-            if let Route::Relay(url) | Route::Turn(url) = &route {
-                header = div().child(
-                    header
-                        .id(("network-route", i))
-                        .tooltip(tooltip(url.to_string().into())),
-                );
+            for path in &row.peers {
+                if let Some(allocation) = path.allocation {
+                    let label = format!("Remote TURN allocation for {} ({})", path.device, path.protocol);
+                    fields.push((label, allocation.to_owned()));
+                }
             }
-            block = block.child(header);
+            block = block.child(RouteDetails {
+                id: format!("network-route-{route:?}").into(),
+                header,
+                fields,
+            });
             let pending = matches!(route, Route::Other(PathKind::Selecting, _));
             for path in row.peers {
                 let state = if pending {

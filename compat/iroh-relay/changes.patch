@@ -1,0 +1,449 @@
+Base: iroh-relay 1.4.1 7e5589e7c1475700686603a970275687f760df853bc6525c7eb1347aa31d7230
+
+diff --git a/Cargo.toml b/Cargo.toml
+index b429b8f..68bc5a3 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -176,6 +176,7 @@ features = [
+ 
+ [dependencies.hyper-util]
+ version = "0.1.1"
++features = ["client-proxy", "client-proxy-system"]
+ 
+ [dependencies.iroh-base]
+ version = "1.4.1"
+@@ -438,3 +439,6 @@ check-cfg = [
+     "cfg(iroh_loom)",
+     "cfg(skip_patchbay)",
+ ]
++
++[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies.socket2]
++version = "0.6"
+diff --git a/src/client.rs b/src/client.rs
+index a61890f..98a91b2 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -138,12 +138,26 @@ pub enum DialError {
+     ProxyInvalidTargetPort {},
+ }
+ 
++#[cfg(not(wasm_browser))]
++mod interface;
++#[cfg(not(wasm_browser))]
++pub use interface::{DialInterface, InterfaceWatch, RelayInterfaces};
++
++#[cfg(not(wasm_browser))]
++mod proxy;
++#[cfg(not(wasm_browser))]
++pub use proxy::{connect_carrier, has_system_proxy};
++#[cfg(target_os = "android")]
++pub use proxy::{android_http_proxy, set_android_proxy_selector};
++
+ /// Build a Client.
+ #[derive(derive_more::Debug, Clone)]
+ pub struct ClientBuilder {
+     /// Default is None
+     #[debug("address family selector callback")]
+     address_family_selector: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
++    #[cfg(not(wasm_browser))]
++    interface: InterfaceWatch,
+     /// Server url.
+     url: RelayUrl,
+     /// TLS verification config.
+@@ -172,6 +186,8 @@ impl ClientBuilder {
+     ) -> Self {
+         ClientBuilder {
+             address_family_selector: None,
++            #[cfg(not(wasm_browser))]
++            interface: InterfaceWatch::default(),
+             url: url.into(),
+             tls_config: None,
+             proxy_url: None,
+@@ -225,6 +241,13 @@ impl ClientBuilder {
+         self
+     }
+ 
++    /// Use the selected native network for direct relay dials.
++    #[cfg(not(wasm_browser))]
++    pub fn dial_interface(mut self, interface: InterfaceWatch) -> Self {
++        self.interface = interface;
++        self
++    }
++
+     /// Set an explicit proxy url to proxy all HTTP(S) traffic through.
+     pub fn proxy_url(mut self, url: Url) -> Self {
+         self.proxy_url.replace(url);
+@@ -287,11 +310,19 @@ impl ClientBuilder {
+             .clone()
+             .ok_or_else(|| e!(ConnectError::MissingCryptoProvider))?;
+ 
+-        #[allow(unused_mut)]
+-        let mut builder =
+-            MaybeTlsStreamBuilder::new(dial_url.clone(), self.dns_resolver.clone(), tls_config)
+-                .prefer_ipv6(self.prefer_ipv6())
+-                .proxy_url(self.proxy_url.clone());
++        let mut route = self.interface.for_relay(&self.url);
++        let selected = route.current();
++        let builder = MaybeTlsStreamBuilder::new(dial_url.clone(), self.dns_resolver.clone(), tls_config)
++            .prefer_ipv6(self.prefer_ipv6());
++        let builder = if selected.is_some() {
++            builder.dial_interface(selected)
++        } else if let Some(proxy) = self.proxy_url.clone() {
++            builder.proxy_url(Some(proxy))
++        } else if route.uses_system_proxy() {
++            proxy::configure(builder, &self.url)
++        } else {
++            builder
++        };
+ 
+         let stream = builder.connect().await?;
+         let local_addr = stream
+diff --git a/src/client/interface.rs b/src/client/interface.rs
+new file mode 100644
+index 0000000..6fe1d7d
+--- /dev/null
++++ b/src/client/interface.rs
+@@ -0,0 +1,79 @@
++//! Native egress selection for relay dials and network-change observers.
++use iroh_base::RelayUrl;
++use iroh_dns::dns::DnsResolver;
++use std::{fmt, io, net::SocketAddr, sync::Arc};
++use tokio::sync::watch;
++
++/// The resolver and socket binding for one network interface.
++pub trait DialInterface: fmt::Debug + Send + Sync {
++    /// Resolver to use for server hostnames on this network.
++    fn resolver(&self) -> &DnsResolver;
++    /// Configure a new socket before it is connected.
++    fn bind(&self, socket: &socket2::Socket, destination: SocketAddr) -> io::Result<()>;
++}
++
++/// Supplies the currently preferred route separately for each relay.
++pub trait RelayInterfaces: fmt::Debug + Send + Sync {
++    /// Follow route changes for this relay.
++    fn for_relay(&self, url: &RelayUrl) -> InterfaceWatch;
++}
++
++/// A changing interface preference. The default uses normal platform routing.
++#[derive(Debug, Clone, Default)]
++pub struct InterfaceWatch {
++    receiver: Option<watch::Receiver<Option<Arc<dyn DialInterface>>>>,
++    relays: Option<Arc<dyn RelayInterfaces>>,
++    system_proxy: bool,
++}
++
++impl InterfaceWatch {
++    /// Subscribe to one destination's selected interface.
++    pub fn new(receiver: watch::Receiver<Option<Arc<dyn DialInterface>>>) -> Self {
++        Self {
++            receiver: Some(receiver),
++            ..Default::default()
++        }
++    }
++
++    /// Resolve the preference when the destination relay becomes known.
++    pub fn per_relay(relays: Arc<dyn RelayInterfaces>) -> Self {
++        Self {
++            relays: Some(relays),
++            ..Default::default()
++        }
++    }
++
++    /// Use the platform HTTP proxy on an unbound system route.
++    pub fn with_system_proxy(mut self) -> Self {
++        self.system_proxy = true;
++        self
++    }
++
++    pub(super) fn uses_system_proxy(&self) -> bool {
++        self.system_proxy
++    }
++
++    /// Bind a relay actor and its reconnect notifications to the same destination.
++    pub fn for_relay(&self, url: &RelayUrl) -> Self {
++        self.relays
++            .as_ref()
++            .map_or_else(|| self.clone(), |r| r.for_relay(url))
++    }
++
++    /// Read the latest binding and acknowledge this version.
++    pub fn current(&mut self) -> Option<Arc<dyn DialInterface>> {
++        self.receiver
++            .as_mut()
++            .and_then(|r| r.borrow_and_update().clone())
++    }
++
++    /// Wait for a new binding. A fixed selection never signals another change.
++    pub async fn changed(&mut self) {
++        if let Some(rx) = &mut self.receiver
++            && rx.changed().await.is_ok()
++        {
++            return;
++        }
++        std::future::pending().await
++    }
++}
+diff --git a/src/client/proxy.rs b/src/client/proxy.rs
+new file mode 100644
+index 0000000..35b807d
+--- /dev/null
++++ b/src/client/proxy.rs
+@@ -0,0 +1,83 @@
++//! Apply proxy exclusions to the actual destination and share CONNECT with TCP-based carriers.
++use super::{ConnectError, InterfaceWatch, tls::MaybeTlsStreamBuilder};
++use iroh_dns::dns::DnsResolver;
++use std::net::SocketAddr;
++use tokio::io::{AsyncRead, AsyncWrite};
++use url::Url;
++
++#[cfg(target_os = "android")]
++static ANDROID_PROXY: std::sync::OnceLock<fn(&Url) -> Option<Url>> = std::sync::OnceLock::new();
++
++/// Install the application host's Android ProxySelector.
++#[cfg(target_os = "android")]
++pub fn set_android_proxy_selector(selector: fn(&Url) -> Option<Url>) {
++    let _ = ANDROID_PROXY.set(selector);
++}
++
++fn system_proxy(target: &Url) -> Option<(Url, Option<http::HeaderValue>)> {
++    #[cfg(target_os = "android")]
++    if let Some(select) = ANDROID_PROXY.get() {
++        return select(target).map(|url| (url, None));
++    }
++    let uri = target.as_str().parse().ok()?;
++    let proxy = hyper_util::client::proxy::matcher::Matcher::from_system().intercept(&uri)?;
++    if !matches!(proxy.uri().scheme_str(), Some("http" | "https")) {
++        return None;
++    }
++    Some((
++        proxy.uri().to_string().parse().ok()?,
++        proxy.basic_auth().cloned(),
++    ))
++}
++
++/// Android's HTTP proxy for a request, honoring platform destination exclusions.
++#[cfg(target_os = "android")]
++pub fn android_http_proxy(target: &Url) -> Option<Url> {
++    system_proxy(target).map(|(url, _)| url)
++}
++
++/// Whether the system would use an HTTP CONNECT proxy for this destination.
++pub fn has_system_proxy(target: &Url) -> bool {
++    system_proxy(target).is_some()
++}
++
++pub(super) fn configure(mut builder: MaybeTlsStreamBuilder, target: &Url) -> MaybeTlsStreamBuilder {
++    if let Some((url, auth)) = system_proxy(target) {
++        builder.proxy_authorization = auth;
++        builder = builder.proxy_url(Some(url));
++    }
++    builder
++}
++
++/// Dial a TCP or TLS carrier using the same interface, DNS and HTTP CONNECT logic as a relay.
++/// The stream's peer address identifies this connected carrier for framed I/O.
++pub async fn connect_carrier(
++    target: Url,
++    dns: DnsResolver,
++    tls: rustls::ClientConfig,
++    mut route: InterfaceWatch,
++) -> Result<
++    (
++        impl AsyncRead + AsyncWrite + Unpin + Send + Sync,
++        SocketAddr,
++        SocketAddr,
++    ),
++    ConnectError,
++> {
++    let mut builder = MaybeTlsStreamBuilder::new(target.clone(), dns, tls);
++    if let Some(selected) = route.current() {
++        builder = builder.dial_interface(Some(selected));
++    } else if route.uses_system_proxy() {
++        builder = configure(builder, &target);
++    }
++    let stream = builder.connect().await?;
++    let local = stream
++        .as_ref()
++        .local_addr()
++        .map_err(|_| n0_error::e!(ConnectError::NoLocalAddr))?;
++    let remote = stream
++        .as_ref()
++        .peer_addr()
++        .map_err(|_| n0_error::e!(ConnectError::NoLocalAddr))?;
++    Ok((stream, local, remote))
++}
+diff --git a/src/client/tls.rs b/src/client/tls.rs
+index 5403519..ef831f6 100644
+--- a/src/client/tls.rs
++++ b/src/client/tls.rs
+@@ -34,7 +34,9 @@ pub(super) struct MaybeTlsStreamBuilder {
+     url: Url,
+     dns_resolver: DnsResolver,
+     proxy_url: Option<Url>,
++    pub(super) proxy_authorization: Option<http::HeaderValue>,
+     prefer_ipv6: bool,
++    interface: Option<Arc<dyn DialInterface>>,
+     tls_config: rustls::ClientConfig,
+ }
+ 
+@@ -48,7 +50,9 @@ impl MaybeTlsStreamBuilder {
+             url,
+             dns_resolver,
+             proxy_url: None,
++            proxy_authorization: None,
+             prefer_ipv6: false,
++            interface: None,
+             tls_config,
+         }
+     }
+@@ -58,6 +62,11 @@ impl MaybeTlsStreamBuilder {
+         self
+     }
+ 
++    pub(super) fn dial_interface(mut self, interface: Option<Arc<dyn DialInterface>>) -> Self {
++        self.interface = interface;
++        self
++    }
++
+     pub(super) fn prefer_ipv6(mut self, prefer: bool) -> Self {
+         self.prefer_ipv6 = prefer;
+         self
+@@ -119,8 +128,13 @@ impl MaybeTlsStreamBuilder {
+             let stream = self.dial_url_proxy(proxy.clone(), tls_connector).await?;
+             Ok(ProxyStream::Proxied(stream))
+         } else {
+-            let stream =
+-                dial_happy_eyeballs(&self.dns_resolver, &self.url, self.prefer_ipv6).await?;
++            let stream = dial_happy_eyeballs(
++                &self.dns_resolver,
++                &self.url,
++                self.prefer_ipv6,
++                self.interface.as_deref(),
++            )
++            .await?;
+             Ok(ProxyStream::Raw(stream))
+         }
+     }
+@@ -131,14 +145,17 @@ impl MaybeTlsStreamBuilder {
+         tls_connector: &tokio_rustls::TlsConnector,
+     ) -> Result<util::Chain<std::io::Cursor<Bytes>, MaybeTlsStream<tokio::net::TcpStream>>, DialError>
+     {
+-        debug!(%self.url, %proxy_url, "dial url via proxy");
++        debug!(target = %self.url, proxy_host = ?proxy_url.host_str(), "dial url via proxy");
+ 
+-        let tcp_stream = dial_happy_eyeballs(&self.dns_resolver, &proxy_url, self.prefer_ipv6)
+-            .await
+-            .map_err(|err| match err {
+-                DialError::InvalidTargetPort { meta } => DialError::ProxyInvalidTargetPort { meta },
+-                err => err,
+-            })?;
++        let tcp_stream =
++            dial_happy_eyeballs(&self.dns_resolver, &proxy_url, self.prefer_ipv6, None)
++                .await
++                .map_err(|err| match err {
++                    DialError::InvalidTargetPort { meta } => {
++                        DialError::ProxyInvalidTargetPort { meta }
++                    }
++                    err => err,
++                })?;
+ 
+         // Setup TLS if necessary
+         let io = if proxy_url.scheme() == "http" {
+@@ -174,7 +191,9 @@ impl MaybeTlsStreamBuilder {
+             .method("CONNECT")
+             .header("Host", target_host)
+             .header("Proxy-Connection", "Keep-Alive");
+-        if !proxy_url.username().is_empty() {
++        if let Some(auth) = &self.proxy_authorization {
++            req_builder = req_builder.header("Proxy-Authorization", auth);
++        } else if !proxy_url.username().is_empty() {
+             // Passthrough authorization
+             // https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Proxy-Authorization
+             debug!(
+@@ -192,7 +211,7 @@ impl MaybeTlsStreamBuilder {
+             .body(Empty::<Bytes>::new())
+             .expect("fixed config");
+ 
+-        debug!("Sending proxy request: {:?}", req);
++        debug!("Sending proxy CONNECT request");
+ 
+         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+             .await
+@@ -247,10 +266,12 @@ async fn dial_happy_eyeballs(
+     dns_resolver: &DnsResolver,
+     url: &Url,
+     prefer_ipv6: bool,
++    interface: Option<&dyn DialInterface>,
+ ) -> Result<TcpStream, DialError> {
+     let port = url_port(url).ok_or_else(|| e!(DialError::InvalidTargetPort))?;
+ 
+     // Stream of resolved addresses.
++    let dns_resolver = interface.map_or(dns_resolver, DialInterface::resolver);
+     let resolve_stream = dns_resolver.resolve_host_all(url, DNS_TIMEOUT);
+     tokio::pin!(resolve_stream);
+     // Set to `true` once `resolve_stream` yielded `None`, to not poll it again after completion.
+@@ -284,11 +305,23 @@ async fn dial_happy_eyeballs(
+             dials.push(
+                 async move {
+                     trace!("connecting TCP stream");
+-                    let stream = time::timeout(DIAL_ENDPOINT_TIMEOUT, TcpStream::connect(addr))
+-                        .await
+-                        .map_err(DialError::from)
+-                        .and_then(|res| res.map_err(DialError::from))
+-                        .inspect_err(|err| debug!("failed to connect: {err:#}"))?;
++                    let stream = time::timeout(DIAL_ENDPOINT_TIMEOUT, async {
++                        if let Some(interface) = interface {
++                            let socket = if addr.is_ipv4() {
++                                tokio::net::TcpSocket::new_v4()?
++                            } else {
++                                tokio::net::TcpSocket::new_v6()?
++                            };
++                            interface.bind(&socket2::SockRef::from(&socket), addr)?;
++                            socket.connect(addr).await
++                        } else {
++                            TcpStream::connect(addr).await
++                        }
++                    })
++                    .await
++                    .map_err(DialError::from)
++                    .and_then(|res| res.map_err(DialError::from))
++                    .inspect_err(|err| debug!("failed to connect: {err:#}"))?;
+                     trace!("TCP stream connected");
+                     stream.set_nodelay(true)?;
+                     Ok(stream)
+@@ -407,7 +440,7 @@ mod tests {
+ 
+         let addrs = (1..5).map(dead_v4).chain([Ipv4Addr::LOCALHOST]).collect();
+         let resolver = static_resolver(addrs, vec![]);
+-        let stream = dial_happy_eyeballs(&resolver, &relay_url(port), false)
++        let stream = dial_happy_eyeballs(&resolver, &relay_url(port), false, None)
+             .await
+             .expect("should skip the invalid addrs and still connect");
+         assert_eq!(stream.peer_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+@@ -420,7 +453,7 @@ mod tests {
+         let port = listener.local_addr().unwrap().port();
+         let resolver = static_resolver(vec![Ipv4Addr::LOCALHOST], vec![dead_v6(1), dead_v6(2)]);
+ 
+-        let stream = dial_happy_eyeballs(&resolver, &relay_url(port), true)
++        let stream = dial_happy_eyeballs(&resolver, &relay_url(port), true, None)
+             .await
+             .expect("falls back to IPv4");
+         assert!(stream.peer_addr().unwrap().is_ipv4());
+@@ -429,7 +462,7 @@ mod tests {
+     #[tokio::test]
+     async fn errors_when_all_addresses_unreachable() {
+         let resolver = static_resolver(vec![dead_v4(1), dead_v4(2)], vec![dead_v6(1)]);
+-        let err = dial_happy_eyeballs(&resolver, &relay_url(80), true)
++        let err = dial_happy_eyeballs(&resolver, &relay_url(80), true, None)
+             .await
+             .expect_err("nothing reachable");
+         dbg!(&err);
+@@ -442,7 +475,7 @@ mod tests {
+     #[tokio::test]
+     async fn errors_when_nothing_resolves() {
+         let resolver = static_resolver(vec![], vec![]);
+-        let err = dial_happy_eyeballs(&resolver, &relay_url(80), false)
++        let err = dial_happy_eyeballs(&resolver, &relay_url(80), false, None)
+             .await
+             .expect_err("no addresses to dial");
+         assert!(matches!(err, DialError::Dns { .. }));

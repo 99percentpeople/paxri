@@ -180,13 +180,13 @@ impl Selection {
     }
 }
 
-pub(super) struct NodeLabel {
-    pub(super) title: String,
-    pub(super) transport: Option<&'static str>,
+pub(crate) struct NodeLabel {
+    pub(crate) title: String,
+    pub(crate) transport: Option<&'static str>,
 }
 
 impl NodeLabel {
-    pub(super) fn new(url: &Url) -> Self {
+    pub(crate) fn new(url: &Url) -> Self {
         if let Ok(server) = TurnEndpoint::parse(url) {
             let transport = match server.transport {
                 TurnTransport::Udp => "UDP",

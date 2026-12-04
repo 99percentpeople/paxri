@@ -11,6 +11,7 @@ case "$target" in
   aarch64-apple-darwin) platform=macos-arm64 ;;
   *) echo "Unsupported distribution target: $target" >&2; exit 1 ;;
 esac
+python3 compat/prepare.py
 cargo --config packaging/distribution.toml build --locked --profile distribution \
     -p paxri-cli -p paxri-gateway -p paxri-gui
 bins="${CARGO_TARGET_DIR:-target}${CARGO_BUILD_TARGET:+/$target}/distribution"

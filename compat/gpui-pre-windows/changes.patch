@@ -1,0 +1,617 @@
+Base: gpui-pre-windows 0.3.6 27662e65bfcf4445d2cccfad91f1570ec07f4b1b5de98400a9f207fd19c464cf
+
+diff --git a/Cargo.toml b/Cargo.toml
+index e8617a6..bd881e9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -197,6 +197,7 @@ features = [
+     "Win32_UI_Input_Ime",
+     "Win32_UI_Input_KeyboardAndMouse",
+     "Win32_UI_Input_Pointer",
++    "Win32_UI_Input_Touch",
+     "Win32_UI_Shell",
+     "Win32_UI_Shell_Common",
+     "Win32_UI_Shell_PropertiesSystem",
+diff --git a/src/directx_renderer.rs b/src/directx_renderer.rs
+index 3f53556..0470e2a 100644
+--- a/src/directx_renderer.rs
++++ b/src/directx_renderer.rs
+@@ -1694,10 +1694,10 @@ pub(crate) mod shader_resources {
+     #[cfg(debug_assertions)]
+     use windows::{
+         Win32::Graphics::Direct3D::{
+-            Fxc::{D3DCOMPILE_DEBUG, D3DCOMPILE_SKIP_OPTIMIZATION, D3DCompileFromFile},
++            Fxc::{D3DCOMPILE_DEBUG, D3DCOMPILE_SKIP_OPTIMIZATION, D3DCompile},
+             ID3DBlob,
+         },
+-        core::{HSTRING, PCSTR},
++        core::PCSTR,
+     };
+ 
+     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+@@ -1796,15 +1796,15 @@ pub(crate) mod shader_resources {
+     #[cfg(debug_assertions)]
+     pub(super) fn build_shader_blob(entry: ShaderModule, target: ShaderTarget) -> Result<ID3DBlob> {
+         unsafe {
+-            use windows::Win32::Graphics::{
+-                Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
+-            };
+-
+-            let shader_name = if matches!(entry, ShaderModule::EmojiRasterization) {
+-                "color_text_raster.hlsl"
+-            } else {
+-                "shaders.hlsl"
+-            };
++            // A preview executable may run after the build checkout has been removed.
++            let source = match entry {
++                ShaderModule::EmojiRasterization => include_str!("color_text_raster.hlsl"),
++                _ => include_str!("shaders.hlsl"),
++            }
++            .replace(
++                "#include \"alpha_correction.hlsl\"",
++                include_str!("alpha_correction.hlsl"),
++            );
+ 
+             let entry = format!(
+                 "{}_{}\0",
+@@ -1821,22 +1821,15 @@ pub(crate) mod shader_resources {
+ 
+             let mut compile_blob = None;
+             let mut error_blob = None;
+-            let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+-                .join(&format!("src/{}", shader_name))
+-                .canonicalize()?;
+-
+             let entry_point = PCSTR::from_raw(entry.as_ptr());
+             let target_cstr = PCSTR::from_raw(target.as_ptr());
+ 
+-            // really dirty trick because winapi bindings are unhappy otherwise
+-            let include_handler = &std::mem::transmute::<usize, ID3DInclude>(
+-                D3D_COMPILE_STANDARD_FILE_INCLUDE as usize,
+-            );
+-
+-            let ret = D3DCompileFromFile(
+-                &HSTRING::from(shader_path.to_str().unwrap()),
++            let ret = D3DCompile(
++                source.as_ptr().cast(),
++                source.len(),
++                PCSTR::null(),
++                None,
+                 None,
+-                include_handler,
+                 entry_point,
+                 target_cstr,
+                 D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION,
+diff --git a/src/events.rs b/src/events.rs
+index f1910b5..32a0c38 100644
+--- a/src/events.rs
++++ b/src/events.rs
+@@ -10,13 +10,14 @@ use windows::{
+         UI::{
+             Controls::*,
+             HiDpi::*,
+-            Input::{Ime::*, KeyboardAndMouse::*},
++            Input::{Ime::*, KeyboardAndMouse::*, Touch::*},
+             WindowsAndMessaging::*,
+         },
+     },
+     core::PCWSTR,
+ };
+ 
++use crate::ime::ImeEndAction;
+ use crate::*;
+ use gpui::*;
+ 
+@@ -29,6 +30,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
+ pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
+ pub(crate) const WM_GPUI_KEYDOWN: u32 = WM_USER + 8;
+ pub(crate) const WM_GPUI_END_SESSION: u32 = WM_USER + 9;
++const WM_GPUI_FINISH_IME: u32 = WM_USER + 10;
+ 
+ const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+ 
+@@ -149,15 +151,38 @@ impl WindowsWindowInner {
+             }
+             WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
+             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
++            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
++                self.direct_touch(handle, msg, wparam)
++            }
++            WM_GESTURE => self.handle_gesture(handle, lparam),
+             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
+             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
+             WM_GPUI_KEYDOWN => self.handle_keydown_msg(wparam, lparam),
+             WM_CHAR => self.handle_char_msg(wparam),
+-            WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
++            WM_IME_CHAR => {
++                // This is a Unicode window. Apply the IME character without waiting for
++                // DefWindowProc to turn it into WM_CHAR after the composition ends.
++                self.handle_char_msg(wparam);
++                Some(0)
++            }
++            WM_IME_STARTCOMPOSITION => {
++                self.clear_pending_ime_end();
++                self.handle_ime_position(handle)
++            }
+             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
++            WM_IME_ENDCOMPOSITION => {
++                self.defer_ime_end(handle, ImeEndAction::Cancel);
++                None
++            }
++            WM_IME_NOTIFY => self.handle_ime_notify(handle, wparam.0 as u32),
++            WM_GPUI_FINISH_IME => self.finish_ime(handle, wparam.0),
++            WM_KILLFOCUS => {
++                self.clear_pending_ime_end();
++                None
++            }
+             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
+             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
+-            WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
++            WM_INPUTLANGCHANGE => self.handle_input_language_changed(handle, HKL(lparam.0 as _)),
+             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
+             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
+             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
+@@ -476,8 +501,9 @@ impl WindowsWindowInner {
+ 
+     fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
+         let input = self.parse_char_message(wparam)?;
++        self.clear_pending_ime_end();
+         self.with_input_handler(|input_handler| {
+-            input_handler.replace_text_in_range(None, &input);
++            input_handler.apply_composition(CompositionEdit::Commit(&input));
+         });
+ 
+         Some(0)
+@@ -609,6 +635,98 @@ impl WindowsWindowInner {
+         if handled { Some(0) } else { Some(1) }
+     }
+ 
++    fn direct_touch(&self, hwnd: HWND, msg: u32, wparam: WPARAM) -> Option<isize> {
++        use windows::Win32::UI::Input::Pointer::{
++            GetPointerInfo, POINTER_FLAG_CANCELED, POINTER_INFO,
++        };
++
++        let id = (wparam.0 & 0xffff) as u32;
++        let previous = self.state.touch_contacts.borrow().get(&id).copied();
++        if msg != WM_POINTERDOWN && previous.is_none() {
++            return None;
++        }
++        let mut info = POINTER_INFO::default();
++        let (phase, position) = if msg == WM_POINTERCAPTURECHANGED
++            || unsafe { GetPointerInfo(id, &mut info) }.is_err()
++            || info.pointerFlags.0 & POINTER_FLAG_CANCELED.0 != 0
++        {
++            (ContactPhase::Cancel, previous?)
++        } else {
++            if info.pointerType != PT_TOUCH {
++                return None;
++            }
++            let mut point = info.ptPixelLocation;
++            if !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
++                return None;
++            }
++            let phase = match msg {
++                WM_POINTERDOWN => ContactPhase::Down,
++                WM_POINTERUP => ContactPhase::Up,
++                _ => ContactPhase::Move,
++            };
++            (
++                phase,
++                logical_point(point.x as f32, point.y as f32, self.state.scale_factor.get()),
++            )
++        };
++        let mut input = self.state.callbacks.input.take()?;
++        let result = input(PlatformInput::DirectTouch(DirectTouchEvent {
++            id,
++            position,
++            phase,
++        }));
++        self.state.callbacks.input.set(Some(input));
++        if phase == ContactPhase::Down && result.propagate {
++            return None;
++        }
++        let mut contacts = self.state.touch_contacts.borrow_mut();
++        if matches!(phase, ContactPhase::Up | ContactPhase::Cancel) {
++            contacts.remove(&id);
++        } else {
++            contacts.insert(id, position);
++        }
++        // DefWindowProc promotes unclaimed contacts to mouse/gesture messages.
++        Some(0)
++    }
++
++    fn handle_gesture(&self, hwnd: HWND, lparam: LPARAM) -> Option<isize> {
++        let gesture = HGESTUREINFO(lparam.0 as *mut _);
++        let mut info = GESTUREINFO {
++            cbSize: std::mem::size_of::<GESTUREINFO>() as u32,
++            ..Default::default()
++        };
++        unsafe { GetGestureInfo(gesture, &mut info) }.ok()?;
++        if info.dwID != GID_ZOOM.0 {
++            return None; // DefWindowProc handles and closes other gestures.
++        }
++        unsafe { CloseGestureInfoHandle(gesture) }.log_err();
++        let distance = info.ullArguments as u32;
++        let previous = self.state.pinch_distance.replace(
++            (distance > 0 && info.dwFlags & GF_END == 0).then_some(distance),
++        );
++        if info.dwFlags & GF_BEGIN == 0
++            && distance > 0
++            && let Some(previous) = previous
++        {
++            let mut center = POINT {
++                x: info.ptsLocation.x.into(),
++                y: info.ptsLocation.y.into(),
++            };
++            if unsafe { ScreenToClient(hwnd, &mut center) }.as_bool()
++                && let Some(mut input) = self.state.callbacks.input.take()
++            {
++                input(PlatformInput::Pinch(PinchEvent {
++                    position: logical_point(center.x as f32, center.y as f32, self.state.scale_factor.get()),
++                    delta: distance as f32 / previous as f32 - 1.,
++                    modifiers: current_modifiers(),
++                    phase: if info.dwFlags & GF_END == 0 { TouchPhase::Moved } else { TouchPhase::Ended },
++                }));
++                self.state.callbacks.input.set(Some(input));
++            }
++        }
++        Some(0)
++    }
++
+     fn handle_mouse_horizontal_wheel_msg(
+         &self,
+         handle: HWND,
+@@ -726,55 +844,112 @@ impl WindowsWindowInner {
+         }
+     }
+ 
+-    fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+-        let ctx = ImeContext::get(handle)?;
+-        self.handle_ime_composition_inner(*ctx, lparam)
++    fn handle_ime_notify(&self, handle: HWND, notification: u32) -> Option<isize> {
++        if matches!(notification, IMN_SETCONVERSIONMODE | IMN_SETOPENSTATUS) {
++            let ctx = ImeContext::get(handle)?;
++            let direct_input = unsafe {
++                if notification == IMN_SETOPENSTATUS {
++                    !ImmGetOpenStatus(*ctx).as_bool()
++                } else {
++                    let mut mode = IME_CONVERSION_MODE::default();
++                    ImmGetConversionStatus(*ctx, Some(&mut mode), None).as_bool()
++                        && mode.0 & IME_CMODE_NATIVE.0 == 0
++                }
++            };
++            if direct_input {
++                self.defer_ime_end(handle, ImeEndAction::CommitAscii);
++            }
++        }
++        None
++    }
++
++    fn defer_ime_end(&self, handle: HWND, action: ImeEndAction) {
++        let mut pending = self.state.pending_ime_end.get();
++        let ticket = pending.schedule(action);
++        self.state.pending_ime_end.set(pending);
++        if let Some(ticket) = ticket {
++            // Some IMEs send a result or a mode change after ending composition.
++            // Process already queued IME messages before acting on any remaining mark.
++            if unsafe { PostMessageW(Some(handle), WM_GPUI_FINISH_IME, WPARAM(ticket), LPARAM(0)) }
++                .log_err()
++                .is_none()
++            {
++                self.clear_pending_ime_end();
++            }
++        }
++    }
++
++    fn clear_pending_ime_end(&self) {
++        let mut pending = self.state.pending_ime_end.get();
++        pending.clear();
++        self.state.pending_ime_end.set(pending);
+     }
+ 
+-    fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
+-        let lparam = lparam.0 as u32;
+-        if lparam == 0 {
+-            // Japanese IME may send this message with lparam = 0, which indicates that
+-            // there is no composition string.
++    fn finish_ime(&self, handle: HWND, ticket: usize) -> Option<isize> {
++        let mut pending = self.state.pending_ime_end.get();
++        let action = pending.take(ticket);
++        self.state.pending_ime_end.set(pending);
++        if let Some(action) = action
++            && unsafe { GetFocus() } == handle
++        {
+             self.with_input_handler(|input_handler| {
+-                input_handler.replace_text_in_range(None, "");
+-            })?;
+-            Some(0)
+-        } else {
+-            if lparam & GCS_RESULTSTR.0 > 0 {
+-                let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
++                let text = action.commit_text(|| {
++                    let marked = input_handler.marked_text_range()?;
++                    input_handler.text_for_range(marked, &mut None)
++                });
++                input_handler.apply_composition(
++                    text.as_deref().map_or(CompositionEdit::Cancel, CompositionEdit::Commit),
++                );
++            });
++        }
++        Some(0)
++    }
++
++    fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
++        let flags = lparam.0 as u32;
++        if flags == 0 {
++            self.defer_ime_end(handle, ImeEndAction::Cancel);
++            return Some(0);
++        }
++
++        let ctx = ImeContext::get(handle)?;
++        if flags & GCS_RESULTSTR.0 != 0 {
++            let result = parse_ime_composition_string(*ctx, GCS_RESULTSTR)?;
++            if result.is_empty() {
++                self.defer_ime_end(handle, ImeEndAction::Cancel);
++            } else {
++                self.clear_pending_ime_end();
+                 self.with_input_handler(|input_handler| {
+-                    input_handler
+-                        .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
++                    input_handler.apply_composition(CompositionEdit::Commit(
++                        &String::from_utf16_lossy(&result),
++                    ));
+                 })?;
+             }
+-            if lparam & GCS_COMPSTR.0 > 0 {
+-                let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
+-                let caret_pos =
+-                    (!comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0).then(|| {
+-                        let cursor_pos = retrieve_composition_cursor_position(ctx);
+-                        let pos = if should_use_ime_cursor_position(ctx, cursor_pos) {
+-                            cursor_pos
+-                        } else {
+-                            comp_string.len()
+-                        };
+-                        pos..pos
+-                    });
++        }
++        if flags & GCS_COMPSTR.0 != 0 {
++            let comp = parse_ime_composition_string(*ctx, GCS_COMPSTR)?;
++            if comp.is_empty() {
++                self.defer_ime_end(handle, ImeEndAction::Cancel);
++            } else {
++                self.clear_pending_ime_end();
++                let caret = (flags & GCS_CURSORPOS.0 != 0).then(|| {
++                    let cursor_pos = retrieve_composition_cursor_position(*ctx);
++                    let pos = if should_use_ime_cursor_position(*ctx, cursor_pos) {
++                        cursor_pos
++                    } else {
++                        comp.len()
++                    };
++                    pos..pos
++                });
+                 self.with_input_handler(|input_handler| {
+-                    input_handler.replace_and_mark_text_in_range(
+-                        None,
+-                        &String::from_utf16_lossy(&comp_string),
+-                        caret_pos,
+-                    );
++                    input_handler.apply_composition(CompositionEdit::Preedit {
++                        text: &String::from_utf16_lossy(&comp),
++                        selection: caret,
++                    });
+                 })?;
+             }
+-            if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 {
+-                return Some(0);
+-            }
+-
+-            // currently, we don't care other stuff
+-            None
+         }
++        (flags & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) != 0).then_some(0)
+     }
+ 
+     fn handle_calc_client_size(
+@@ -1252,7 +1427,13 @@ impl WindowsWindowInner {
+         Some(0)
+     }
+ 
+-    fn handle_input_language_changed(&self) -> Option<isize> {
++    fn handle_input_language_changed(&self, handle: HWND, layout: HKL) -> Option<isize> {
++        let action = if unsafe { ImmIsIME(layout) }.as_bool() {
++            ImeEndAction::Cancel
++        } else {
++            ImeEndAction::CommitAscii
++        };
++        self.defer_ime_end(handle, action);
+         unsafe {
+             PostMessageW(
+                 Some(self.platform_window_handle),
+diff --git a/src/gpui_windows.rs b/src/gpui_windows.rs
+index e7a45a0..c499b5c 100644
+--- a/src/gpui_windows.rs
++++ b/src/gpui_windows.rs
+@@ -11,6 +11,7 @@ mod directx_renderer;
+ mod dispatcher;
+ mod display;
+ mod events;
++mod ime;
+ mod keyboard;
+ mod platform;
+ mod system_notifications;
+diff --git a/src/ime.rs b/src/ime.rs
+new file mode 100644
+index 0000000..8e2f6e4
+--- /dev/null
++++ b/src/ime.rs
+@@ -0,0 +1,99 @@
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub(crate) enum ImeEndAction {
++    Cancel,
++    CommitAscii,
++}
++
++impl ImeEndAction {
++    pub(crate) fn commit_text(
++        self,
++        marked_text: impl FnOnce() -> Option<String>,
++    ) -> Option<String> {
++        if self != Self::CommitAscii {
++            return None;
++        }
++        marked_text().filter(|text| {
++            !text.is_empty()
++                && text
++                    .bytes()
++                    .all(|byte| byte.is_ascii_graphic() || byte == b' ')
++        })
++    }
++}
++
++#[derive(Clone, Copy, Default)]
++pub(crate) struct PendingImeEnd {
++    ticket: usize,
++    action: Option<ImeEndAction>,
++}
++
++impl PendingImeEnd {
++    pub(crate) fn schedule(&mut self, action: ImeEndAction) -> Option<usize> {
++        if let Some(pending) = &mut self.action {
++            // A mode change explains why a still-uncommitted composition ended.
++            *pending = (*pending).max(action);
++            return None;
++        }
++        self.ticket = self.ticket.wrapping_add(1);
++        self.action = Some(action);
++        Some(self.ticket)
++    }
++
++    pub(crate) fn clear(&mut self) {
++        self.action = None;
++    }
++
++    pub(crate) fn take(&mut self, ticket: usize) -> Option<ImeEndAction> {
++        if self.ticket == ticket {
++            self.action.take()
++        } else {
++            None
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{ImeEndAction::*, PendingImeEnd};
++
++    #[test]
++    fn switch_to_direct_input_commits_marked_letters_once_in_either_order() {
++        for [first, second] in [[Cancel, CommitAscii], [CommitAscii, Cancel]] {
++            let mut end = PendingImeEnd::default();
++            let ticket = end.schedule(first).unwrap();
++            assert_eq!(end.schedule(second), None);
++            let action = end.take(ticket).unwrap();
++            assert_eq!(
++                action.commit_text(|| Some("nihao".into())).as_deref(),
++                Some("nihao")
++            );
++            assert_eq!(end.take(ticket), None);
++        }
++    }
++
++    #[test]
++    fn native_result_supersedes_the_pending_fallback() {
++        let mut end = PendingImeEnd::default();
++        let fallback = end.schedule(CommitAscii).unwrap();
++        end.clear();
++        let next_end = end.schedule(Cancel).unwrap();
++        assert_eq!(end.take(fallback), None);
++        assert_eq!(end.take(next_end), Some(Cancel));
++    }
++
++    #[test]
++    fn cancellation_does_not_read_or_commit_the_marked_text() {
++        assert_eq!(
++            Cancel.commit_text(|| panic!("read during cancellation")),
++            None
++        );
++    }
++
++    #[test]
++    fn fallback_never_commits_non_ascii_text_or_control_keys() {
++        for marked in ["ni你", "ni\r", "ni\x1b", ""] {
++            assert_eq!(CommitAscii.commit_text(|| Some(marked.into())), None);
++        }
++        assert_eq!(CommitAscii.commit_text(|| None), None);
++    }
++}
+diff --git a/src/window.rs b/src/window.rs
+index 73f56d7..72f5b12 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -29,6 +29,7 @@ use windows::{
+ };
+ 
+ use crate::direct_manipulation::DirectManipulationHandler;
++use crate::ime::PendingImeEnd;
+ use crate::*;
+ use gpui::*;
+ 
+@@ -56,6 +57,7 @@ pub struct WindowsWindowState {
+     pub callbacks: Callbacks,
+     pub input_handler: Cell<Option<PlatformInputHandler>>,
+     pub ime_enabled: Cell<bool>,
++    pub(crate) pending_ime_end: Cell<PendingImeEnd>,
+     pub pending_surrogate: Cell<Option<u16>>,
+     pub last_reported_modifiers: Cell<Option<Modifiers>>,
+     pub last_reported_capslock: Cell<Option<Capslock>>,
+@@ -78,6 +80,8 @@ pub struct WindowsWindowState {
+     /// Shared with [`WindowsPlatformState::cursor_visible`].
+     pub cursor_visible: Arc<AtomicBool>,
+     pub nc_button_pressed: Cell<Option<u32>>,
++    pub touch_contacts: RefCell<std::collections::BTreeMap<u32, Point<Pixels>>>,
++    pub pinch_distance: Cell<Option<u32>>,
+ 
+     pub display: Cell<WindowsDisplay>,
+     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
+@@ -170,6 +174,7 @@ impl WindowsWindowState {
+             callbacks,
+             input_handler: Cell::new(input_handler),
+             ime_enabled: Cell::new(true),
++            pending_ime_end: Cell::default(),
+             pending_surrogate: Cell::new(pending_surrogate),
+             last_reported_modifiers: Cell::new(last_reported_modifiers),
+             last_reported_capslock: Cell::new(last_reported_capslock),
+@@ -181,6 +186,8 @@ impl WindowsWindowState {
+             current_cursor: Cell::new(current_cursor),
+             cursor_visible,
+             nc_button_pressed: Cell::new(nc_button_pressed),
++            touch_contacts: RefCell::default(),
++            pinch_distance: Cell::new(None),
+             display: Cell::new(display),
+             fullscreen: Cell::new(fullscreen),
+             initial_placement: Cell::new(initial_placement),
+@@ -863,6 +870,23 @@ impl PlatformWindow for WindowsWindow {
+             .detach();
+     }
+ 
++    fn activate_from_launcher(&self, _token: &str) {
++        let window = self.0.clone();
++        self.0.executor.spawn(async move {
++            // ShowWindow can send activation messages back to GPUI. Run after the current update.
++            unsafe {
++                let owner = GetAncestor(window.hwnd, GA_ROOTOWNER);
++                if owner != window.hwnd && IsIconic(owner).as_bool() {
++                    let _ = ShowWindow(owner, SW_RESTORE);
++                }
++                if IsIconic(window.hwnd).as_bool() {
++                    let _ = ShowWindow(window.hwnd, SW_RESTORE);
++                }
++                let _ = SetForegroundWindow(window.hwnd);
++            }
++        }).detach();
++    }
++
+     fn request_attention(&self) {
+         if self.is_active() {
+             return;

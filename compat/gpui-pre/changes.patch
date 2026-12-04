@@ -1,0 +1,1634 @@
+Base: gpui-pre 0.3.6 a0437c0b83e636a92bd1a39fa1d05fb632ae671289537497b35871ffbe231b84
+
+diff --git a/src/app.rs b/src/app.rs
+index f4a23b9..786bcb2 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -3190,6 +3190,12 @@ pub struct AnyTooltip {
+     /// The absolute position of the mouse when the tooltip was deployed.
+     pub mouse_position: Point<Pixels>,
+ 
++    /// Optional anchor, preferred side, and gap set by the tooltip builder.
++    pub placement: Option<(crate::TooltipAnchor, crate::TooltipPlacement, Pixels)>,
++
++    /// Current bounds of the element that opened the tooltip, when available.
++    pub anchor_bounds: Option<Bounds<Pixels>>,
++
+     /// Given the bounds of the tooltip, checks whether the tooltip should still be visible and
+     /// updates its state accordingly. This is needed atop the hovered element's mouse move handler
+     /// to handle the case where the element is not painted (e.g. via use of `visible_on_hover`).
+diff --git a/src/elements/div.rs b/src/elements/div.rs
+index c32ac99..b1b3af2 100644
+--- a/src/elements/div.rs
++++ b/src/elements/div.rs
+@@ -1539,6 +1539,12 @@ pub trait StatefulInteractiveElement: InteractiveElement {
+         self
+     }
+ 
++    /// Animate discrete wheel input on a tracked viewport. Pixel input remains direct.
++    fn smooth_scroll_wheel(mut self) -> Self {
++        self.interactivity().smooth_scroll_wheel = true;
++        self
++    }
++
+     /// Track the scroll state of this element with the given handle.
+     fn track_scroll(mut self, scroll_handle: &ScrollHandle) -> Self {
+         self.interactivity().tracked_scroll_handle = Some(scroll_handle.clone());
+@@ -2007,6 +2013,7 @@ impl Element for Div {
+         };
+ 
+         if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
++            scroll_handle.advance_animation(window, cx);
+             scroll_handle.scroll_to_active_item();
+         }
+ 
+@@ -2137,6 +2144,7 @@ pub struct Interactivity {
+     pub(crate) key_context: Option<KeyContext>,
+     pub(crate) focusable: bool,
+     pub(crate) tracked_focus_handle: Option<FocusHandle>,
++    pub(crate) smooth_scroll_wheel: bool,
+     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
+     pub(crate) scroll_anchor: Option<ScrollAnchor>,
+     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
+@@ -2364,7 +2372,7 @@ impl Interactivity {
+                     }
+                     if let Some(active_tooltip) = element_state.active_tooltip.as_ref() {
+                         if self.tooltip_builder.is_some() {
+-                            self.tooltip_id = set_tooltip_on_window(active_tooltip, window);
++                            self.tooltip_id = set_tooltip_on_window(active_tooltip, Some(bounds), window);
+                         } else {
+                             // If there is no longer a tooltip builder, remove the active tooltip.
+                             if let Some(long_press_tooltip_active) =
+@@ -3323,6 +3331,7 @@ impl Interactivity {
+         _cx: &mut App,
+     ) {
+         if let Some(scroll_offset) = self.scroll_offset.clone() {
++            let smooth = self.tracked_scroll_handle.as_ref().filter(|_| self.smooth_scroll_wheel).cloned();
+             let ongoing_scroll = self.ongoing_scroll.clone();
+             let overflow = style.overflow;
+             let allow_concurrent_scroll = style.allow_concurrent_scroll;
+@@ -3332,8 +3341,6 @@ impl Interactivity {
+             let current_view = window.current_view();
+             window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+-                    let mut scroll_offset = scroll_offset.borrow_mut();
+-                    let old_scroll_offset = *scroll_offset;
+                     let mut delta = event.delta.pixel_delta(line_height);
+ 
+                     if restrict_scroll_to_axis
+@@ -3370,6 +3377,17 @@ impl Interactivity {
+                             delta_x = Pixels::ZERO;
+                         }
+                     }
++                    if let Some(handle) = &smooth {
++                        if !event.delta.precise() {
++                            if handle.smooth_scroll_by(point(delta_x, delta_y), window, cx) {
++                                cx.stop_propagation();
++                            }
++                            return;
++                        }
++                        handle.cancel_scroll_animation();
++                    }
++                    let mut scroll_offset = scroll_offset.borrow_mut();
++                    let old_scroll_offset = *scroll_offset;
+                     scroll_offset.y += delta_y;
+                     scroll_offset.x += delta_x;
+                     if *scroll_offset != old_scroll_offset {
+@@ -3692,14 +3710,16 @@ pub(crate) fn clear_active_tooltip_if_not_hoverable(
+ 
+ pub(crate) fn set_tooltip_on_window(
+     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
++    anchor_bounds: Option<Bounds<Pixels>>,
+     window: &mut Window,
+ ) -> Option<TooltipId> {
+-    let tooltip = match active_tooltip.borrow().as_ref() {
++    let mut tooltip = match active_tooltip.borrow().as_ref() {
+         None => return None,
+         Some(ActiveTooltip::WaitingForShow { .. }) => return None,
+         Some(ActiveTooltip::Visible { tooltip, .. }) => tooltip.clone(),
+         Some(ActiveTooltip::WaitingForHide { tooltip, .. }) => tooltip.clone(),
+     };
++    tooltip.anchor_bounds = anchor_bounds;
+     Some(window.set_tooltip(tooltip))
+ }
+ 
+@@ -3913,13 +3933,18 @@ fn show_tooltip(
+     window: &mut Window,
+     cx: &mut App,
+ ) -> bool {
+-    let new_tooltip = build_tooltip(window, cx).map(|(view, tooltip_is_hoverable)| {
++    window.pending_tooltip_placement = None;
++    let built = build_tooltip(window, cx);
++    let placement = window.pending_tooltip_placement.take();
++    let new_tooltip = built.map(|(view, tooltip_is_hoverable)| {
+         let weak_active_tooltip = Rc::downgrade(active_tooltip);
+         let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
+         ActiveTooltip::Visible {
+             tooltip: AnyTooltip {
+                 view,
+                 mouse_position: window.mouse_position(),
++                placement,
++                anchor_bounds: None,
+                 check_visible_and_update: Rc::new(move |tooltip_bounds, window, cx| {
+                     if long_press_tooltip_active
+                         .as_ref()
+@@ -4211,8 +4236,27 @@ impl ScrollAnchor {
+     }
+ }
+ 
++#[derive(Clone, Copy, Debug)]
++struct ScrollAnimation {
++    start: Point<Pixels>,
++    target: Point<Pixels>,
++    started: scheduler::Instant,
++}
++
++impl ScrollAnimation {
++    fn offset_at(self, elapsed: Duration) -> Point<Pixels> {
++        let t = (elapsed.as_secs_f32() / 0.15).min(1.);
++        if t >= 1. {
++            self.target
++        } else {
++            self.start + (self.target - self.start) * (1. - (1. - t).powi(3))
++        }
++    }
++}
++
+ #[derive(Default, Debug)]
+ struct ScrollHandleState {
++    animation: Option<ScrollAnimation>,
+     offset: Rc<RefCell<Point<Pixels>>>,
+     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
+     bounds: Bounds<Pixels>,
+@@ -4254,6 +4298,63 @@ impl ScrollHandle {
+         Self(Rc::default())
+     }
+ 
++    /// Scroll by a relative amount, accumulating repeated input in the same direction.
++    pub fn smooth_scroll_by(&self, delta: Point<Pixels>, window: &mut Window, cx: &App) -> bool {
++        let mut state = self.0.borrow_mut();
++        let start = *state.offset.borrow();
++        let pending = state.animation.map_or(start, |a| a.target);
++        let next = |now: Pixels, goal: Pixels, by: Pixels, max: Pixels| {
++            let reversing = f32::from(goal - now) * f32::from(by) < 0.;
++            let base = if reversing { now } else { goal };
++            (base + by).clamp(-max, px(0.))
++        };
++        let target = point(
++            next(start.x, pending.x, delta.x, state.max_offset.x),
++            next(start.y, pending.y, delta.y, state.max_offset.y),
++        );
++        if cx.reduce_motion() {
++            state.animation = None;
++            *state.offset.borrow_mut() = target;
++        } else if target == start {
++            state.animation = None;
++        } else if target != pending {
++            state.animation = Some(ScrollAnimation {
++                start,
++                target,
++                started: scheduler::Instant::now(),
++            });
++        }
++        if target != start {
++            window.refresh();
++            true
++        } else {
++            false
++        }
++    }
++
++    /// Give direct manipulation control of the current visible offset.
++    pub fn cancel_scroll_animation(&self) {
++        self.0.borrow_mut().animation = None;
++    }
++
++    fn advance_animation(&self, window: &Window, cx: &App) {
++        let mut state = self.0.borrow_mut();
++        let Some(mut animation) = state.animation else { return };
++        animation.target = animation.target.clamp(&state.max_offset.map(|n| -n), &Point::default());
++        let offset = if cx.reduce_motion() {
++            animation.target
++        } else {
++            animation.offset_at(animation.started.elapsed())
++        };
++        *state.offset.borrow_mut() = offset;
++        if offset == animation.target {
++            state.animation = None;
++        } else {
++            state.animation = Some(animation);
++            window.request_animation_frame();
++        }
++    }
++
+     /// Get the current scroll offset.
+     pub fn offset(&self) -> Point<Pixels> {
+         *self.0.borrow().offset.borrow()
+@@ -4315,6 +4416,7 @@ impl ScrollHandle {
+     /// Update [ScrollHandleState]'s active item for scrolling to in prepaint
+     pub fn scroll_to_item(&self, ix: usize) {
+         let mut state = self.0.borrow_mut();
++        state.animation = None;
+         state.active_item = Some(ScrollActiveItem {
+             index: ix,
+             strategy: ScrollStrategy::default(),
+@@ -4325,6 +4427,7 @@ impl ScrollHandle {
+     /// This scrolls the minimal amount to ensure that the child is the first visible element
+     pub fn scroll_to_top_of_item(&self, ix: usize) {
+         let mut state = self.0.borrow_mut();
++        state.animation = None;
+         state.active_item = Some(ScrollActiveItem {
+             index: ix,
+             strategy: ScrollStrategy::Top,
+@@ -4385,14 +4488,16 @@ impl ScrollHandle {
+     /// Scrolls to the bottom.
+     pub fn scroll_to_bottom(&self) {
+         let mut state = self.0.borrow_mut();
++        state.animation = None;
+         state.scroll_to_bottom = true;
+     }
+ 
+     /// Set the offset explicitly. The offset is the distance from the top left of the
+     /// parent container to the top left of the first child.
+     /// As you scroll further down the offset becomes more negative.
+-    pub fn set_offset(&self, mut position: Point<Pixels>) {
+-        let state = self.0.borrow();
++    pub fn set_offset(&self, position: Point<Pixels>) {
++        let mut state = self.0.borrow_mut();
++        state.animation = None;
+         *state.offset.borrow_mut() = position;
+     }
+ 
+diff --git a/src/elements/text.rs b/src/elements/text.rs
+index b3e5a35..562cf18 100644
+--- a/src/elements/text.rs
++++ b/src/elements/text.rs
+@@ -3,7 +3,7 @@ use crate::{
+     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
+     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
+     TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
+-    WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
++    WrappedLineLayout, px, register_tooltip_mouse_handlers, set_tooltip_on_window,
+ };
+ use anyhow::Context as _;
+ use gpui_util::ResultExt;
+@@ -281,10 +281,10 @@ impl Element for &'static str {
+         _inspector_id: Option<&InspectorElementId>,
+         bounds: Bounds<Pixels>,
+         text_layout: &mut Self::RequestLayoutState,
+-        _window: &mut Window,
+-        _cx: &mut App,
++        window: &mut Window,
++        cx: &mut App,
+     ) {
+-        text_layout.prepaint(bounds, self)
++        text_layout.prepaint(bounds, self, window, cx)
+     }
+ 
+     fn paint(
+@@ -355,10 +355,10 @@ impl Element for SharedString {
+         _inspector_id: Option<&InspectorElementId>,
+         bounds: Bounds<Pixels>,
+         text_layout: &mut Self::RequestLayoutState,
+-        _window: &mut Window,
+-        _cx: &mut App,
++        window: &mut Window,
++        cx: &mut App,
+     ) {
+-        text_layout.prepaint(bounds, self.as_ref())
++        text_layout.prepaint(bounds, self.as_ref(), window, cx)
+     }
+ 
+     fn paint(
+@@ -581,10 +581,10 @@ impl Element for StyledText {
+         _inspector_id: Option<&InspectorElementId>,
+         bounds: Bounds<Pixels>,
+         _: &mut Self::RequestLayoutState,
+-        _window: &mut Window,
+-        _cx: &mut App,
++        window: &mut Window,
++        cx: &mut App,
+     ) {
+-        self.layout.prepaint(bounds, &self.text)
++        self.layout.prepaint(bounds, &self.text, window, cx)
+     }
+ 
+     fn paint(
+@@ -619,6 +619,7 @@ struct TextLayoutInner {
+     line_height: Pixels,
+     wrap_width: Option<Pixels>,
+     truncate_width: Option<Pixels>,
++    original_runs: Option<Rc<[TextRun]>>,
+     size: Option<Size<Pixels>>,
+     bounds: Option<Bounds<Pixels>>,
+ }
+@@ -639,11 +640,9 @@ impl TextLayout {
+                 .to_pixels(font_size.into(), window.rem_size()),
+         );
+ 
+-        let runs = if let Some(runs) = runs {
+-            runs
+-        } else {
+-            vec![text_style.to_run(text.len())]
+-        };
++        let runs: Rc<[TextRun]> = runs.unwrap_or_else(|| vec![text_style.to_run(text.len())]).into();
++        let original_runs = (text_style.white_space == WhiteSpace::Nowrap
++            && text_style.text_overflow.is_some()).then(|| runs.clone());
+         window.request_measured_layout(Default::default(), {
+             let element_state = self.clone();
+ 
+@@ -752,6 +751,7 @@ impl TextLayout {
+                         line_height,
+                         wrap_width,
+                         truncate_width,
++                        original_runs: original_runs.clone(),
+                         size: Some(Size::default()),
+                         bounds: None,
+                     });
+@@ -771,6 +771,7 @@ impl TextLayout {
+                     line_height,
+                     wrap_width,
+                     truncate_width,
++                    original_runs: original_runs.clone(),
+                     size: Some(size),
+                     bounds: None,
+                 });
+@@ -780,13 +781,52 @@ impl TextLayout {
+         })
+     }
+ 
+-    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {
++    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str, window: &mut Window, cx: &mut App) {
+         let mut element_state = self.0.borrow_mut();
+-        let element_state = element_state
++        let state = element_state
+             .as_mut()
+             .with_context(|| format!("measurement has not been performed on {text}"))
+             .unwrap();
+-        element_state.bounds = Some(bounds);
++        state.bounds = Some(bounds);
++
++        // A flex item can receive a different final width from its last measure pass.
++        // Refit single-line labels against the actual clip rather than painting clipped glyphs.
++        let style = window.text_style();
++        let (Some(runs), Some(overflow)) = (&state.original_runs, style.text_overflow.as_ref()) else {
++            return;
++        };
++        let width = bounds.size.width;
++        let tolerance = px(0.5 / window.scale_factor());
++        if width <= Pixels::ZERO
++            || (state.truncate_width.is_none_or(|measured| measured + tolerance >= width)
++                && state.lines.iter().all(|line| line.size(state.line_height).width <= width + tolerance))
++        {
++            return;
++        }
++        let (affix, direction) = match overflow {
++            TextOverflow::Truncate(affix) => (affix, TruncateFrom::End),
++            TextOverflow::TruncateStart(affix) => (affix, TruncateFrom::Start),
++            TextOverflow::TruncateMiddle(affix) => (affix, TruncateFrom::Middle),
++        };
++        let font_size = style.font_size.to_pixels(window.rem_size());
++        let text: SharedString = text.to_owned().into();
++        let text_system = window.text_system();
++        if let Some(lines) = text_system.shape_text(text.clone(), font_size, runs, None, None).log_err()
++            && lines.iter().all(|line| line.size(state.line_height).width <= width + tolerance)
++        {
++            state.len = text.len();
++            state.lines = lines;
++            state.truncate_width = Some(width);
++            return;
++        }
++        let mut wrapper = cx.text_system().line_wrapper(style.font(), font_size);
++        let (text, runs) = wrapper.truncate_line(text, width, affix, runs, direction);
++        let len = text.len();
++        if let Some(lines) = text_system.shape_text(text, font_size, &runs, None, None).log_err() {
++            state.len = len;
++            state.lines = lines;
++            state.truncate_width = Some(width);
++        }
+     }
+ 
+     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
+@@ -1105,7 +1145,7 @@ impl Element for InteractiveText {
+                 if let Some(interactive_state) = interactive_state.as_mut() {
+                     if self.tooltip_builder.is_some() {
+                         self.tooltip_id =
+-                            set_tooltip_on_window(&interactive_state.active_tooltip, window);
++                            set_tooltip_on_window(&interactive_state.active_tooltip, Some(bounds), window);
+                     } else {
+                         // If there is no longer a tooltip builder, remove the active tooltip.
+                         interactive_state.long_press_tooltip_active.set(false);
+diff --git a/src/gestures.rs b/src/gestures.rs
+index ec61157..9c1a489 100644
+--- a/src/gestures.rs
++++ b/src/gestures.rs
+@@ -526,6 +526,10 @@ enum TouchGestureState {
+         touch: ActiveTouch,
+         axis: Axis,
+     },
++    /// The touch exceeded `touch_slop` along the horizontal axis and is
++    /// waiting for a `TouchDrag` listener to claim it before falling back to
++    /// scrolling.
++    HorizontalDragPending(ActiveTouch),
+     LongPressing(ActiveTouch),
+     TouchDragging(ActiveTouch),
+ }
+@@ -533,6 +537,7 @@ enum TouchGestureState {
+ struct ActiveTouch {
+     id: TouchId,
+     start_position: Point<Pixels>,
++    horizontal_slop: Pixels,
+     /// The latest raw position reported for this touch.
+     last_position: Point<Pixels>,
+     /// The position pan output has scrolled to so far. While panning this
+@@ -611,6 +616,7 @@ impl TouchGestureRecognizer {
+                     velocity_tracker.push(now, event.position);
+                     let touch = ActiveTouch {
+                         id: event.id,
++                        horizontal_slop: self.tuning.touch_slop,
+                         start_position: event.position,
+                         last_position: event.position,
+                         emitted_position: event.position,
+@@ -649,28 +655,33 @@ impl TouchGestureRecognizer {
+                     touch.velocity_tracker.push(now, event.position);
+                     touch.last_position = event.position;
+                     let accumulated = event.position - touch.start_position;
+-                    if accumulated.magnitude() > f64::from(self.tuning.touch_slop) {
+-                        // Carry the full movement so far into the first scroll
+-                        // step: the content catches up to the finger instead
+-                        // of losing the slop distance.
+-                        let mut target = event.predicted_position.unwrap_or(event.position);
+-                        let axis = dominant_axis(accumulated);
+-                        let mut delta = target - touch.start_position;
+-                        lock_delta_to_axis(&mut delta, axis);
+-                        touch.last_movement = accumulated;
+-                        lock_delta_to_axis(&mut touch.last_movement, axis);
+-                        if movements_oppose(delta, touch.last_movement) {
+-                            target = event.position;
+-                            delta = accumulated;
+-                            lock_delta_to_axis(&mut delta, axis);
++                    let axis = dominant_axis(accumulated);
++                    if axis == Axis::Vertical {
++                        // Vertical viewports consume every raw Y delta, including motion within tap slop.
++                        // Slop still decides whether releasing the contact should activate a control.
++                        let delta = point(Pixels::ZERO, event.position.y - touch.emitted_position.y);
++                        touch.emitted_position = event.position;
++                        if !delta.y.is_zero() {
++                            touch.last_movement = delta;
++                            recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
++                                touch.start_position,
++                                delta,
++                                TouchPhase::Moved,
++                            )));
+                         }
+-                        touch.emitted_position = target;
+-                        recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
+-                            touch.start_position,
+-                            delta,
+-                            TouchPhase::Started,
+-                        )));
+-                        self.state = TouchGestureState::Panning { touch, axis };
++                    } else {
++                        touch.emitted_position = event.position;
++                    }
++                    let slop = if axis == Axis::Horizontal { touch.horizontal_slop } else { self.tuning.touch_slop };
++                    if accumulated.magnitude() > f64::from(slop) {
++                        self.state = if axis == Axis::Horizontal {
++                            TouchGestureState::HorizontalDragPending(touch)
++                        } else {
++                            TouchGestureState::Panning {
++                                touch,
++                                axis: Axis::Vertical,
++                            }
++                        };
+                     } else {
+                         self.state = TouchGestureState::Pending {
+                             touch,
+@@ -680,6 +691,15 @@ impl TouchGestureRecognizer {
+                         };
+                     }
+                 }
++                TouchGestureState::HorizontalDragPending(mut touch) if touch.id == event.id => {
++                    touch.velocity_tracker.push(now, event.position);
++                    touch.last_position = event.position;
++                    touch.emitted_position = event.position;
++                    self.state = TouchGestureState::Panning {
++                        touch,
++                        axis: Axis::Vertical,
++                    };
++                }
+                 TouchGestureState::Panning { mut touch, axis } if touch.id == event.id => {
+                     let mut raw_delta = event.position - touch.last_position;
+                     lock_delta_to_axis(&mut raw_delta, axis);
+@@ -733,6 +753,14 @@ impl TouchGestureRecognizer {
+             },
+             TouchPhase::Ended => match mem::replace(&mut self.state, TouchGestureState::Idle) {
+                 TouchGestureState::Pending { touch, .. } if touch.id == event.id => {
++                    let dy = event.position.y - touch.emitted_position.y;
++                    if !dy.is_zero() {
++                        recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
++                            touch.start_position,
++                            point(Pixels::ZERO, dy),
++                            TouchPhase::Ended,
++                        )));
++                    }
+                     let tap_count = match &self.last_tap {
+                         Some(tap)
+                             if now.duration_since(tap.time) <= self.tuning.multi_tap_interval
+@@ -830,6 +858,7 @@ impl TouchGestureRecognizer {
+                         TouchPhase::Ended,
+                     )));
+                 }
++                TouchGestureState::HorizontalDragPending(touch) if touch.id == event.id => {}
+                 TouchGestureState::LongPressing(touch) if touch.id == event.id => {
+                     recognized.push(RecognizedTouchGesture::LongPress(LongPressEvent {
+                         phase: TouchPhase::Ended,
+@@ -855,6 +884,7 @@ impl TouchGestureRecognizer {
+                         TouchPhase::Cancelled,
+                     )));
+                 }
++                TouchGestureState::HorizontalDragPending(touch) if touch.id == event.id => {}
+                 TouchGestureState::LongPressing(touch) if touch.id == event.id => {
+                     recognized.push(RecognizedTouchGesture::LongPress(LongPressEvent {
+                         phase: TouchPhase::Cancelled,
+@@ -923,6 +953,12 @@ impl TouchGestureRecognizer {
+         };
+     }
+ 
++    pub(crate) fn limit_horizontal_drag_slop(&mut self, limit: Pixels) {
++        if let TouchGestureState::Pending { touch, .. } = &mut self.state {
++            touch.horizontal_slop = touch.horizontal_slop.min(limit.max(px(0.)));
++        }
++    }
++
+     pub(crate) fn offer_touch_drag(&mut self, id: TouchId) -> Option<RecognizedTouchGesture> {
+         let TouchGestureState::Pending {
+             touch,
+@@ -943,17 +979,38 @@ impl TouchGestureRecognizer {
+         }))
+     }
+ 
+-    pub(crate) fn resolve_touch_drag(&mut self, claimed: bool) {
+-        if !claimed {
+-            return;
++    pub(crate) fn offer_horizontal_drag(&mut self, id: TouchId) -> Option<RecognizedTouchGesture> {
++        let TouchGestureState::HorizontalDragPending(touch) = &self.state else {
++            return None;
++        };
++        if touch.id != id {
++            return None;
+         }
++        Some(RecognizedTouchGesture::TouchDrag(TouchDragEvent {
++            phase: TouchPhase::Started,
++            start_position: touch.start_position,
++            position: touch.last_position,
++        }))
++    }
++
++    pub(crate) fn resolve_touch_drag(&mut self, claimed: bool) {
+         let state = mem::replace(&mut self.state, TouchGestureState::Idle);
+         self.state = match state {
+             TouchGestureState::Pending {
+                 touch,
+                 touch_drag_offered: true,
+                 ..
+-            } => TouchGestureState::TouchDragging(touch),
++            } if claimed => TouchGestureState::TouchDragging(touch),
++            TouchGestureState::HorizontalDragPending(touch) => {
++                if claimed {
++                    TouchGestureState::TouchDragging(touch)
++                } else {
++                    TouchGestureState::Panning {
++                        touch,
++                        axis: Axis::Vertical,
++                    }
++                }
++            }
+             other => other,
+         };
+     }
+diff --git a/src/input.rs b/src/input.rs
+index 4167aa0..1832797 100644
+--- a/src/input.rs
++++ b/src/input.rs
+@@ -4,6 +4,9 @@ use crate::{
+ };
+ use std::ops::Range;
+ 
++mod composition;
++pub use composition::CompositionEdit;
++
+ /// Implement this trait to allow views to handle textual input when implementing an editor, field, etc.
+ ///
+ /// Once your view implements this trait, you can use it to construct an [`ElementInputHandler<V>`].
+@@ -38,6 +41,13 @@ pub trait EntityInputHandler: 'static + Sized {
+     /// See [`InputHandler::unmark_text`] for details
+     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>);
+ 
++    /// See [`InputHandler::cancel_composition`] for details.
++    fn cancel_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if let Some(marked) = self.marked_text_range(window, cx) {
++            self.replace_text_in_range(Some(marked), "", window, cx);
++        }
++    }
++
+     /// See [`InputHandler::paste`] for details
+     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+         if let Some(text) = item.text() {
+@@ -207,6 +217,11 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
+             .update(cx, |view, cx| view.unmark_text(window, cx));
+     }
+ 
++    fn cancel_composition(&mut self, window: &mut Window, cx: &mut App) {
++        self.view
++            .update(cx, |view, cx| view.cancel_composition(window, cx));
++    }
++
+     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut App) {
+         self.view
+             .update(cx, |view, cx| view.paste(item, window, cx));
+diff --git a/src/input/composition.rs b/src/input/composition.rs
+new file mode 100644
+index 0000000..e897b44
+--- /dev/null
++++ b/src/input/composition.rs
+@@ -0,0 +1,65 @@
++use std::ops::Range;
++
++/// An IME edit after the platform has resolved its native event order.
++///
++/// Preedit is temporary. Only a commit inserts text. Cancel does not commit or
++/// delete the current selection. Empty preedit and commit payloads cancel.
++#[derive(Debug, PartialEq, Eq)]
++pub enum CompositionEdit<'a> {
++    /// Replace the current preedit and set its selection in UTF-16 units.
++    Preedit {
++        /// Text to display while composing.
++        text: &'a str,
++        /// Selection within the preedit, or `None` for the default caret.
++        selection: Option<Range<usize>>,
++    },
++    /// Replace the preedit (or current selection) with confirmed text.
++    Commit(&'a str),
++    /// Discard any uncommitted text.
++    Cancel,
++}
++
++impl<'a> CompositionEdit<'a> {
++    /// Update the preedit without an explicit selection.
++    pub fn preedit(text: &'a str) -> Self {
++        Self::Preedit {
++            text,
++            selection: None,
++        }
++    }
++
++    pub(crate) fn normalized(self) -> Self {
++        match self {
++            Self::Preedit { text: "", .. } | Self::Commit("") => Self::Cancel,
++            edit => edit,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::CompositionEdit::{self, Cancel, Commit, Preedit};
++
++    #[test]
++    fn an_empty_edit_cancels_instead_of_replacing_the_selection() {
++        assert_eq!(Cancel.normalized(), Cancel);
++        assert_eq!(CompositionEdit::preedit("").normalized(), Cancel);
++        assert_eq!(Commit("").normalized(), Cancel);
++    }
++
++    #[test]
++    fn normalization_keeps_preedit_and_committed_text_distinct() {
++        assert_eq!(
++            Preedit {
++                text: "🐈n",
++                selection: Some(2..3)
++            }
++            .normalized(),
++            Preedit {
++                text: "🐈n",
++                selection: Some(2..3)
++            },
++        );
++        assert_eq!(Commit("你").normalized(), Commit("你"));
++    }
++}
+diff --git a/src/interactive.rs b/src/interactive.rs
+index 913cf1b..a3dd453 100644
+--- a/src/interactive.rs
++++ b/src/interactive.rs
+@@ -143,6 +143,38 @@ impl InputEvent for TouchEvent {
+     }
+ }
+ 
++/// A contact offered to desktop views before the native backend synthesizes gestures.
++#[derive(Clone, Copy, Debug)]
++pub struct DirectTouchEvent {
++    /// Stable for the lifetime of this contact.
++    pub id: u32,
++    /// Contact location in logical window pixels.
++    pub position: Point<Pixels>,
++    /// Contact lifecycle.
++    pub phase: ContactPhase,
++}
++
++/// The lifecycle of a desktop touchscreen contact.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ContactPhase {
++    /// First contact. A view may stop propagation to claim it.
++    Down,
++    /// Contact changed position.
++    Move,
++    /// Finger lifted.
++    Up,
++    /// The platform revoked the contact. Do not synthesize a tap.
++    Cancel,
++}
++
++impl Sealed for DirectTouchEvent {}
++impl InputEvent for DirectTouchEvent {
++    fn to_platform_input(self) -> PlatformInput {
++        PlatformInput::DirectTouch(self)
++    }
++}
++impl MouseEvent for DirectTouchEvent {}
++
+ /// A mouse down event from the platform
+ #[derive(Clone, Debug, Default)]
+ pub struct MouseDownEvent {
+@@ -797,6 +829,8 @@ pub enum PlatformInput {
+     FileDrop(FileDropEvent),
+     /// A raw touch event on a touch screen.
+     Touch(TouchEvent),
++    /// A desktop touchscreen contact offered directly to a view.
++    DirectTouch(DirectTouchEvent),
+ }
+ 
+ impl PlatformInput {
+@@ -816,6 +850,7 @@ impl PlatformInput {
+             PlatformInput::TouchDrag(event) => Some(event),
+             PlatformInput::FileDrop(event) => Some(event),
+             PlatformInput::Touch(_) => None,
++            PlatformInput::DirectTouch(event) => Some(event),
+         }
+     }
+ 
+@@ -834,7 +869,7 @@ impl PlatformInput {
+             PlatformInput::LongPress(_) => None,
+             PlatformInput::TouchDrag(_) => None,
+             PlatformInput::FileDrop(_) => None,
+-            PlatformInput::Touch(_) => None,
++            PlatformInput::Touch(_) | PlatformInput::DirectTouch(_) => None,
+         }
+     }
+ 
+@@ -856,6 +891,7 @@ impl PlatformInput {
+             PlatformInput::TouchDrag(_) => "touch_drag",
+             PlatformInput::FileDrop(_) => "file_drop",
+             PlatformInput::Touch(_) => "touch",
++            PlatformInput::DirectTouch(_) => "direct_touch",
+         }
+     }
+ 
+diff --git a/src/platform.rs b/src/platform.rs
+index c03653e..4b129ab 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -36,7 +36,7 @@ pub(crate) type PlatformScreenCaptureFrame =
+     objc2_core_foundation::CFRetained<objc2_core_video::CVImageBuffer>;
+ 
+ use crate::{
+-    Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds,
++    Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds, CompositionEdit,
+     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
+     FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId, GpuSpecs, Hsla, ImageSource, Keymap,
+     LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority,
+@@ -924,6 +924,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+         answers: &[PromptButton],
+     ) -> Option<oneshot::Receiver<usize>>;
+     fn activate(&self);
++    /// Activate an existing window on behalf of a desktop launcher.
++    fn activate_from_launcher(&self, _token: &str) {
++        self.activate();
++    }
+     /// Requests that the operating system draw attention to this window.
+     fn request_attention(&self) {}
+     fn is_active(&self) -> bool;
+@@ -1745,6 +1749,22 @@ impl PlatformInputHandler {
+             .ok();
+     }
+ 
++    /// Apply a platform's preedit, commit, or cancellation to the focused editor.
++    pub fn apply_composition(&mut self, edit: CompositionEdit<'_>) {
++        self.cx
++            .update(|window, cx| match edit.normalized() {
++                CompositionEdit::Preedit { text, selection } => {
++                    self.handler
++                        .replace_and_mark_text_in_range(None, text, selection, window, cx);
++                }
++                CompositionEdit::Commit(text) => {
++                    self.handler.replace_text_in_range(None, text, window, cx);
++                }
++                CompositionEdit::Cancel => self.handler.cancel_composition(window, cx),
++            })
++            .ok();
++    }
++
+     #[cfg_attr(target_os = "windows", allow(dead_code))]
+     pub fn unmark_text(&mut self) {
+         self.cx
+@@ -1981,6 +2001,15 @@ pub trait InputHandler: 'static {
+     /// Corresponds to [unmarkText()](https://developer.apple.com/documentation/appkit/nstextinputclient/1438239-unmarktext)
+     fn unmark_text(&mut self, window: &mut Window, cx: &mut App);
+ 
++    /// Discard an unfinished composition, leaving non-composing text alone.
++    /// Unlike [`Self::unmark_text`], this does not keep the marked text.
++    /// Editors that save the original text and selection can restore them here.
++    fn cancel_composition(&mut self, window: &mut Window, cx: &mut App) {
++        if let Some(marked) = self.marked_text_range(window, cx) {
++            self.replace_text_in_range(Some(marked), "", window, cx);
++        }
++    }
++
+     /// Insert a platform-initiated paste at the current selection.
+     ///
+     /// Platforms that deliver paste as an input event rather than through an
+diff --git a/src/scene.rs b/src/scene.rs
+index ea0f5d7..d88ba19 100644
+--- a/src/scene.rs
++++ b/src/scene.rs
+@@ -42,6 +42,7 @@ pub struct Scene {
+     pub(crate) paint_operations: Vec<PaintOperation>,
+     primitive_bounds: BoundsTree<ScaledPixels>,
+     layer_stack: Vec<DrawOrder>,
++    paint_scales: Vec<PaintScale>,
+     pub shadows: Vec<Shadow>,
+     pub quads: Vec<Quad>,
+     pub paths: Vec<Path<ScaledPixels>>,
+@@ -58,6 +59,7 @@ impl Scene {
+         self.paint_operations.clear();
+         self.primitive_bounds.clear();
+         self.layer_stack.clear();
++        self.paint_scales.clear();
+         self.paths.clear();
+         self.shadows.clear();
+         self.quads.clear();
+@@ -73,7 +75,8 @@ impl Scene {
+     }
+ 
+     pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
+-        let order = self.primitive_bounds.insert(bounds);
++        let scaled = self.paint_scales.iter().rev().fold(bounds, |b, scale| scale.bounds(b));
++        let order = self.primitive_bounds.insert(scaled);
+         self.layer_stack.push(order);
+         self.paint_operations
+             .push(PaintOperation::StartLayer(bounds));
+@@ -84,8 +87,23 @@ impl Scene {
+         self.paint_operations.push(PaintOperation::EndLayer);
+     }
+ 
++    pub(crate) fn push_scale(&mut self, scale: PaintScale) {
++        self.paint_scales.push(scale);
++        self.paint_operations.push(PaintOperation::StartScale(scale));
++    }
++
++    pub(crate) fn pop_scale(&mut self) {
++        self.paint_scales.pop();
++        self.paint_operations.push(PaintOperation::EndScale);
++    }
++
+     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
+         let mut primitive = primitive.into();
++        // Cache the original coordinates so a reused child can follow a new parent scale.
++        let original = (!self.paint_scales.is_empty()).then(|| primitive.clone());
++        for scale in self.paint_scales.iter().rev() {
++            scale.apply(&mut primitive);
++        }
+         let clipped_bounds = primitive
+             .bounds()
+             .intersect(&primitive.content_mask().bounds);
+@@ -135,7 +153,7 @@ impl Scene {
+             }
+         }
+         self.paint_operations
+-            .push(PaintOperation::Primitive(primitive));
++            .push(PaintOperation::Primitive(original.unwrap_or(primitive)));
+     }
+ 
+     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+@@ -144,6 +162,8 @@ impl Scene {
+                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
+                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
+                 PaintOperation::EndLayer => self.pop_layer(),
++                PaintOperation::StartScale(scale) => self.push_scale(*scale),
++                PaintOperation::EndScale => self.pop_scale(),
+             }
+         }
+     }
+@@ -211,7 +231,86 @@ pub(crate) enum PrimitiveKind {
+     Surface,
+ }
+ 
++#[derive(Clone, Copy)]
++pub(crate) struct PaintScale {
++    pub origin: Point<ScaledPixels>,
++    pub factors: Size<f32>,
++}
++
++impl PaintScale {
++    fn point(self, p: Point<ScaledPixels>) -> Point<ScaledPixels> {
++        point(self.origin.x + (p.x - self.origin.x) * self.factors.width,
++              self.origin.y + (p.y - self.origin.y) * self.factors.height)
++    }
++
++    fn bounds(self, b: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
++        Bounds::new(self.point(b.origin), crate::size(b.size.width * self.factors.width,
++                                                      b.size.height * self.factors.height))
++    }
++
++    fn apply(self, primitive: &mut Primitive) {
++        let (bounds, mask) = match primitive {
++            Primitive::Quad(p) => {
++                p.border_widths.left *= self.factors.width;
++                p.border_widths.right *= self.factors.width;
++                p.border_widths.top *= self.factors.height;
++                p.border_widths.bottom *= self.factors.height;
++                p.corner_radii *= self.factors.width.min(self.factors.height);
++                (&mut p.bounds, &mut p.content_mask)
++            }
++            Primitive::Shadow(p) => {
++                let radius_scale = self.factors.width.min(self.factors.height);
++                p.blur_radius *= radius_scale;
++                p.corner_radii *= radius_scale;
++                p.element_corner_radii *= radius_scale;
++                p.element_bounds = self.bounds(p.element_bounds);
++                (&mut p.bounds, &mut p.content_mask)
++            }
++            Primitive::Path(p) => {
++                for vertex in &mut p.vertices {
++                    vertex.xy_position = self.point(vertex.xy_position);
++                    vertex.content_mask.bounds = self.bounds(vertex.content_mask.bounds);
++                }
++                (&mut p.bounds, &mut p.content_mask)
++            }
++            Primitive::Underline(p) => {
++                p.thickness *= self.factors.height;
++                (&mut p.bounds, &mut p.content_mask)
++            }
++            Primitive::MonochromeSprite(p) => {
++                self.adjust_sprite_transform(&mut p.transformation);
++                (&mut p.bounds, &mut p.content_mask)
++            }
++            Primitive::SubpixelSprite(p) => {
++                self.adjust_sprite_transform(&mut p.transformation);
++                (&mut p.bounds, &mut p.content_mask)
++            }
++            Primitive::PolychromeSprite(p) => {
++                p.corner_radii *= self.factors.width.min(self.factors.height);
++                (&mut p.bounds, &mut p.content_mask)
++            }
++            Primitive::Surface(p) => (&mut p.bounds, &mut p.content_mask),
++        };
++        *bounds = self.bounds(*bounds);
++        mask.bounds = self.bounds(mask.bounds);
++    }
++
++    fn adjust_sprite_transform(self, transform: &mut TransformationMatrix) {
++        if *transform != TransformationMatrix::unit() {
++            // The sprite bounds already include our scale. Express its own transform
++            // in the new coordinates, including rotations around a local origin.
++            let scale = TransformationMatrix::unit().translate(self.origin)
++                .scale(self.factors).translate(self.origin.map(|v| ScaledPixels(-v.0)));
++            let inverse = TransformationMatrix::unit().translate(self.origin)
++                .scale(self.factors.map(f32::recip)).translate(self.origin.map(|v| ScaledPixels(-v.0)));
++            *transform = scale.compose(*transform).compose(inverse);
++        }
++    }
++}
++
+ pub(crate) enum PaintOperation {
++    StartScale(PaintScale),
++    EndScale,
+     Primitive(Primitive),
+     StartLayer(Bounds<ScaledPixels>),
+     EndLayer,
+diff --git a/src/text_system.rs b/src/text_system.rs
+index cf6bb10..fd555d1 100644
+--- a/src/text_system.rs
++++ b/src/text_system.rs
+@@ -232,7 +232,7 @@ pub struct TextSystem {
+     font_ids_by_font: RwLock<FxHashMap<Font, Result<FontId>>>,
+     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
+     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
+-    wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<LineWrapper>>>,
++    wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<line_wrapper::CachedCharWidths>>>,
+     font_runs_pool: Mutex<Vec<Vec<FontRun>>>,
+     fallback_font_stack: SmallVec<[Font; 2]>,
+     font_generation: Arc<AtomicUsize>,
+@@ -548,9 +548,8 @@ impl TextSystem {
+         let wrappers = lock
+             .entry(FontIdWithSize { font_id, font_size })
+             .or_default();
+-        let wrapper = wrappers
+-            .pop()
+-            .unwrap_or_else(|| LineWrapper::new(font_id, font_size, self.clone()));
++        let widths = wrappers.pop().unwrap_or_default();
++        let wrapper = LineWrapper::new(font_id, font_size, self.clone(), widths);
+ 
+         LineWrapperHandle {
+             wrapper: Some(wrapper),
+@@ -1103,7 +1102,7 @@ impl Drop for LineWrapperHandle {
+                 font_size: wrapper.font_size,
+             })
+             .unwrap()
+-            .push(wrapper);
++            .push(wrapper.widths);
+     }
+ }
+ 
+diff --git a/src/text_system/line_layout.rs b/src/text_system/line_layout.rs
+index 7799b36..1d3bb67 100644
+--- a/src/text_system/line_layout.rs
++++ b/src/text_system/line_layout.rs
+@@ -899,7 +899,7 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
+     let mut glyph_pos: usize = 0;
+     // NEG_INFINITY ensures the first glyph is always classified as a base.
+     let mut last_base_shaped_x = px(f32::NEG_INFINITY);
+-    let mut last_base_actual_x = px(0.);
++    let mut last_base_grid_x = px(0.);
+ 
+     for run in layout.runs.iter_mut() {
+         for glyph in run.glyphs.iter_mut() {
+@@ -907,14 +907,14 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
+ 
+             if shaped_x > last_base_shaped_x + force_width * 0.5 {
+                 let forced_x = glyph_pos * force_width;
+-                if (shaped_x - forced_x).abs() > px(1.) {
+-                    glyph.position.x = forced_x;
+-                }
++                // A new font run can begin at any cell. Keeping even a small
++                // natural advance here makes later glyphs shift when a run splits.
++                glyph.position.x = forced_x;
+                 last_base_shaped_x = shaped_x;
+-                last_base_actual_x = glyph.position.x;
++                last_base_grid_x = forced_x;
+                 glyph_pos += 1;
+             } else {
+-                glyph.position.x = last_base_actual_x + (shaped_x - last_base_shaped_x);
++                glyph.position.x = last_base_grid_x + (shaped_x - last_base_shaped_x);
+             }
+         }
+     }
+@@ -1161,9 +1161,8 @@ mod tests {
+     #[test]
+     fn test_force_width_corrects_drifted_base_positions() {
+         let cell_width = px(8.);
+-        // Font metrics don't perfectly match cell grid — glyphs drift >1px from cell boundary
+         let mut layout = make_layout(vec![
+-            glyph_at(0.5, 0),  // within 1px tolerance, kept as-is
++            glyph_at(0.5, 0),  // subpixel drift also moves a glyph off the grid
+             glyph_at(10.2, 1), // >1px off from 8.0, corrected
+             glyph_at(19.8, 2), // >1px off from 16.0, corrected
+         ]);
+@@ -1171,19 +1170,34 @@ mod tests {
+         apply_force_width_to_layout(&mut layout, cell_width);
+ 
+         let positions = glyph_x_positions(&layout);
+-        assert_eq!(positions, vec![0.5, 8., 16.]);
++        assert_eq!(positions, vec![0., 8., 16.]);
+     }
+ 
+     #[test]
+-    fn test_force_width_combining_mark_after_within_tolerance_base() {
++    fn test_force_width_preserves_combining_mark_offset_from_snapped_base() {
+         let cell_width = px(8.);
+-        // Base glyph is within 1px of grid so it keeps its shaped position.
+-        // The combining mark must align to the base's actual position, not the grid slot.
+-        let mut layout = make_layout(vec![glyph_at(0.5, 0), glyph_at(0.5, 3)]);
++        let mut layout = make_layout(vec![glyph_at(0.5, 0), glyph_at(0.75, 3)]);
+ 
+         apply_force_width_to_layout(&mut layout, cell_width);
+ 
+         let positions = glyph_x_positions(&layout);
+-        assert_eq!(positions, vec![0.5, 0.5]);
++        assert_eq!(positions, vec![0., 0.25]);
++    }
++
++    #[test]
++    fn fixed_width_suffix_stays_in_place_when_a_bold_prefix_splits_the_line() {
++        let cell = px(9.625);
++        let layout = |len: usize| {
++            let mut line = make_layout((0..len).map(|i| glyph_at(i as f32 * 9.5, i)).collect());
++            apply_force_width_to_layout(&mut line, cell);
++            glyph_x_positions(&line)
++        };
++        // zsh switches back to regular weight after the "alpha" in "alpha-suffix".
++        let plain = layout("alpha-suffix".len());
++        let prefix = "alpha".len();
++        let suffix = layout("-suffix".len());
++        for (i, x) in suffix.into_iter().enumerate() {
++            assert_eq!(f32::from(cell) * prefix as f32 + x, plain[prefix + i]);
++        }
+     }
+ }
+diff --git a/src/text_system/line_wrapper.rs b/src/text_system/line_wrapper.rs
+index 678e9e0..2ad49f3 100644
+--- a/src/text_system/line_wrapper.rs
++++ b/src/text_system/line_wrapper.rs
+@@ -18,21 +18,40 @@ pub struct LineWrapper {
+     text_system: Arc<TextSystem>,
+     pub(crate) font_id: FontId,
+     pub(crate) font_size: Pixels,
++    pub(super) widths: CachedCharWidths,
++}
++
++// Only measurements belong in the pool. A pooled wrapper would keep its
++// owning TextSystem (including every loaded font) alive after the app exits.
++pub(super) struct CachedCharWidths {
+     cached_ascii_char_widths: [Option<Pixels>; 128],
+     cached_other_char_widths: HashMap<char, Pixels>,
+ }
+ 
++impl Default for CachedCharWidths {
++    fn default() -> Self {
++        Self {
++            cached_ascii_char_widths: [None; 128],
++            cached_other_char_widths: HashMap::default(),
++        }
++    }
++}
++
+ impl LineWrapper {
+     /// The maximum indent that can be applied to a line.
+     pub const MAX_INDENT: u32 = 256;
+ 
+-    pub(crate) fn new(font_id: FontId, font_size: Pixels, text_system: Arc<TextSystem>) -> Self {
++    pub(super) fn new(
++        font_id: FontId,
++        font_size: Pixels,
++        text_system: Arc<TextSystem>,
++        widths: CachedCharWidths,
++    ) -> Self {
+         Self {
+             text_system,
+             font_id,
+             font_size,
+-            cached_ascii_char_widths: [None; 128],
+-            cached_other_char_widths: HashMap::default(),
++            widths,
+         }
+     }
+ 
+@@ -492,22 +511,22 @@ impl LineWrapper {
+     #[inline(always)]
+     fn width_for_char(&mut self, c: char) -> Pixels {
+         if (c as u32) < 128 {
+-            if let Some(cached_width) = self.cached_ascii_char_widths[c as usize] {
++            if let Some(cached_width) = self.widths.cached_ascii_char_widths[c as usize] {
+                 cached_width
+             } else {
+                 let width = self
+                     .text_system
+                     .layout_width(self.font_id, self.font_size, c);
+-                self.cached_ascii_char_widths[c as usize] = Some(width);
++                self.widths.cached_ascii_char_widths[c as usize] = Some(width);
+                 width
+             }
+-        } else if let Some(cached_width) = self.cached_other_char_widths.get(&c) {
++        } else if let Some(cached_width) = self.widths.cached_other_char_widths.get(&c) {
+             *cached_width
+         } else {
+             let width = self
+                 .text_system
+                 .layout_width(self.font_id, self.font_size, c);
+-            self.cached_other_char_widths.insert(c, width);
++            self.widths.cached_other_char_widths.insert(c, width);
+             width
+         }
+     }
+@@ -695,7 +714,16 @@ mod tests {
+         let dispatcher = TestDispatcher::new(0);
+         let cx = TestAppContext::build(dispatcher, None);
+         let id = cx.text_system().resolve_font(&font(".ZedMono"));
+-        LineWrapper::new(id, px(16.), cx.text_system().clone())
++        LineWrapper::new(id, px(16.), cx.text_system().clone(), Default::default())
++    }
++
++    #[test]
++    fn pooled_widths_release_the_text_system() {
++        let cx = TestAppContext::build(TestDispatcher::new(0), None);
++        let system = cx.text_system();
++        let initial = Arc::strong_count(system);
++        drop(system.line_wrapper(font(".ZedMono"), px(16.)));
++        assert_eq!(Arc::strong_count(system), initial);
+     }
+ 
+     fn generate_test_runs(input_run_len: &[usize]) -> Vec<TextRun> {
+diff --git a/src/window.rs b/src/window.rs
+index 636cb6d..e6e53c7 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -47,7 +47,6 @@ use std::{
+     any::{Any, TypeId},
+     borrow::Cow,
+     cell::{Cell, RefCell},
+-    cmp,
+     fmt::{Debug, Display},
+     hash::{Hash, Hasher},
+     marker::PhantomData,
+@@ -65,8 +64,10 @@ use uuid::Uuid;
+ 
+ pub(crate) mod a11y;
+ mod prompts;
++mod tooltip;
+ 
+ pub use a11y::A11ySubtreeBuilder;
++pub use tooltip::{TooltipAnchor, TooltipPlacement, place_tooltip};
+ 
+ use self::a11y::A11y;
+ #[cfg(not(target_family = "wasm"))]
+@@ -1192,6 +1193,7 @@ pub struct Window {
+     next_hitbox_id: HitboxId,
+     pub(crate) next_tooltip_id: TooltipId,
+     pub(crate) tooltip_bounds: Option<TooltipBounds>,
++    pub(crate) pending_tooltip_placement: Option<(TooltipAnchor, TooltipPlacement, Pixels)>,
+     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+     pub(crate) dirty_views: FxHashSet<EntityId>,
+     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
+@@ -1219,6 +1221,7 @@ pub struct Window {
+     #[cfg(feature = "profiler")]
+     window_profiler: profiler::WindowProfiler,
+     last_input_modality: InputModality,
++    touch_pointer: bool,
+     touch_gestures: TouchGestureRecognizer,
+     touch_prediction_enabled: bool,
+     long_press_timer: Option<Task<()>>,
+@@ -2049,6 +2052,7 @@ impl Window {
+             next_hitbox_id: HitboxId(0),
+             next_tooltip_id: TooltipId::default(),
+             tooltip_bounds: None,
++            pending_tooltip_placement: None,
+             dirty_views: FxHashSet::default(),
+             focus_listeners: SubscriberSet::new(),
+             focus_lost_listeners: SubscriberSet::new(),
+@@ -2072,6 +2076,7 @@ impl Window {
+             #[cfg(feature = "profiler")]
+             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
+             last_input_modality: InputModality::Mouse,
++            touch_pointer: cfg!(target_os = "android"),
+             touch_gestures: TouchGestureRecognizer::new(
+                 cx.platform
+                     .gestures()
+@@ -3250,6 +3255,11 @@ impl Window {
+         self.last_input_modality == InputModality::Keyboard
+     }
+ 
++    /// Whether the current pointing device uses direct touch interaction.
++    pub fn uses_touch_pointer(&self) -> bool {
++        self.touch_pointer
++    }
++
+     pub(crate) fn last_input_was_touch(&self) -> bool {
+         self.last_input_modality == InputModality::Touch
+     }
+@@ -3639,36 +3649,32 @@ impl Window {
+             let mouse_position = tooltip_request.tooltip.mouse_position;
+             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
+ 
+-            let mut tooltip_bounds =
+-                Bounds::new(mouse_position + point(px(1.), px(1.)), tooltip_size);
+-            let window_bounds = Bounds {
+-                origin: Point::default(),
+-                size: self.viewport_size(),
++            let viewport = self.viewport_size();
++            let origin = if let Some((anchor, side, offset)) = tooltip_request.tooltip.placement {
++                place_tooltip(
++                    tooltip_size,
++                    viewport,
++                    anchor,
++                    tooltip_request.tooltip.anchor_bounds,
++                    mouse_position,
++                    side,
++                    offset,
++                )
++            } else {
++                // Preserve the upstream cursor-relative default unless a builder opts in.
++                let axis = |pointer: Pixels, length: Pixels, limit: Pixels| {
++                    if pointer + px(1.) + length > limit {
++                        (pointer - length - px(1.)).max(Pixels::ZERO)
++                    } else {
++                        pointer + px(1.)
++                    }
++                };
++                point(
++                    axis(mouse_position.x, tooltip_size.width, viewport.width),
++                    axis(mouse_position.y, tooltip_size.height, viewport.height),
++                )
+             };
+-
+-            if tooltip_bounds.right() > window_bounds.right() {
+-                let new_x = mouse_position.x - tooltip_bounds.size.width - px(1.);
+-                if new_x >= Pixels::ZERO {
+-                    tooltip_bounds.origin.x = new_x;
+-                } else {
+-                    tooltip_bounds.origin.x = cmp::max(
+-                        Pixels::ZERO,
+-                        tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
+-                    );
+-                }
+-            }
+-
+-            if tooltip_bounds.bottom() > window_bounds.bottom() {
+-                let new_y = mouse_position.y - tooltip_bounds.size.height - px(1.);
+-                if new_y >= Pixels::ZERO {
+-                    tooltip_bounds.origin.y = new_y;
+-                } else {
+-                    tooltip_bounds.origin.y = cmp::max(
+-                        Pixels::ZERO,
+-                        tooltip_bounds.origin.y - tooltip_bounds.bottom() - window_bounds.bottom(),
+-                    );
+-                }
+-            }
++            let tooltip_bounds = Bounds::new(origin, tooltip_size);
+ 
+             // It's possible for an element to have an active tooltip while not being painted (e.g.
+             // via the `visible_on_hover` method). Since mouse listeners are not active in this
+@@ -3970,6 +3976,21 @@ impl Window {
+         })
+     }
+ 
++    /// Hide the native pointer until the next pointer movement.
++    pub fn hide_cursor_until_mouse_moves(&self, cx: &App) {
++        cx.platform.hide_cursor_until_mouse_moves();
++    }
++
++    /// Override positioning for the tooltip currently being built.
++    pub fn set_tooltip_placement(
++        &mut self,
++        anchor: TooltipAnchor,
++        side: TooltipPlacement,
++        offset: Pixels,
++    ) {
++        self.pending_tooltip_placement = Some((anchor, side, offset));
++    }
++
+     /// Sets a tooltip to be rendered for the upcoming frame. This method should only be called
+     /// during the paint phase of element drawing.
+     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
+@@ -4351,6 +4372,19 @@ impl Window {
+         });
+     }
+ 
++    /// Scale the painted subtree around a window-space point, preserving its layout and input geometry.
++    pub fn with_paint_scale<R>(&mut self, origin: Point<Pixels>, factors: Size<f32>, paint: impl FnOnce(&mut Self) -> R) -> R {
++        self.invalidator.debug_assert_paint();
++        if factors == size(1., 1.) || !(factors.width > 0. && factors.height > 0.) {
++            return paint(self);
++        }
++        let origin = origin.scale(self.scale_factor());
++        self.next_frame.scene.push_scale(crate::scene::PaintScale { origin, factors });
++        let result = paint(self);
++        self.next_frame.scene.pop_scale();
++        result
++    }
++
+     /// Creates a new painting layer for the specified bounds. A "layer" is a batch
+     /// of geometry that are non-overlapping and have the same draw order. This is typically used
+     /// for performance reasons.
+@@ -5420,13 +5454,21 @@ impl Window {
+         // Hover is suppressed during keyboard modality so that keyboard navigation
+         // doesn't show hover highlights on the item under the mouse cursor.
+         let old_modality = self.last_input_modality;
++        let previous_pointer = self.touch_pointer;
++        match &event {
++            PlatformInput::Touch(_) | PlatformInput::TouchDrag(_) | PlatformInput::DirectTouch(_) => self.touch_pointer = true,
++            PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => self.touch_pointer = false,
++            PlatformInput::ScrollWheel(wheel) if !wheel.delta.precise() => self.touch_pointer = false,
++            _ => {}
++        }
+         self.last_input_modality = match &event {
+             PlatformInput::KeyDown(_) => InputModality::Keyboard,
+             PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
+-            PlatformInput::Touch(_) => InputModality::Touch,
++            PlatformInput::ScrollWheel(wheel) if !wheel.delta.precise() => InputModality::Mouse,
++            PlatformInput::Touch(_) | PlatformInput::TouchDrag(_) => InputModality::Touch,
+             _ => self.last_input_modality,
+         };
+-        if self.last_input_modality != old_modality {
++        if self.last_input_modality != old_modality || self.touch_pointer != previous_pointer {
+             self.refresh();
+         }
+ 
+@@ -5528,6 +5570,10 @@ impl Window {
+                 }
+             },
+             PlatformInput::Touch(touch) => PlatformInput::Touch(touch),
++            PlatformInput::DirectTouch(touch) => {
++                self.mouse_position = touch.position;
++                PlatformInput::DirectTouch(touch)
++            }
+             PlatformInput::LongPress(long_press) => {
+                 self.mouse_position = if long_press.phase == crate::TouchPhase::Started {
+                     long_press.start_position
+@@ -5626,6 +5672,12 @@ impl Window {
+         self.touch_prediction_enabled = enabled;
+     }
+ 
++    /// On the initial touch-drag offer, request an earlier horizontal drag offer for
++    /// this contact. Taps and vertical panning retain their normal thresholds.
++    pub fn limit_horizontal_drag_slop(&mut self, limit: Pixels) {
++        self.touch_gestures.limit_horizontal_drag_slop(limit);
++    }
++
+     /// Runs the portable gesture recognizer over a raw touch event and
+     /// dispatches whatever it resolves (scroll steps, synthesized taps)
+     /// through the ordinary mouse-event path.
+@@ -5640,6 +5692,11 @@ impl Window {
+         {
+             self.dispatch_recognized_touch_gesture(touch_drag, cx);
+         }
++        if event.phase == crate::TouchPhase::Moved
++            && let Some(touch_drag) = self.touch_gestures.offer_horizontal_drag(event.id)
++        {
++            self.dispatch_recognized_touch_gesture(touch_drag, cx);
++        }
+         if event.phase == crate::TouchPhase::Started
+             && self.touch_gestures.pending_long_press().is_some()
+         {
+@@ -6407,6 +6464,11 @@ impl Window {
+         self.platform_window.activate();
+     }
+ 
++    /// Activate an existing window using the new launch's desktop activation token or startup ID.
++    pub fn activate_window_from_launcher(&self, token: &str) {
++        self.platform_window.activate_from_launcher(token);
++    }
++
+     /// Requests that the operating system draw attention to this window.
+     pub fn request_attention(&self) {
+         self.platform_window.request_attention();
+diff --git a/src/window/tooltip.rs b/src/window/tooltip.rs
+new file mode 100644
+index 0000000..1dbdf96
+--- /dev/null
++++ b/src/window/tooltip.rs
+@@ -0,0 +1,154 @@
++use crate::{Bounds, Pixels, Point, Size, point, px, size};
++
++/// What a tooltip is anchored to when positioned.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum TooltipAnchor {
++    /// Positioned relative to the pointer location (default).
++    #[default]
++    Cursor,
++    /// Positioned relative to the hovered element's bounding box.
++    Element,
++}
++
++/// Preferred placement of a tooltip relative to its anchor.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum TooltipPlacement {
++    /// Centered below the anchor, flipping above if clipped.
++    #[default]
++    Bottom,
++    /// Centered above the anchor, flipping below if clipped.
++    Top,
++    /// Centered to the left of the anchor, flipping right if clipped.
++    Left,
++    /// Centered to the right of the anchor, flipping left if clipped.
++    Right,
++}
++
++const TOOLTIP_VIEWPORT_MARGIN: Pixels = px(8.);
++
++fn clamp_tooltip_axis(value: Pixels, size: Pixels, limit: Pixels, margin: Pixels) -> Pixels {
++    let max = (limit - size - margin).max(Pixels::ZERO);
++    let min = margin.min(max);
++    value.clamp(min, max)
++}
++
++/// Compute the top-left origin for a tooltip given its anchor mode, element bounds, pointer
++/// position, preferred placement, and gap.
++pub fn place_tooltip(
++    tooltip_size: Size<Pixels>,
++    window_size: Size<Pixels>,
++    anchor: TooltipAnchor,
++    anchor_bounds: Option<Bounds<Pixels>>,
++    mouse_position: Point<Pixels>,
++    placement: TooltipPlacement,
++    offset: Pixels,
++) -> Point<Pixels> {
++    let margin = TOOLTIP_VIEWPORT_MARGIN;
++    let (target, leading_offset) = match (anchor, anchor_bounds) {
++        (TooltipAnchor::Element, Some(bounds)) => (bounds, offset),
++        _ => {
++            // Standard pointers extend downward/rightward from the hotspot, so leading edges
++            // above/left of the hotspot need less gap than trailing edges below/right.
++            let leading = (offset / 2.).max(px(8.)).min(offset);
++            (Bounds::new(mouse_position, size(Pixels::ZERO, Pixels::ZERO)), leading)
++        }
++    };
++
++    let centered_x = target.center().x - tooltip_size.width / 2.;
++    let centered_y = target.center().y - tooltip_size.height / 2.;
++    let below_y = target.bottom() + offset;
++    let above_y = target.top() - tooltip_size.height - leading_offset;
++    let right_x = target.right() + offset;
++    let left_x = target.left() - tooltip_size.width - leading_offset;
++
++    let fits_below = below_y + tooltip_size.height <= window_size.height - margin;
++    let fits_above = above_y >= margin;
++    let fits_right = right_x + tooltip_size.width <= window_size.width - margin;
++    let fits_left = left_x >= margin;
++
++    let (x, y) = match placement {
++        TooltipPlacement::Bottom => {
++            let y = if fits_below {
++                below_y
++            } else if fits_above || target.top() > window_size.height - target.bottom() {
++                above_y
++            } else {
++                below_y
++            };
++            (centered_x, y)
++        }
++        TooltipPlacement::Top => {
++            let y = if fits_above {
++                above_y
++            } else if fits_below || window_size.height - target.bottom() > target.top() {
++                below_y
++            } else {
++                above_y
++            };
++            (centered_x, y)
++        }
++        TooltipPlacement::Left => {
++            let x = if fits_left {
++                left_x
++            } else if fits_right || window_size.width - target.right() > target.left() {
++                right_x
++            } else {
++                left_x
++            };
++            (x, centered_y)
++        }
++        TooltipPlacement::Right => {
++            let x = if fits_right {
++                right_x
++            } else if fits_left || target.left() > window_size.width - target.right() {
++                left_x
++            } else {
++                right_x
++            };
++            (x, centered_y)
++        }
++    };
++
++    point(
++        clamp_tooltip_axis(x, tooltip_size.width, window_size.width, margin),
++        clamp_tooltip_axis(y, tooltip_size.height, window_size.height, margin),
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn element_anchor_flips_up_and_clamps_to_the_left_edge() {
++        let anchor = Bounds::new(point(px(8.), px(150.)), size(px(32.), px(24.)));
++        assert_eq!(
++            place_tooltip(
++                size(px(100.), px(30.)),
++                size(px(300.), px(200.)),
++                TooltipAnchor::Element,
++                Some(anchor),
++                point(px(22.), px(169.)),
++                TooltipPlacement::Bottom,
++                px(8.),
++            ),
++            point(px(8.), px(112.)),
++        );
++    }
++
++    #[test]
++    fn cursor_anchor_flips_left_with_a_smaller_hotspot_gap() {
++        assert_eq!(
++            place_tooltip(
++                size(px(72.), px(28.)),
++                size(px(300.), px(200.)),
++                TooltipAnchor::Cursor,
++                None,
++                point(px(280.), px(100.)),
++                TooltipPlacement::Right,
++                px(18.),
++            ),
++            point(px(199.), px(86.)),
++        );
++    }
++}

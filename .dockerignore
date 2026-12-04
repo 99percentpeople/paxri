@@ -12,6 +12,7 @@
 !crates/**
 !compat/
 !compat/**
+compat/.sources/
 !packaging/
 !packaging/distribution.toml
 !packaging/docker/

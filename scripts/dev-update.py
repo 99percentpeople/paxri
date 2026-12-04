@@ -48,6 +48,7 @@ def changed_files(live, names):
 
 
 def build():
+    subprocess.run([sys.executable, ROOT / "compat/prepare.py"], check=True)
     env = os.environ.copy()
     env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
     env["CARGO_BUILD_BUILD_DIR"] = str(TARGET)

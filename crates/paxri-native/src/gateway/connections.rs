@@ -45,7 +45,7 @@ pub struct NativeSession {
 }
 
 impl super::NativeTransport {
-    /// All observers of this connection share one round trip, even if a caller stops waiting.
+    /// All observers share the in-flight health check, even if a caller stops waiting.
     pub fn start_connection_probe(self: &Arc<Self>, session: &NativeSession) -> watch::Receiver<Option<bool>> {
         let mut active = session.probe.lock().expect("connection probe");
         if let Some(probe) = &*active {
@@ -56,7 +56,7 @@ impl super::NativeTransport {
         let transport = self.clone();
         let session = session.clone();
         tokio::spawn(async move {
-            let alive = paxri_core::probe_connection(&session).await;
+            let alive = session.check_liveness().await;
             let peer = session.conn.remote_id();
             if !alive && transport.connections.retire(peer, &session) {
                 log::warn!("Retiring unresponsive connection to {peer}");
@@ -128,6 +128,32 @@ impl AsyncWrite for NativeStream {
 }
 
 impl NativeSession {
+    async fn check_liveness(&self) -> bool {
+        let transfer_active = self.activity.lock().expect("session activity").keys()
+            .any(|kind| *kind != StreamKind::Listen);
+        // A queued control reply must not tear down a working upload. The peer
+        // advances flow control as its application consumes our stream data.
+        for _ in 0..if transfer_active { 2 } else { 1 } {
+            let before = self.conn.stats();
+            let opening = async {
+                let mut stream = self.open(StreamKind::Services).await?;
+                stream.io.writer_mut().set_priority(1)?;
+                Ok(stream)
+            };
+            if paxri_core::probe_service(opening).await { return true; }
+            if self.conn.close_reason().is_some() { return false; }
+            let after = self.conn.stats();
+            if transfer_active && (after.frame_rx.max_data > before.frame_rx.max_data
+                || after.frame_rx.max_stream_data > before.frame_rx.max_stream_data
+                || (after.frame_rx.stream > before.frame_rx.stream
+                    && after.udp_rx.bytes.saturating_sub(before.udp_rx.bytes) >= 64 * 1024))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn id(&self) -> usize {
         self.conn.stable_id()
     }
@@ -744,6 +770,7 @@ impl Connections {
         let peers = self.peer_info.clone();
         let current_info = local.clone();
         let policy = self.policy.clone();
+        policy.admitted(conn.stable_id());
         let endpoint = self.endpoint.clone();
         tokio::spawn(async move {
             let (share, sharing) = watch::channel(false);
@@ -787,25 +814,42 @@ impl Connections {
                     // Refresh idle direct RTTs more often while a relay carries the data.
                     let relayed = paths.iter().any(|p| p.is_selected() && super::paths::kind(p.remote_addr()) != PathKind::Direct);
                     let direct = paths.iter().any(|p| super::paths::kind(p.remote_addr()) == PathKind::Direct);
-                    let seconds = if relayed && direct { 2 } else { 10 };
+                    let seconds = if (relayed && direct) || policy.confirming(conn.stable_id()) { 2 } else { 10 };
                     let report_changed = tokio::select! {
                         _ = tokio::time::sleep(std::time::Duration::from_secs(seconds)) => false,
                         _ = refresh.notified() => true,
                         res = measurements.changed() => { if res.is_err() { return; } false },
                     };
-                    if report_changed || (*sharing.borrow() && current_info.borrow().capabilities.relay_rtts) {
+                    if report_changed || paths.len() > 1 || (*sharing.borrow() && current_info.borrow().capabilities.relay_rtts) {
                         policy.recheck(&endpoint, &conn, attempt).await;
                         attempt = attempt.wrapping_add(1);
                     }
                 }
             };
+            let observe_paths = async {
+                use futures_util::StreamExt;
+                let mut previous = None;
+                let mut updates = std::pin::pin!(conn.paths_stream());
+                while let Some(paths) = updates.next().await {
+                    let Some(path) = paths.iter().find(|p| p.is_selected()) else { continue };
+                    if previous.as_ref() == Some(path.remote_addr()) { continue; }
+                    let Some(session) = slot.live().filter(|s| s.id() == conn.stable_id()) else { continue };
+                    previous = Some(path.remote_addr().clone());
+                    let row = session.describe_path(path);
+                    log::info!(target: "paxri_native::gateway::paths",
+                        "Selected {:?} for {} on connection {}: {}, RTT {} ms",
+                        row.kind, conn.remote_id().fmt_short(), conn.stable_id(),
+                        row.turn_url.as_ref().map_or(row.address.as_str(), |u| u.as_str()), row.rtt_ms);
+                }
+            };
             tokio::select! {
                 _ = conn.closed() => {}
                 _ = check => {}
+                _ = observe_paths, if log::log_enabled!(target: "paxri_native::gateway::paths", log::Level::Info) => {}
                 _ = super::device_info::publish(tx, local, policy.subscribe(), sharing.clone()) => {}
                 _ = receive => {}
             }
-            policy.forget(conn.stable_id());
+            policy.finished(conn.stable_id());
             if conn.close_reason().is_none() { policy.recheck(&endpoint, &conn, 0).await; }
         });
     }
@@ -884,7 +928,7 @@ impl Connections {
                             } else if tag == super::turn::TAG {
                                 drop(_permit);
                                 if let Some(turn) = &session.turn && let Err(err) = turn.accept(tx, rx).await {
-                                    log::debug!("TURN offer ended for {}: {err}", session.conn.remote_id().fmt_short());
+                                    log::warn!(target: "paxri_native::gateway::turn", "TURN offer ended for {}: {err:#}", session.conn.remote_id().fmt_short());
                                 }
                             } else if let Ok(kind) = StreamKind::from_tag(tag) {
                                 let stream = session.stream(kind, rx, tx, None);
@@ -1065,6 +1109,37 @@ mod tests {
         tokio::try_join!(ra.shutdown(), rb.shutdown())?;
         first.shutdown().await?;
         second.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unanswered_health_probe_preserves_a_transferring_connection() -> Result<()> {
+        let a = endpoint().await?;
+        let b = endpoint().await?;
+        let (pa, _at_a, config_a) = pool(&a, &b);
+        let (pb, mut at_b, _) = pool(&b, &a);
+        let ra = Router::builder(a.clone()).accept(PROTOCOL, pa.clone()).spawn();
+        let rb = Router::builder(b.clone()).accept(PROTOCOL, pb).spawn();
+        let transport = transport_for_peer(&a, &b, pa.clone(), config_a);
+        timeout(Duration::from_secs(12), async {
+            let session = pa.get(&a, b.addr()).await?;
+            let mut stream = session.open(StreamKind::ForwardedTcp).await?;
+            let mut peer = at_b.recv().await.context("missing forwarded stream")?.stream;
+            let mut probe = transport.start_connection_probe(&session);
+            let unanswered = at_b.recv().await.context("missing health probe")?;
+            assert_eq!(unanswered.kind, StreamKind::Services);
+            let block = vec![7u8; 128 * 1024];
+            let mut received = vec![0; block.len()];
+            tokio::try_join!(peer.write_all(&block), stream.read_exact(&mut received))?;
+            assert_eq!(block, received);
+            assert_eq!(*probe.wait_for(Option::is_some).await?, Some(true));
+            assert!(at_b.try_recv().is_err());
+            stream.write_u8(9).await?;
+            assert_eq!(peer.read_u8().await?, 9);
+            anyhow::Ok(())
+        }).await??;
+        ra.shutdown().await?;
+        rb.shutdown().await?;
         Ok(())
     }
 

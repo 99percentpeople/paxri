@@ -61,6 +61,7 @@ def rewrite_release_doc(doc: str, path: Path) -> bytes:
 
 
 def main():
+    subprocess.run([sys.executable, ROOT / "compat/prepare.py"], check=True)
     build_dir = ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target/windows-user-release")
     # With an explicit target, these flags apply to the Windows binaries only.
     env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="-C\x1ftarget-feature=+crt-static")

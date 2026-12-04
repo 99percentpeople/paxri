@@ -1,0 +1,1173 @@
+Base: gpui-pre-linux 0.3.6 aab655cda1d6dcd549ac869e8678babc84cf573ab6794a1fe1a39c6c70c60b48
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 368bacf..35ca889 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -65,6 +65,7 @@ wayland = [
+     "gpui/wayland",
+ ]
+ x11 = [
++    "gpui/x11",
+     "gpui_wgpu",
+     "ashpd",
+     "as-raw-xcb-connection",
+diff --git a/src/linux.rs b/src/linux.rs
+index 33393f7..322e5e4 100644
+--- a/src/linux.rs
++++ b/src/linux.rs
+@@ -5,6 +5,8 @@ mod platform;
+ mod system_notifications;
+ #[cfg(any(feature = "wayland", feature = "x11"))]
+ mod text_system;
++#[cfg(any(feature = "wayland", feature = "x11"))]
++mod touch;
+ #[cfg(feature = "wayland")]
+ mod wayland;
+ #[cfg(feature = "x11")]
+diff --git a/src/linux/touch.rs b/src/linux/touch.rs
+new file mode 100644
+index 0000000..0e2c035
+--- /dev/null
++++ b/src/linux/touch.rs
+@@ -0,0 +1,214 @@
++use gpui::{
++    ContactPhase, DirectTouchEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
++    PinchEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollWheelEvent, TouchPhase,
++};
++use std::collections::BTreeMap;
++
++struct Contact<W> {
++    window: W,
++    origin: Point<Pixels>,
++    position: Point<Pixels>,
++    claimed: bool,
++    moved: bool,
++    multi: bool,
++}
++
++/// Direct touchscreens report individual contacts. The window and device that received the
++/// initial down own the contact until its release, even if the fingers cross window boundaries.
++pub(super) struct TouchContacts<W>(BTreeMap<u32, Contact<W>>);
++
++impl<W> Default for TouchContacts<W> {
++    fn default() -> Self {
++        Self(BTreeMap::new())
++    }
++}
++
++impl<W: Eq + Clone> TouchContacts<W> {
++    pub(super) fn down(&mut self, id: u32, window: W, position: Point<Pixels>, claimed: bool) {
++        let mut multi = false;
++        for contact in self
++            .0
++            .values_mut()
++            .filter(|contact| contact.window == window)
++        {
++            contact.multi = true;
++            multi = true;
++        }
++        self.0.insert(
++            id,
++            Contact {
++                window,
++                origin: position,
++                position,
++                claimed,
++                moved: false,
++                multi,
++            },
++        );
++    }
++
++    pub(super) fn motion(
++        &mut self,
++        id: u32,
++        position: Point<Pixels>,
++        modifiers: Modifiers,
++    ) -> Option<(W, PlatformInput)> {
++        let contact = self.0.get_mut(&id)?;
++        let previous = std::mem::replace(&mut contact.position, position);
++        let window = contact.window.clone();
++        let event = if contact.claimed {
++            PlatformInput::DirectTouch(DirectTouchEvent {
++                id,
++                position,
++                phase: ContactPhase::Move,
++            })
++        } else if contact.multi {
++            let mut others = self
++                .0
++                .iter()
++                .filter(|(other, contact)| **other != id && contact.window == window);
++            let other = others.next()?.1.position;
++            if others.next().is_some() {
++                return None;
++            }
++            let from = (previous - other).magnitude() as f32;
++            let to = (position - other).magnitude() as f32;
++            if from < 1. || to < 1. || from == to {
++                return None;
++            }
++            PlatformInput::Pinch(PinchEvent {
++                position: (position + other) * 0.5,
++                delta: to / from - 1.,
++                modifiers,
++                phase: TouchPhase::Moved,
++            })
++        } else {
++            // Recognize a drag before scrolling so a slightly unsteady tap still clicks.
++            if !contact.moved && (position - contact.origin).magnitude() < 6. {
++                return None;
++            }
++            let delta = position
++                - if contact.moved {
++                    previous
++                } else {
++                    contact.origin
++                };
++            contact.moved = true;
++            PlatformInput::ScrollWheel(ScrollWheelEvent {
++                position,
++                delta: ScrollDelta::Pixels(delta),
++                modifiers,
++                touch_phase: TouchPhase::Moved,
++            })
++        };
++        Some((window, event))
++    }
++
++    pub(super) fn up(
++        &mut self,
++        id: u32,
++        position: Option<Point<Pixels>>,
++        modifiers: Modifiers,
++    ) -> Option<(W, Vec<PlatformInput>)> {
++        let contact = self.0.remove(&id)?;
++        let position = position.unwrap_or(contact.position);
++        if contact.claimed {
++            return Some((
++                contact.window,
++                vec![PlatformInput::DirectTouch(DirectTouchEvent {
++                    id,
++                    position,
++                    phase: ContactPhase::Up,
++                })],
++            ));
++        }
++        if contact.multi || contact.moved {
++            return None;
++        }
++        Some((
++            contact.window,
++            vec![
++                PlatformInput::MouseDown(MouseDownEvent {
++                    position,
++                    modifiers,
++                    button: MouseButton::Left,
++                    click_count: 1,
++                    first_mouse: false,
++                }),
++                PlatformInput::MouseUp(MouseUpEvent {
++                    position,
++                    modifiers,
++                    button: MouseButton::Left,
++                    click_count: 1,
++                }),
++            ],
++        ))
++    }
++
++    pub(super) fn cancel(&mut self) -> impl Iterator<Item = (W, PlatformInput)> {
++        std::mem::take(&mut self.0)
++            .into_iter()
++            .filter_map(|(id, c)| {
++                c.claimed.then_some((
++                    c.window,
++                    PlatformInput::DirectTouch(DirectTouchEvent {
++                        id,
++                        position: c.position,
++                        phase: ContactPhase::Cancel,
++                    }),
++                ))
++            })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use gpui::{point, px};
++
++    #[test]
++    fn claimed_contacts_deliver_final_coordinates_and_cancel_without_mouse_events() {
++        let mut contacts = TouchContacts::default();
++        let at = |x| point(px(x), px(20.));
++        contacts.down(4, 1, at(10.), true);
++        contacts.down(5, 1, at(75.), true);
++        assert!(matches!(contacts.motion(4, at(13.), Modifiers::none()),
++            Some((1, PlatformInput::DirectTouch(e))) if e.id == 4 && e.phase == ContactPhase::Move && e.position == at(13.)));
++        let (_, events) = contacts.up(4, Some(at(18.)), Modifiers::none()).unwrap();
++        assert!(matches!(events.as_slice(), [PlatformInput::DirectTouch(e)]
++            if e.id == 4 && e.phase == ContactPhase::Up && e.position == at(18.)));
++        let cancelled: Vec<_> = contacts.cancel().collect();
++        assert!(
++            matches!(cancelled.as_slice(), [(1, PlatformInput::DirectTouch(e))]
++            if e.id == 5 && e.phase == ContactPhase::Cancel && e.position == at(75.))
++        );
++        assert!(contacts.up(5, None, Modifiers::none()).is_none());
++    }
++
++    #[test]
++    fn two_contacts_zoom_without_clicking_or_scrolling_on_release() {
++        let mut contacts = TouchContacts::default();
++        let at = |x| point(px(x), px(30.));
++        contacts.down(0, 1, at(10.), false);
++        contacts.down(1, 1, at(50.), false);
++        let Some((1, PlatformInput::Pinch(pinch))) = contacts.motion(1, at(70.), Modifiers::none())
++        else {
++            panic!()
++        };
++        assert_eq!(pinch.delta, 0.5);
++        assert_eq!(pinch.position, at(40.));
++        assert!(contacts.up(0, None, Modifiers::none()).is_none());
++        assert!(contacts.motion(1, at(71.), Modifiers::none()).is_none());
++        assert!(contacts.up(1, None, Modifiers::none()).is_none());
++        contacts.down(2, 1, at(10.), false);
++        contacts.down(3, 2, at(10.), false);
++        assert!(matches!(
++            contacts.up(2, None, Modifiers::none()),
++            Some((1, _))
++        ));
++        assert!(matches!(
++            contacts.motion(3, at(50.), Modifiers::none()),
++            Some((2, PlatformInput::ScrollWheel(_)))
++        ));
++    }
++}
+diff --git a/src/linux/wayland/client.rs b/src/linux/wayland/client.rs
+index 469eb44..1a8d9e5 100644
+--- a/src/linux/wayland/client.rs
++++ b/src/linux/wayland/client.rs
+@@ -34,7 +34,7 @@ use wayland_client::{
+     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
+     protocol::{
+         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+-        wl_shm_pool, wl_surface,
++        wl_shm_pool, wl_surface, wl_touch,
+     },
+ };
+ use wayland_protocols::wp::pointer_gestures::zv1::client::{
+@@ -75,10 +75,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
+ use xkbcommon::xkb::ffi::XKB_KEYMAP_FORMAT_TEXT_V1;
+ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
+ 
+-use super::{
+-    display::WaylandDisplay,
+-    window::{ImeInput, WaylandWindowStatePtr},
+-};
++use super::{display::WaylandDisplay, window::WaylandWindowStatePtr};
+ 
+ use crate::linux::{
+     DOUBLE_CLICK_INTERVAL, LinuxClient, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
+@@ -96,10 +93,10 @@ use crate::linux::{
+     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
+ };
+ use gpui::{
+-    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, DisplayId, ExternalDragPayload,
+-    FileDragPaths, FileDropEvent, ForegroundExecutor, KeyDownEvent, KeyUpEvent, Keystroke,
+-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+-    MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay, PlatformInput,
++    AnyWindowHandle, Bounds, Capslock, CompositionEdit, CursorStyle, DevicePixels, DisplayId,
++    ExternalDragPayload, FileDragPaths, FileDropEvent, ForegroundExecutor, KeyDownEvent, KeyUpEvent,
++    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent,
++    MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay, PlatformInput,
+     PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta, ScrollWheelEvent, SharedString,
+     Size, TouchPhase, WindowButtonLayout, WindowKind, WindowParams, point, profiler, px, size,
+ };
+@@ -312,6 +309,12 @@ pub struct Output {
+     pub subpixel: Option<wl_output::Subpixel>,
+ }
+ 
++#[derive(Default)]
++struct PendingIme {
++    preedit: Option<String>,
++    commit: Option<String>,
++}
++
+ pub(crate) struct WaylandClientState {
+     serial_tracker: SerialTracker,
+     globals: Globals,
+@@ -322,12 +325,14 @@ pub(crate) struct WaylandClientState {
+     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
+     pinch_scale: f32,
+     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
++    wl_touch: Option<wl_touch::WlTouch>,
++    contacts: super::super::touch::TouchContacts<ObjectId>,
+     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+     data_device: Option<wl_data_device::WlDataDevice>,
+     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
+     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+     pre_edit_text: Option<String>,
+-    ime_pre_edit: Option<String>,
++    pending_ime: PendingIme,
+     composing: bool,
+     last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
+     // Surface to Window mapping
+@@ -650,6 +655,7 @@ impl WaylandClientStatePtr {
+         let client = self.get_client();
+         let mut state = client.borrow_mut();
+         state.ime_enabled = Some(false);
++        state.pending_ime = PendingIme::default();
+         state.composing = false;
+         if let Some(text_input) = &state.text_input {
+             text_input.disable();
+@@ -992,6 +998,8 @@ impl WaylandClient {
+             wl_seat: seat,
+             wl_pointer: None,
+             wl_keyboard: None,
++            wl_touch: None,
++            contacts: Default::default(),
+             pinch_gesture: None,
+             pinch_scale: 1.0,
+             cursor_shape_device: None,
+@@ -999,7 +1007,7 @@ impl WaylandClient {
+             primary_selection,
+             text_input: None,
+             pre_edit_text: None,
+-            ime_pre_edit: None,
++            pending_ime: PendingIme::default(),
+             composing: false,
+             last_ime_cursor_rectangle: None,
+             outputs: HashMap::default(),
+@@ -1781,12 +1789,22 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
+         {
+             let client = state.get_client();
+             let mut state = client.borrow_mut();
++            if capabilities.contains(wl_seat::Capability::Touch) {
++                state.wl_touch.get_or_insert_with(|| seat.get_touch(qh, ()));
++            } else if let Some(touch) = state.wl_touch.take() {
++                if touch.version() >= 3 {
++                    touch.release();
++                }
++                drop(state);
++                cancel_touches(&client);
++                state = client.borrow_mut();
++            }
+             if capabilities.contains(wl_seat::Capability::Keyboard) {
+                 let keyboard = seat.get_keyboard(qh, ());
+ 
+                 if let Some(text_input) = state.text_input.take() {
+                     text_input.destroy();
+-                    state.ime_pre_edit = None;
++                    state.pending_ime = PendingIme::default();
+                     state.composing = false;
+                 }
+ 
+@@ -1831,6 +1849,81 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
+     }
+ }
+ 
++fn cancel_touches(client: &Rc<RefCell<WaylandClientState>>) {
++    let mut state = client.borrow_mut();
++    let canceled: Vec<_> = state.contacts.cancel().collect();
++    for (surface, input) in canceled {
++        if let Some(window) = get_window(&mut state, &surface) {
++            drop(state);
++            window.handle_input(input);
++            state = client.borrow_mut();
++        }
++    }
++}
++
++impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
++    fn event(
++        this: &mut Self,
++        _: &wl_touch::WlTouch,
++        event: wl_touch::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        let client = this.get_client();
++        let mut state = client.borrow_mut();
++        let modifiers = state.modifiers;
++        match event {
++            wl_touch::Event::Down {
++                surface, id, x, y, ..
++            } => {
++                let surface = surface.id();
++                let Some(window) = get_window(&mut state, &surface) else {
++                    return;
++                };
++                drop(state);
++                let position = point(px(x as f32), px(y as f32));
++                let claimed =
++                    window.dispatch_input(PlatformInput::DirectTouch(gpui::DirectTouchEvent {
++                        id: id as u32,
++                        position,
++                        phase: gpui::ContactPhase::Down,
++                    }));
++                client
++                    .borrow_mut()
++                    .contacts
++                    .down(id as u32, surface, position, claimed);
++            }
++            wl_touch::Event::Motion { id, x, y, .. } => {
++                if let Some((surface, input)) =
++                    state
++                        .contacts
++                        .motion(id as u32, point(px(x as f32), px(y as f32)), modifiers)
++                    && let Some(window) = get_window(&mut state, &surface)
++                {
++                    drop(state);
++                    window.handle_input(input);
++                }
++            }
++            wl_touch::Event::Up { id, .. } => {
++                if let Some((surface, inputs)) = state.contacts.up(id as u32, None, modifiers)
++                    && let Some(window) = get_window(&mut state, &surface)
++                {
++                    drop(state);
++                    for input in inputs {
++                        window.handle_input(input);
++                    }
++                }
++            }
++            wl_touch::Event::Cancel => {
++                drop(state);
++                cancel_touches(&client);
++            }
++            _ => {}
++        }
++    }
++}
++
+ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+     fn event(
+         this: &mut Self,
+@@ -1894,6 +1987,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+             wl_keyboard::Event::Leave { surface, .. } => {
+                 let keyboard_focused_window = get_window(&mut state, &surface.id());
+                 state.keyboard_focused_window = None;
++                state.pending_ime = PendingIme::default();
++                state.composing = false;
+                 state.enter_token.take();
+                 // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
+                 state.repeat.current_id += 1;
+@@ -1905,7 +2000,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+                     }
+                     state.pre_edit_text.take();
+                     drop(state);
+-                    window.handle_ime(ImeInput::DeleteText);
++                    window.handle_ime(CompositionEdit::Cancel);
+                     window.set_focused(false);
+                 }
+             }
+@@ -1973,7 +2068,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+                                     let pre_edit =
+                                         state.pre_edit_text.clone().unwrap_or(String::default());
+                                     drop(state);
+-                                    focused_window.handle_ime(ImeInput::SetMarkedText(pre_edit));
++                                    focused_window.handle_ime(CompositionEdit::preedit(&pre_edit));
+                                     state = client.borrow_mut();
+                                 }
+ 
+@@ -1990,11 +2085,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+                                     state.pre_edit_text = new_pre_edit.clone();
+                                     drop(state);
+                                     if let Some(pre_edit) = pre_edit {
+-                                        focused_window.handle_ime(ImeInput::InsertText(pre_edit));
++                                        focused_window.handle_ime(CompositionEdit::Commit(&pre_edit));
+                                     }
+                                     if let Some(current_key) = new_pre_edit {
+-                                        focused_window
+-                                            .handle_ime(ImeInput::SetMarkedText(current_key));
++                                        focused_window.handle_ime(CompositionEdit::preedit(&current_key));
+                                     }
+                                     compose.feed(keysym);
+                                     state = client.borrow_mut();
+@@ -2085,49 +2179,51 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
+                 drop(state);
+                 this.enable_ime();
+             }
+-            zwp_text_input_v3::Event::Leave { .. } => {
++            zwp_text_input_v3::Event::Leave { surface } => {
++                let window = get_window(&mut state, &surface.id());
+                 drop(state);
+                 this.disable_ime();
++                if let Some(window) = window {
++                    window.handle_ime(CompositionEdit::Cancel);
++                }
+             }
+-            zwp_text_input_v3::Event::CommitString { text } => {
+-                state.composing = false;
++            zwp_text_input_v3::Event::CommitString { text } => state.pending_ime.commit = text,
++            zwp_text_input_v3::Event::PreeditString { text, .. } => state.pending_ime.preedit = text,
++            zwp_text_input_v3::Event::Done { serial } => {
++                let last_serial = state.serial_tracker.get(SerialKind::InputMethod);
++                state.serial_tracker.update(SerialKind::InputMethod, serial);
++                let PendingIme { preedit, commit } = std::mem::take(&mut state.pending_ime);
+                 let Some(window) = state.keyboard_focused_window.clone() else {
+                     return;
+                 };
++                if state.ime_enabled == Some(false) {
++                    return;
++                }
++                let preedit = preedit.filter(|text| !text.is_empty());
++                let commit = commit.filter(|text| !text.is_empty());
++                let was_composing = std::mem::replace(&mut state.composing, preedit.is_some());
++                drop(state);
+ 
+-                if let Some(commit_text) = text {
+-                    drop(state);
+-                    // IBus Intercepts keys like `a`, `b`, but those keys are needed for vim mode.
+-                    // We should only send ASCII characters to Zed, otherwise a user could remap a letter like `か` or `相`.
+-                    if commit_text.len() == 1 {
++                // Wayland delivers a batch: commit the old composition before displaying a new one.
++                let has_commit = commit.is_some();
++                if let Some(text) = commit {
++                    if !was_composing && text.len() == 1 {
++                        // IBus can route an ordinary ASCII keystroke through the IME.
+                         window.handle_input(PlatformInput::KeyDown(KeyDownEvent {
+                             keystroke: Keystroke {
+                                 modifiers: Modifiers::default(),
+-                                key: commit_text.clone(),
+-                                key_char: Some(commit_text),
++                                key: text.clone(),
++                                key_char: Some(text),
+                             },
+                             is_held: false,
+                             prefer_character_input: false,
+                         }));
+                     } else {
+-                        window.handle_ime(ImeInput::InsertText(commit_text));
++                        window.handle_ime(CompositionEdit::Commit(&text));
+                     }
+                 }
+-            }
+-            zwp_text_input_v3::Event::PreeditString { text, .. } => {
+-                state.composing = true;
+-                state.ime_pre_edit = text;
+-            }
+-            zwp_text_input_v3::Event::Done { serial } => {
+-                let last_serial = state.serial_tracker.get(SerialKind::InputMethod);
+-                state.serial_tracker.update(SerialKind::InputMethod, serial);
+-                let Some(window) = state.keyboard_focused_window.clone() else {
+-                    return;
+-                };
+-
+-                if let Some(text) = state.ime_pre_edit.take() {
+-                    drop(state);
+-                    window.handle_ime(ImeInput::SetMarkedText(text));
++                if let Some(text) = preedit {
++                    window.handle_ime(CompositionEdit::preedit(&text));
+                     if let Some(area) = window.get_ime_area() {
+                         let mut state = client.borrow_mut();
+                         set_ime_cursor_rectangle_after_done(
+@@ -2137,10 +2233,8 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
+                             last_serial.as_raw() == serial,
+                         );
+                     }
+-                } else {
+-                    state.composing = false;
+-                    drop(state);
+-                    window.handle_ime(ImeInput::DeleteText);
++                } else if !has_commit {
++                    window.handle_ime(CompositionEdit::Cancel);
+                 }
+             }
+             _ => {}
+@@ -2318,15 +2412,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+                                 drop(state);
+                                 // text_input_v3 don't have something like a reset function
+                                 this.disable_ime();
++                                window.handle_ime(CompositionEdit::Cancel);
+                                 this.enable_ime();
+-                                window.handle_ime(ImeInput::UnmarkText);
+                                 state = client.borrow_mut();
+                             } else if let (Some(text), Some(compose)) =
+                                 (state.pre_edit_text.take(), state.compose_state.as_mut())
+                             {
+                                 compose.reset();
+                                 drop(state);
+-                                window.handle_ime(ImeInput::InsertText(text));
++                                window.handle_ime(CompositionEdit::Commit(&text));
+                                 state = client.borrow_mut();
+                             }
+                         }
+@@ -2565,7 +2659,11 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
+             zwp_pointer_gesture_pinch_v1::Event::Update { time: _, scale, .. } => {
+                 let new_absolute_scale = scale as f32;
+                 let previous_scale = state.pinch_scale;
+-                let zoom_delta = new_absolute_scale - previous_scale;
++                let zoom_delta = if previous_scale > 0.0 {
++                    new_absolute_scale / previous_scale - 1.0
++                } else {
++                    0.0
++                };
+                 state.pinch_scale = new_absolute_scale;
+ 
+                 let input = PlatformInput::Pinch(PinchEvent {
+diff --git a/src/linux/wayland/window.rs b/src/linux/wayland/window.rs
+index a66547a..223528f 100644
+--- a/src/linux/wayland/window.rs
++++ b/src/linux/wayland/window.rs
+@@ -33,8 +33,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
+ use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
+ use crate::linux::{Globals, Output, WaylandClientStatePtr, get_window};
+ use gpui::{
+-    AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, ExternalDragPayload, GpuSpecs,
+-    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
++    AnyWindowHandle, Bounds, Capslock, CompositionEdit, Decorations, DevicePixels,
++    ExternalDragPayload, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
++    PlatformInputHandler,
+     PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size,
+     Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+     WindowControls, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+@@ -747,12 +748,6 @@ enum FrameLoop {
+ }
+ 
+ pub(crate) struct WaylandWindow(pub WaylandWindowStatePtr);
+-pub enum ImeInput {
+-    InsertText(String),
+-    SetMarkedText(String),
+-    UnmarkText,
+-    DeleteText,
+-}
+ 
+ impl Drop for WaylandWindow {
+     fn drop(&mut self) {
+@@ -1430,29 +1425,13 @@ impl WaylandWindowStatePtr {
+         }
+     }
+ 
+-    pub fn handle_ime(&self, ime: ImeInput) {
++    pub fn handle_ime(&self, edit: CompositionEdit<'_>) {
+         if self.is_blocked() {
+             return;
+         }
+-        let mut state = self.state.borrow_mut();
+-        if let Some(mut input_handler) = state.input_handler.take() {
+-            drop(state);
+-            match ime {
+-                ImeInput::InsertText(text) => {
+-                    input_handler.replace_text_in_range(None, &text);
+-                }
+-                ImeInput::SetMarkedText(text) => {
+-                    input_handler.replace_and_mark_text_in_range(None, &text, None);
+-                }
+-                ImeInput::UnmarkText => {
+-                    input_handler.unmark_text();
+-                }
+-                ImeInput::DeleteText => {
+-                    if let Some(marked) = input_handler.marked_text_range() {
+-                        input_handler.replace_text_in_range(Some(marked), "");
+-                    }
+-                }
+-            }
++        let input_handler = self.state.borrow_mut().input_handler.take();
++        if let Some(mut input_handler) = input_handler {
++            input_handler.apply_composition(edit);
+             self.state.borrow_mut().input_handler = Some(input_handler);
+         }
+     }
+@@ -1531,17 +1510,20 @@ impl WaylandWindowStatePtr {
+         }
+     }
+ 
+-    pub fn handle_input(&self, input: PlatformInput) {
++    pub(super) fn dispatch_input(&self, input: PlatformInput) -> bool {
+         if self.is_blocked() {
+-            return;
++            return true;
+         }
+         let callback = self.callbacks.borrow_mut().input.take();
+-        if let Some(mut fun) = callback {
+-            let result = fun(input.clone());
+-            self.callbacks.borrow_mut().input = Some(fun);
+-            if !result.propagate {
+-                return;
+-            }
++        let Some(mut callback) = callback else { return false };
++        let result = callback(input);
++        self.callbacks.borrow_mut().input = Some(callback);
++        !result.propagate
++    }
++
++    pub fn handle_input(&self, input: PlatformInput) {
++        if self.dispatch_input(input.clone()) {
++            return;
+         }
+         if let PlatformInput::KeyDown(event) = input
+             && event.keystroke.modifiers.is_subset_of(&Modifiers::shift())
+@@ -1803,6 +1785,17 @@ impl PlatformWindow for WaylandWindow {
+         }
+     }
+ 
++    fn activate_from_launcher(&self, token: &str) {
++        if !token.is_empty() {
++            let state = self.borrow();
++            if let Some(activation) = &state.globals.activation {
++                activation.activate(token.to_owned(), &state.surface);
++                return;
++            }
++        }
++        self.activate();
++    }
++
+     fn request_attention(&self) {}
+ 
+     fn is_active(&self) -> bool {
+diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
+index 3ab9a6e..8ff4e51 100644
+--- a/src/linux/x11/client.rs
++++ b/src/linux/x11/client.rs
+@@ -60,8 +60,8 @@ use crate::linux::{
+ use crate::linux::{LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_xinput_info};
+ 
+ use gpui::{
+-    AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, DisplayId, FileDropEvent, Keystroke,
+-    Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay, PlatformInput,
++    AnyWindowHandle, Bounds, ClipboardItem, CompositionEdit, CursorStyle, DisplayId, FileDropEvent,
++    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay, PlatformInput,
+     PlatformKeyboardLayout, PlatformWindow, Point, RequestFrameOptions, ScrollDelta, Size,
+     TouchPhase, WindowButtonLayout, WindowParams, WindowVisibility, point, px,
+ };
+@@ -161,6 +161,7 @@ pub struct Xdnd {
+ 
+ #[derive(Debug)]
+ struct PointerDeviceState {
++    direct_touch: bool,
+     horizontal: ScrollAxisState,
+     vertical: ScrollAxisState,
+ }
+@@ -226,6 +227,8 @@ pub struct X11ClientState {
+     pub(crate) cursor_hidden_window: Option<xproto::Window>,
+ 
+     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
++    contacts: super::super::touch::TouchContacts<(xproto::Window, xinput::DeviceId)>,
++    touch_supported: bool,
+ 
+     pub(crate) supports_xinput_gestures: bool,
+ 
+@@ -571,6 +574,8 @@ impl X11Client {
+             invisible_cursor_cache: None,
+ 
+             pointer_device_states,
++            contacts: Default::default(),
++            touch_supported: (xinput_version.major_version, xinput_version.minor_version) >= (2, 2),
+ 
+             supports_xinput_gestures,
+ 
+@@ -1000,7 +1005,6 @@ impl X11Client {
+             }
+             Event::FocusOut(event) => {
+                 let window = self.get_window(event.event)?;
+-                window.set_active(false);
+                 let mut state = self.0.borrow_mut();
+                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
+                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
+@@ -1012,7 +1016,8 @@ impl X11Client {
+                 state.restore_cursor_after_hide();
+                 drop(state);
+                 self.reset_ime();
+-                window.handle_ime_delete();
++                window.handle_ime(CompositionEdit::Cancel);
++                window.set_active(false);
+             }
+             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
+                 let mut state = self.0.borrow_mut();
+@@ -1108,17 +1113,17 @@ impl X11Client {
+                                 let pre_edit =
+                                     state.pre_edit_text.clone().unwrap_or(String::default());
+                                 drop(state);
+-                                window.handle_ime_preedit(pre_edit);
++                                window.handle_ime(CompositionEdit::preedit(&pre_edit));
+                                 state = self.0.borrow_mut();
+                             }
+                             xkbc::Status::Cancelled => {
+                                 let pre_edit = state.pre_edit_text.take();
+                                 drop(state);
+                                 if let Some(pre_edit) = pre_edit {
+-                                    window.handle_ime_commit(pre_edit);
++                                    window.handle_ime(CompositionEdit::Commit(&pre_edit));
+                                 }
+                                 if let Some(current_key) = keystroke_underlying_dead_key(keysym) {
+-                                    window.handle_ime_preedit(current_key);
++                                    window.handle_ime(CompositionEdit::preedit(&current_key));
+                                 }
+                                 state = self.0.borrow_mut();
+                                 compose_state.feed(keysym);
+@@ -1158,6 +1163,45 @@ impl X11Client {
+                 drop(state);
+                 window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
+             }
++            Event::XinputTouchBegin(event) => {
++                let state = self.0.borrow();
++                if !state.pointer_device_states.get(&event.sourceid).is_some_and(|d| d.direct_touch) {
++                    return None;
++                }
++                let position = point(event.event_x, event.event_y)
++                    .map(|v| px(v as f32 / 65536. / state.scale_factor));
++                drop(state);
++                let window = self.get_window(event.event)?;
++                let claimed = window.dispatch_input(PlatformInput::DirectTouch(gpui::DirectTouchEvent {
++                    id: event.detail,
++                    position,
++                    phase: gpui::ContactPhase::Down,
++                }));
++                self.0.borrow_mut().contacts.down(
++                    event.detail, (event.event, event.sourceid), position, claimed,
++                );
++            }
++            Event::XinputTouchUpdate(event) => {
++                let mut state = self.0.borrow_mut();
++                let position = point(event.event_x, event.event_y)
++                    .map(|v| px(v as f32 / 65536. / state.scale_factor));
++                let ((id, _), input) = state.contacts.motion(
++                    event.detail, position, modifiers_from_xinput_info(event.mods),
++                )?;
++                drop(state);
++                self.get_window(id)?.handle_input(input);
++            }
++            Event::XinputTouchEnd(event) => {
++                let scale = self.0.borrow().scale_factor;
++                let end = point(event.event_x, event.event_y).map(|v| px(v as f32 / 65536. / scale));
++                let ((id, _), inputs) = self.0.borrow_mut().contacts.up(
++                    event.detail, Some(end), modifiers_from_xinput_info(event.mods),
++                )?;
++                let window = self.get_window(id)?;
++                for input in inputs {
++                    window.handle_input(input);
++                }
++            }
+             Event::XinputButtonPress(event) => {
+                 let window = self.get_window(event.event)?;
+                 let mut state = self.0.borrow_mut();
+@@ -1173,14 +1217,14 @@ impl X11Client {
+                 if state.composing && state.ximc.is_some() {
+                     drop(state);
+                     self.reset_ime();
+-                    window.handle_ime_unmark();
++                    window.handle_ime(CompositionEdit::Cancel);
+                     state = self.0.borrow_mut();
+                 } else if let Some(text) = state.pre_edit_text.take() {
+                     if let Some(compose_state) = state.compose_state.as_mut() {
+                         compose_state.reset();
+                     }
+                     drop(state);
+-                    window.handle_ime_commit(text);
++                    window.handle_ime(CompositionEdit::Commit(&text));
+                     state = self.0.borrow_mut();
+                 }
+                 match button_or_scroll_from_event_detail(event.detail) {
+@@ -1403,7 +1447,11 @@ impl X11Client {
+                 // scale is in FP16.16 format: divide by 65536 to get the float value
+                 let new_absolute_scale = event.scale as f32 / 65536.0;
+                 let previous_scale = state.pinch_scale;
+-                let zoom_delta = new_absolute_scale - previous_scale;
++                let zoom_delta = if previous_scale > 0.0 {
++                    new_absolute_scale / previous_scale - 1.0
++                } else {
++                    0.0
++                };
+                 state.pinch_scale = new_absolute_scale;
+                 drop(state);
+                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
+@@ -1448,6 +1496,17 @@ impl X11Client {
+             XimCallbackEvent::XimPreeditEvent(window, text) => {
+                 self.xim_handle_preedit(window, text);
+             }
++            XimCallbackEvent::XimPreeditDone(window) => {
++                let mut state = self.0.borrow_mut();
++                if state.keyboard_focused_window != Some(window) {
++                    return;
++                }
++                state.composing = false;
++                drop(state);
++                if let Some(window) = self.get_window(window) {
++                    window.handle_ime(CompositionEdit::Cancel);
++                }
++            }
+         };
+     }
+ 
+@@ -1490,7 +1549,7 @@ impl X11Client {
+         let mut state = self.0.borrow_mut();
+         state.composing = false;
+         drop(state);
+-        window.handle_ime_commit(text);
++        window.handle_ime(CompositionEdit::Commit(&text));
+         Some(())
+     }
+ 
+@@ -1504,7 +1563,7 @@ impl X11Client {
+         let (mut ximc, xim_handler) = state.take_xim()?;
+         state.composing = !text.is_empty();
+         drop(state);
+-        window.handle_ime_preedit(text);
++        window.handle_ime(CompositionEdit::preedit(&text));
+ 
+         if let Some(scaled_area) = window.get_ime_area() {
+             let ic_attributes = ximc
+@@ -1653,6 +1712,7 @@ impl LinuxClient for X11Client {
+             params,
+             &xcb_connection,
+             client_side_decorations_supported,
++            state.touch_supported,
+             x_root_index,
+             x_window,
+             &atoms,
+@@ -2435,12 +2495,18 @@ fn current_pointer_device_states(
+                     .iter()
+                     .find(|data| data.scroll_type == xinput::ScrollType::VERTICAL)
+                     .map(|data| scroll_data_to_axis_state(data, old_vertical));
+-                if horizontal.is_none() && vertical.is_none() {
++                let direct_touch = info
++                    .classes
++                    .iter()
++                    .filter_map(|c| c.data.as_touch())
++                    .any(|t| t.mode == xinput::TouchMode::DIRECT);
++                if !direct_touch && horizontal.is_none() && vertical.is_none() {
+                     None
+                 } else {
+                     Some((
+                         info.deviceid,
+                         PointerDeviceState {
++                            direct_touch,
+                             horizontal: horizontal.unwrap_or_else(Default::default),
+                             vertical: vertical.unwrap_or_else(Default::default),
+                         },
+diff --git a/src/linux/x11/window.rs b/src/linux/x11/window.rs
+index 56b3d8a..8949386 100644
+--- a/src/linux/x11/window.rs
++++ b/src/linux/x11/window.rs
+@@ -3,8 +3,9 @@ use x11rb::connection::RequestConnection;
+ 
+ use crate::linux::X11ClientStatePtr;
+ use gpui::{
+-    AnyWindowHandle, Bounds, Decorations, DevicePixels, ForegroundExecutor, GpuSpecs, Modifiers,
+-    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
++    AnyWindowHandle, Bounds, CompositionEdit, Decorations, DevicePixels, ForegroundExecutor,
++    GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
++    PlatformWindow,
+     Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size,
+     Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+     WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
+@@ -457,6 +458,7 @@ impl X11WindowState {
+         params: WindowParams,
+         xcb: &Rc<XCBConnection>,
+         client_side_decorations_supported: bool,
++        touch_supported: bool,
+         x_main_screen_index: usize,
+         x_window: xproto::Window,
+         atoms: &XcbAtoms,
+@@ -713,6 +715,11 @@ impl X11WindowState {
+                 | xinput::XIEventMask::BUTTON_RELEASE
+                 | xinput::XIEventMask::ENTER
+                 | xinput::XIEventMask::LEAVE;
++            if touch_supported {
++                xi_event_mask |= xinput::XIEventMask::TOUCH_BEGIN
++                    | xinput::XIEventMask::TOUCH_UPDATE
++                    | xinput::XIEventMask::TOUCH_END;
++            }
+             if supports_xinput_gestures {
+                 // x11rb 0.13 doesn't define XIEventMask constants for gesture
+                 // events, so we construct them from the event opcodes (each
+@@ -918,6 +925,26 @@ enum WmHintPropertyState {
+ }
+ 
+ impl X11Window {
++    fn request_activation(&self, source: u32, timestamp: u32) {
++        let data = [source, timestamp, 0, 0, 0];
++        let message = xproto::ClientMessageEvent::new(
++            32,
++            self.0.x_window,
++            self.0.state.borrow().atoms._NET_ACTIVE_WINDOW,
++            data,
++        );
++        self.0
++            .xcb
++            .send_event(
++                false,
++                self.0.state.borrow().x_root_window,
++                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
++                message,
++            )
++            .log_err();
++        xcb_flush(&self.0.xcb);
++    }
++
+     pub fn new(
+         handle: AnyWindowHandle,
+         client: X11ClientStatePtr,
+@@ -927,6 +954,7 @@ impl X11Window {
+         params: WindowParams,
+         xcb: &Rc<XCBConnection>,
+         client_side_decorations_supported: bool,
++        touch_supported: bool,
+         x_main_screen_index: usize,
+         x_window: xproto::Window,
+         atoms: &XcbAtoms,
+@@ -946,6 +974,7 @@ impl X11Window {
+                 params,
+                 xcb,
+                 client_side_decorations_supported,
++                touch_supported,
+                 x_main_screen_index,
+                 x_window,
+                 atoms,
+@@ -1189,17 +1218,20 @@ impl X11WindowStatePtr {
+         }
+     }
+ 
+-    pub fn handle_input(&self, input: PlatformInput) {
++    pub(super) fn dispatch_input(&self, input: PlatformInput) -> bool {
+         if self.is_blocked() {
+-            return;
++            return true;
+         }
+         let callback = self.callbacks.borrow_mut().input.take();
+-        if let Some(mut fun) = callback {
+-            let result = fun(input.clone());
+-            self.callbacks.borrow_mut().input = Some(fun);
+-            if !result.propagate {
+-                return;
+-            }
++        let Some(mut callback) = callback else { return false };
++        let result = callback(input);
++        self.callbacks.borrow_mut().input = Some(callback);
++        !result.propagate
++    }
++
++    pub fn handle_input(&self, input: PlatformInput) {
++        if self.dispatch_input(input.clone()) {
++            return;
+         }
+         if let PlatformInput::KeyDown(event) = input {
+             // only allow shift modifier when inserting text
+@@ -1217,57 +1249,14 @@ impl X11WindowStatePtr {
+         }
+     }
+ 
+-    pub fn handle_ime_commit(&self, text: String) {
+-        if self.is_blocked() {
+-            return;
+-        }
+-        let mut state = self.state.borrow_mut();
+-        if let Some(mut input_handler) = state.input_handler.take() {
+-            drop(state);
+-            input_handler.replace_text_in_range(None, &text);
+-            let mut state = self.state.borrow_mut();
+-            state.input_handler = Some(input_handler);
+-        }
+-    }
+-
+-    pub fn handle_ime_preedit(&self, text: String) {
+-        if self.is_blocked() {
+-            return;
+-        }
+-        let mut state = self.state.borrow_mut();
+-        if let Some(mut input_handler) = state.input_handler.take() {
+-            drop(state);
+-            input_handler.replace_and_mark_text_in_range(None, &text, None);
+-            let mut state = self.state.borrow_mut();
+-            state.input_handler = Some(input_handler);
+-        }
+-    }
+-
+-    pub fn handle_ime_unmark(&self) {
++    pub fn handle_ime(&self, edit: CompositionEdit<'_>) {
+         if self.is_blocked() {
+             return;
+         }
+-        let mut state = self.state.borrow_mut();
+-        if let Some(mut input_handler) = state.input_handler.take() {
+-            drop(state);
+-            input_handler.unmark_text();
+-            let mut state = self.state.borrow_mut();
+-            state.input_handler = Some(input_handler);
+-        }
+-    }
+-
+-    pub fn handle_ime_delete(&self) {
+-        if self.is_blocked() {
+-            return;
+-        }
+-        let mut state = self.state.borrow_mut();
+-        if let Some(mut input_handler) = state.input_handler.take() {
+-            drop(state);
+-            if let Some(marked) = input_handler.marked_text_range() {
+-                input_handler.replace_text_in_range(Some(marked), "");
+-            }
+-            let mut state = self.state.borrow_mut();
+-            state.input_handler = Some(input_handler);
++        let input_handler = self.state.borrow_mut().input_handler.take();
++        if let Some(mut input_handler) = input_handler {
++            input_handler.apply_composition(edit);
++            self.state.borrow_mut().input_handler = Some(input_handler);
+         }
+     }
+ 
+@@ -1523,23 +1512,14 @@ impl PlatformWindow for X11Window {
+     }
+ 
+     fn activate(&self) {
+-        let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
+-        let message = xproto::ClientMessageEvent::new(
+-            32,
+-            self.0.x_window,
+-            self.0.state.borrow().atoms._NET_ACTIVE_WINDOW,
+-            data,
+-        );
+-        self.0
+-            .xcb
+-            .send_event(
+-                false,
+-                self.0.state.borrow().x_root_window,
+-                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+-                message,
+-            )
+-            .log_err();
+-        xcb_flush(&self.0.xcb);
++        self.request_activation(1, xproto::Time::CURRENT_TIME.into());
++    }
++
++    fn activate_from_launcher(&self, startup_id: &str) {
++        let timestamp = startup_id.rsplit_once("_TIME")
++            .and_then(|(_, time)| time.parse().ok())
++            .unwrap_or_else(|| xproto::Time::CURRENT_TIME.into());
++        self.request_activation(2, timestamp);
+     }
+ 
+     fn request_attention(&self) {
+diff --git a/src/linux/x11/xim_handler.rs b/src/linux/x11/xim_handler.rs
+index 82b7c96..29e7381 100644
+--- a/src/linux/x11/xim_handler.rs
++++ b/src/linux/x11/xim_handler.rs
+@@ -6,6 +6,7 @@ use xim::{AHashMap, AttributeName, Client, ClientError, ClientHandler, InputStyl
+ pub enum XimCallbackEvent {
+     XimXEvent(x11rb::protocol::Event),
+     XimPreeditEvent(xproto::Window, String),
++    XimPreeditDone(xproto::Window),
+     XimCommitEvent(xproto::Window, String),
+ }
+ 
+@@ -105,6 +106,16 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler
+         client.disconnect()
+     }
+ 
++    fn handle_preedit_done(
++        &mut self,
++        _client: &mut C,
++        _input_method_id: u16,
++        _input_context_id: u16,
++    ) -> Result<(), ClientError> {
++        self.last_callback_event = Some(XimCallbackEvent::XimPreeditDone(self.window));
++        Ok(())
++    }
++
+     fn handle_preedit_draw(
+         &mut self,
+         _client: &mut C,

@@ -132,6 +132,8 @@ impl Servers {
 pub(super) struct ClientGuard {
     pub(super) client: Client,
     relay: Option<Socket>,
+    pub(super) local: Option<SocketAddr>,
+    pub(super) server: SocketAddr,
 }
 impl Drop for ClientGuard {
     fn drop(&mut self) {
@@ -149,7 +151,7 @@ impl Drop for ClientGuard {
 pub(super) struct Allocation {
     pub endpoint: TurnEndpoint,
     pub socket: Socket,
-    _client: ClientGuard,
+    pub(super) client: ClientGuard,
     pub interface: InterfaceWatch,
     expires_at: i64,
 }
@@ -263,7 +265,7 @@ impl Servers {
         Ok(Allocation {
             endpoint: ep.clone(),
             socket,
-            _client: client,
+            client,
             interface,
             expires_at: login.expires_at,
         })
@@ -284,6 +286,8 @@ impl Servers {
             (Arc::new(Framed::new(stream, local, remote)), remote)
         };
         let client = ClientGuard {
+            local: carrier.local_addr().ok(),
+            server: remote,
             client: Client::new(ClientConfig {
                 stun_serv_addr: remote.to_string(),
                 turn_serv_addr: remote.to_string(),

@@ -16,9 +16,9 @@ import time
 import zipfile
 
 
-ROOT_FILES = {".dockerignore", ".gitignore", "Cargo.toml", "Cargo.lock", "Dockerfile", "README.md", "compose.yaml"}
+ROOT_FILES = {".dockerignore", ".gitattributes", ".gitignore", "Cargo.toml", "Cargo.lock", "Dockerfile", "README.md", "compose.yaml"}
 SOURCE_DIRS = {"apps", "compat", "crates", "docs", "examples", "packaging", "scripts"}
-EXCLUDED_DIRS = {".git", "target", "__pycache__"}
+EXCLUDED_DIRS = {".git", ".sources", "target", "__pycache__"}
 # The command is constant. Paths and source bytes travel inside the zipapp on stdin.
 RECEIVE_COMMAND = (
     'python -c "import pathlib,shutil,subprocess,sys,tempfile; '

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -97,6 +98,7 @@ def main():
     platform = sdk / "platforms/android-35/android.jar"
     OUT.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("CARGO_TARGET_DIR", str(OUT / "cargo"))
+    run(sys.executable, APP.parents[1] / "compat/prepare.py")
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--format-version=1", "--filter-platform", TARGET], cwd=APP))
     crates = {p["name"]: p for p in metadata["packages"]}

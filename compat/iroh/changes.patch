@@ -1,0 +1,1686 @@
+Base: iroh 1.4.1 e3689cab508af9bcef7816c1201b403595ec6aa20e7d15e1f9683bb4be4a5b17
+
+diff --git a/src/endpoint.rs b/src/endpoint.rs
+index 4a0452e..5a2f1d3 100644
+--- a/src/endpoint.rs
++++ b/src/endpoint.rs
+@@ -47,6 +47,21 @@ pub mod transports {
+     };
+ }
+ 
++/// Outcome of requesting one QUIC path probe on a specific connection.
++#[derive(derive_more::Debug)]
++pub enum PathProbe {
++    /// The remote actor or connection is gone.
++    Retired,
++    /// The request was applied to an existing path or preference.
++    Accepted,
++    /// Only the remote QUIC client can open this path.
++    WaitingForPeer,
++    /// The client is validating this path. Await to obtain its QUIC result.
++    Opening(#[debug(skip)] noq::OpenPath),
++    /// The transport could not issue the request.
++    Failed(String),
++}
++
+ use self::hooks::EndpointHooksList;
+ pub use super::socket::{
+     BindError, DirectAddr, DirectAddrType,
+@@ -138,6 +153,8 @@ pub struct Builder {
+     /// Default address filter applied to all address lookup services added via
+     /// [`Builder::address_lookup`].
+     addr_filter: Option<AddrFilter>,
++    #[cfg(not(wasm_browser))]
++    relay_interface: iroh_relay::client::InterfaceWatch,
+     proxy_url: Option<Url>,
+     ca_tls_config: Option<CaTlsConfig>,
+     #[cfg(not(wasm_browser))]
+@@ -206,6 +223,8 @@ impl Builder {
+             address_lookup: Default::default(),
+             address_lookup_user_data: Default::default(),
+             addr_filter: None,
++            #[cfg(not(wasm_browser))]
++            relay_interface: Default::default(),
+             proxy_url: None,
+             ca_tls_config: None,
+             #[cfg(not(wasm_browser))]
+@@ -272,6 +291,8 @@ impl Builder {
+             transports: self.transports,
+             secret_key,
+             address_lookup_user_data: self.address_lookup_user_data,
++            #[cfg(not(wasm_browser))]
++            relay_interface: self.relay_interface,
+             proxy_url: self.proxy_url,
+             #[cfg(not(wasm_browser))]
+             dns_resolver,
+@@ -695,6 +716,13 @@ impl Builder {
+         self
+     }
+ 
++    /// Choose the outbound interface and DNS resolver for native relay connections.
++    #[cfg(not(wasm_browser))]
++    pub fn relay_interface(mut self, interface: iroh_relay::client::InterfaceWatch) -> Self {
++        self.relay_interface = interface;
++        self
++    }
++
+     /// Sets an explicit proxy url to proxy all HTTP(S) traffic through.
+     pub fn proxy_url(mut self, url: Url) -> Self {
+         self.proxy_url.replace(url);
+@@ -1006,6 +1034,11 @@ impl Endpoint {
+         self.inner.insert_relay(relay, config).await
+     }
+ 
++    /// Try authenticated connections to configured relays if latency probes found no home.
++    pub async fn try_home_relays(&self) {
++        self.inner.try_home_relays().await;
++    }
++
+     /// Removes the configuration from the [`RelayMap`] for the provided [`RelayUrl`].
+     ///
+     /// Returns any existing configuration if it exists. Will also return `None` if the endpoint is closed.
+@@ -1016,6 +1049,21 @@ impl Endpoint {
+         self.inner.remove_relay(relay).await
+     }
+ 
++    /// Watches the same native interface and routing changes as the QUIC endpoint.
++    #[cfg(not(wasm_browser))]
++    pub fn watch_network_interfaces(
++        &self,
++    ) -> impl Watcher<Value = netwatch::netmon::State> + use<> {
++        self.inner.interfaces.clone()
++    }
++
++    /// Chooses the local source for new IPv4 UDP paths on a wildcard socket.
++    /// Existing paths with an explicit source retain it. None restores OS routing.
++    #[cfg(not(wasm_browser))]
++    pub async fn set_ipv4_source(&self, source: Option<std::net::Ipv4Addr>) {
++        self.inner.set_ipv4_source(source).await;
++    }
++
+     /// Adds an external address on which this endpoint is directly reachable.
+     ///
+     /// This address will be advertised to peers together with any discovered external addresses
+@@ -1654,6 +1702,45 @@ impl Endpoint {
+         self.inner.remote_info(endpoint_id).await
+     }
+ 
++    /// Supply newly discovered addresses to a dial already in progress.
++    pub async fn add_remote_hints(&self, addr: EndpointAddr) {
++        let _ = self.inner.resolve_remote(addr).await;
++    }
++
++    /// Open the ordinary authenticated connection to an additional relay for a
++    /// peer path check. An unused connection expires under the usual idle timer.
++    pub async fn connect_path_relay(&self, relay: RelayUrl) {
++        self.inner.connect_path_relay(relay).await;
++    }
++
++    /// Prefer a remote transport address on just this connection. Other connections keep
++    /// their usual path policy. The client opens the path and QUIC validates it before
++    /// it appears as selected in the connection's path watcher.
++    pub async fn prefer_connection_path(
++        &self,
++        connection: &Connection,
++        address: TransportAddr,
++    ) -> bool {
++        !matches!(self.inner.request_connection_path(connection.remote_id(), connection.stable_id(), address, true).await, PathProbe::Retired)
++    }
++
++    /// Validate an additional candidate on this connection without pinning the selected path.
++    /// The QUIC client opens a missing path. For an open path either side sends a ping
++    /// and re-evaluates current measurements with its normal selector.
++    pub async fn probe_connection_path(&self, connection: &Connection, address: TransportAddr) -> bool {
++        !matches!(self.probe_connection_path_detailed(connection, address).await, PathProbe::Retired)
++    }
++
++    /// Probe a candidate and expose immediate errors and the asynchronous validation result.
++    pub async fn probe_connection_path_detailed(&self, connection: &Connection, address: TransportAddr) -> PathProbe {
++        self.inner.request_connection_path(connection.remote_id(), connection.stable_id(), address, false).await
++    }
++
++    /// Retire an expired private transport address on the peer's primary and auxiliary connections.
++    pub async fn withdraw_remote_path(&self, peer: EndpointId, address: TransportAddr) {
++        self.inner.withdraw_remote_path(peer, address).await;
++    }
++
+     // # Methods for less common state updates.
+ 
+     /// Notifies the system of potential network changes.
+diff --git a/src/net_report.rs b/src/net_report.rs
+index 2646f14..e0ca8ef 100644
+--- a/src/net_report.rs
++++ b/src/net_report.rs
+@@ -86,6 +86,9 @@ enum QadProbeError {
+ #[derive(Debug, Clone)]
+ #[non_exhaustive]
+ pub struct NetReportConfig {
++    /// Optional UDP observation servers. These use the endpoint's QUIC socket.
++    /// Only URLs in the separate data relay map are eligible to become home.
++    pub qad_servers: Option<RelayMap>,
+     /// Run HTTPS latency probes against relay servers.
+     ///
+     /// HTTPS latency probes perform an empty HTTPS GET request to each configured
+@@ -114,6 +117,7 @@ impl NetReportConfig {
+     /// Creates a minimal configuration that disables all optional probes and checks.
+     pub fn minimal() -> Self {
+         Self {
++            qad_servers: None,
+             https_probes: false,
+             captive_portal_check: false,
+         }
+@@ -123,6 +127,7 @@ impl NetReportConfig {
+ impl Default for NetReportConfig {
+     fn default() -> Self {
+         Self {
++            qad_servers: None,
+             https_probes: true,
+             captive_portal_check: true,
+         }
+@@ -141,6 +146,8 @@ pub(crate) struct Client {
+     probes: BTreeSet<Probe>,
+     relay_map: RelayMap,
+     #[cfg(not(wasm_browser))]
++    qad_servers: Option<RelayMap>,
++    #[cfg(not(wasm_browser))]
+     qad_conns: QadConns,
+     #[cfg(not(wasm_browser))]
+     tls_config: rustls::ClientConfig,
+@@ -283,6 +290,8 @@ impl Client {
+             probes,
+             relay_map,
+             #[cfg(not(wasm_browser))]
++            qad_servers: opts.user_config.qad_servers,
++            #[cfg(not(wasm_browser))]
+             qad_conns: QadConns::default(),
+             #[cfg(not(wasm_browser))]
+             tls_config: opts.tls_config,
+@@ -475,16 +484,21 @@ impl Client {
+ 
+         let v4_report = self.qad_conns.current_v4();
+         let v6_report = self.qad_conns.current_v6();
+-        let needs_v4_probe = v4_report.is_none();
+-        let needs_v6_probe = v6_report.is_some() != if_state.have_v6;
++        let independent = self.qad_servers.is_some();
++        let needs_v4_probe = v4_report.is_none() || independent;
++        let needs_v6_probe = v6_report.is_some() != if_state.have_v6 || independent;
+ 
+         let mut reports = Vec::new();
+ 
+-        if let Some(report) = v4_report {
+-            reports.push(report);
++        let mut v4_destinations = std::collections::BTreeSet::new();
++        let mut v6_destinations = std::collections::BTreeSet::new();
++        if let Some(ProbeReport::QadIpv4(r)) = v4_report {
++            v4_destinations.insert(r.observer_ip);
++            reports.push(ProbeReport::QadIpv4(r));
+         }
+-        if let Some(report) = v6_report {
+-            reports.push(report);
++        if let Some(ProbeReport::QadIpv6(r)) = v6_report {
++            v6_destinations.insert(r.observer_ip);
++            reports.push(ProbeReport::QadIpv6(r));
+         }
+ 
+         if !needs_v4_probe && !needs_v6_probe {
+@@ -501,15 +515,26 @@ impl Client {
+         let mut v6_buf = JoinSet::new();
+         let cancel_v6 = shutdown_token.child_token();
+ 
+-        let relays = self.relay_map.relays::<Vec<_>>();
++        let relays = self
++            .qad_servers
++            .as_ref()
++            .unwrap_or(&self.relay_map)
++            .relays::<Vec<_>>();
+         for relay in relays.into_iter().take(MAX_RELAYS) {
+-            if if_state.have_v4 && needs_v4_probe {
++            if if_state.have_v4
++                && needs_v4_probe
++                && self
++                    .qad_conns
++                    .v4
++                    .as_ref()
++                    .is_none_or(|(url, _)| url != &relay.url)
++            {
+                 trace!(?relay.url, "v4 QAD probe starting");
+                 let relay = relay.clone();
+                 let dns_resolver = self.socket_state.dns_resolver.clone();
+                 let quic_client = quic_client.clone();
+                 let relay_url = relay.url.clone();
+-                let inner_token = cancel_v4.child_token();
++                let inner_token = shutdown_token.child_token();
+                 v4_buf.spawn(
+                     cancel_v4
+                         .child_token()
+@@ -520,13 +545,20 @@ impl Client {
+                         .instrument(info_span!("QADv4", %relay_url)),
+                 );
+             }
+-            if if_state.have_v6 && needs_v6_probe {
++            if if_state.have_v6
++                && needs_v6_probe
++                && self
++                    .qad_conns
++                    .v6
++                    .as_ref()
++                    .is_none_or(|(url, _)| url != &relay.url)
++            {
+                 trace!(?relay.url, "v6 QAD probe starting");
+                 let relay = relay.clone();
+                 let dns_resolver = self.socket_state.dns_resolver.clone();
+                 let quic_client = quic_client.clone();
+                 let relay_url = relay.url.clone();
+-                let inner_token = cancel_v6.child_token();
++                let inner_token = shutdown_token.child_token();
+                 v6_buf.spawn(
+                     cancel_v6
+                         .child_token()
+@@ -551,7 +583,13 @@ impl Client {
+             // We early-abort the tasks once we have at least `enough_relays` reports,
+             // and at least one ipv4 and one ipv6 report completed (if they were started, see comment above).
+ 
+-            if reports.len() >= enough_relays && !ipv4_pending && !ipv6_pending {
++            let enough = if independent {
++                (v4_buf.is_empty() || v4_destinations.len() >= 2)
++                    && (v6_buf.is_empty() || v6_destinations.len() >= 2)
++            } else {
++                reports.len() >= enough_relays && !ipv4_pending && !ipv6_pending
++            };
++            if enough {
+                 debug!("enough probes: {}", reports.len());
+                 cancel_v4.cancel();
+                 cancel_v6.cancel();
+@@ -576,6 +614,7 @@ impl Client {
+                                 Ok((r, conn)) => {
+                                     debug!(?r, "probe report");
+                                     let url = r.relay.clone();
++                                    v4_destinations.insert(r.observer_ip);
+                                     reports.push(ProbeReport::QadIpv4(r));
+                                     if self.qad_conns.v4.is_none() {
+                                         self.qad_conns.v4.replace((url, conn));
+@@ -615,6 +654,7 @@ impl Client {
+                                 Ok((r, conn)) => {
+                                     debug!(?r, "probe report");
+                                     let url = r.relay.clone();
++                                    v6_destinations.insert(r.observer_ip);
+                                     reports.push(ProbeReport::QadIpv6(r));
+                                     if self.qad_conns.v6.is_none() {
+                                         self.qad_conns.v6.replace((url, conn));
+@@ -670,7 +710,10 @@ impl Client {
+         #[cfg_attr(wasm_browser, allow(unused_mut))]
+         let mut num_ipv6 = 0;
+         let mut num_https = 0;
+-        for (typ, _, _) in report.relay_latency.iter() {
++        for (typ, url, _) in report.relay_latency.iter() {
++            if self.relay_map.get(url).is_none() {
++                continue;
++            }
+             match typ {
+                 #[cfg(not(wasm_browser))]
+                 Probe::QadIpv4 => {
+@@ -747,15 +790,19 @@ impl Client {
+ 
+     /// Adds `r` to the set of recent Reports and mutates `r.preferred_relay` to contain the best recent one.
+     fn add_report_history_and_set_preferred_relay(&mut self, r: &mut Report) {
++        #[cfg(not(wasm_browser))]
++        let retain_mapping = self.qad_servers.is_none();
++        #[cfg(wasm_browser)]
++        let retain_mapping = true;
+         let mut prev_relay = None;
+         if let Some(ref last) = self.reports.last {
+             prev_relay.clone_from(&last.preferred_relay);
+ 
+             // If we don't have new information, copy this from the last report
+-            if r.mapping_varies_by_dest_ipv4.is_none() {
++            if retain_mapping && r.mapping_varies_by_dest_ipv4.is_none() {
+                 r.mapping_varies_by_dest_ipv4 = last.mapping_varies_by_dest_ipv4;
+             }
+-            if r.mapping_varies_by_dest_ipv6.is_none() {
++            if retain_mapping && r.mapping_varies_by_dest_ipv6.is_none() {
+                 r.mapping_varies_by_dest_ipv6 = last.mapping_varies_by_dest_ipv6;
+             }
+         }
+@@ -794,6 +841,9 @@ impl Client {
+         let mut old_relay_cur_latency = Duration::default();
+         {
+             for (_, url, duration) in r.relay_latency.iter() {
++                if self.relay_map.get(url).is_none() {
++                    continue;
++                }
+                 if Some(url) == prev_relay.as_ref() {
+                     old_relay_cur_latency = duration;
+                 }
+@@ -850,12 +900,13 @@ async fn run_probe_v4(
+         .await
+         .ok_or_else(|| e!(QadProbeError::ReceiverDropped))?;
+     let report = QadProbeReport {
++        observer_ip: (*relay_addr.ip()).into(),
+         relay: relay.url.clone(),
+         addr: SocketAddr::new(addr.ip().to_canonical(), addr.port()),
+         latency: conn.rtt(PathId::ZERO).unwrap_or_default(),
+     };
+ 
+-    let observer = Watchable::new(None);
++    let observer = Watchable::new(Some(report.clone()));
+     let endpoint = relay.url.clone();
+     let handle = task::spawn(shutdown_token.run_until_cancelled_owned({
+         let conn = conn.clone();
+@@ -868,6 +919,7 @@ async fn run_probe_v4(
+                 let latency = conn.rtt(PathId::ZERO).unwrap_or_default();
+                 observer
+                     .set(Some(QadProbeReport {
++                        observer_ip: (*relay_addr.ip()).into(),
+                         relay: endpoint.clone(),
+                         addr: val,
+                         latency,
+@@ -916,12 +968,13 @@ async fn run_probe_v6(
+         .await
+         .ok_or_else(|| e!(QadProbeError::ReceiverDropped))?;
+     let report = QadProbeReport {
++        observer_ip: (*relay_addr.ip()).into(),
+         relay: relay.url.clone(),
+         addr: SocketAddr::new(addr.ip().to_canonical(), addr.port()),
+         latency: conn.rtt(PathId::ZERO).unwrap_or_default(),
+     };
+ 
+-    let observer = Watchable::new(None);
++    let observer = Watchable::new(Some(report.clone()));
+     let endpoint = relay.url.clone();
+     let handle = task::spawn(shutdown_token.run_until_cancelled_owned({
+         let observer = observer.clone();
+@@ -934,6 +987,7 @@ async fn run_probe_v6(
+                 let latency = conn.rtt(PathId::ZERO).unwrap_or_default();
+                 observer
+                     .set(Some(QadProbeReport {
++                        observer_ip: (*relay_addr.ip()).into(),
+                         relay: endpoint.clone(),
+                         addr: val,
+                         latency,
+diff --git a/src/net_report/report.rs b/src/net_report/report.rs
+index 4810cab..d6d5af6 100644
+--- a/src/net_report/report.rs
++++ b/src/net_report/report.rs
+@@ -16,6 +16,9 @@ use super::{ProbeReport, probes::Probe};
+ #[cfg_attr(not(feature = "unstable-net-report"), allow(unreachable_pub))]
+ #[non_exhaustive]
+ pub struct Report {
++    /// Fresh observations keyed by the actual destination IP, independently per family.
++    #[serde(skip)]
++    pub observed_udp_addresses: BTreeMap<std::net::IpAddr, SocketAddr>,
+     /// A QAD IPv4 round trip completed.
+     pub udp_v4: bool,
+     /// A QAD IPv6 round trip completed.
+@@ -85,18 +88,19 @@ impl Report {
+ 
+                 self.udp_v4 = true;
+ 
+-                if let Some(global) = self.global_v4 {
+-                    if global == ipp {
+-                        if self.mapping_varies_by_dest_ipv4.is_none() {
+-                            self.mapping_varies_by_dest_ipv4 = Some(false);
+-                        }
+-                    } else {
+-                        self.mapping_varies_by_dest_ipv4 = Some(true);
+-                        warn!("IPv4 address detected by QAD varies by destination");
+-                    }
+-                } else {
++                self.observed_udp_addresses
++                    .insert(report.observer_ip, report.addr);
++                if self.global_v4.is_none_or(|addr| {
++                    !self
++                        .observed_udp_addresses
++                        .values()
++                        .any(|a| *a == SocketAddr::V4(addr))
++                }) {
+                     self.global_v4 = Some(ipp);
+                 }
++                self.mapping_varies_by_dest_ipv4 = observed_variation(
++                    self.observed_udp_addresses.values().filter(|a| a.is_ipv4()),
++                );
+                 trace!(?self.global_v4, ?self.mapping_varies_by_dest_ipv4, %ipp, "stored report");
+             }
+             #[cfg(not(wasm_browser))]
+@@ -112,24 +116,32 @@ impl Report {
+                 };
+ 
+                 self.udp_v6 = true;
+-                if let Some(global) = self.global_v6 {
+-                    if global == ipp {
+-                        if self.mapping_varies_by_dest_ipv6.is_none() {
+-                            self.mapping_varies_by_dest_ipv6 = Some(false);
+-                        }
+-                    } else {
+-                        self.mapping_varies_by_dest_ipv6 = Some(true);
+-                        warn!("IPv6 address detected by QAD varies by destination");
+-                    }
+-                } else {
++                self.observed_udp_addresses
++                    .insert(report.observer_ip, report.addr);
++                if self.global_v6.is_none_or(|addr| {
++                    !self
++                        .observed_udp_addresses
++                        .values()
++                        .any(|a| *a == SocketAddr::V6(addr))
++                }) {
+                     self.global_v6 = Some(ipp);
+                 }
++                self.mapping_varies_by_dest_ipv6 = observed_variation(
++                    self.observed_udp_addresses.values().filter(|a| a.is_ipv6()),
++                );
+                 trace!(?self.global_v6, ?self.mapping_varies_by_dest_ipv6, %ipp, "stored report");
+             }
+         }
+     }
+ }
+ 
++#[cfg(not(wasm_browser))]
++fn observed_variation<'a>(mut addresses: impl Iterator<Item = &'a SocketAddr>) -> Option<bool> {
++    let first = addresses.next()?;
++    let second = addresses.next()?;
++    Some(second != first || addresses.any(|addr| addr != first))
++}
++
+ /// Latencies per relay endpoint.
+ #[derive(Debug, Default, PartialEq, Eq, Clone, Serialize, Deserialize)]
+ #[cfg_attr(not(feature = "unstable-net-report"), allow(unreachable_pub))]
+diff --git a/src/net_report/reportgen.rs b/src/net_report/reportgen.rs
+index d531901..f725377 100644
+--- a/src/net_report/reportgen.rs
++++ b/src/net_report/reportgen.rs
+@@ -452,6 +452,8 @@ impl ProbeReport {
+ #[cfg(not(wasm_browser))]
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub(super) struct QadProbeReport {
++    /// Actual IP of the server used for this observation.
++    pub(super) observer_ip: std::net::IpAddr,
+     /// The relay that was probed
+     pub(super) relay: RelayUrl,
+     /// The latency to the relay.
+diff --git a/src/portmapper.rs b/src/portmapper.rs
+index c19c3b6..39c8709 100644
+--- a/src/portmapper.rs
++++ b/src/portmapper.rs
+@@ -23,6 +23,9 @@ pub enum PortmapperConfig {
+     /// This is the default.
+     #[non_exhaustive]
+     Enabled {},
++    /// Enable only the protocols selected by the application.
++    #[cfg(all(not(wasm_browser), feature = "portmapper"))]
++    Custom(::portmapper::Config),
+     /// Disable portmapping.
+     ///
+     /// Skips the UPnP/PCP/NAT-PMP gateway probing. Use this to avoid the
+@@ -42,6 +45,8 @@ pub(crate) fn create_client(config: &PortmapperConfig) -> Client {
+     match config {
+         #[cfg(all(not(wasm_browser), feature = "portmapper"))]
+         PortmapperConfig::Enabled {} => Client::Enabled(::portmapper::Client::default()),
++        #[cfg(all(not(wasm_browser), feature = "portmapper"))]
++        PortmapperConfig::Custom(options) => Client::Enabled(::portmapper::Client::new(options.clone())),
+         _ => {
+             let (tx, rx) = watch::channel(None);
+             Client::Disabled { _tx: tx, rx }
+diff --git a/src/socket.rs b/src/socket.rs
+index 137f4ed..029f9c7 100644
+--- a/src/socket.rs
++++ b/src/socket.rs
+@@ -176,6 +176,9 @@ pub(crate) struct Options {
+     #[cfg(not(wasm_browser))]
+     pub(crate) dns_resolver: DnsResolver,
+ 
++    /// Native interface preference for relay dials.
++    #[cfg(not(wasm_browser))]
++    pub(crate) relay_interface: iroh_relay::client::InterfaceWatch,
+     /// Proxy configuration.
+     pub(crate) proxy_url: Option<Url>,
+ 
+@@ -334,6 +337,11 @@ impl ShutdownState {
+ /// possible.
+ #[derive(Debug)]
+ pub(crate) struct Socket {
++    /// Source for new IPv4 paths on an application-managed wildcard socket.
++    #[cfg(not(wasm_browser))]
++    pub(super) ipv4_source: std::sync::atomic::AtomicU32,
++    #[cfg(not(wasm_browser))]
++    pub(super) interfaces: n0_watcher::Direct<netmon::State>,
+     /// Read-only view of the per-remote `RemoteStateActor` inboxes.
+     ///
+     /// Lets callers send to an existing `RemoteStateActor` without going through
+@@ -879,6 +887,8 @@ impl EndpointInner {
+             address_lookup_user_data,
+             #[cfg(not(wasm_browser))]
+             dns_resolver,
++            #[cfg(not(wasm_browser))]
++            relay_interface,
+             proxy_url,
+             server_config,
+             tls_config,
+@@ -924,6 +934,8 @@ impl EndpointInner {
+             secret_key: secret_key.clone(),
+             #[cfg(not(wasm_browser))]
+             dns_resolver: dns_resolver.clone(),
++            #[cfg(not(wasm_browser))]
++            relay_interface,
+             proxy_url: proxy_url.clone(),
+             ipv6_reported: ipv6_reported.clone(),
+             tls_config: tls_config.clone(),
+@@ -984,7 +996,14 @@ impl EndpointInner {
+ 
+         let home_relay_watch = transports.home_relay_watch();
+ 
++        let network_monitor = netmon::Monitor::new()
++            .await
++            .map_err(|err| e!(BindError::CreateNetmonMonitor, anyerr!(err)))?;
+         let sock = Arc::new(Socket {
++            #[cfg(not(wasm_browser))]
++            ipv4_source: Default::default(),
++            #[cfg(not(wasm_browser))]
++            interfaces: network_monitor.interface_state(),
+             remote_actors: remote_map.senders(),
+             shutdown: shutdown_state,
+             ipv6_reported,
+@@ -1030,10 +1049,6 @@ impl EndpointInner {
+         )
+         .map_err(|err| e!(BindError::CreateQuicEndpoint, err))?;
+ 
+-        let network_monitor = netmon::Monitor::new()
+-            .await
+-            .map_err(|err| e!(BindError::CreateNetmonMonitor, anyerr!(err)))?;
+-
+         #[cfg(not(wasm_browser))]
+         let net_report_config = {
+             // Set a `QuicConfig` for address discovery (QAD), but only if we have IP transports.
+@@ -1232,6 +1247,14 @@ impl EndpointInner {
+         trace!("socket closed");
+     }
+ 
++    pub(crate) async fn connect_path_relay(&self, url: RelayUrl) {
++        let _ = self.actor_sender.send(ActorMessage::ConnectPathRelay(url)).await;
++    }
++
++    pub(crate) async fn try_home_relays(&self) {
++        let _ = self.actor_sender.send(ActorMessage::TryHomeRelays).await;
++    }
++
+     pub(crate) async fn insert_relay(
+         &self,
+         relay: RelayUrl,
+@@ -1254,6 +1277,17 @@ impl EndpointInner {
+         res
+     }
+ 
++    #[cfg(not(wasm_browser))]
++    pub(crate) async fn set_ipv4_source(&self, source: Option<std::net::Ipv4Addr>) {
++        let source = source.map(u32::from).unwrap_or_default();
++        if self.sock.ipv4_source.swap(source, Ordering::Relaxed) != source {
++            let _ = self
++                .actor_sender
++                .send(ActorMessage::Ipv4SourceChanged)
++                .await;
++        }
++    }
++
+     /// Adds an external address to advertise to peers.
+     pub(crate) async fn add_external_addr(&self, addr: SocketAddr) {
+         self.sock
+@@ -1347,6 +1381,20 @@ impl EndpointInner {
+         rx.await.ok()
+     }
+ 
++    pub(crate) async fn request_connection_path(&self, id: EndpointId, conn: usize, addr: TransportAddr, prefer: bool) -> crate::endpoint::PathProbe {
++        use crate::endpoint::PathProbe;
++        let Some(actor) = self.remote_actors.get(&id) else { return PathProbe::Retired };
++        let (tx, rx) = oneshot::channel();
++        if actor.send(RemoteStateMessage::RequestConnectionPath(conn, addr, prefer, tx)).await.is_err() { return PathProbe::Retired; }
++        rx.await.unwrap_or(PathProbe::Retired)
++    }
++
++    pub(crate) async fn withdraw_remote_path(&self, id: EndpointId, addr: TransportAddr) {
++        if let Some(actor) = self.remote_actors.get(&id) {
++            let _ = actor.send(RemoteStateMessage::WithdrawRemotePath(addr)).await;
++        }
++    }
++
+     /// Registers the connection in the `RemoteStateActor`.
+     ///
+     /// The actor is responsible for holepunching and opening additional paths to this
+@@ -1378,6 +1426,8 @@ impl EndpointInner {
+ enum ActorMessage {
+     NetworkChange,
+     RelayMapChange,
++    TryHomeRelays,
++    ConnectPathRelay(RelayUrl),
+     #[debug("ResolveRemote(..)")]
+     ResolveRemote(
+         EndpointAddr,
+@@ -1391,6 +1441,8 @@ enum ActorMessage {
+     ),
+     /// Re-evaluate direct addresses, e.g. after configured external addresses changed.
+     DirectAddrRefresh,
++    #[cfg(not(wasm_browser))]
++    Ipv4SourceChanged,
+     #[cfg(all(test, with_crypto_provider))]
+     ForceNetworkChange(bool),
+ }
+@@ -1760,6 +1812,9 @@ impl Actor {
+     }
+ 
+     fn handle_relay_map_change(&mut self) {
++        if self.sock.my_relay().is_some_and(|url| !self.sock.relay_map.contains(&url)) {
++            self.transports_network_change.set_home_relay(None);
++        }
+         self.re_stun(UpdateReason::RelayMapChange);
+     }
+ 
+@@ -1791,6 +1846,8 @@ impl Actor {
+             ActorMessage::NetworkChange => {
+                 self.network_monitor.network_change().await.ok();
+             }
++            ActorMessage::ConnectPathRelay(url) => self.transports_network_change.connect_path_relay(url),
++            ActorMessage::TryHomeRelays => self.transports_network_change.try_home_relays(),
+             ActorMessage::RelayMapChange => {
+                 self.handle_relay_map_change();
+             }
+@@ -1800,6 +1857,8 @@ impl Actor {
+             ActorMessage::AddConnection(remote, conn, tx) => {
+                 self.remote_map.add_connection(remote, conn, tx).await;
+             }
++            #[cfg(not(wasm_browser))]
++            ActorMessage::Ipv4SourceChanged => self.re_stun(UpdateReason::LinkChangeMajor),
+             ActorMessage::DirectAddrRefresh => {
+                 #[cfg(not(wasm_browser))]
+                 {
+@@ -1845,6 +1904,9 @@ impl Actor {
+ 
+         // Next add STUN addresses from the net_report report.
+         if let Some(net_report_report) = net_report_report {
++            for &addr in net_report_report.observed_udp_addresses.values() {
++                addrs.entry(addr).or_insert((DirectAddrType::Qad, None));
++            }
+             if let Some(global_v4) = net_report_report.global_v4 {
+                 addrs
+                     .entry(global_v4.into())
+@@ -1977,11 +2039,10 @@ impl Actor {
+     fn handle_net_report_report(&mut self, mut report: Option<net_report::Report>) {
+         if let Some(ref mut r) = report {
+             self.sock.ipv6_reported.store(r.udp_v6, Ordering::Relaxed);
+-            if r.preferred_relay.is_none()
+-                && let Some(my_relay) = self.sock.my_relay()
+-            {
+-                r.preferred_relay.replace(my_relay);
+-            }
++            // The relay map can change while a report is running.
++            r.preferred_relay = r.preferred_relay.take()
++                .filter(|url| self.sock.relay_map.contains(url))
++                .or_else(|| self.sock.my_relay().filter(|url| self.sock.relay_map.contains(url)));
+ 
+             // Notify all transports
+             self.transports_network_change.on_network_change(r);
+@@ -2182,6 +2243,8 @@ mod tests {
+                 TransportConfig::default_ipv6(),
+             ],
+             secret_key,
++            #[cfg(not(wasm_browser))]
++            relay_interface: Default::default(),
+             proxy_url: None,
+             dns_resolver: DnsResolver::new(),
+             server_config,
+@@ -2601,6 +2664,8 @@ mod tests {
+             secret_key: secret_key.clone(),
+             address_lookup_user_data: None,
+             dns_resolver,
++            #[cfg(not(wasm_browser))]
++            relay_interface: Default::default(),
+             proxy_url: None,
+             server_config,
+             tls_config: CaTlsConfig::default()
+diff --git a/src/socket/biased_rtt_path_selector.rs b/src/socket/biased_rtt_path_selector.rs
+index 702a209..e4dd2b1 100644
+--- a/src/socket/biased_rtt_path_selector.rs
++++ b/src/socket/biased_rtt_path_selector.rs
+@@ -55,7 +55,7 @@ impl TransportBias {
+     }
+ 
+     /// Creates a backup transport bias with no RTT advantage.
+-    fn backup() -> Self {
++    pub(crate) fn backup() -> Self {
+         Self {
+             transport_type: TransportType::Backup,
+             rtt_bias: 0,
+@@ -108,7 +108,7 @@ impl Default for BiasedRttPathSelector {
+ 
+ impl BiasedRttPathSelector {
+     /// Returns a new selector with the given bias added or updated for `kind`.
+-    #[cfg(all(test, feature = "unstable-custom-transports"))]
++    #[cfg(all(feature = "unstable-custom-transports", any(test, feature = "test-utils")))]
+     pub(crate) fn with_bias(self, kind: AddrKind, bias: TransportBias) -> Self {
+         let mut map = (*self.biases).clone();
+         map.insert(kind, bias);
+diff --git a/src/socket/remote_map/remote_state.rs b/src/socket/remote_map/remote_state.rs
+index 3e47658..17de5b7 100644
+--- a/src/socket/remote_map/remote_state.rs
++++ b/src/socket/remote_map/remote_state.rs
+@@ -33,7 +33,7 @@ pub use self::{
+ use super::{MappedAddrs, Source};
+ use crate::{
+     address_lookup::{AddressLookupFailed, AddressLookupServices, Item as AddressLookupItem},
+-    endpoint::DirectAddr,
++    endpoint::{DirectAddr, PathProbe},
+     socket::{
+         Metrics as SocketMetrics, RELAY_PATH_MAX_IDLE_TIMEOUT,
+         remote_map::remote_state::path_watcher::PathStateSender,
+@@ -163,7 +163,7 @@ struct State {
+     /// Paths which we still need to open.
+     ///
+     /// They failed to open because we did not have enough CIDs issued by the remote.
+-    pending_open_paths: VecDeque<transports::FourTuple>,
++    pending_open_paths: VecDeque<(ConnId, transports::FourTuple)>,
+ 
+     // Internal state - address lookup
+     //
+@@ -305,8 +305,13 @@ impl RemoteStateActor {
+                     trace!("triggering scheduled path_open");
+                     self.state.scheduled_open_path = None;
+                     let mut addrs = std::mem::take(&mut self.state.pending_open_paths);
+-                    while let Some(addr) = addrs.pop_front() {
+-                        self.open_path_on_all_conns(&addr);
++                    while let Some((id, addr)) = addrs.pop_front() {
++                        if let Some(state) = self.connections.get(&id)
++                            && state.preferred.as_ref().is_none_or(|target| *target == addr.remote())
++                            && let Some(conn) = state.handle.upgrade()
++                        {
++                            self.state.open_path_on_conn(id, state, &conn, &addr);
++                        }
+                     }
+                 }
+                 _ = &mut scheduled_hp => {
+@@ -367,6 +372,26 @@ impl RemoteStateActor {
+             RemoteStateMessage::ResolveRemote(addrs, tx) => {
+                 self.state.handle_msg_resolve_remote(addrs, tx);
+             }
++            RemoteStateMessage::RequestConnectionPath(id, addr, prefer, reply) => {
++                let target = to_transports_addr(self.state.endpoint_id, [addr]).next();
++                let accepted = if let (Some(conn), Some(target)) = (self.connections.get_mut(&ConnId(id)), target) {
++                    if prefer {
++                        conn.preferred = Some(target);
++                        self.select_path();
++                        PathProbe::Accepted
++                    } else if let Some(handle) = conn.handle.upgrade() {
++                        let existing = conn.paths.iter().find(|(_, addr)| addr.remote() == target);
++                        if let Some(path) = existing.and_then(|(id, _)| handle.path(*id)) {
++                            let result = path.ping();
++                            self.select_path();
++                            result.map_or_else(|e| PathProbe::Failed(e.to_string()), |()| PathProbe::Accepted)
++                        } else {
++                            self.state.open_path_on_conn(ConnId(id), conn, &handle, &transports::FourTuple::from_remote(target))
++                        }
++                    } else { PathProbe::Retired }
++                } else { PathProbe::Retired };
++                let _ = reply.send(accepted);
++            }
+             RemoteStateMessage::RemoteInfo(tx) => {
+                 let addrs = self.state.paths.to_remote_addrs();
+                 let info = RemoteInfo {
+@@ -375,6 +400,23 @@ impl RemoteStateActor {
+                 };
+                 tx.send(info).ok();
+             }
++            RemoteStateMessage::WithdrawRemotePath(addr) => {
++                let Some(target) = to_transports_addr(self.state.endpoint_id, [addr]).next() else { return };
++                self.state.pending_open_paths.retain(|(_, tuple)| tuple.remote() != target);
++                for state in self.connections.values_mut() {
++                    if state.preferred.as_ref() == Some(&target) { state.preferred = None; }
++                    // Either endpoint can lose its own carrier. Closing this exact
++                    // path immediately lets the peer learn of the loss over a backup.
++                    if let Some(conn) = state.handle.upgrade() {
++                        for (id, tuple) in &state.paths {
++                            if tuple.remote() == target && let Some(path) = conn.path(*id) {
++                                // QUIC retains the last live path if no alternative is available.
++                                let _ = path.close();
++                            }
++                        }
++                    }
++                }
++            }
+             RemoteStateMessage::NetworkChange { is_major } => {
+                 self.handle_msg_network_change(is_major);
+             }
+@@ -417,6 +459,7 @@ impl RemoteStateActor {
+                 path_state: path_state_sender,
+                 paths: Default::default(),
+                 has_been_direct: false,
++                preferred: None,
+             })
+             .into_mut();
+ 
+@@ -599,7 +642,7 @@ impl RemoteStateActor {
+             }
+             NoqPathEvent::Abandoned { id, reason, .. } => {
+                 // Remove abandoned path from the conn state.
+-                let Some(network_path) = conn_state.remove_path(&id, &conn) else {
++                let Some(network_path) = conn_state.remove_path(&id, &conn, reason.clone()) else {
+                     debug!(%id, "path not in path_id_map");
+                     return;
+                 };
+@@ -608,10 +651,8 @@ impl RemoteStateActor {
+                 // paths are tracked by remote address only (we ignore the local
+                 // IP). Therefore, we mark a remote addr as abandoned in the remote-global
+                 // state only once no connections have any path to that remote addr.
+-                if !conn_state
+-                    .paths
+-                    .values()
+-                    .any(|tuple| tuple.remote() == network_path.remote())
++                if !self.connections.values().any(|state| state.paths.values()
++                    .any(|tuple| tuple.remote() == network_path.remote()))
+                 {
+                     self.state.paths.abandoned_path(&network_path.remote());
+                 }
+@@ -683,18 +724,22 @@ impl RemoteStateActor {
+     /// - Opens the selected path if it does not exist on the connection
+     /// - Sets the selected path to [`PathStatus::Available`]
+     fn apply_selected_path(&mut self) {
+-        let Some(selected) = self.state.selected_path.clone() else {
+-            // We can't open the selected path on all paths if we don't have one yet.  And
+-            // we can't close all "unselected" paths either, because we don't know which one
+-            // is selected.
+-            return;
+-        };
+-
++        let default = self.state.selected_path.clone();
+         for (conn_id, conn_state) in self.connections.iter() {
+             let Some(conn) = conn_state.handle.upgrade() else {
+                 continue;
+             };
+ 
++            let selected = match &conn_state.preferred {
++                Some(target) => conn_state.paths.values().find(|p| &p.remote() == target)
++                    .cloned().unwrap_or_else(|| transports::FourTuple::from_remote(target.clone())),
++                None => match &default {
++                    Some(addr) => addr.clone(),
++                    None => continue,
++                },
++            };
++            // Preserve the current working path while an explicit candidate is being validated.
++            let apply_status = conn_state.preferred.is_none() || conn_state.paths.values().any(|p| p == &selected);
+             // Open path if it doesn't exist yet.
+             self.state
+                 .open_path_on_conn(*conn_id, conn_state, &conn, &selected);
+@@ -710,6 +755,7 @@ impl RemoteStateActor {
+                 // to avoid the client and server independently closing different paths
+                 // and racing to abandon the last one.
+                 if conn.side().is_client()
++                    && apply_status
+                     && path_fourtuple.is_ip()
+                     && path_fourtuple != &selected
+                     && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
+@@ -732,7 +778,9 @@ impl RemoteStateActor {
+ 
+                 // Set path status: The selected path becomes Available, all other paths
+                 // become Backup.
+-                self.state.set_path_status(*conn_id, &path, path_fourtuple);
++                if apply_status {
++                    self.state.set_path_status(*conn_id, &path, path_fourtuple, path_fourtuple == &selected);
++                }
+             }
+ 
+             // Record the new selected path in the path watcher.
+@@ -740,16 +788,6 @@ impl RemoteStateActor {
+         }
+     }
+ 
+-    fn open_path_on_all_conns(&mut self, open_addr: &transports::FourTuple) {
+-        for (conn_id, conn_state) in self.connections.iter() {
+-            let Some(conn) = conn_state.handle.upgrade() else {
+-                continue;
+-            };
+-            self.state
+-                .open_path_on_conn(*conn_id, conn_state, &conn, open_addr);
+-        }
+-    }
+-
+     /// Handles regularly checking if any paths need hole punching currently
+     ///
+     /// Currently we need to have 1 IP path, with a good enough latency.
+@@ -838,6 +876,7 @@ impl State {
+                     targets.push(transports::FourTuple::from_remote(addr.clone()));
+                 }
+             }
++            self.path_selector.sort_initial_paths(&mut targets);
+             // This message is received *before* a connection is added.  So we do
+             // not yet have a connection to holepunch.  Instead we trigger
+             // holepunching when AddConnection is received.
+@@ -1017,7 +1056,8 @@ impl State {
+             debug!(?e, "failed to set relay path idle timeout");
+         }
+ 
+-        self.set_path_status(conn_id, path, &network_path);
++        let selected = conn_state.prefers(&network_path, self.selected_path.as_ref());
++        self.set_path_status(conn_id, path, &network_path, selected);
+         self.paths
+             .insert_open_path(network_path.remote(), Source::Connection);
+         Some(network_path)
+@@ -1028,8 +1068,9 @@ impl State {
+         conn_id: ConnId,
+         path: &noq::Path,
+         network_path: &transports::FourTuple,
++        selected: bool,
+     ) {
+-        let status = self.path_status_for_addr(network_path);
++        let status = if selected { PathStatus::Available } else { PathStatus::Backup };
+         match path.set_status(status) {
+             Err(error) => warn!(?error, ?network_path, ?status, "set_status failed"),
+             Ok(prev_status) if prev_status != status => {
+@@ -1054,27 +1095,37 @@ impl State {
+         conn_state: &ConnectionState,
+         conn: &noq::Connection,
+         open_4tuple: &transports::FourTuple,
+-    ) {
++    ) -> PathProbe {
+         // Only the client opens paths; the server receives them via
+         // QUIC frames and reacts to PathOpened events.
+         if conn.side().is_server() {
+-            return;
++            return PathProbe::WaitingForPeer;
+         }
+         // Already open on this connection; nothing to do.
+         if conn_state.paths.values().any(|a| a == open_4tuple) {
+-            return;
++            return PathProbe::Accepted;
+         }
+ 
+         let mapped_4tuple = self.mapped_addrs.to_mapped_tuple(open_4tuple);
+-        let path_status = self.path_status_for_addr(open_4tuple);
++        let path_status = if conn_state.prefers(open_4tuple, self.selected_path.as_ref()) {
++            PathStatus::Available
++        } else {
++            PathStatus::Backup
++        };
+ 
+         let fut = conn.open_path_ensure(mapped_4tuple, path_status);
+         match fut.path_id() {
+             Some(path_id) => {
+                 trace!(%conn_id, %path_id, ?path_status, "opening new path");
++                PathProbe::Opening(fut)
+             }
+             None => {
+                 let ret = now_or_never(fut);
++                let outcome = match &ret {
++                    Some(Err(error)) => PathProbe::Failed(error.to_string()),
++                    Some(Ok(_)) => PathProbe::Accepted,
++                    None => PathProbe::Failed("QUIC assigned no path ID and returned no result".into()),
++                };
+                 match ret {
+                     Some(Err(PathError::RemoteCidsExhausted))
+                     | Some(Err(PathError::MaxPathIdReached)) => {
+@@ -1083,29 +1134,19 @@ impl State {
+                         // The number of distinct candidate 4-tuples for a remote is
+                         // small (single digits), so `contains` is a short linear scan
+                         // and bounds the queue to that set.
+-                        if !self.pending_open_paths.contains(open_4tuple) {
+-                            self.pending_open_paths.push_back(open_4tuple.clone());
++                        let request = (conn_id, open_4tuple.clone());
++                        if !self.pending_open_paths.contains(&request) {
++                            self.pending_open_paths.push_back(request);
+                         }
+                         trace!(?open_4tuple, ?ret, "scheduling open_path");
+                     }
+                     _ => warn!(?ret, "Opening path failed"),
+                 }
++                outcome
+             }
+         }
+     }
+ 
+-    /// Returns the [`PathStatus`] for `addr`.
+-    ///
+-    /// Returns [`PathStatus::Available`] if `addr` is the currently-selected path,
+-    /// or [`PathStatus::Backup`] otherwise.
+-    fn path_status_for_addr(&self, addr: &transports::FourTuple) -> PathStatus {
+-        if Some(addr) == self.selected_path.as_ref() {
+-            PathStatus::Available
+-        } else {
+-            PathStatus::Backup
+-        }
+-    }
+-
+     /// Returns the current set of local direct addresses.
+     fn local_candidates(&mut self) -> BTreeSet<SocketAddr> {
+         self.local_direct_addrs
+@@ -1218,6 +1259,11 @@ pub(crate) enum RemoteStateMessage {
+     ///
+     /// This currently only includes a list of all known transport addresses for the remote.
+     RemoteInfo(oneshot::Sender<RemoteInfo>),
++    /// Pin this connection independently from the endpoint-wide default.
++    #[debug("RequestConnectionPath({_0}, {_1:?}, {_2})")]
++    RequestConnectionPath(usize, TransportAddr, bool, oneshot::Sender<PathProbe>),
++    #[debug("WithdrawRemotePath({_0:?})")]
++    WithdrawRemotePath(TransportAddr),
+     /// The network status has changed in some way
+     NetworkChange { is_major: bool },
+ }
+@@ -1279,9 +1325,18 @@ struct ConnectionState {
+     ///
+     /// Used for recording metrics.
+     has_been_direct: bool,
++    /// A connection-specific target. Resolve the local address from the validated path.
++    preferred: Option<transports::Addr>,
+ }
+ 
+ impl ConnectionState {
++    fn prefers(&self, path: &transports::FourTuple, default: Option<&transports::FourTuple>) -> bool {
++        self.preferred.as_ref().map_or_else(
++            || Some(path) == default,
++            |target| *target == path.remote(),
++        )
++    }
++
+     /// Tracks an open path for the connection.
+     fn add_open_path(
+         &mut self,
+@@ -1313,9 +1368,10 @@ impl ConnectionState {
+         &mut self,
+         path_id: &PathId,
+         conn: &noq::Connection,
++        reason: noq_proto::PathAbandonReason,
+     ) -> Option<transports::FourTuple> {
+         let addr = self.paths.remove(path_id)?;
+-        self.path_state.record_abandoned(*path_id, conn);
++        self.path_state.record_abandoned(*path_id, conn, reason);
+         Some(addr)
+     }
+ }
+@@ -1378,6 +1434,7 @@ impl<'a> PathSelectionContext<'a> {
+             PathsSource::Live(connections) => Box::new(
+                 connections
+                     .values()
++                    .filter(|state| state.preferred.is_none())
+                     .filter_map(|state| state.handle.upgrade().map(|conn| (state, conn)))
+                     .flat_map(|(state, conn)| {
+                         state.paths.iter().map(move |(path_id, addr)| {
+@@ -1444,6 +1501,15 @@ impl<'a> PathSelectionData<'a> {
+         }
+     }
+ 
++    /// Stable local connection ID that owns the measurement.
++    pub fn connection_id(&self) -> Option<usize> {
++        match &self.source {
++            StatsSource::Live { conn, .. } => Some(conn.stable_id()),
++            #[cfg(test)]
++            StatsSource::Test(_) => None,
++        }
++    }
++
+     /// The network path of the candidate path.
+     pub fn network_path(&self) -> &transports::FourTuple {
+         self.network_path
+@@ -1464,6 +1530,9 @@ impl<'a> PathSelectionData<'a> {
+ /// Most users do not need to provide their own selector.
+ #[cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub))]
+ pub trait PathSelector: Send + Sync + std::fmt::Debug + 'static {
++    /// Order initial datagram attempts. All known addresses are still raced.
++    fn sort_initial_paths(&self, _paths: &mut [transports::FourTuple]) {}
++
+     /// Pick the selected path to carry application data among the currently
+     /// open network paths to the remote endpoint.
+     ///
+diff --git a/src/socket/remote_map/remote_state/path_watcher.rs b/src/socket/remote_map/remote_state/path_watcher.rs
+index 0dc321f..a418821 100644
+--- a/src/socket/remote_map/remote_state/path_watcher.rs
++++ b/src/socket/remote_map/remote_state/path_watcher.rs
+@@ -74,6 +74,8 @@ pub enum PathEvent {
+         local_addr: LocalTransportAddr,
+         /// Path statistics captured at close time.
+         last_stats: Box<PathStats>,
++        /// QUIC abandonment reason, or `None` when the entire connection closed.
++        reason: Option<noq_proto::PathAbandonReason>,
+     },
+     /// This path was selected for transmission of application data.
+     #[non_exhaustive]
+@@ -196,7 +198,7 @@ impl PathStateSender {
+     }
+ 
+     /// Records that a path was abandoned by `noq`.
+-    pub(super) fn record_abandoned(&self, id: PathId, conn: &noq::Connection) {
++    pub(super) fn record_abandoned(&self, id: PathId, conn: &noq::Connection, reason: noq_proto::PathAbandonReason) {
+         let removed = {
+             let mut state = self.shared.state.lock().expect("poisoned");
+             if state.selected == Some(id) {
+@@ -216,6 +218,7 @@ impl PathStateSender {
+                 remote_addr: data.remote_addr.clone(),
+                 local_addr: data.local_addr.clone(),
+                 last_stats: Box::new(stats),
++                reason: Some(reason),
+             });
+         }
+     }
+@@ -270,6 +273,7 @@ impl PathStateSender {
+                         remote_addr: path.remote_addr.clone(),
+                         local_addr: path.local_addr.clone(),
+                         last_stats: Box::new(*stats),
++                        reason: None,
+                     });
+                 } else {
+                     warn!(
+diff --git a/src/socket/transports.rs b/src/socket/transports.rs
+index 4c72a57..1bb8f42 100644
+--- a/src/socket/transports.rs
++++ b/src/socket/transports.rs
+@@ -511,8 +511,24 @@ impl NetworkChangeSender {
+             ip.on_network_change(report);
+         }
+ 
++        self.set_home_relay(report.preferred_relay.as_ref());
++    }
++
++    pub(crate) fn connect_path_relay(&self, url: RelayUrl) {
++        for relay in &self.relay {
++            relay.connect_path_relay(url.clone());
++        }
++    }
++
++    pub(crate) fn try_home_relays(&self) {
++        for relay in &self.relay {
++            relay.try_home_relays();
++        }
++    }
++
++    pub(crate) fn set_home_relay(&self, home: Option<&RelayUrl>) {
+         for relay in &self.relay {
+-            relay.on_network_change(report);
++            relay.set_home_relay(home.cloned());
+         }
+     }
+ 
+@@ -1267,6 +1283,24 @@ impl noq::UdpSender for Sender {
+             }
+         };
+ 
++        #[cfg(not(wasm_browser))]
++        let network_path = match network_path {
++            FourTuple::Ip {
++                remote: remote @ SocketAddr::V4(_),
++                local: None,
++            } => {
++                let source = self
++                    .sock
++                    .ipv4_source
++                    .load(std::sync::atomic::Ordering::Relaxed);
++                FourTuple::Ip {
++                    remote,
++                    local: (source != 0 && !remote.ip().is_loopback())
++                        .then(|| IpAddr::V4(source.into())),
++                }
++            }
++            other => other,
++        };
+         let transmit = Transmit {
+             ecn: noq_transmit.ecn,
+             contents: noq_transmit.contents,
+diff --git a/src/socket/transports/relay.rs b/src/socket/transports/relay.rs
+index baebe46..ad4afe1 100644
+--- a/src/socket/transports/relay.rs
++++ b/src/socket/transports/relay.rs
+@@ -251,10 +251,16 @@ pub(super) struct RelayNetworkChangeSender {
+ }
+ 
+ impl RelayNetworkChangeSender {
+-    pub(super) fn on_network_change(&self, report: &crate::socket::Report) {
+-        self.send_relay_actor(RelayActorMessage::NetworkChange {
+-            report: report.clone(),
+-        });
++    pub(super) fn connect_path_relay(&self, url: RelayUrl) {
++        self.send_relay_actor(RelayActorMessage::ConnectPathRelay(url));
++    }
++
++    pub(super) fn try_home_relays(&self) {
++        self.send_relay_actor(RelayActorMessage::TryHomeRelays);
++    }
++
++    pub(super) fn set_home_relay(&self, home: Option<RelayUrl>) {
++        self.send_relay_actor(RelayActorMessage::HomeRelay(home));
+     }
+ 
+     /// Triggers an immediate health check on relay connections after a network change.
+@@ -435,6 +441,8 @@ mod tests {
+             my_relay: HomeRelayWatch::default(),
+             secret_key: SecretKey::from_bytes(&[7u8; 32]),
+             dns_resolver: DnsResolver::new(),
++            #[cfg(not(wasm_browser))]
++            relay_interface: Default::default(),
+             proxy_url: None,
+             ipv6_reported: Arc::new(AtomicBool::new(false)),
+             tls_config: CaTlsConfig::insecure_skip_verify()
+diff --git a/src/socket/transports/relay/actor.rs b/src/socket/transports/relay/actor.rs
+index 5a991fb..3b05044 100644
+--- a/src/socket/transports/relay/actor.rs
++++ b/src/socket/transports/relay/actor.rs
+@@ -27,7 +27,7 @@
+ #[cfg(test)]
+ use std::net::SocketAddr;
+ use std::{
+-    collections::{BTreeMap, BTreeSet},
++    collections::{BTreeMap, BTreeSet, VecDeque},
+     future::Future,
+     net::IpAddr,
+     pin::{Pin, pin},
+@@ -55,14 +55,14 @@ use n0_future::{
+ };
+ use n0_watcher::Watchable;
+ use netwatch::interfaces;
+-use tokio::sync::{mpsc, oneshot};
++use tokio::sync::{mpsc, oneshot, watch};
+ use tokio_util::sync::CancellationToken;
+ use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
+ use url::Url;
+ 
+ #[cfg(not(wasm_browser))]
+ use crate::dns::DnsResolver;
+-use crate::{endpoint::RelayStatus, net_report::Report, socket::Metrics as SocketMetrics};
++use crate::{endpoint::RelayStatus, socket::Metrics as SocketMetrics};
+ 
+ /// How long a non-home relay connection needs to be idle (last written to) before we close it.
+ const RELAY_INACTIVE_CLEANUP_TIME: Duration = Duration::from_secs(60);
+@@ -139,12 +139,16 @@ struct ActiveRelayActor {
+     /// The relay server for this actor.
+     url: RelayUrl,
+     /// Builder which can repeatedly build a relay client.
++    #[cfg(not(wasm_browser))]
++    relay_interface: iroh_relay::client::InterfaceWatch,
+     relay_client_builder: relay::client::ClientBuilder,
+     /// Whether or not this is the home relay server.
+     ///
+     /// The home relay server needs to maintain it's connection to the relay server, even if
+     /// the relay actor is otherwise idle.
+     is_home_relay: bool,
++    /// Also expose the authenticated state while this relay is a candidate for home.
++    connection_state: watch::Sender<RelayConnectionState>,
+     /// When this expires the actor has been idle and should shut down.
+     ///
+     /// Unless it is managing the home relay connection.  Inactivity is only tracked on the
+@@ -207,6 +211,8 @@ struct RelayConnectionOptions {
+     secret_key: SecretKey,
+     #[cfg(not(wasm_browser))]
+     dns_resolver: DnsResolver,
++    #[cfg(not(wasm_browser))]
++    relay_interface: iroh_relay::client::InterfaceWatch,
+     proxy_url: Option<Url>,
+     prefer_ipv6: Arc<AtomicBool>,
+     tls_config: rustls::ClientConfig,
+@@ -272,6 +278,8 @@ impl ActiveRelayActor {
+             metrics,
+             my_relay,
+         } = opts;
++        #[cfg(not(wasm_browser))]
++        let relay_interface = connection_opts.relay_interface.clone();
+         let relay_client_builder = Self::create_relay_builder(url.clone(), connection_opts);
+         ActiveRelayActor {
+             prio_inbox,
+@@ -279,8 +287,11 @@ impl ActiveRelayActor {
+             relay_datagrams_recv,
+             relay_datagrams_send,
+             url,
++            #[cfg(not(wasm_browser))]
++            relay_interface,
+             relay_client_builder,
+             is_home_relay: false,
++            connection_state: watch::Sender::new(RelayConnectionState::Connecting),
+             inactive_timeout: Box::pin(time::sleep(RELAY_INACTIVE_CLEANUP_TIME)),
+             stop_token,
+             metrics,
+@@ -296,6 +307,8 @@ impl ActiveRelayActor {
+             secret_key,
+             #[cfg(not(wasm_browser))]
+             dns_resolver,
++            #[cfg(not(wasm_browser))]
++            relay_interface,
+             proxy_url,
+             prefer_ipv6,
+             tls_config,
+@@ -310,6 +323,10 @@ impl ActiveRelayActor {
+         )
+         .tls_client_config(tls_config)
+         .address_family_selector(move || prefer_ipv6.load(Ordering::Relaxed));
++        #[cfg(not(wasm_browser))]
++        {
++            builder = builder.dial_interface(relay_interface);
++        }
+         if let Some(proxy_url) = proxy_url {
+             builder = builder.proxy_url(proxy_url);
+         }
+@@ -326,14 +343,24 @@ impl ActiveRelayActor {
+     async fn run(mut self) {
+         let mut backoff = Self::build_backoff();
+ 
+-        while let Err(err) = self.run_once().await {
++        #[cfg(not(wasm_browser))]
++        let mut interface = self.relay_interface.for_relay(&self.url);
++        loop {
++            #[cfg(not(wasm_browser))]
++            let outcome = {
++                interface.current();
++                tokio::select! {
++                    res = self.run_once() => res,
++                    _ = interface.changed() => { backoff = Self::build_backoff(); continue; }
++                }
++            };
++            #[cfg(wasm_browser)]
++            let outcome = self.run_once().await;
++            let Err(err) = outcome else { break };
+             debug!("{err:#}");
+             let was_established = matches!(err, RelayConnectionError::Established { .. });
+             let last_failure = Some(Arc::new(RelayConnectionFailure::new(err)));
+-            self.my_relay.set_status(
+-                &self.url,
+-                RelayConnectionState::Disconnected { last_failure },
+-            );
++            self.set_connection_state(RelayConnectionState::Disconnected { last_failure });
+             if !was_established {
+                 // If dialing failed, or if the relay connection failed before we received a pong,
+                 // we wait an exponentially increasing time until we attempt to reconnect again.
+@@ -389,6 +416,11 @@ impl ActiveRelayActor {
+         }
+     }
+ 
++    fn set_connection_state(&self, state: RelayConnectionState) {
++        self.connection_state.send_replace(state.clone());
++        self.my_relay.set_status(&self.url, state);
++    }
++
+     fn build_backoff() -> impl Backoff {
+         ExponentialBuilder::new()
+             .with_min_delay(Duration::from_millis(10))
+@@ -405,8 +437,7 @@ impl ActiveRelayActor {
+     /// be retried with a backoff.
+     #[allow(clippy::result_large_err)]
+     async fn run_once(&mut self) -> Result<(), RelayConnectionError> {
+-        self.my_relay
+-            .set_status(&self.url, RelayConnectionState::Connecting);
++        self.set_connection_state(RelayConnectionState::Connecting);
+         let client = match self.run_dialing().instrument(info_span!("dialing")).await {
+             Some(Ok(client)) => client,
+             Some(Err(err)) => {
+@@ -415,8 +446,7 @@ impl ActiveRelayActor {
+             }
+             None => return Ok(()),
+         };
+-        self.my_relay
+-            .set_status(&self.url, RelayConnectionState::Connected);
++        self.set_connection_state(RelayConnectionState::Connected);
+         self.metrics.relay_conns_success.inc();
+         let res = self
+             .run_connected(client)
+@@ -897,9 +927,9 @@ impl ConnectedRelayState {
+ 
+ pub(super) enum RelayActorMessage {
+     MaybeCloseRelaysOnRebind,
+-    NetworkChange {
+-        report: Report,
+-    },
++    HomeRelay(Option<RelayUrl>),
++    TryHomeRelays,
++    ConnectPathRelay(RelayUrl),
+     /// Trigger an immediate health check on all relay connections.
+     ///
+     /// Sent after a major network change to detect broken connections faster
+@@ -917,7 +947,18 @@ pub(crate) struct RelaySendItem {
+     pub(crate) datagrams: Datagrams,
+ }
+ 
++/// Actual relay connections being tried while network reports have no usable home.
++#[derive(Default)]
++struct HomeDials {
++    pending: VecDeque<RelayUrl>,
++    candidates: BTreeSet<RelayUrl>,
++    results: JoinSet<RelayUrl>,
++    /// Only actors created for this round and still unused by outbound traffic.
++    idle: BTreeSet<RelayUrl>,
++}
++
+ pub(super) struct RelayActor {
++    home_dials: HomeDials,
+     config: Config,
+     /// Queue on which to put received datagrams.
+     relay_datagram_recv_queue: mpsc::Sender<RelayRecvDatagram>,
+@@ -938,6 +979,8 @@ pub(crate) struct Config {
+     #[cfg(not(wasm_browser))]
+     pub dns_resolver: DnsResolver,
+     /// Proxy
++    #[cfg(not(wasm_browser))]
++    pub relay_interface: iroh_relay::client::InterfaceWatch,
+     pub proxy_url: Option<Url>,
+     /// If the last net_report report, reports IPv6 to be available.
+     pub ipv6_reported: Arc<AtomicBool>,
+@@ -1121,6 +1164,7 @@ impl RelayActor {
+         Self {
+             config,
+             relay_datagram_recv_queue,
++            home_dials: HomeDials::default(),
+             active_relays: Default::default(),
+             active_relay_tasks: JoinSet::new(),
+             cancel_token,
+@@ -1155,6 +1199,21 @@ impl RelayActor {
+                     let cancel_token = self.cancel_token.child_token();
+                     cancel_token.run_until_cancelled(self.handle_msg(msg)).await;
+                 }
++                Some(Ok(url)) = self.home_dials.results.join_next() => {
++                    if let Some(home) = self.connected_home() {
++                        self.finish_home_dials(&home);
++                    } else if self.config.relay_map.contains(&url)
++                        && self.active_relays.get(&url).is_some_and(|h| h.connection_state.borrow().is_connected())
++                    {
++                        self.finish_home_dials(&url);
++                        self.update_home_relay(Some(url)).await;
++                    } else {
++                        if self.home_dials.idle.remove(&url) {
++                            self.stop_idle_dial(&url);
++                        }
++                        self.fill_home_dials();
++                    }
++                }
+                 // Only poll for new datagrams if we are not blocked on sending them.
+                 item = datagram_send_channel.recv(), if datagram_send_fut.is_none() => {
+                     let Some(item) = item else {
+@@ -1186,8 +1245,32 @@ impl RelayActor {
+ 
+     async fn handle_msg(&mut self, msg: RelayActorMessage) {
+         match msg {
+-            RelayActorMessage::NetworkChange { report } => {
+-                self.on_network_change(report).await;
++            RelayActorMessage::HomeRelay(home) => {
++                // An empty or stale report may arrive just after a successful dial.
++                let home = home.filter(|url| self.config.relay_map.contains(url))
++                    .or_else(|| self.connected_home());
++                if let Some(url) = &home {
++                    // The report now owns this actor, even if another dial wins the race.
++                    self.home_dials.idle.remove(url);
++                }
++                self.update_home_relay(home).await;
++            }
++            RelayActorMessage::ConnectPathRelay(url) => {
++                self.home_dials.idle.remove(&url);
++                self.active_relay_handle(url);
++            }
++            RelayActorMessage::TryHomeRelays => {
++                if self.connected_home().is_none() {
++                    if self.home_dials.results.is_empty() {
++                        self.home_dials.candidates.clear();
++                    }
++                    for url in self.config.relay_map.urls::<Vec<_>>() {
++                        if self.home_dials.candidates.insert(url.clone()) {
++                            self.home_dials.pending.push_back(url);
++                        }
++                    }
++                    self.fill_home_dials();
++                }
+             }
+             RelayActorMessage::MaybeCloseRelaysOnRebind => {
+                 self.maybe_close_relays_on_rebind().await;
+@@ -1198,6 +1281,43 @@ impl RelayActor {
+         }
+     }
+ 
++    fn connected_home(&self) -> Option<RelayUrl> {
++        self.config.my_relay.get()
++            .filter(|s| s.is_connected() && self.config.relay_map.contains(s.url()))
++            .map(|s| s.url().clone())
++    }
++
++    fn fill_home_dials(&mut self) {
++        // Allow the built-in nodes and newly discovered alternatives to overlap.
++        const MAX_PARALLEL_HOME_DIALS: usize = 8;
++        while self.home_dials.results.len() < MAX_PARALLEL_HOME_DIALS {
++            let Some(url) = self.home_dials.pending.pop_front() else { break };
++            if !self.config.relay_map.contains(&url) { continue; }
++            if !self.active_relays.contains_key(&url) {
++                self.home_dials.idle.insert(url.clone());
++            }
++            let mut state = self.active_relay_handle(url.clone()).connection_state;
++            self.home_dials.results.spawn(async move {
++                let _ = state.wait_for(|s| !matches!(s, RelayConnectionState::Connecting)).await;
++                url
++            });
++        }
++    }
++
++    fn stop_idle_dial(&mut self, url: &RelayUrl) {
++        if let Some(handle) = self.active_relays.remove(url) {
++            handle.stop.cancel();
++        }
++    }
++
++    fn finish_home_dials(&mut self, winner: &RelayUrl) {
++        self.home_dials.idle.remove(winner);
++        for url in std::mem::take(&mut self.home_dials.idle) {
++            self.stop_idle_dial(&url);
++        }
++        self.home_dials = HomeDials::default();
++    }
++
+     /// Sends datagrams to the correct [`ActiveRelayActor`], or returns a future.
+     ///
+     /// If the datagram can not be sent immediately, because the destination channel is
+@@ -1229,15 +1349,15 @@ impl RelayActor {
+         }
+     }
+ 
+-    async fn on_network_change(&mut self, report: Report) {
++    async fn update_home_relay(&mut self, home: Option<RelayUrl>) {
+         let prev = self.config.my_relay.get();
+         let prev_url = prev.as_ref().map(RelayStatus::url);
+-        if report.preferred_relay.as_ref() == prev_url {
++        if home.as_ref() == prev_url {
+             // No change.
+             return;
+         }
+ 
+-        if let Some(relay_url) = report.preferred_relay {
++        if let Some(relay_url) = home {
+             self.config.metrics.relay_home_change.inc();
+ 
+             // On change, notify all currently connected relay servers and
+@@ -1253,6 +1373,9 @@ impl RelayActor {
+             self.set_home_relay(relay_url).await;
+         } else {
+             self.config.my_relay.clear();
++            if let Some(actor) = prev_url.and_then(|url| self.active_relays.get(url)) {
++                let _ = actor.inbox_addr.send(ActiveRelayMessage::SetHomeRelay(false)).await;
++            }
+         }
+     }
+ 
+@@ -1282,6 +1405,7 @@ impl RelayActor {
+         remote_endpoint: &EndpointId,
+     ) -> ActiveRelayHandle {
+         if let Some(handle) = self.active_relays.get(url) {
++            self.home_dials.idle.remove(url);
+             return handle.clone();
+         }
+ 
+@@ -1315,6 +1439,7 @@ impl RelayActor {
+             }
+         }
+         let url = found_relay.unwrap_or(url.clone());
++        self.home_dials.idle.remove(&url);
+         self.active_relay_handle(url)
+     }
+ 
+@@ -1350,6 +1475,8 @@ impl RelayActor {
+             secret_key: self.config.secret_key.clone(),
+             #[cfg(not(wasm_browser))]
+             dns_resolver: self.config.dns_resolver.clone(),
++            #[cfg(not(wasm_browser))]
++            relay_interface: self.config.relay_interface.clone(),
+             proxy_url: self.config.proxy_url.clone(),
+             prefer_ipv6: self.config.ipv6_reported.clone(),
+             tls_config: self.config.tls_config.clone(),
+@@ -1373,6 +1500,8 @@ impl RelayActor {
+             my_relay: self.config.my_relay.clone(),
+         };
+         let actor = ActiveRelayActor::new(opts);
++        let connection_state = actor.connection_state.subscribe();
++        let stop = actor.stop_token.clone();
+         self.active_relay_tasks.spawn(
+             async move {
+                 actor.run().await;
+@@ -1380,6 +1509,8 @@ impl RelayActor {
+             .instrument(span),
+         );
+         let handle = ActiveRelayHandle {
++            connection_state,
++            stop,
+             prio_inbox_addr: prio_inbox_tx,
+             inbox_addr: inbox_tx,
+             datagrams_send_queue: send_datagram_tx,
+@@ -1490,6 +1621,8 @@ fn log_active_relay_task_result(res: Result<(), JoinError>) {
+ /// Handle to one [`ActiveRelayActor`].
+ #[derive(Debug, Clone)]
+ struct ActiveRelayHandle {
++    connection_state: watch::Receiver<RelayConnectionState>,
++    stop: CancellationToken,
+     prio_inbox_addr: mpsc::Sender<ActiveRelayPrioMessage>,
+     inbox_addr: mpsc::Sender<ActiveRelayMessage>,
+     datagrams_send_queue: mpsc::Sender<RelaySendItem>,
+@@ -1541,6 +1674,8 @@ mod tests {
+             my_relay: Default::default(),
+             secret_key: SecretKey::from_bytes(&[0u8; 32]),
+             dns_resolver: DnsResolver::new(),
++            #[cfg(not(wasm_browser))]
++            relay_interface: Default::default(),
+             proxy_url: None,
+             ipv6_reported: Arc::new(AtomicBool::new(false)),
+             tls_config: CaTlsConfig::insecure_skip_verify()
+@@ -1584,6 +1719,8 @@ mod tests {
+             connection_opts: RelayConnectionOptions {
+                 secret_key,
+                 dns_resolver: DnsResolver::new(),
++                #[cfg(not(wasm_browser))]
++                relay_interface: Default::default(),
+                 proxy_url: None,
+                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
+                 tls_config: CaTlsConfig::insecure_skip_verify()
+@@ -1949,6 +2086,8 @@ mod tests {
+             connection_opts: RelayConnectionOptions {
+                 secret_key,
+                 dns_resolver: DnsResolver::new(),
++                #[cfg(not(wasm_browser))]
++                relay_interface: Default::default(),
+                 proxy_url: None,
+                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
+                 tls_config: CaTlsConfig::insecure_skip_verify()
+diff --git a/src/util.rs b/src/util.rs
+index 4651a10..f96df13 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -13,8 +13,10 @@ pub(crate) fn reqwest_client_builder(
+ ) -> reqwest::ClientBuilder {
+     use self::reqwest_dns_resolver::ReqwestDnsResolver;
+ 
+-    reqwest::Client::builder()
+-        .tls_backend_preconfigured(tls_client_config)
++    let builder = reqwest::Client::builder();
++    #[cfg(target_os = "android")]
++    let builder = builder.proxy(reqwest::Proxy::custom(iroh_relay::client::android_http_proxy));
++    builder.tls_backend_preconfigured(tls_client_config)
+         .dns_resolver(ReqwestDnsResolver(dns_resolver))
+ }
+ 

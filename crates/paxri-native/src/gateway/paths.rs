@@ -1,4 +1,6 @@
 //! Measurements used to rank validated paths on the admitted primary connection.
+mod stability;
+use stability::{Challenge, Sample};
 use super::{direct, turn};
 use iroh::{
     Endpoint, RelayUrl, TransportAddr,
@@ -11,8 +13,8 @@ use paxri_config::{Url, nodes::TurnEndpoint, relay_url_key};
 use paxri_core::connection::{PathKind, RelayNodeStatus, TurnProbes, unix_time_ms};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, RwLock},
-    time::Duration,
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 
@@ -128,6 +130,7 @@ pub(super) struct Policy {
     // Keyed by the primary admission's live QUIC connection, including during replacement.
     remote: Arc<RwLock<BTreeMap<usize, PeerLegs>>>,
     turn: Option<turn::Network>,
+    challenges: Arc<Mutex<BTreeMap<usize, Option<Challenge>>>>,
 }
 
 impl Policy {
@@ -182,6 +185,19 @@ impl Policy {
             .expect("peer leg measurements")
             .remove(&id)
             .is_some()
+    }
+
+    pub(super) fn admitted(&self, id: usize) {
+        self.challenges.lock().expect("path confirmations").insert(id, None);
+    }
+
+    pub(super) fn finished(&self, id: usize) {
+        self.challenges.lock().expect("path confirmations").remove(&id);
+        self.forget(id);
+    }
+
+    pub(super) fn confirming(&self, id: usize) -> bool {
+        self.challenges.lock().expect("path confirmations").get(&id).is_some_and(Option::is_some)
     }
 
     pub(super) fn turn_estimate(&self, id: usize, url: &Url) -> Option<Duration> {
@@ -389,12 +405,21 @@ impl PathSelector for Policy {
                 score.cost,
                 score.fallback
             );
-            if ctx.current() == Some(tuple) {
-                current = Some(current.map_or(score, |old: Score| old.min(score)));
+            let sample = Sample {
+                acks: stats.frame_rx.acks.saturating_add(stats.frame_rx.path_acks),
+                stream_frames: stats.frame_rx.stream.saturating_add(stats.frame_tx.stream),
+                quiet_cost: if ctx.current() == Some(tuple) {
+                    self.score(&addr, stats.min_rtt, &local, peer, now).cost
+                } else { score.cost },
+                rtt: stats.rtt,
+                bytes: stats.udp_tx.bytes.saturating_add(stats.udp_rx.bytes),
+            };
+            if ctx.current() == Some(tuple) && current.as_ref().is_none_or(|(s, _, _)| score < *s) {
+                current = Some((score, sample, path.connection_id()));
             }
             let best = if score.relay { &mut relay } else { &mut direct };
-            if best.as_ref().is_none_or(|(s, _)| score < *s) {
-                *best = Some((score, path));
+            if best.as_ref().is_none_or(|(s, _, _)| score < *s) {
+                *best = Some((score, path, sample));
             }
         }
         let best = match (direct, relay) {
@@ -402,10 +427,26 @@ impl PathSelector for Policy {
             (d, r) => d.or(r),
         };
         let mut selection = PathSelection::none();
-        if let Some((score, path)) = best
-            && current.is_none_or(|old| score.replaces(old))
-        {
-            selection.set(&path);
+        if let Some((score, path, sample)) = best {
+            let id = path.connection_id();
+            let mut states = self.challenges.lock().expect("path confirmations");
+            let state = id.and_then(|id| states.get_mut(&id));
+            let switch = match (ctx.current(), current, state) {
+                // Startup and loss have no usable incumbent to protect.
+                (_, None, pending) => {
+                    if let Some(pending) = pending { *pending = None; }
+                    true
+                }
+                (Some(tuple), Some((old, active, owner)), Some(pending)) if owner == id =>
+                    Challenge::confirm(pending, Instant::now(), tuple, path.network_path(), [active, sample], old, score),
+                (_, Some(_), Some(pending)) => {
+                    *pending = None;
+                    false
+                }
+                // Before admission the handshake can still move to a direct path.
+                (_, Some((old, ..)), _) => !score.relay && score.replaces(old),
+            };
+            if switch { selection.set(&path); }
         }
         selection
     }

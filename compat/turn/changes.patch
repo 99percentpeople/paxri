@@ -1,0 +1,238 @@
+Base: turn 0.17.3 2d99e003b4c5118d91b258844f1e0f96e32677bd6523205d4b3c0a4dbf684485
+
+diff --git a/src/client/client_test.rs b/src/client/client_test.rs
+index 94eac34..a2a68f3 100644
+--- a/src/client/client_test.rs
++++ b/src/client/client_test.rs
+@@ -31,6 +31,39 @@ async fn create_listening_test_client(rto_in_ms: u16) -> Result<Client> {
+     Ok(c)
+ }
+ 
++#[tokio::test]
++async fn reader_keeps_the_current_binding_after_a_late_channel_frame() -> Result<()> {
++    let (socket, relay) = util::conn::conn_pipe::pipe();
++    let client = Client::new(ClientConfig {
++        conn: Arc::new(socket), stun_serv_addr: String::new(), turn_serv_addr: String::new(),
++        username: String::new(), password: String::new(), realm: String::new(),
++        software: String::new(), rto_in_ms: 0, vnet: None,
++    }).await?;
++    let (tx, mut rx) = mpsc::channel(2);
++    let addr: SocketAddr = "127.0.0.1:1234".parse()?;
++    let (retired, current) = {
++        let state = client.client_internal.lock().await;
++        *state.read_ch_tx.lock().await = Some(tx);
++        let mut bindings = state.binding_mgr.lock().await;
++        let retired = bindings.create(addr).unwrap().number;
++        bindings.delete_by_addr(&addr);
++        (retired, bindings.create(addr).unwrap().number)
++    };
++    client.listen().await?;
++    for number in [retired, current] {
++        let mut frame = ChannelData {
++            number: crate::proto::channum::ChannelNumber(number),
++            data: b"hello".to_vec(),
++            ..Default::default()
++        };
++        frame.encode();
++        relay.send(&frame.raw).await?;
++    }
++    let packet = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
++    assert_eq!((packet.from, packet.data.as_slice()), (addr, &b"hello"[..]));
++    client.close().await
++}
++
+ async fn create_listening_test_client_with_stun_serv() -> Result<Client> {
+     let conn = UdpSocket::bind("0.0.0.0:0").await?;
+ 
+diff --git a/src/client/mod.rs b/src/client/mod.rs
+index beeae3e..925cf29 100644
+--- a/src/client/mod.rs
++++ b/src/client/mod.rs
+@@ -248,7 +248,10 @@ impl ClientInternal {
+                     result = conn.recv_from(&mut buf) => match result {
+                         Ok((n, from)) => (n, from),
+                         Err(err) => {
+-                            log::debug!("exiting read loop: {err}");
++                            log::warn!("TURN carrier {stun_serv_str} receive failed: {err}");
++                            // A pending allocation read must see the carrier failure,
++                            // including on connections that currently have no writes.
++                            read_ch_tx.lock().await.take();
+                             break;
+                         }
+                     }
+@@ -271,8 +274,9 @@ impl ClientInternal {
+                         &binding_mgr,
+                     ) => {
+                         if let Err(err) = result {
+-                            log::debug!("exiting read loop: {err}");
+-                            break;
++                            // A late ChannelData frame can outlive its binding.
++                            // The same socket still carries other data and refresh responses.
++                            log::debug!("discarding inbound TURN packet: {err}");
+                         }
+                     }
+                 }
+diff --git a/src/client/relay_conn.rs b/src/client/relay_conn.rs
+index fa3b161..ea3752f 100644
+--- a/src/client/relay_conn.rs
++++ b/src/client/relay_conn.rs
+@@ -226,10 +226,8 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
+         let mut result = Ok(());
+         for _ in 0..MAX_RETRY_ATTEMPTS {
+             result = self.create_perm(&perm, addr).await;
+-            if let Err(err) = &result {
+-                if Error::ErrTryAgain != *err {
+-                    break;
+-                }
++            if !matches!(result, Err(Error::ErrTryAgain)) {
++                break;
+             }
+         }
+         result?;
+@@ -505,7 +503,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
+                 self.set_nonce_from_msg(&res);
+                 return Err(Error::ErrTryAgain);
+             } else {
+-                return Ok(());
++                return Err(Error::Other(format!("{} (error {})", res.typ, code)));
+             }
+         }
+ 
+@@ -588,36 +586,17 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
+ impl<T: RelayConnObserver + Send + Sync> PeriodicTimerTimeoutHandler for RelayConnInternal<T> {
+     async fn on_timeout(&mut self, id: TimerIdRefresh) {
+         log::debug!("refresh timer {id:?} expired");
+-        match id {
+-            TimerIdRefresh::Alloc => {
+-                let lifetime = self.lifetime;
+-                // limit the max retries on errTryAgain to 3
+-                // when stale nonce returns, second retry should succeed
+-                let mut result = Ok(());
+-                for _ in 0..MAX_RETRY_ATTEMPTS {
+-                    result = self.refresh_allocation(lifetime, false).await;
+-                    if let Err(err) = &result {
+-                        if Error::ErrTryAgain != *err {
+-                            break;
+-                        }
+-                    }
+-                }
+-                if result.is_err() {
+-                    log::warn!("refresh allocation failed");
+-                }
+-            }
+-            TimerIdRefresh::Perms => {
+-                let mut result = Ok(());
+-                for _ in 0..MAX_RETRY_ATTEMPTS {
+-                    result = self.refresh_permissions().await;
+-                    if let Err(err) = &result {
+-                        if Error::ErrTryAgain != *err {
+-                            break;
+-                        }
+-                    }
+-                }
+-                if result.is_err() {
+-                    log::warn!("refresh permissions failed");
++        for attempt in 1..=MAX_RETRY_ATTEMPTS {
++            let result = match id {
++                TimerIdRefresh::Alloc => self.refresh_allocation(self.lifetime, false).await,
++                TimerIdRefresh::Perms => self.refresh_permissions().await,
++            };
++            match result {
++                Ok(()) => return,
++                Err(Error::ErrTryAgain) if attempt < MAX_RETRY_ATTEMPTS => continue,
++                Err(err) => {
++                    log::warn!("TURN refresh {id:?} failed: {err}");
++                    return;
+                 }
+             }
+         }
+diff --git a/src/client/relay_conn/relay_conn_test.rs b/src/client/relay_conn/relay_conn_test.rs
+index cc0e6f5..12b604c 100644
+--- a/src/client/relay_conn/relay_conn_test.rs
++++ b/src/client/relay_conn/relay_conn_test.rs
+@@ -1,4 +1,4 @@
+-use std::net::Ipv4Addr;
++use std::{collections::VecDeque, net::Ipv4Addr};
+ 
+ use super::*;
+ use crate::error::Result;
+@@ -7,6 +7,8 @@ struct DummyRelayConnObserver {
+     turn_server_addr: String,
+     username: Username,
+     realm: Realm,
++    replies: VecDeque<Message>,
++    transactions: usize,
+ }
+ 
+ #[async_trait]
+@@ -33,7 +35,9 @@ impl RelayConnObserver for DummyRelayConnObserver {
+         _to: &str,
+         _dont_wait: bool,
+     ) -> Result<TransactionResult> {
+-        Err(Error::ErrFakeErr)
++        self.transactions += 1;
++        let msg = self.replies.pop_front().ok_or(Error::ErrFakeErr)?;
++        Ok(TransactionResult { msg, ..Default::default() })
+     }
+ }
+ 
+@@ -43,6 +47,8 @@ async fn test_relay_conn() -> Result<()> {
+         turn_server_addr: String::new(),
+         username: Username::new(ATTR_USERNAME, "username".to_owned()),
+         realm: Realm::new(ATTR_REALM, "realm".to_owned()),
++        replies: VecDeque::new(),
++        transactions: 0,
+     };
+ 
+     let (_read_ch_tx, read_ch_rx) = mpsc::channel(100);
+@@ -82,3 +88,50 @@ async fn test_relay_conn() -> Result<()> {
+ 
+     Ok(())
+ }
++
++#[tokio::test]
++async fn refresh_retries_only_a_stale_nonce() -> Result<()> {
++    for (timer, method) in [
++        (TimerIdRefresh::Perms, METHOD_CREATE_PERMISSION),
++        (TimerIdRefresh::Alloc, METHOD_REFRESH),
++    ] {
++        for stale in 0..=3 {
++            let mut replies = VecDeque::new();
++            for _ in 0..stale {
++                let mut msg = Message::new();
++                msg.build(&[
++                    Box::new(MessageType::new(method, CLASS_ERROR_RESPONSE)),
++                    Box::new(CODE_STALE_NONCE),
++                    Box::new(Nonce::new(ATTR_NONCE, "new nonce".into())),
++                ])?;
++                replies.push_back(msg);
++            }
++            let mut success = Message::new();
++            success.build(&[
++                Box::new(MessageType::new(method, CLASS_SUCCESS_RESPONSE)),
++                Box::new(proto::lifetime::Lifetime(Duration::from_secs(600))),
++            ])?;
++            replies.push_back(success);
++            let obs = Arc::new(Mutex::new(DummyRelayConnObserver {
++                turn_server_addr: "127.0.0.1:3478".into(),
++                username: Username::new(ATTR_USERNAME, "test".into()),
++                realm: Realm::new(ATTR_REALM, "test".into()),
++                replies,
++                transactions: 0,
++            }));
++            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 1234));
++            let mut conn = RelayConnInternal::new(obs.clone(), RelayConnConfig {
++                relayed_addr: addr,
++                integrity: MessageIntegrity::default(),
++                nonce: Nonce::new(ATTR_NONCE, "initial nonce".into()),
++                lifetime: Duration::from_secs(600),
++                binding_mgr: Arc::new(Mutex::new(BindingManager::new())),
++                read_ch_rx: Arc::new(Mutex::new(mpsc::channel(1).1)),
++            });
++            conn.perm_map.insert(&addr, Arc::new(Permission::default()));
++            conn.on_timeout(timer).await;
++            assert_eq!(obs.lock().await.transactions, (stale + 1).min(3));
++        }
++    }
++    Ok(())
++}

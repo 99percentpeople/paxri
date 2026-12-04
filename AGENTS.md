@@ -22,7 +22,7 @@ paxri pairs computers and opens shells, copies files, and forwards TCP ports bet
 | `crates/paxri-native` | iroh identities, discovery, relays, direct paths |
 | `crates/paxri-terminal`, `crates/paxri-files` | PTY and file-transfer protocols |
 | `crates/paxri-ui` | GPUI components, terminal emulator and renderer, settings catalog. Shared by desktop **and** Android |
-| `compat/{gpui-pre*,iroh}` | Vendored, patched crates wired in through `[patch.crates-io]`. Each package has a `LOCAL_CHANGES.md` |
+| `compat/` | Shared Cargo dependency patches, checksummed crate versions and per-package `LOCAL_CHANGES.md` |
 | `mobile/android` | Android client: shared GPUI core, `gpui-mobile` platform host, Java glue, and Android-specific patches in `patches/` |
 | `scripts/` | Integration checks (`check-gateway.py`, `check-nat*.{py,sh}`) and Windows dev sync |
 | `packaging/` | Release archives, Windows portable ZIP, systemd and launchd units, Docker entrypoint, rolling-release publishing |
@@ -34,6 +34,7 @@ paxri pairs computers and opens shells, copies files, and forwards TCP ports bet
 The toolchain is Rust 1.98.1 (edition 2024, resolver 3), the same version CI and the Dockerfile use. Always pass `--locked`.
 
 ```sh
+python3 compat/prepare.py                   # after checkout or dependency patch changes
 cargo build --locked                       # headless CLI + gateway (default members)
 cargo build --locked -p paxri-gui          # desktop app (needs Fontconfig/FreeType/XKB/Wayland/X11/Vulkan dev libs on Linux)
 cargo test --locked -p paxri-config -p paxri-control -p paxri-ipc -p paxri-core -p paxri-files -p paxri-native -p paxri-terminal --lib   # CI unit tests
@@ -54,7 +55,7 @@ Android shares the root `Cargo.lock` but is not a default workspace member. From
 - **Wire and config compatibility.** Peers can run different builds. New `Status` fields and config keys use `#[serde(default)]`. Gateways advertise capabilities, so check them before relying on a new peer feature (as `exec --pipe` and unpair confirmation do). Config structs use `deny_unknown_fields`, so a new key must be added to the schema in `crates/paxri-config`.
 - **Config edits** go through `crates/paxri-config/src/file.rs` (`set_gateway`, `set_gui`, …) with `toml_edit`. These functions preserve user comments and write atomically. Don't serialize the whole file again.
 - **New preferences.** Declare a `SettingSpec` in `crates/paxri-ui/src/settings/catalog.rs`, update the config schema (`crates/paxri-config/src/gui.rs` or `startup.rs`) and `file.rs` with round-trip tests (including `crates/paxri-config/tests/gui.rs` for GUI settings), add a `GuiChange`/`GatewayChange` variant handled in the gateway's `Command` handler, and wire shared preferences in `mobile/android/src/settings.rs` (`files/node.toml`). The settings-editor paragraphs under "Desktop workspace" in `docs/architecture.md` describe how this fits together.
-- **Vendored crates.** If you change `compat/*` or `mobile/android/patches/*`, update the matching `LOCAL_CHANGES.md` or `patches/README.md`. Android patches must also be listed in `PATCH_SERIES` in `mobile/android/build.py`.
+- **Dependency patches.** Keep shared dependency edits in `compat/<crate>/changes.patch`. Run `python3 compat/prepare.py` and use the resulting patch path in the workspace manifest. Document shared or Android-only changes in the matching `LOCAL_CHANGES.md` or `patches/README.md`. Android patches must also be listed in `PATCH_SERIES` in `mobile/android/build.py`.
 - **Platforms.** Code runs on Linux, macOS, Windows (ConPTY, named pipes, services) and Android. Put platform-specific code behind `cfg` and keep the other targets compiling. For shortcuts, use `Modifiers::secondary_key()` (Ctrl, or Cmd on macOS). In Windows releases, keep `conpty.dll` and `OpenConsole.exe` in the same directory as `paxri-gateway.exe`.
 - **Security.** Pairing grants shell, file and TCP access as the gateway account. Keep access checks in the gateway, not in the clients. Terminal links are restricted to `http`, `https` and `mailto` (see `sanitize_uri`). Don't weaken this kind of filtering.
 - **Commits.** Use `type(scope): summary`, for example `feat(ui,gateway): …` or `fix(android,terminal): …`. Common scopes are `ui`, `gateway`, `terminal`, `android`, `packaging`, `build`. The body is a short bullet list.

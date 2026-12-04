@@ -1,6 +1,6 @@
 //! Private per-session routes for iroh. Only the authenticated control stream publishes addresses.
 use super::allocation::{Allocation, Servers};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use iroh::endpoint::transports::{
     CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit,
 };
@@ -194,21 +194,23 @@ pub(super) async fn validate(allocation: &Allocation, peer: Candidate) -> Result
     let mut expected = challenge;
     expected[6] = 1;
     let addr = SocketAddr::V4(peer.address);
+    let (mut probes, mut received, mut replies) = (0u32, 0u32, 0u32);
     timeout(Duration::from_secs(5), async {
         let mut tick = interval(Duration::from_millis(300));
         let mut buf = [0; 2048];
         loop {
             tokio::select! {
-                _ = tick.tick() => { allocation.socket.send_to(&challenge, addr).await?; }
+                _ = tick.tick() => { allocation.socket.send_to(&challenge, addr).await.context("sending TURN challenge")?; probes += 1; }
                 msg = allocation.socket.recv_from(&mut buf) => {
-                    let (n, from) = msg?;
+                    let (n, from) = msg.context("receiving TURN challenge")?;
                     if from != addr { continue; }
+                    received += 1;
                     if buf[..n] == expected { return Ok(()); }
-                    if let Some(reply) = probe_reply(&buf[..n]) { allocation.socket.send_to(&reply, addr).await?; }
+                    if let Some(reply) = probe_reply(&buf[..n]) { allocation.socket.send_to(&reply, addr).await.context("replying to TURN challenge")?; replies += 1; }
                 }
             }
         }
-    }).await?
+    }).await.with_context(|| format!("no matching TURN challenge response in 5s: {probes} sent, {received} packets from peer, {replies} challenges answered"))?
 }
 
 impl Route {

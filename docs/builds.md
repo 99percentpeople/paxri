@@ -2,6 +2,12 @@
 
 Each build is identified by its Git commit. Cargo uses `0.0.0-dev` as the workspace package version. Native archives and Docker images use the `distribution` Cargo profile. It optimizes for size, uses full link-time optimization with one codegen unit per crate, and strips symbols. [Profile settings](../packaging/distribution.toml)
 
+## Dependency patches
+
+Each shared dependency under `compat/` has a `changes.patch` against a specific crates.io release and a `LOCAL_CHANGES.md`. The patch header pins the release version and archive SHA-256. Before running Cargo directly in a fresh checkout, run `python3 compat/prepare.py` (on Windows, `python compat/prepare.py`). Rerun it after pulling changes to the patches. Packaging, Android and CI do this automatically.
+
+Preparation verifies the archive from the Cargo cache or downloads it from crates.io, then runs `git apply` in a private copy. Offline builds can use `python3 compat/prepare.py --offline` with cached archives. The generated sources in `compat/.sources/` have paths keyed by the patch contents. Cargo reads them through the workspace’s `[patch.crates-io]`. When editing a patch, run preparation and update its path in `Cargo.toml` to the value printed by the script.
+
 ## Build outputs
 
 | Directory | Contents | Build entry point |

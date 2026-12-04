@@ -1,8 +1,10 @@
 FROM rust:1.98.1-bookworm AS build
 WORKDIR /src
+RUN apt-get update -q && apt-get install -y --no-install-recommends python3 git && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY packaging/distribution.toml packaging/distribution.toml
 COPY compat/ compat/
+RUN --mount=type=cache,target=/usr/local/cargo/registry python3 compat/prepare.py
 COPY crates/ crates/
 COPY apps/ apps/
 COPY mobile/android/Cargo.toml mobile/android/Cargo.toml

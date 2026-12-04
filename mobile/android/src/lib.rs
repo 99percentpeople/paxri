@@ -1313,7 +1313,9 @@ impl Mobile {
 fn android_main(android: AndroidApp) {
     android_logger::init_once(
         android_logger::Config::default()
-            .with_max_level(log::LevelFilter::Warn)
+            .with_max_level(log::LevelFilter::Info)
+            .with_filter(android_logger::FilterBuilder::new()
+                .parse("warn,paxri_native::gateway::paths=info").build())
             .with_tag("paxri"),
     );
     let handle = GATEWAY.handle();

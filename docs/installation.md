@@ -168,7 +168,7 @@ sudo -u paxri /usr/local/bin/paxri pair code
 journalctl -u paxri-gateway -f
 ```
 
-From a source checkout, build `cargo --config packaging/distribution.toml build --locked --profile distribution` and run `sudo ./packaging/linux/install-systemd.sh ./target/distribution`. The installer registers `paxri-gateway.service` under a dedicated `paxri` account. It uses `/etc/paxri` for the key and configuration, `/var/lib/paxri` as the home directory, and `/run/paxri/gateway.sock` for local management. Add authorized operators to the `paxri` group and sign in again. To disable boot startup and stop the service, run `sudo systemctl disable --now paxri-gateway`.
+From a source checkout, run `python3 compat/prepare.py`, then build with `cargo --config packaging/distribution.toml build --locked --profile distribution` and run `sudo ./packaging/linux/install-systemd.sh ./target/distribution`. The installer registers `paxri-gateway.service` under a dedicated `paxri` account. It uses `/etc/paxri` for the key and configuration, `/var/lib/paxri` as the home directory, and `/run/paxri/gateway.sock` for local management. Add authorized operators to the `paxri` group and sign in again. To disable boot startup and stop the service, run `sudo systemctl disable --now paxri-gateway`.
 
 To run a separate node for your user, give the CLI its own configuration and socket.
 

@@ -6,10 +6,10 @@ mod transport;
 
 use anyhow::{Context, Result, ensure};
 use credentials::Credentials;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use iroh::{
     Endpoint, TransportAddr,
-    endpoint::{Connection, RecvStream, SendStream},
+    endpoint::{Connection, PathProbe, RecvStream, SendStream},
 };
 use paxri_config::DeviceCapabilities;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -105,7 +105,7 @@ impl Session {
                     .is_some_and(|sum| super::paths::beats_direct(sum, p.rtt())))
             });
             if worthwhile && caps.is_some_and(|c| c.turn_paths && self.initiates(c)) {
-                let started = Instant::now();
+                let mut retry_at = Instant::now() + RETRY;
                 let attempt = async {
                     let (mut tx, mut rx) = self.conn.open_bi().await?;
                     tx.set_priority(1)?;
@@ -116,23 +116,26 @@ impl Session {
                 };
                 match timeout(SETUP, attempt).await {
                     Ok(Ok((prepared, tx, rx))) => {
+                        // The responder starts its offer limit after it receives
+                        // the request. Its candidate proves that clock has started.
+                        retry_at = Instant::now() + RETRY;
                         if let Err(err) = self.serve(prepared, tx, rx).await {
-                            log::debug!(
-                                "TURN route ended for {}: {err}",
+                            log::warn!(
+                                "TURN route ended for {}: {err:#}",
                                 self.conn.remote_id().fmt_short()
                             );
                         }
                     }
-                    Ok(Err(err)) => log::debug!(
-                        "TURN setup failed for {}: {err}",
+                    Ok(Err(err)) => log::warn!(
+                        "TURN setup failed for {}: {err:#}",
                         self.conn.remote_id().fmt_short()
                     ),
-                    Err(_) => log::debug!(
+                    Err(_) => log::warn!(
                         "TURN setup timed out for {}",
                         self.conn.remote_id().fmt_short()
                     ),
                 }
-                tokio::time::sleep_until(started + RETRY).await;
+                tokio::time::sleep_until(retry_at).await;
             } else {
                 tokio::select! {
                     _ = self.measurements_changed.notified() => {},
@@ -191,7 +194,8 @@ impl Session {
             valid && peer.custom() != local.custom(),
             "invalid peer TURN candidate"
         );
-        transport::validate(&allocation, peer).await?;
+        transport::validate(&allocation, peer).await.with_context(|| format!(
+            "TURN allocation challenge via {} to {}", allocation.endpoint.url(), peer.address))?;
         let peer_carrier = offer.node.and_then(|(other_host, key)| {
             // A single TURN service can allocate on different IPs. The validated
             // QUIC RTT includes forwarding between those allocations.
@@ -209,11 +213,14 @@ impl Session {
     // A TURN allocation can still exchange datagrams after QUIC retires its path.
     // Only the QUIC client can open it, so both gateways watch their own admission.
     async fn maintain_path(&self, target: &TransportAddr) -> Result<()> {
-        let mut changes = std::pin::pin!(self.conn.paths_stream());
+        let mut changes = std::pin::pin!(self.conn.path_events());
         let mut measurements = self.policy.subscribe();
         let mut attempts = 0;
         let mut retry_at = Instant::now();
         let mut compare_at = Instant::now() + BACKUP_PROBE_INTERVAL;
+        let mut opening = std::future::pending::<String>().boxed();
+        let mut last_result = String::from("no validation result yet");
+        let mut request = String::new();
         loop {
             let paths = self.conn.paths();
             let direct = paths.iter().find(|p| p.is_selected()
@@ -222,8 +229,11 @@ impl Session {
             let worthwhile = direct.as_ref().is_none_or(|p| self.policy.turn_path_sum(self.conn.stable_id(), target)
                 .is_some_and(|sum| super::paths::beats_direct(sum, p.rtt())));
             let missing = worthwhile && candidate.is_none();
-            let backup = direct.is_none() && candidate.is_some_and(|p| !p.is_selected());
+            let backup = direct.is_none() && candidate.as_ref().is_some_and(|p| !p.is_selected());
             if !missing {
+                if attempts != 0 && candidate.is_some() {
+                    last_result = "previous path validated".into();
+                }
                 attempts = 0;
                 retry_at = Instant::now();
             }
@@ -231,18 +241,32 @@ impl Session {
                 compare_at = Instant::now() + BACKUP_PROBE_INTERVAL;
             }
             tokio::select! {
+                outcome = &mut opening => {
+                    last_result = outcome;
+                    opening = std::future::pending().boxed();
+                    continue;
+                }
                 _ = self.measurements_changed.notified() => continue,
                 changed = measurements.changed() => {
                     if changed.is_err() { return Ok(()); }
                     continue;
                 }
                 changed = changes.next() => {
-                    if changed.is_none() { return Ok(()); }
+                    let Some(event) = changed else { return Ok(()) };
+                    if let iroh::endpoint::PathEvent::Closed { id, remote_addr, reason: Some(reason), last_stats, .. } = event
+                        && &remote_addr == target
+                    {
+                        log::warn!("TURN path {id} closed for {} on connection {}: {reason:?}, RTT {:?}, lost {}/{} packets",
+                            self.conn.remote_id().fmt_short(), self.conn.stable_id(), last_stats.rtt,
+                            last_stats.lost_packets, last_stats.sent_packets);
+                    }
                     continue;
                 }
                 _ = tokio::time::sleep_until(retry_at), if missing => {
-                    let delay = PATH_PROBE_DELAYS.get(attempts)
-                        .context("QUIC did not validate the TURN path; replacing allocation")?;
+                    let Some(delay) = PATH_PROBE_DELAYS.get(attempts) else {
+                        anyhow::bail!("QUIC TURN validation failed after {attempts} probes: role={:?}, open_paths={}, last_request={request}, result={last_result}",
+                            self.conn.side(), paths.len());
+                    };
                     log::debug!("requested TURN path validation for {} (attempt {})",
                         self.conn.remote_id().fmt_short(), attempts + 1);
                     attempts += 1;
@@ -252,8 +276,25 @@ impl Session {
                     compare_at = Instant::now() + BACKUP_PROBE_INTERVAL;
                 }
             }
-            ensure!(self.endpoint.probe_connection_path(&self.conn, target.clone()).await,
-                "retired TURN session");
+            match self.endpoint.probe_connection_path_detailed(&self.conn, target.clone()).await {
+                PathProbe::Retired => anyhow::bail!("TURN session retired: {:?}", self.conn.close_reason()),
+                PathProbe::WaitingForPeer => request = "awaiting path open by remote QUIC client".into(),
+                PathProbe::Failed(reason) => {
+                    request = "probe rejected".into();
+                    last_result = reason;
+                }
+                PathProbe::Accepted => request = "ping sent on open path".into(),
+                PathProbe::Opening(future) => {
+                    let id = future.path_id();
+                    request = format!("opening QUIC path {id:?}");
+                    opening = async move {
+                        match future.await {
+                            Ok(_) => format!("QUIC path {id:?} validated"),
+                            Err(e) => format!("QUIC path {id:?}: {e}"),
+                        }
+                    }.boxed();
+                }
+            }
         }
     }
 
@@ -274,14 +315,20 @@ impl Session {
             })
             .await??;
             log::debug!(
-                "TURN allocation ready for peer {}",
-                self.conn.remote_id().fmt_short()
+                "TURN allocation ready for peer {} on connection {}: {:?}, {} via local {:?}, server {}, remote allocation {}",
+                self.conn.remote_id().fmt_short(), self.conn.stable_id(), self.conn.side(),
+                prepared.allocation.endpoint.url(), prepared.allocation.client.local,
+                prepared.allocation.client.server, prepared.peer.address
             );
             // Keep the allocation tied to this exact primary admission and to the peer's lease.
             let reason = tokio::select! {
                 result = self.maintain_path(&target) => { result?; "connection closed" }
                 _ = self.conn.closed() => "connection closed",
-                _ = rx.read_u8() => "peer released its allocation",
+                remote = rx.read_u8() => match remote {
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => "peer released its allocation",
+                    Err(e) => return Err(e).context("reading peer TURN control stream"),
+                    Ok(_) => "peer released its allocation",
+                },
                 _ = sleep(remaining.saturating_sub((remaining / 10).min(Duration::from_secs(120)))) => "credential renewal",
                 _ = interface.changed() => "outbound interface changed",
             };

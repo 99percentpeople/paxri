@@ -1,0 +1,172 @@
+Base: noq-proto 1.4.0 c01a35be3ed37558c8db69554419f24eff8a63599b54f711bbe3863ec727c47d
+
+diff --git a/src/connection/mod.rs b/src/connection/mod.rs
+index 4dfc0ac..e1738b6 100644
+--- a/src/connection/mod.rs
++++ b/src/connection/mod.rs
+@@ -696,20 +696,7 @@ impl Connection {
+             .path_abandon
+             .insert(path_id, reason.error_code());
+ 
+-        // Remove pending NEW CIDs for this path
+-        pending_space.new_cids.retain(|cid| cid.path_id != path_id);
+-        pending_space.path_status.retain(|&id| id != path_id);
+-
+-        // Cleanup retransmits across ALL paths (CIDs for path_id may have been transmitted on other
+-        // paths)
+-        for space in self.spaces[SpaceId::Data].iter_paths_mut() {
+-            for sent_packet in space.sent_packets.values_mut() {
+-                if let Some(retransmits) = sent_packet.retransmits.get_mut() {
+-                    retransmits.new_cids.retain(|cid| cid.path_id != path_id);
+-                    retransmits.path_status.retain(|&id| id != path_id);
+-                }
+-            }
+-        }
++        self.stop_issuing_path_cids(path_id);
+ 
+         // We can't send anything on abandoned paths, so we set
+         // tail-loss probes to zero.
+@@ -770,6 +757,35 @@ impl Connection {
+         }));
+     }
+ 
++    fn stop_issuing_path_cids(&mut self, path_id: PathId) {
++        let pending_space = &mut self.spaces[SpaceId::Data].pending;
++        // Remove pending NEW CIDs for this path
++        pending_space.new_cids.retain(|cid| cid.path_id != path_id);
++        pending_space.path_status.retain(|&id| id != path_id);
++
++        // Cleanup retransmits across ALL paths (CIDs for path_id may have been transmitted on other
++        // paths)
++        for space in self.spaces[SpaceId::Data].iter_paths_mut() {
++            for sent_packet in space.sent_packets.values_mut() {
++                if let Some(retransmits) = sent_packet.retransmits.get_mut() {
++                    retransmits.new_cids.retain(|cid| cid.path_id != path_id);
++                    retransmits.path_status.retain(|&id| id != path_id);
++                }
++            }
++        }
++    }
++
++    fn retire_local_path_cids(&mut self, now: Instant, path_id: PathId) {
++        if let Some(state) = self.local_cid_state.remove(&path_id) {
++            let (first, last) = state.active_seq();
++            for seq in first..=last {
++                self.endpoint_events.push_back(EndpointEventInner::RetireConnectionId(
++                    now, path_id, seq, false,
++                ));
++            }
++        }
++    }
++
+     /// Gets the [`PathData`] for a known [`PathId`].
+     ///
+     /// Will panic if the path_id does not reference any known path.
+@@ -2616,17 +2632,7 @@ impl Connection {
+                             // The path was abandoned and 3*PTO has expired since.  Clean up all
+                             // remaining state and install stateless reset token.
+                             self.timers.stop_per_path(path_id, self.qlog.with_time(now));
+-                            if let Some(local_cid_state) = self.local_cid_state.remove(&path_id) {
+-                                debug_assert!(!self.state.is_drained()); // requirement for endpoint_events. All timers should be cleared in drained connections.
+-                                let (min_seq, max_seq) = local_cid_state.active_seq();
+-                                for seq in min_seq..=max_seq {
+-                                    self.endpoint_events.push_back(
+-                                        EndpointEventInner::RetireConnectionId(
+-                                            now, path_id, seq, false,
+-                                        ),
+-                                    );
+-                                }
+-                            }
++                            self.retire_local_path_cids(now, path_id);
+                             self.discard_path(path_id, now);
+                         }
+                     }
+@@ -2703,6 +2709,7 @@ impl Connection {
+         let path = self.paths.get(&path_id)?;
+         let mut stats = self.path_stats.get(path_id).unwrap_or_default();
+         stats.rtt = path.data.rtt.get();
++        stats.min_rtt = path.data.rtt.min();
+         stats.cwnd = path.data.congestion.window();
+         stats.bandwidth_estimate = path.data.congestion.metrics().bandwidth_estimate;
+         stats.current_mtu = path.data.mtud.current_mtu();
+@@ -5361,6 +5368,21 @@ impl Connection {
+                         Ok(()) => {
+                             trace!("peer abandoned path");
+                         }
++                        Err(ClosePathError::ClosedPath)
++                            if !self.paths.contains_key(&path_id)
++                                && Some(path_id) <= self.max_path_id()
++                                && !self.abandoned_paths.contains(&path_id) =>
++                        {
++                            // The challenge can be lost on the new route while PATH_ABANDON
++                            // arrives on an established route. Complete the exchange even
++                            // though no local path (or drain timer) was ever created.
++                            self.abandoned_paths.insert(path_id);
++                            self.stop_issuing_path_cids(path_id);
++                            self.retire_local_path_cids(now, path_id);
++                            self.endpoint_events.push_back(EndpointEventInner::RetireResetToken(path_id));
++                            self.spaces[SpaceId::Data].pending.path_abandon.insert(path_id, error_code);
++                            self.set_max_path_id(now, self.local_max_path_id.saturating_add(1u8));
++                        }
+                         Err(ClosePathError::ClosedPath) => {
+                             trace!("peer abandoned already closed path");
+                         }
+diff --git a/src/connection/stats.rs b/src/connection/stats.rs
+index cdb911f..2a69a6f 100644
+--- a/src/connection/stats.rs
++++ b/src/connection/stats.rs
+@@ -217,6 +217,8 @@ impl core::fmt::Debug for FrameStats {
+ pub struct PathStats {
+     /// Current best estimate of this connection's latency (round-trip-time).
+     pub rtt: Duration,
++    /// Minimum RTT measured on the path, before adjustment for peer ACK delay.
++    pub min_rtt: Duration,
+     /// Statistics about datagrams and bytes sent on this path.
+     pub udp_tx: UdpStats,
+     /// Statistics about datagrams and bytes received on this path.
+@@ -327,6 +329,7 @@ impl core::ops::Add<PathStats> for ConnectionStats {
+         // rtt, cwnd and current_mtu fields.
+         let PathStats {
+             rtt: _,
++            min_rtt: _,
+             udp_tx,
+             udp_rx,
+             frame_tx,
+@@ -365,6 +368,7 @@ impl core::ops::AddAssign<PathStats> for ConnectionStats {
+         // rtt, cwnd and current_mtu fields.
+         let PathStats {
+             rtt: _,
++            min_rtt: _,
+             udp_tx: path_udp_tx,
+             udp_rx: path_udp_rx,
+             frame_tx: path_frame_tx,
+diff --git a/src/tests/multipath.rs b/src/tests/multipath.rs
+index 1bb8c6a..5524822 100644
+--- a/src/tests/multipath.rs
++++ b/src/tests/multipath.rs
+@@ -626,6 +626,25 @@ fn open_path_ensure_after_abandon() -> TestResult {
+     Ok(())
+ }
+ 
++#[test]
++fn abandoned_unseen_paths_return_their_allowance() -> TestResult {
++    let mut pair = ConnPair::builder().enable_multipath().connect();
++    let unreachable: SocketAddr = "192.0.2.1:9".parse()?;
++    for _ in 0..12 {
++        let id = pair.open_path(Client, FourTuple::from_remote(unreachable), PathStatus::Backup)?;
++        pair.drive_client();
++        pair.close_path(Client, id, 0u8.into())?;
++        pair.drive();
++    }
++    let stats = pair.stats(Client);
++    assert_eq!(stats.frame_rx.path_abandon, 12);
++    assert_eq!(stats.frame_rx.max_path_id, 12);
++    let id = pair.open_path(Client, FourTuple::from_remote(pair.routes.public_server_addr()), PathStatus::Available)?;
++    pair.drive();
++    assert!(pair.paths(Server).contains(&id));
++    Ok(())
++}
++
+ #[test]
+ fn close_path() -> TestResult {
+     let _guard = subscribe();

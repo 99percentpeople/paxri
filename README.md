@@ -2,11 +2,11 @@
 
 paxri (Peer Access eXchange & Remote Interconnect) lets you open shells, copy files, and forward TCP and UDP ports between paired computers across networks. Its Rust CLI and GPUI desktop app use the same background gateway and TOML configuration.
 
-The gateway establishes an authenticated iroh connection to each peer. Terminal sessions, file transfers, and forwards each open their own stream on that connection. Peers race direct IPv4 and IPv6 with available relay routes. A relay can take over from a working direct path when both gateways measure the same relay service and the complete route is at least 5 ms faster. A TURN service can assign different relay IPs to the two devices. **Settings → Network → Allow TURN relay** lets each gateway obtain a temporary login from its node directory when a connection needs TURN. If QUIC loses the TURN path, the gateway can validate it again while streams continue over the native relay. Enable **Allow proxy and VPN bypass** to compare the system route with reachable Wi-Fi, Ethernet and cellular paths. A faster proxy or VPN can stay selected. Both settings are available on desktop and Android. [TURN and network settings](docs/connectivity.md#turn-candidates)
+The gateway establishes an authenticated iroh connection to each peer. Terminal sessions, file transfers, and forwards each open their own stream on that connection. Peers race direct IPv4 and IPv6 with available relay routes. A relay can take over from a working direct path when both gateways measure the same relay service and the complete route is at least 5 ms faster. A healthy route changes after three consecutive qualifying measurements. A failed route immediately gives way to an available path. A TURN service can assign different relay IPs to the two devices. **Settings → Network → Allow TURN relay** lets each gateway obtain a temporary login from its node directory when a connection needs TURN. If QUIC loses the TURN path, the gateway can validate it again while streams continue over the native relay. Enable **Allow proxy and VPN bypass** to compare the system route with reachable Wi-Fi, Ethernet and cellular paths. A faster proxy or VPN can stay selected. Both settings are available on desktop and Android. [TURN and network settings](docs/connectivity.md#turn-candidates)
 
 **Settings → Network** has searchable multi-select fields for **Node directories**, **Relay nodes** and **TURN servers** on desktop and Android. Automatic relay selection includes iroh’s four official nodes plus current directory entries. TURN entries show the host and port first, with **UDP**, **TCP** or **TLS** on the right. Focus a field to see its suggestions. Type to filter, select an entry to toggle it, or type a full server URL and press Enter to add it. Submitting an already selected URL keeps it selected. Changes save immediately under `[network]` in `node.toml`. **Reset** restores automatic selection for that field. The gateway refreshes expiring directories in the background. Choose **Refresh now** beside **Node directories** or run `paxri network refresh` to fetch them immediately. [Network settings](docs/connectivity.md#node-directories)
 
-Under **Settings → Network → Network overview**, **Connection routes** lists direct UDP, relay nodes and TURN carriers together. Routes in use appear first. Each route names the paired devices using it and identifies their shared or file-transfer connections. **Peer RTT** measures the full path to the device. **Node RTT** measures the local gateway’s trip to a relay or TURN server. **Directory status** shows when each source will refresh.
+Under **Settings → Network → Network overview**, **Connection routes** lists direct UDP, relay nodes and TURN carriers together. Routes in use appear first. Device details and Network use the same route names on desktop and Android. TURN shows the local server host and port with a transport label. Expand a route to view and copy addresses, including the remote TURN allocation. Each route names the paired devices using it and identifies their shared or file-transfer connections. **Peer RTT** measures the full path to the device. **Node RTT** measures the local gateway’s trip to a relay or TURN server. **Directory status** shows when each source will refresh.
 
 ## Get started
 
@@ -201,11 +201,14 @@ The terminal header shows the active path. Public relays use Android's certifica
 CI builds use Rust 1.98.1. The default workspace build produces the headless CLI and gateway. The desktop and Android apps are separate packages that share one pinned GPUI core.
 
 ```sh
+python3 compat/prepare.py
 cargo build --locked
 cargo build --locked -p paxri-gui
 target/debug/paxri --help
 target/debug/paxri config check examples/home.toml
 ```
+
+After checkout or a dependency patch update, run the preparation command with Python 3 and Git. Release and Android build scripts run it automatically. [Dependency patches](docs/builds.md#dependency-patches)
 
 Linux desktop builds require development libraries for Fontconfig, FreeType, XKB (including X11), Wayland, X11 and Vulkan. A graphical session and a working Vulkan driver are required to open the GUI. For the Windows desktop use MSVC Build Tools and the Windows SDK. macOS desktop builds use Xcode and its Metal tools. The CI workflow lists the Linux packages.
 

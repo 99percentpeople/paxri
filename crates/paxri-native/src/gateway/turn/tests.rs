@@ -628,7 +628,7 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
     .context("bidirectional application traffic through TURN")??;
     gate.send_replace(true);
     // Retire just the QUIC path. The negotiated addresses and the relay sockets remain live.
-    let (client, conn) = if main.quic_connection().side().is_client() {
+    let (endpoint, conn) = if main.quic_connection().side().is_client() == local_logins {
         (&a, main.quic_connection())
     } else {
         (&b, peer.quic_connection())
@@ -639,9 +639,18 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
         .find(|p| p.is_selected() && matches!(p.remote_addr(), TransportAddr::Custom(_)))
         .map(|p| (p.id(), p.remote_addr().clone()))
         .context("selected TURN path")?;
-    client
+    let mut events = std::pin::pin!(conn.path_events());
+    endpoint
         .withdraw_remote_path(conn.remote_id(), address.clone())
         .await;
+    timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.next().await {
+            if matches!(event, iroh::endpoint::PathEvent::Closed { id, .. } if id == old_id) {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+        anyhow::bail!("primary connection closed")
+    }).await.context("either QUIC role withdraws a failed carrier immediately")??;
     timeout(Duration::from_secs(12), async {
         let mut updates = std::pin::pin!(conn.paths_stream());
         while let Some(paths) = updates.next().await {

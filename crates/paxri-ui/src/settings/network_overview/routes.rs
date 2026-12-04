@@ -1,69 +1,14 @@
 //! Join the local node probes and the paths reported by each paired connection.
-use super::{NetworkOverview, NodeLabel};
-use paxri_config::{Url, nodes::NodeList};
-use paxri_core::connection::{ConnectionPath, EgressRoute, EgressRtts, PathKind, PeerConnection};
-use std::{collections::BTreeMap, net::IpAddr};
+use super::NetworkOverview;
+use crate::connections::route::Route;
+use paxri_config::nodes::NodeList;
+use paxri_core::connection::{EgressRtts, PathKind, PeerConnection};
+use std::collections::BTreeMap;
 
 pub struct NetworkPeer<'a> {
     pub name: &'a str,
     pub key: &'a str,
     pub connections: &'a [PeerConnection],
-}
-
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Route {
-    Direct(String, Option<EgressRoute>, Option<IpAddr>),
-    Relay(Url),
-    Turn(Url),
-    Other(PathKind, String),
-}
-
-impl Route {
-    fn from_path(kind: PathKind, address: &str, details: Option<&ConnectionPath>) -> Self {
-        match kind {
-            PathKind::Direct => Self::Direct(
-                address.to_owned(),
-                details.and_then(|p| p.direct_route),
-                details.and_then(|p| p.local_ip),
-            ),
-            PathKind::Relay => address
-                .parse()
-                .map(|u| Self::Relay(NodeList::Relays.key(&u)))
-                .unwrap_or_else(|_| Self::Other(kind, address.to_owned())),
-            PathKind::Turn if let Some(url) = details.and_then(|p| p.turn_url.as_ref()) => {
-                Self::Turn(NodeList::Turn.key(url))
-            }
-            _ => Self::Other(kind, address.to_owned()),
-        }
-    }
-
-    pub(super) fn labels(&self) -> (String, String) {
-        match self {
-            Self::Direct(address, route, local) => {
-                let kind = match route {
-                    Some(EgressRoute::Bypass) => "Direct UDP · Bypass",
-                    Some(EgressRoute::System) => "Direct UDP · System",
-                    None => "Direct",
-                };
-                (
-                    address.clone(),
-                    local.map_or_else(|| kind.to_owned(), |ip| format!("{kind} · from {ip}")),
-                )
-            }
-            Self::Relay(url) => (NodeLabel::new(url).title, "Relay".into()),
-            Self::Turn(url) => {
-                let label = NodeLabel::new(url);
-                (
-                    label.title,
-                    format!("TURN · {}", label.transport.unwrap_or("TURN")),
-                )
-            }
-            Self::Other(kind, address) if address.is_empty() => {
-                (kind.label().into(), String::new())
-            }
-            Self::Other(kind, address) => (address.clone(), kind.label().into()),
-        }
-    }
 }
 
 pub(super) struct Probe {
@@ -80,6 +25,7 @@ pub(super) struct Row<'a> {
 
 pub(super) struct Use<'a> {
     pub device: String,
+    pub allocation: Option<&'a str>,
     pub protocol: &'a str,
     pub selected: bool,
     pub rtt: Option<u64>,
@@ -138,9 +84,11 @@ pub(super) fn collect<'a>(overview: &NetworkOverview<'a>) -> Vec<(Route, Row<'a>
             peer.name.to_owned()
         };
         for conn in peer.connections {
-            let mut add = |route: Route, selected, rtt| {
+            let mut add = |route: Route, address, selected, rtt| {
+                let allocation = route.remote_allocation(address);
                 rows.entry(route).or_default().peers.push(Use {
                     device: device.clone(),
+                    allocation,
                     protocol: &conn.protocol,
                     selected,
                     rtt,
@@ -149,6 +97,7 @@ pub(super) fn collect<'a>(overview: &NetworkOverview<'a>) -> Vec<(Route, Row<'a>
             for path in &conn.path_candidates {
                 add(
                     Route::from_path(path.kind, &path.address, Some(path)),
+                    path.address.as_str(),
                     path.selected,
                     Some(path.rtt_ms),
                 );
@@ -158,6 +107,7 @@ pub(super) fn collect<'a>(overview: &NetworkOverview<'a>) -> Vec<(Route, Row<'a>
             if conn.path_candidates.is_empty() || conn.path == PathKind::Selecting {
                 add(
                     Route::from_path(conn.path, conn.address.as_deref().unwrap_or(""), None),
+                    conn.address.as_deref().unwrap_or_default(),
                     conn.path != PathKind::Selecting,
                     conn.rtt_ms,
                 );
@@ -244,7 +194,7 @@ mod tests {
                 .iter()
                 .find(|(k, _)| matches!(k, Route::Direct(..)))
                 .unwrap();
-            assert!(key.labels().1.contains("System"));
+            assert!(key.fields().contains(&("Local route".into(), "System".into())));
             assert_eq!(direct_row.peers[0].selected, direct_selected);
             let (_, relay_row) = rows
                 .iter()
@@ -293,7 +243,10 @@ mod tests {
         assert_eq!(rows.len(), 3);
         let r = |target| &rows.iter().find(|(k, _)| *k == target).unwrap().1;
         assert!(r(Route::Turn(urls[0].clone())).peers.is_empty());
-        assert_eq!(r(Route::Turn(urls[1].clone())).peers[0].rtt, Some(25));
+        let usage = &r(Route::Turn(urls[1].clone())).peers[0];
+        assert_eq!(usage.rtt, Some(25));
+        assert_eq!(usage.allocation, Some("192.0.2.9:41903"));
+        assert_eq!(Route::selected(&paths[0]).0, Route::Turn(urls[1].clone()));
         assert_eq!(
             r(Route::Other(PathKind::Turn, "192.0.2.9:41904".into())).peers[0].protocol,
             "File transfer connection"

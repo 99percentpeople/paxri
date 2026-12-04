@@ -1421,7 +1421,9 @@ mod windows;
 fn main() -> Result<()> {
     #[cfg(windows)]
     terminal::launch_if_requested()?;
-    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+    {
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("paxri_native::gateway::turn=warn,turn::client=warn"));
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
