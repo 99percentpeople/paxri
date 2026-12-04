@@ -6,6 +6,8 @@ paxri gateways share an authenticated connection using the iroh QUIC ALPN `paxri
 
 Each computer owns one version 1 TOML file. For a working pair of device configurations, start with [home.toml](../examples/home.toml) and [laptop.toml](../examples/laptop.toml). Replace the example Ed25519 public keys with your devices’ keys or pair interactively. `paxri config check FILE` validates a file locally.
 
+Network settings belong in `[network]` and `[network.turn]`. Existing profiles using `[native]` and `[native.turn]` remain readable. Saving a network setting renames the table and keeps its other values and comments. Use one table name per profile. Older builds that share the file still require `[native]`.
+
 | Key | Meaning |
 | --- | --- |
 | `version` | Integer `1` |
@@ -29,13 +31,13 @@ Each computer owns one version 1 TOML file. For a working pair of device configu
 | `gui.terminal.scheme` | `follow-app` (default), `light`, `dark`, or `midnight` |
 | `gui.terminal.zoom` | Initial terminal scale from 0.5 to 2.0 (default 1.0). Android saves pinch and keyboard zoom here |
 | `gui.terminal.cursor_shape`, `blink_cursor` | `underline` (default), `bar`, or `block`. Blinking defaults to false |
-| `native.directory_urls` | Directory source URLs. Omit to use the paxri Worker. An empty array disables fetching. |
-| `native.relay_urls` | Up to 64 distinct HTTP(S) relay URLs without embedded credentials or fragments. Omit to use official and discovered nodes. An empty array disables native relays. Use HTTPS for public deployments. |
-| `native.relay_url` | Existing single-relay setting. Use one of these two keys per profile. |
-| `native.upnp` | Allow UPnP discovery and UDP mappings on the default router (desktop default `true`, Android default `false`). PCP and NAT-PMP remain enabled |
-| `native.lan_port_mapping` | Prefer the physical LAN for direct IPv4, TURN, native relays and relay probes. Request and renew a NAT-PMP lease where supported |
-| `native.turn.urls` | Optional pinned TURN URIs. An empty array disables TURN. Omit to follow the selected directories. |
-| `native.turn.enabled` | Allow TURN candidates from either paired gateway (default `true`). `--no-relay` disables them. |
+| `network.directory_urls` | Directory source URLs. Omit to use the paxri Worker. An empty array disables fetching. |
+| `network.relay_urls` | Up to 64 distinct HTTP(S) relay URLs without embedded credentials or fragments. Omit to use official and discovered nodes. An empty array disables native relays. Use HTTPS for public deployments. |
+| `network.relay_url` | Existing single-relay setting. Use one of these two keys per profile. |
+| `network.upnp` | Allow UPnP discovery and UDP mappings on the default router (desktop default `true`, Android default `false`). PCP and NAT-PMP remain enabled |
+| `network.lan_port_mapping` | Prefer the physical LAN for direct IPv4, TURN, native relays and relay probes. Request and renew a NAT-PMP lease where supported |
+| `network.turn.urls` | Optional pinned TURN URIs. An empty array disables TURN. Omit to follow the selected directories. |
+| `network.turn.enabled` | Allow TURN candidates from either paired gateway (default `true`). `--no-relay` disables them. |
 | `peers.<alias>.endpoint_id`, `ticket` | 64 hex digits identifying the device and an optional user-supplied bootstrap ticket |
 | `forwards.<id>.name` | Optional display label (duplicates allowed; omitted when unnamed) |
 | `forwards.<id>.listen`, `direction` | Listen address and `local` (default) or `remote` |

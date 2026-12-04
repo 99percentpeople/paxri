@@ -160,7 +160,7 @@ b=$("$paxri" identity b.key)
 for node in a b; do
     peer=$a
     if [[ $node == a ]]; then peer=$b; fi
-    printf 'version=1\n[native]\nrelay_url="https://%s"\n[peers.other]\nendpoint_id="%s"\n' "$relay_url_host" "$peer" > "$node.toml"
+    printf 'version=1\n[network]\nrelay_url="https://%s"\n[peers.other]\nendpoint_id="%s"\n' "$relay_url_host" "$peer" > "$node.toml"
 done
 if [[ $8 == 2 ]]; then
     gateway c symmetric 203.0.113.30

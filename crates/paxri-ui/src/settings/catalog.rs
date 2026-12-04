@@ -6,7 +6,7 @@ pub const DEVICE: SettingsSection =
 pub const GATEWAY: SettingsSection =
     SettingsSection::new(SettingsTable::Named("gateway"), "Gateway", Icon::Server);
 pub const NETWORK: SettingsSection =
-    SettingsSection::new(SettingsTable::Named("native"), "Network", Icon::Globe);
+    SettingsSection::new(SettingsTable::Named("network"), "Network", Icon::Globe);
 pub const NETWORK_OVERVIEW: SettingsSection =
     SettingsSection::new(NETWORK.table, "Network overview", Icon::Globe);
 pub const APPEARANCE: SettingsSection =

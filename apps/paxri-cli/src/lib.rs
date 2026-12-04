@@ -174,7 +174,7 @@ pub enum ProbeCommand {
     Connect {
         #[command(flatten)]
         node: Node,
-        /// Peer ticket. Omit when both devices have a shared relay in native.relay_urls
+        /// Peer ticket. Omit when both devices have a shared relay in network.relay_urls
         #[arg(long, required_if_eq("no_relay", "true"))]
         ticket: Option<EndpointTicket>,
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(1..=300))]

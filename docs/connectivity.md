@@ -48,7 +48,7 @@ Under **Relay probes**, each RTT is the median from this gateway to that native 
 
 Each gateway gives recently measured lower-latency entries a head start when it needs a new TURN allocation. Entries within 5 ms of the fastest keep their configured order. Other candidates remain available if an attempt fails or takes longer. Once the peers validate a complete path, QUIC uses end-to-end RTT for relay path selection. The local entry RTT does not include the other gateway or the transit between the two allocations.
 
-Each gateway measures three authenticated ping/pong exchanges to each reachable candidate and ranks them by median RTT. It periodically rechecks the ranking, keeps the current home when latencies are close, and checks sooner on disconnect or network change. A peer that is already online can exchange fresh tickets over its shared connection. An explicit `native.relay_urls` list limits local relay ranking and UDP observers to those nodes. A list containing only private nodes also disables public address lookup. Existing `native.relay_url` configurations select one node.
+Each gateway measures three authenticated ping/pong exchanges to each reachable candidate and ranks them by median RTT. It periodically rechecks the ranking, keeps the current home when latencies are close, and checks sooner on disconnect or network change. A peer that is already online can exchange fresh tickets over its shared connection. An explicit `network.relay_urls` list limits local relay ranking and UDP observers to those nodes. A list containing only private nodes also disables public address lookup. Existing `network.relay_url` configurations select one node.
 
 Public UDP address discovery uses the **same QUIC socket** as gateway traffic. IPv4 and IPv6 observations are grouped separately by the actual IP address of the observer. Even if the lowest-latency data relay cannot answer UDP discovery, other observers can return candidates.
 
@@ -89,7 +89,7 @@ The example Worker in `services/node-directory/` exposes `GET /v1/nodes`. Set th
 Operating-system routing applies by default. Enable **Settings → Network → Prefer physical LAN** on each device that should use its physical network. Restart the gateway after changing the switch. The existing config key is:
 
 ```toml
-[native]
+[network]
 lan_port_mapping = true
 ```
 

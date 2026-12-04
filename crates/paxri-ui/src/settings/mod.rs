@@ -383,7 +383,7 @@ mod tests {
     #[test]
     fn settings_search_indexes_toml_paths_and_rendered_descriptions() {
         let mut group = SettingsGroup::new(SettingsSection::new(
-            SettingsTable::Named("native"),
+            SettingsTable::Named("network"),
             "Network",
             Icon::Globe,
         ));
@@ -398,7 +398,7 @@ mod tests {
             SettingSpec::new("upnp", "Allow UPnP", "Discover a router.", ""),
             gpui::Empty,
         );
-        group.filter(&["network", "[native]", "vpn", "native.lan_port_mapping"]);
+        group.filter(&["network", "[network]", "vpn", "network.lan_port_mapping"]);
         assert_eq!(group.len(), 1);
         group.filter(&["blink"]);
         assert_eq!(group.len(), 0);

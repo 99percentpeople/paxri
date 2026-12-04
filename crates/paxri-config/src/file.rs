@@ -409,10 +409,12 @@ fn edit_settings(
 
 fn set_value(table: &mut dyn TableLike, key: &str, value: Option<toml_edit::Value>) {
     if let Some(mut value) = value {
-        if let Some(old) = table.get(key).and_then(Item::as_value) {
+        if let Some(old) = table.get_mut(key).and_then(Item::as_value_mut) {
             *value.decor_mut() = old.decor().clone();
+            *old = value;
+        } else {
+            table.insert(key, Item::Value(value));
         }
-        table.insert(key, Item::Value(value));
     } else {
         table.remove(key);
     }
@@ -431,6 +433,30 @@ fn set_relay_value(native: &mut dyn TableLike, key: &str, previous: &str, value:
     }
 }
 
+fn network_table(doc: &mut DocumentMut) -> Result<&mut dyn TableLike> {
+    let root = doc.as_table_mut();
+    ensure!(
+        !root.contains_key("network") || !root.contains_key("native"),
+        "Configuration contains both [network] and [native]"
+    );
+    if let Some((old_key, settings)) = root.remove_entry("native") {
+        let key = toml_edit::Key::new("network")
+            .with_leaf_decor(old_key.leaf_decor().clone())
+            .with_dotted_decor(old_key.dotted_decor().clone());
+        root.insert_formatted(&key, settings);
+    }
+    subtable(root, "network")
+}
+
+/// Apply a platform default only when the profile has no explicit UPnP setting.
+pub fn set_default_upnp(doc: &mut DocumentMut, enabled: bool) -> Result<()> {
+    let settings = doc.get("network").or_else(|| doc.get("native"));
+    if settings.and_then(|table| table.get("upnp")).is_none() {
+        network_table(doc)?.insert("upnp", toml_edit::value(enabled));
+    }
+    Ok(())
+}
+
 pub fn set_native(path: &Path, change: crate::NativeChange, create: bool) -> Result<crate::Native> {
     use crate::NativeChange;
     let config = edit_settings(path, create, |doc| {
@@ -445,7 +471,7 @@ pub fn set_native(path: &Path, change: crate::NativeChange, create: bool) -> Res
             ensure!(list.configured(&current) == expected.as_deref(),
                 "Node selection changed. Reload the saved selection and try again.");
             if let Some(urls) = urls { list.validate(urls).map_err(anyhow::Error::msg)?; }
-            let native = subtable(doc.as_table_mut(), "native")?;
+            let native = network_table(doc)?;
             let (table, key) = match list {
                 NodeList::Sources => (native, "directory_urls"),
                 NodeList::Relays => (native, "relay_urls"),
@@ -467,7 +493,7 @@ pub fn set_native(path: &Path, change: crate::NativeChange, create: bool) -> Res
             else { set_value(table, key, array); }
             return Ok(());
         }
-        let native = subtable(doc.as_table_mut(), "native")?;
+        let native = network_table(doc)?;
         let (key, value) = match change {
             NativeChange::Upnp(enabled) => ("upnp", Some(toml_edit::Value::from(enabled))),
             NativeChange::LanPortMapping(enabled) => {
@@ -505,7 +531,7 @@ pub fn save_gateway(path: &Path, expected: &str, proposed: String) -> Result<Str
         let mut old: DocumentMut = expected.parse()?;
         let mut disk: DocumentMut = current.parse()?;
         let mut next: DocumentMut = proposed.parse()?;
-        for key in ["gui", "gateway", "native"] {
+        for key in ["gui", "gateway", "network", "native"] {
             old.remove(key);
             if let Some((key, settings)) = disk.as_table_mut().remove_entry(key) {
                 next.as_table_mut().insert_formatted(&key, settings);
@@ -549,7 +575,42 @@ mod network_tests {
         assert_eq!(fs::read_to_string(&path)?, disk);
         assert_eq!(edit(Some(both), Some(vec![]))?.configured_relays(), Some([].as_slice()));
         assert_eq!(edit(Some(vec![]), None)?.configured_relays(), None);
-        assert!(crate::parse("version=1\n[native]\nrelay_url='https://a.test'\nrelay_urls=[]").is_err());
+        assert!(crate::parse("version=1\n[network]\nrelay_url='https://a.test'\nrelay_urls=[]").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_network_tables_keep_their_values_and_comments_on_edit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("node.toml");
+        for settings in [
+            "[native] # router\nupnp=true\n[native.turn] # transport\n# keep\nenabled = false # flag\n",
+            "[native.turn] # transport\n# keep\nenabled=false\n",
+            "# keep\nnative  = { turn = { enabled = false } } # transport\n",
+            "# keep\nnative . turn . enabled = false # transport\n",
+        ] {
+            let original = format!("version=1\n{settings}");
+            fs::write(&path, &original)?;
+            assert!(!read_local(&path)?.native.turn.enabled);
+            assert_eq!(fs::read_to_string(&path)?, original);
+            assert!(set_native(&path, NativeChange::TurnEnabled(true), false)?.turn.enabled);
+            let expected = original.replace("native", "network").replace("false", "true");
+            assert_eq!(fs::read_to_string(&path)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_network_table_names_leave_the_profile_untouched() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("node.toml");
+        for tables in ["[native]\n[network.turn]\n", "[network]\n[native.turn]\n"] {
+            let original = format!("version=1\n{tables}");
+            fs::write(&path, &original)?;
+            assert!(read_local(&path).is_err());
+            assert!(set_native(&path, NativeChange::Upnp(false), false).is_err());
+            assert_eq!(fs::read_to_string(&path)?, original);
+        }
         Ok(())
     }
 
@@ -597,10 +658,10 @@ mod network_tests {
     }
 
     #[test]
-    fn native_edits_survive_gateway_writes_and_invalid_relay_input() -> Result<()> {
+    fn renamed_network_settings_survive_stale_gateway_writes_and_invalid_relay_input() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("node.toml");
-        let initial = "version = 1\n[native]\nlan_port_mapping = true # keep this\n";
+        let initial = "version = 1\n[native]\nlan_port_mapping = true # keep this\n[native.turn]\nurls=[]\n";
         fs::write(&path, initial)?;
         assert!(read_local(&path)?.native.upnp);
         set_native(&path, NativeChange::Upnp(false), false)?;
@@ -609,6 +670,8 @@ mod network_tests {
         save_gateway(&path, initial, format!("device_name = 'test'\n{initial}"))?;
         let before = fs::read_to_string(&path)?;
         assert!(before.contains("# keep this"));
+        assert!(before.contains("[network]") && before.contains("[network.turn]"));
+        assert!(!before.contains("[native"));
         assert!(
             set_native(
                 &path,
@@ -621,6 +684,7 @@ mod network_tests {
         let native = crate::parse(&before).unwrap().native;
         assert!(!native.upnp && native.lan_port_mapping);
         assert_eq!(native.relay_url.unwrap().as_str(), url);
+        assert_eq!(native.turn.urls, Some(vec![]));
         assert!(
             set_native(&path, NativeChange::RelayUrl(None), false)?
                 .relay_url
@@ -757,7 +821,7 @@ max_concurrent_streams = 128
         assert_eq!(local.gui.appearance, crate::gui::Appearance::Dark);
         assert!(local.native.relay_url.is_none());
 
-        fs::write(&path, "version = 1\n[native]\nrelay_url = 'ftp://invalid'\n")?;
+        fs::write(&path, "version = 1\n[network]\nrelay_url = 'ftp://invalid'\n")?;
         assert!(read_local(&path).is_err());
         Ok(())
     }

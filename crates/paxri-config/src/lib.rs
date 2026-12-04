@@ -26,7 +26,7 @@ pub struct Config {
     pub gui: gui::GuiSettings,
     #[serde(default)]
     pub gateway: startup::GatewaySettings,
-    #[serde(default)]
+    #[serde(default, rename = "network", alias = "native")]
     pub native: Native,
     #[serde(default)]
     pub peers: BTreeMap<String, Peer>,
@@ -383,13 +383,13 @@ pub fn parse(input: &str) -> Result<Config, String> {
     if let Some(relay) = &config.native.relay_url
         && let Err(error) = check_relay_url(relay)
     {
-        return Err(format!("native.relay_url {error}"));
+        return Err(format!("network.relay_url {error}"));
     }
     if let Some(urls) = &config.native.relay_urls {
         if config.native.relay_url.is_some() {
-            return Err("Use only one of native.relay_urls and native.relay_url".into());
+            return Err("Use only one of network.relay_urls and network.relay_url".into());
         }
-        nodes::NodeList::Relays.validate(urls).map_err(|e| format!("native.relay_urls: {e}"))?;
+        nodes::NodeList::Relays.validate(urls).map_err(|e| format!("network.relay_urls: {e}"))?;
     }
     if let Some(urls) = &config.native.directory_urls { nodes::NodeList::Sources.validate(urls)?; }
     config.native.turn.validate()?;

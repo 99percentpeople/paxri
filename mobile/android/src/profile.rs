@@ -224,10 +224,6 @@ pub(crate) fn load(dir: &Path) -> Result<Config> {
         if config.gui.keybar.is_none() {
             file::edit_gui(doc, GuiChange::Keybar(Default::default()))?;
         }
-        let native = file::subtable(doc.as_table_mut(), "native")?;
-        if !native.contains_key("upnp") {
-            native.insert("upnp", toml_edit::value(false));
-        }
-        Ok(())
+        file::set_default_upnp(doc, false)
     })
 }

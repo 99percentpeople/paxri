@@ -52,6 +52,7 @@ fn first_start_uses_node_defaults_even_with_old_android_files() -> Result<()> {
 
     let path = dir.join("node.toml");
     let saved = fs::read_to_string(&path)?;
+    assert!(saved.contains("[network]"));
     assert_eq!(profile::load(dir)?.gui, cfg.gui);
     assert_eq!(fs::read_to_string(path)?, saved);
     for (file, contents) in existing_files {
@@ -123,6 +124,7 @@ fn aliases_round_trip_through_updates_and_unpair() -> Result<()> {
     )?;
     let cfg = profile::load(dir)?;
     assert!(cfg.native.upnp);
+    assert!(fs::read_to_string(&path)?.contains("[native]"));
     assert_eq!(cfg.device_name.as_deref(), Some("Current"));
     assert_eq!(cfg.gui.terminal.zoom, Some(1.25));
     let expected = SavedDevices::read(&cfg)?;
@@ -140,6 +142,22 @@ fn aliases_round_trip_through_updates_and_unpair() -> Result<()> {
     assert!(fs::read_to_string(&path)?.contains("# identity"));
     let removed = profile::save(&path, &next, &SavedDevices::default())?;
     assert!(removed.peers.is_empty() && removed.forwards.is_empty());
+    Ok(())
+}
+
+#[test]
+fn network_defaults_preserve_saved_turn_settings_under_either_name() -> Result<()> {
+    for section in ["network", "native"] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("node.toml");
+        fs::write(&path, format!("version=1\n[{section}.turn] # transport\nenabled=false\n"))?;
+        let cfg = profile::load(dir.path())?;
+        assert!(!cfg.native.upnp && !cfg.native.turn.enabled);
+        let saved = fs::read_to_string(&path)?;
+        assert!(saved.contains("[network.turn] # transport") && !saved.contains("[native"));
+        assert_eq!(profile::load(dir.path())?.native, cfg.native);
+        assert_eq!(fs::read_to_string(path)?, saved);
+    }
     Ok(())
 }
 

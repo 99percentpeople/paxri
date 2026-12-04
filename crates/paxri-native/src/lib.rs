@@ -148,7 +148,7 @@ pub async fn ticket(endpoint: &Endpoint, no_relay: bool) -> Result<EndpointTicke
 /// Bootstrap a paired connection through the peer's known home relay.
 pub fn relay_ticket(peer: EndpointId, config: &Native) -> Result<EndpointTicket> {
     let relays = config.configured_relays().filter(|r| !r.is_empty()).context(
-        "pass --ticket or configure shared native.relay_urls on both peers",
+        "pass --ticket or configure shared network.relay_urls on both peers",
     )?;
     let addr = relays.iter().fold(EndpointAddr::new(peer), |addr, url| {
         addr.with_relay_url(url.clone().into())

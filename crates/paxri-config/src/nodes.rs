@@ -175,7 +175,7 @@ mod tests {
 
     #[test]
     fn pinned_relay_profiles_follow_the_selection_limits_and_url_rules() {
-        let check = |urls: &[String]| crate::parse(&format!("version=1\n[native]\nrelay_urls={urls:?}"));
+        let check = |urls: &[String]| crate::parse(&format!("version=1\n[network]\nrelay_urls={urls:?}"));
         let mut urls: Vec<_> = (0..64).map(|i| format!("https://r{i}.example")).collect();
         assert!(check(&urls).is_ok());
         urls.push("https://extra.example".to_owned());
@@ -224,7 +224,7 @@ mod tests {
         let path = dir.path().join("node.toml");
         std::fs::write(
             &path,
-            "version=1\n[native]\nupnp=false # keep\nrelay_url='https://old.test'\n",
+            "version=1\n[network]\nupnp=false # keep\nrelay_url='https://old.test'\n",
         )?;
         let edit = |list, expected, urls| {
             file::set_native(
