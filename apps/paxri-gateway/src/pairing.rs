@@ -1,4 +1,4 @@
-use super::{Gateway, settings::PeerUpdate};
+use super::{Config, Gateway, SettingsFile, settings::PeerUpdate};
 use anyhow::{Context, Result, ensure};
 use paxri_control::{PAIRING_CODE_LIFETIME, PairingPeer, PairingStatus};
 use paxri_core::connection::unix_time_ms;
@@ -18,6 +18,42 @@ pub(super) fn random_id() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+fn check_capacity(config: &Config, id: &str) -> Result<()> {
+    let limit = config.gateway.limits.max_peers;
+    ensure!(config.is_paired(id) || config.peers.len() < limit,
+        "Paired device limit reached ({limit}). Unpair an existing device first.");
+    Ok(())
+}
+
+pub(super) fn check_join(config: &Config, local: &str, issuer: &str) -> Result<()> {
+    ensure!(local != issuer, "Cannot pair with this device");
+    check_capacity(config, issuer)
+}
+
+pub(super) fn prepare_grant(
+    file: &SettingsFile, config: &Config, peer: &Contact, request_id: &str,
+) -> Result<(String, Config, String)> {
+    let id = peer.id().to_string();
+    check_capacity(config, &id)?;
+    let alias = if let Some((name, _)) = config.peers.iter()
+        .find(|(_, p)| p.endpoint_id.eq_ignore_ascii_case(&id))
+    {
+        name.clone()
+    } else {
+        let name = peer.name.trim();
+        let mut alias = name.to_owned();
+        for suffix in 2.. {
+            if !config.peers.contains_key(&alias) { break; }
+            alias = format!("{name}-{suffix}");
+        }
+        alias
+    };
+    let (text, next) = file.prepare_peer(
+        &alias, &id, &peer.ticket.to_string(), Some(peer.platform), PeerUpdate::Pair(Some(request_id)),
+    )?;
+    Ok((text, next, alias))
+}
+
 struct PairingCode {
     ticket: EndpointTicket,
     token: String,
@@ -26,6 +62,7 @@ struct PairingCode {
 }
 
 impl PairingCode {
+    #[cfg(test)]
     fn new(ticket: EndpointTicket, token: String) -> Self {
         Self {
             ticket,
@@ -33,6 +70,20 @@ impl PairingCode {
             expires_at_ms: unix_time_ms().saturating_add(PAIRING_CODE_LIFETIME.as_millis() as i64),
             expires_at: Instant::now() + PAIRING_CODE_LIFETIME,
         }
+    }
+
+    fn from_record(record: &paxri_config::file::InvitationRecord, transport: &crate::NativeTransport) -> Option<Self> {
+        let remaining = record.expires_at_ms.checked_sub(unix_time_ms())?;
+        if !(1..=PAIRING_CODE_LIFETIME.as_millis() as i64).contains(&remaining)
+            || record.nonce.len() != 32 || !record.nonce.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let ticket: EndpointTicket = record.ticket.parse().ok()?;
+        if ticket.endpoint_addr().id.to_string() != transport.id() { return None; }
+        Some(Self {
+            ticket, token: transport.invitation_token(record), expires_at_ms: record.expires_at_ms,
+            expires_at: Instant::now() + std::time::Duration::from_millis(remaining as u64),
+        })
     }
 
     fn valid(&self) -> bool {
@@ -245,40 +296,55 @@ impl Pairings {
 }
 
 impl Gateway {
-    pub(super) async fn init_pairing(gateway: &Mutex<Self>) -> Result<()> {
-        let (transport, direct_only) = {
-            let g = gateway.lock().await;
-            (g.transport.clone(), g.direct_only)
-        };
-        let ticket = transport.initial_pairing_ticket(direct_only).await?;
-        gateway.lock().await.issue_pairing_code(ticket, false)
-    }
-
-    pub(super) fn renew_pairing_code(&mut self) -> Result<()> {
-        if self.pairing.code.as_ref().is_some_and(PairingCode::valid) {
+    pub(super) async fn ensure_invitation(gateway: &Mutex<Self>, refresh: bool) -> Result<()> {
+        if !refresh && gateway.lock().await.pairing.code.as_ref().is_some_and(PairingCode::valid) {
             return Ok(());
         }
-        let mut ticket = self.transport.current_ticket();
-        if ticket.endpoint_addr().is_empty() && let Some(previous) = &self.pairing.code {
-            ticket = previous.ticket.clone();
+        // Serialize rotation with other issuers and approval writes; keep the gateway
+        // mutex available to the networking tasks while SQLite or relay discovery runs.
+        let _io = super::lock_config_io(gateway).await;
+        let (transport, path, direct_only, previous) = {
+            let g = gateway.lock().await;
+            if !refresh && g.pairing.code.as_ref().is_some_and(PairingCode::valid) {
+                return Ok(());
+            }
+            (g.transport.clone(), g.file.path.clone(), g.direct_only || g.config.native.configured_relays() == Some(&[]),
+                g.pairing.code.as_ref().map(|code| code.ticket.clone()))
+        };
+        if previous.is_none() && !refresh {
+            let profile = path.clone();
+            let saved = tokio::task::spawn_blocking(move || paxri_config::file::saved_invitation(&profile)).await??;
+            if let Some(code) = saved.as_ref().and_then(|r| PairingCode::from_record(r, &transport)) {
+                gateway.lock().await.pairing.code = Some(code);
+                return Ok(());
+            }
         }
-        self.issue_pairing_code(ticket, false)
-    }
-
-    pub(super) fn issue_pairing_code(&mut self, ticket: EndpointTicket, revoke_pending: bool) -> Result<()> {
-        ensure!(
-            !self.direct_only || !ticket.endpoint_addr().is_empty(),
-            "No address available for the pairing code"
-        );
-        let code = PairingCode::new(ticket, random_id()?);
-        if revoke_pending {
-            for (_, mut p) in std::mem::take(&mut self.pairing.pending) {
+        let ticket = match previous {
+            Some(old) => {
+                let current = transport.current_ticket();
+                if current.endpoint_addr().is_empty() { old } else { current }
+            }
+            None => transport.initial_pairing_ticket(direct_only).await?,
+        };
+        ensure!(!direct_only || !ticket.endpoint_addr().is_empty(), "No address available for the pairing code");
+        let record = paxri_config::file::InvitationRecord {
+            ticket: ticket.to_string(), nonce: random_id()?,
+            expires_at_ms: unix_time_ms().saturating_add(PAIRING_CODE_LIFETIME.as_millis() as i64),
+        };
+        let record = tokio::task::spawn_blocking(move || {
+            paxri_config::file::save_invitation(&path, &record)?;
+            Ok::<_, anyhow::Error>(record)
+        }).await??;
+        let code = PairingCode::from_record(&record, &transport).context("Pairing invitation expired before publication")?;
+        let mut g = gateway.lock().await;
+        if refresh {
+            for (_, mut p) in std::mem::take(&mut g.pairing.pending) {
                 p.reply(&Decision::Rejected("The pairing code was refreshed".into()));
             }
-            self.pairing.replies.clear();
-            self.pairing.message = None;
+            g.pairing.replies.clear();
+            g.pairing.message = None;
         }
-        self.pairing.code = Some(code);
+        g.pairing.code = Some(code);
         Ok(())
     }
 
@@ -327,7 +393,6 @@ impl Gateway {
         incoming: bool,
     ) -> Result<String> {
         let id = peer.id().to_string();
-        let ticket_text = peer.ticket.to_string();
         let display = Self::update_config(
             gateway,
             |g| {
@@ -336,35 +401,7 @@ impl Gateway {
                     g.pairing.resolve_pending(&id, Some(request_id))?;
                 }
                 ensure!(id != g.transport.id(), "Cannot pair with this device");
-                let peers = &g.config.peers;
-                let alias = if let Some((name, _)) = peers
-                    .iter()
-                    .find(|(_, p)| p.endpoint_id.eq_ignore_ascii_case(&id))
-                {
-                    name.clone()
-                } else {
-                    let max_peers = g.config.gateway.limits.max_peers;
-                    ensure!(
-                        peers.len() < max_peers,
-                        "Paired device limit reached ({max_peers}). Unpair an existing device first."
-                    );
-                    let name = peer.name.trim();
-                    let mut alias = name.to_owned();
-                    for suffix in 2.. {
-                        if !peers.contains_key(&alias) {
-                            break;
-                        }
-                        alias = format!("{name}-{suffix}");
-                    }
-                    alias
-                };
-                let (text, config) = g.file.prepare_peer(
-                    &alias,
-                    &id,
-                    &ticket_text,
-                    Some(peer.platform),
-                    PeerUpdate::Pair(Some(request_id)),
-                )?;
+                let (text, config, alias) = prepare_grant(&g.file, &g.config, &peer, request_id)?;
                 Ok(Some((text, config, (alias, peer))))
             },
             |g, (alias, peer)| {
@@ -418,14 +455,7 @@ impl Gateway {
         );
         let invite = Invitation::parse(code)?;
         let id = invite.ticket.endpoint_addr().id.to_string();
-        ensure!(id != self.transport.id(), "Cannot pair with this device");
-        if !self.config.is_paired(&id) {
-            let max_peers = self.config.gateway.limits.max_peers;
-            ensure!(
-                self.config.peers.len() < max_peers,
-                "Paired device limit reached ({max_peers}). Unpair an existing device first."
-            );
-        }
+        check_join(&self.config, &self.transport.id(), &id)?;
         let local = self.contact();
         let transport = self.transport.clone();
         let gateway = gateway.clone();

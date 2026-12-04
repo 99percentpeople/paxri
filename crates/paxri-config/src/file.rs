@@ -1,6 +1,6 @@
 //! Locked edits to a node profile and its runtime state for desktop and embedded gateways.
 mod state;
-pub use state::{local_address_hint, save_local_address_hint};
+pub use state::{InvitationRecord, local_address_hint, save_invitation, save_local_address_hint, saved_invitation};
 
 use crate::gui::{GuiChange, GuiSettings};
 use anyhow::{Context, Result, ensure};
@@ -66,6 +66,19 @@ fn edit_with<T>(
         let saved = profile.save(path, disk.as_deref(), &next)?;
         Ok((saved, result))
     })
+}
+
+/// Create a private directory for a local user profile and its device key.
+pub fn prepare_dir(config: &Path) -> Result<()> {
+    let dir = config.parent().context("Missing profile directory")?;
+    let mut create = fs::DirBuilder::new();
+    create.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        create.mode(0o700);
+    }
+    Ok(create.create(dir)?)
 }
 
 fn with_lock<T>(path: &Path, create: bool, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {

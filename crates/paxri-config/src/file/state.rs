@@ -308,6 +308,29 @@ impl Profile {
     }
 }
 
+pub struct InvitationRecord {
+    pub ticket: String,
+    pub nonce: String,
+    pub expires_at_ms: i64,
+}
+
+fn invitation_store<T>(path: &Path, work: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
+    with_lock(path, false, |path| {
+        let doc = fs::read_to_string(path)?.parse()?;
+        let db = Database::open(path, &doc)?;
+        db.ensure_invitations()?;
+        work(&db)
+    })
+}
+
+pub fn saved_invitation(path: &Path) -> Result<Option<InvitationRecord>> {
+    invitation_store(path, Database::invitation)
+}
+
+pub fn save_invitation(path: &Path, record: &InvitationRecord) -> Result<()> {
+    invitation_store(path, |db| db.save_invitation(record))
+}
+
 pub fn local_address_hint(path: &Path) -> Result<Option<String>> {
     with_lock(path, false, |path| {
         let doc = fs::read_to_string(path)?.parse()?;

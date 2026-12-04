@@ -52,11 +52,15 @@ paxri gateway startup gui
 | --- | --- |
 | `manual` | Start explicitly with `paxri gateway start` or from the desktop; CLI commands exit with a reminder when stopped |
 | `gui` | Start on demand when the desktop app opens or a CLI command runs, the default |
-| `temporary` | **While the app is open** runs the full gateway until the last desktop exits. With the desktop closed, `exec --pipe` and `connect` start a gateway for one command |
+| `temporary` | **While the app is open** runs the full gateway until the last desktop exits. With the desktop closed, `pair code`, `pair refresh`, `pair listen`, `pair join`, `exec --pipe` and `connect` start a gateway for one command |
 | `login` | Start when the current user signs in |
 | `system` | Start at boot with the configured user identity and OS registration privileges |
 
-For a script, run `paxri --oneshot exec --pipe PEER -- PROGRAM` or `paxri --oneshot connect PEER TARGET`. Add `--profile FILE` to select a paired profile with its own sibling `device.key`. Keep the gateway executable beside the CLI. The child communicates over stdin and stdout. A busy key reports an error, including when another one-shot command owns it. For concurrent commands, open the desktop or use a resident gateway. Pair a new device through the desktop or a resident gateway first.
+For a temporary issuer, run `paxri --oneshot --profile FILE pair listen`. To print the invitation in advance, run `paxri --oneshot --profile FILE pair code`, then start the listener with the same profile before the code expires. A new request needs a live listener or gateway on the issuing device.
+
+To pair a fresh profile, run `paxri --oneshot --profile FILE pair join "PAIRING_CODE"` and approve on the issuing device. The command creates the profile and its sibling `device.key` if needed, waits for approval and prints the saved alias.
+
+For a script, run `paxri --oneshot exec --pipe PEER -- PROGRAM` or `paxri --oneshot connect PEER TARGET`. Add `--profile FILE` to select a paired profile with its own sibling `device.key`. Keep the gateway executable beside the CLI. The child communicates over stdin and stdout. A busy key reports an error, including when another one-shot command owns it. For concurrent commands, open the desktop or use a resident gateway.
 
 In desktop settings, switches and selections save as soon as you change them. The device name saves when you press Enter or leave the field. Network server selections save when you toggle a suggestion, remove a tag or add a custom URL. You can rename the device while its gateway is stopped. The gateway uses the saved name the next time it starts. Clear the device name to use the computer name. Choose **Reset** in the relay dropdown to restore automatic selection.
 

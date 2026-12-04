@@ -46,10 +46,25 @@ pub struct Rule {
     pub protocol: Option<ForwardProtocol>,
 }
 
+#[derive(Args)]
+pub struct PairListen {
+    /// Approve valid incoming invitations without an interactive confirmation
+    #[arg(long)]
+    pub auto_accept: bool,
+    /// Stop waiting after this many seconds (default: wait until the device limit is reached)
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u32).range(1..))]
+    pub timeout: Option<u32>,
+    /// Exit after approving this many distinct devices
+    #[arg(long, default_value_t = 1, value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_devices: u32,
+}
+
 #[derive(Subcommand)]
 pub enum PairAction {
     /// Print this device's current pairing code
     Code,
+    /// Print the invitation and listen for pairing requests in this terminal
+    Listen(PairListen),
     /// Display the current invitation as a QR code for a phone to scan
     Qr {
         /// Write an SVG image to stdout (e.g. --svg > pairing.svg)

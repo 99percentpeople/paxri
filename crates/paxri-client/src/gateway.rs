@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 pub use paxri_args::GatewayAction as Action;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
@@ -99,20 +99,8 @@ pub fn gateway_exe() -> Result<PathBuf> {
     crate::sibling_exe("paxri-gateway")
 }
 
-fn prepare_dir(config: &Path) -> Result<()> {
-    let dir = config.parent().context("Missing profile directory")?;
-    let mut create = fs::DirBuilder::new();
-    create.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        create.mode(0o700);
-    }
-    Ok(create.create(dir)?)
-}
-
 fn launcher_lock(config: &Path) -> Result<File> {
-    prepare_dir(config)?;
+    file::prepare_dir(config)?;
     let mut name = config.as_os_str().to_owned();
     name.push(".launcher.lock");
     let lock = OpenOptions::new()
@@ -160,7 +148,7 @@ pub async fn set_device_name(
 
 fn launch(config: &Path, ipc: &Path) -> Result<(Child, PathBuf)> {
     let exe = gateway_exe()?;
-    prepare_dir(config)?;
+    file::prepare_dir(config)?;
     let log_path = config.with_file_name("gateway.log");
     let log = OpenOptions::new()
         .append(true)
@@ -386,7 +374,7 @@ mod tests {
     async fn cli_rejects_auto_start_when_startup_is_manual() -> Result<()> {
         let dir = tempfile::Builder::new().prefix("paxri-cli-manual-").tempdir()?;
         let config = dir.path().join("node.toml");
-        fs::write(&config, "version = 1\n[gateway]\nstartup = \"manual\"\n")?;
+        std::fs::write(&config, "version = 1\n[gateway]\nstartup = \"manual\"\n")?;
         #[cfg(unix)]
         let ipc = dir.path().join("gateway.sock");
         #[cfg(windows)]

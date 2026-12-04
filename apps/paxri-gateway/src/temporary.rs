@@ -1,4 +1,6 @@
 //! Lifetime of GUI-owned gateways and the single-request stdio entry point.
+mod pairing;
+
 use anyhow::{Context, Result, bail, ensure};
 use paxri_config::startup::Startup;
 use paxri_control::Command;
@@ -10,7 +12,7 @@ use tokio::{
 };
 
 const BUSY_KEY: &str =
-    "Another gateway is using this device key. Use its IPC address or a separate paired profile.";
+    "Another gateway is using this device key. Use its IPC address or a separate profile.";
 
 pub(super) fn lock_identity(key: &Path) -> Result<(File, Option<File>)> {
     let file = File::open(key).with_context(|| format!("open device key {}", key.display()))?;
@@ -137,11 +139,21 @@ pub(super) async fn serve(config: &Path, key: &Path) -> Result<()> {
         Ok(request) => request.command,
         Err(error) => return paxri_control::respond::<()>(&mut socket, Err(error)).await,
     };
+    if matches!(request, Command::Status | Command::RefreshPairingCode) {
+        return pairing::serve_issuer(config, key, socket, request).await;
+    }
+    if let Command::JoinPairing { code } = request {
+        let canceled = async {
+            tokio::select! { _ = socket.read_u8() => {}, Ok(()) = crate::signal() => {} }
+        };
+        let result = pairing::join(config, key, &code, canceled).await;
+        return paxri_control::respond(&mut socket, result).await;
+    }
     let tcp = matches!(request, Command::Connect { .. });
     let open = async {
         let selector = match &request {
             Command::ExecPipe { peer, .. } | Command::Connect { peer, .. } => peer,
-            _ => bail!("Temporary gateway supports only exec --pipe and connect"),
+            _ => bail!("Temporary gateway supports pair code/listen/join/refresh, exec --pipe and connect"),
         };
         let lock = lock_identity(key)?;
         let (_, mut profile) = paxri_config::file::read_gateway(config)?;

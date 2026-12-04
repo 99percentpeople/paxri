@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 mod management;
 mod probe;
-pub use management::{ForwardAction, PairAction, Rule};
+pub use management::{ForwardAction, PairAction, PairListen, Rule};
 pub use probe::{Node, ProbeCommand};
 
 #[derive(Subcommand)]
@@ -16,7 +16,7 @@ pub enum NetworkAction {
 
 #[derive(Args)]
 pub struct GatewayOptions {
-    /// Run one exec --pipe or connect operation through a temporary gateway
+    /// Run pair code/listen/join/refresh, exec --pipe or connect through a temporary gateway
     #[arg(long, global = true, conflicts_with = "ipc")]
     pub oneshot: bool,
     /// Select the temporary gateway's node.toml (device.key is beside it)

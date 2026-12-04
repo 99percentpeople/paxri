@@ -342,6 +342,180 @@ sys.exit(37)
     print("Native PTYs passed detach, replay, shell state, peer reconnect, explicit end and process cleanup checks.")
 
 
+async def check_pair_listener(root, cli):
+    # Separate directories give each temporary device its own stable key and SQLite state.
+    def device(name):
+        directory = root / name
+        directory.mkdir(mode=0o700)
+        profile = directory / "node.toml"
+        profile.write_text(f'version=1\ndevice_name="{name}"\n[network]\nrelay_urls=[]\ndirectory_urls=[]\n')
+        return [cli, "--oneshot", "--profile", str(profile), "pair"]
+
+    issuer, alice, bob = [device(name) for name in ("Issuer", "Alice", "Bob")]
+    children = []
+    async def start(*args):
+        proc = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        children.append(proc)
+        return proc
+
+    async def finish(proc, success=True):
+        out, err = await asyncio.wait_for(proc.communicate(), 40)
+        assert (proc.returncode == 0) == success, err
+        return out.strip(), err
+
+    async def read_code(proc):
+        line = await asyncio.wait_for(proc.stdout.readline(), 35)
+        assert line.startswith(b"paxri1."), "listener exited before printing an invitation"
+        return line.strip()
+
+    async def prompt(proc):
+        await asyncio.wait_for(proc.stderr.readuntil(b"[y/N] "), 22)
+
+    try:
+        code, _ = await finish(await start(*issuer, "code"))
+        sql = "SELECT expires_at_ms FROM pairing_invitations WHERE profile=?"
+        deadline = state_value(root / "Issuer", sql, (b"node.toml",))
+        listener = await start(*issuer, "listen")
+        assert await read_code(listener) == code
+        assert state_value(root / "Issuer", sql, (b"node.toml",)) == deadline
+        # A rejected request does not use the default one-device allowance.
+        join = await start(*alice, "join", code.decode())
+        await prompt(listener)
+        listener.stdin.write(b"n\n")
+        _, err = await finish(join, False)
+        assert b"declined" in err and listener.returncode is None
+        join = await start(*alice, "join", code.decode())
+        await prompt(listener)
+        assert join.returncode is None
+        listener.stdin.write(b"yes\n")
+        assert (await finish(join))[0] == b"Paired with Issuer."
+        await finish(listener)
+        assert "[peers.Alice]" in (root / "Issuer/node.toml").read_text()
+
+        fresh, _ = await finish(await start(*issuer, "refresh"))
+        assert fresh != code
+        listener = await start(*issuer, "listen", "--auto-accept", "--max-devices", "2", "--timeout", "45")
+        assert await read_code(listener) == fresh
+        _, err = await finish(await start(*bob, "join", code.decode()), False)
+        assert b"expired" in err
+        for device_args in (alice, alice, bob):
+            assert (await finish(await start(*device_args, "join", fresh.decode())))[0] == b"Paired with Issuer."
+        await finish(listener)
+        assert "[peers.Bob]" in (root / "Issuer/node.toml").read_text()
+
+        listener = await start(*issuer, "listen", "--timeout", "2")
+        assert await read_code(listener) == fresh
+        _, err = await finish(listener, False)
+        assert b"timed out" in err
+        assert (await finish(await start(*issuer, "code")))[0] == fresh
+
+        # Keep stdin open at a manual prompt: the time limit also covers operator input.
+        listener = await start(*issuer, "listen", "--timeout", "4")
+        code_for_wait = await read_code(listener)
+        waiting = await start(*device("Waiting"), "join", code_for_wait.decode())
+        await prompt(listener)
+        await asyncio.wait_for(listener.wait(), 12)
+        _, err = await finish(listener, False)
+        assert b"timed out" in err and "[peers.Waiting]" not in (root / "Issuer/node.toml").read_text()
+        if waiting.returncode is None:
+            waiting.kill()
+        await waiting.communicate()
+
+        # A resident listener can take over the exact invitation from a terminated one-shot.
+        directory = root / "Issuer"
+        ipc = str(directory / "ipc") if os.name != "nt" else f"listen-{root.name}"
+        gateway = Path(cli).with_name("paxri-gateway" + (".exe" if os.name == "nt" else ""))
+        daemon = await start(str(gateway), "--no-relay", "--config", str(directory / "node.toml"),
+                             "--key", str(directory / "device.key"), "--ipc", ipc)
+        for _ in range(100):
+            status = await start(cli, "--ipc", ipc, "status", "--json")
+            out, _ = await status.communicate()
+            if daemon.returncode is not None:
+                raise AssertionError((await daemon.stderr.read()).decode())
+            if status.returncode == 0:
+                break
+            await asyncio.sleep(.1)
+        else:
+            raise AssertionError("Resident issuer did not start")
+        assert json.loads(out)["pairing"]["code"].encode() == fresh
+        listener = await start(cli, "--ipc", ipc, "pair", "listen", "--auto-accept", "--timeout", "15")
+        assert await read_code(listener) == fresh
+        assert (await finish(await start(*bob, "join", fresh.decode())))[0] == b"Paired with Issuer."
+        await finish(listener)
+        daemon.terminate()
+        await asyncio.wait_for(daemon.wait(), 15)
+
+        # Simulate a restart after expiry without stretching the suite by another minute.
+        with state_database(directory) as db:
+            db.execute("UPDATE pairing_invitations SET expires_at_ms=0 WHERE profile=?", (b"node.toml",))
+        replaced, _ = await finish(await start(*issuer, "code"))
+        assert replaced != fresh
+        # A different device key cannot restore this device's invitation.
+        (directory / "device.key").rename(directory / "original.key")
+        assert (await finish(await start(*issuer, "code")))[0] != replaced
+    finally:
+        for proc in children:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+    print("PASS: restored invitation dials the restarted issuer, manual approval, refresh, unique-device limit and timeout")
+
+
+def check_oneshot_pairing(root, cli, call, wait, host_id):
+    profile = root / "fresh" / "node.toml"
+    temporary = [cli, "--oneshot", "--profile", str(profile)]
+    rejected = subprocess.run([*temporary, "pair", "join", "invalid"], capture_output=True, timeout=10)
+    assert rejected.returncode and b"Invalid pairing code" in rejected.stderr and not profile.parent.exists()
+
+    actions = ["decline"]
+    # On Windows paxri-gui delegates to a console CLI in a separate process.
+    if os.name != "nt" or Path(cli).stem == "paxri":
+        actions.append("disconnect")
+    if os.name == "posix":
+        actions.append("interrupt")
+    actions.extend(["save-conflict", "accept"])
+    for action in actions:
+        code = call("host", "pair", "code")
+        with subprocess.Popen([*temporary, "pair", "join", code], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=os.name == "posix") as join:
+            try:
+                state = wait("host", lambda s: s["pairing"]["incoming"])
+                peer = state["pairing"]["incoming"][0]["device_id"]
+                assert join.poll() is None and peer not in state["peers"].values()
+                assert host_id not in profile.read_text()
+                if action == "disconnect":
+                    join.kill()
+                elif action == "interrupt":
+                    os.killpg(join.pid, signal.SIGINT)
+                elif action == "save-conflict":
+                    with profile.open("a") as edit:
+                        edit.write("# edited while waiting for approval\n")
+                    call("host", "pair", "accept", peer[:8])
+                else:
+                    call("host", "pair", action, peer[:8])
+                out, err = join.communicate(timeout=20)
+            finally:
+                if join.poll() is None:
+                    join.kill()
+        state = wait("host", lambda s: not s["pairing"]["incoming"])
+        if action == "accept":
+            assert join.returncode == 0 and out.strip() == b"Paired with host.", err
+            assert host_id in profile.read_text() and peer in state["peers"].values()
+        else:
+            assert join.returncode and not out and host_id not in profile.read_text(), err
+            assert peer not in state["peers"].values()
+            if action == "decline":
+                assert b"declined" in err, err
+            if action == "save-conflict":
+                assert b"Configuration changed on disk" in err, err
+                assert "# edited while waiting" in profile.read_text()
+    result = subprocess.run([*temporary, "exec", "--pipe", "host", "--", sys.executable, "-c", "print(42)"],
+                            capture_output=True, timeout=30)
+    assert result.returncode == 0 and result.stdout.strip() == b"42", result.stderr
+    print("PASS: fresh one-shot pairing, rejection, withdrawal, approval and saved peer reuse")
+
+
 def check_pipe(client):
     cmd = [*client, "exec", "--pipe", "host"]
     payload = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4097
@@ -457,7 +631,9 @@ def check_pairing(root, keys, call, start, target_port, wait):
     state_path = root / "state.db"
     idle_state = file_snapshot(state_path)
     code = call("host", "pair", "refresh")
-    assert file_snapshot(state_path) == idle_state
+    assert file_snapshot(state_path) != idle_state
+    after_refresh = file_snapshot(state_path)
+    assert call("host", "pair", "code") == code and file_snapshot(state_path) == after_refresh
     assert all((root / (node + ".toml")).read_text() == text for node, text in configs.items())
     originals = {node: (root / (node + ".toml")).read_bytes() for node in configs}
     assert code and status("host")["pairing"]["code"] == code
@@ -481,7 +657,7 @@ def check_pairing(root, keys, call, start, target_port, wait):
     wait("host", lambda s: len(s["pairing"]["incoming"]) == 2)
     old_code = code
     config_path = root / "host.toml"
-    # Editing settings independently cannot prevent an in-memory refresh or lose the edit.
+    # Editing settings independently cannot prevent an invitation refresh or lose the edit.
     edited = originals["host"] + b"# external edit\n"
     config_path.write_bytes(edited)
     before_refresh = file_snapshot(config_path)
@@ -583,11 +759,8 @@ def check_pairing(root, keys, call, start, target_port, wait):
             assert "platform" not in (root / "client.toml").read_text()
     assert status("client")["peers"] == {"Studio": spare, "Studio-2": keys["host"]}
     assert status("client")["forwards"]["echo"]["peer"] == "Studio-2"
-    assert call("host", "pair", "code") != code
-    call("spare", "pair", "join", code)
-    wait("spare", lambda s: "expired" in (s["pairing"]["message"] or "").lower())
-    code = call("host", "pair", "code")
-    # Direct-only reconnection still works with its saved port and a fresh invitation.
+    assert call("host", "pair", "code") == code
+    # Reuse the original direct-only invitation across an actual gateway restart.
     call("spare", "pair", "join", code)
     wait("host", lambda s: any(p["device_id"] == spare for p in s["pairing"]["incoming"]))
     call("spare", "pair", "cancel")
@@ -779,7 +952,8 @@ def check_lifecycle(client):
             again = json.loads(call("status", "--json"))
             assert again["startup"] == "manual" and again["device_id"] == initial["device_id"]
             assert initial["pairing"]["code"] and again["pairing"]["code"]
-            assert again["pairing"]["code"] != initial["pairing"]["code"]
+            assert again["pairing"]["code"] == initial["pairing"]["code"]
+            assert again["pairing"]["code_expires_at_ms"] == initial["pairing"]["code_expires_at_ms"]
             assert file_snapshot(Path(config)) == settings
             assert "Gateway stopped" in manage("stop")
             assert "Gateway stopped" in manage("status")
@@ -1408,6 +1582,7 @@ def main():
     parser.add_argument("--native-terminal", action="store_true", help="exercise a native PTY between two local Linux gateways")
     parser.add_argument("--terminal-forwarding", action="store_true", help="test CLI reattachment, native X11 windows and SSH agent signatures on Linux")
     parser.add_argument("--session-tools", action="store_true", help="check the tool environment between two unprivileged gateways")
+    parser.add_argument("--pair-listen", action="store_true", help="exercise temporary invitation issuers and listeners")
     parser.add_argument("--oneshot", action="store_true", help="exercise temporary gateways over stdio")
     parser.add_argument("--pipe-exec", action="store_true", help="check binary command I/O between two unprivileged gateways")
     parser.add_argument("--file-copy", action="store_true", help="copy files and directories between two isolated gateways")
@@ -1429,6 +1604,8 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
         root = Path(tmp)
+        if args.pair_listen:
+            return asyncio.run(check_pair_listener(root, cli))
         target = stack.enter_context(TargetServer(("127.0.0.1", 0), Target))
         threading.Thread(target=target.serve_forever, daemon=True).start()
         stack.callback(target.shutdown)
@@ -1510,6 +1687,7 @@ def main():
             return
 
         (root / "host.toml").write_text(f'''version=1
+device_name="host"
 [peers.client]
 endpoint_id="{keys['client']}"
 ''')
@@ -1527,6 +1705,7 @@ ticket="{ticket}"
         if args.terminal_forwarding:
             client_config += "\n[gui.controls]\nssh_agent_forwarding=true\n"
         if args.oneshot:
+            check_oneshot_pairing(root, cli, call, wait, keys["host"])
             profile = root / "client.toml"
             profile.write_text(client_config + '\n[gateway]\nstartup="temporary"\n[network]\nrelay_urls=[]\ndirectory_urls=[]\n')
             key = root / "device.key"
@@ -1549,6 +1728,16 @@ ticket="{ticket}"
                 os.link(key, user / "device.key")
                 env = {**os.environ, "XDG_CONFIG_HOME": str(root), "XDG_RUNTIME_DIR": str(root)}
                 env.pop("PAXRI_IPC", None)
+                with subprocess.Popen([cli, "pair", "join", call("host", "pair", "code")], env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as join:
+                    try:
+                        wait("host", lambda s: any(p["device_id"] == keys["client"] for p in s["pairing"]["incoming"]))
+                        call("host", "pair", "accept", keys["client"][:8])
+                        out, err = join.communicate(timeout=20)
+                        assert join.returncode == 0 and out.strip() == b"Paired with host.", err
+                    finally:
+                        if join.poll() is None:
+                            join.kill()
                 def auto():
                     return subprocess.run([cli, "exec", "--pipe", "host", "--", sys.executable, "-c", "print(42)"],
                                           env=env, capture_output=True, timeout=30)

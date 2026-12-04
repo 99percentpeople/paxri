@@ -133,13 +133,15 @@ pub struct JoinRequest {
 pub(super) struct PairingHandler {
     incoming: mpsc::Sender<Incoming>,
     slots: Semaphore,
+    drain_on_shutdown: bool,
 }
 
 impl PairingHandler {
-    pub(super) fn new(incoming: mpsc::Sender<Incoming>) -> Self {
+    pub(super) fn new(incoming: mpsc::Sender<Incoming>, drain_on_shutdown: bool) -> Self {
         Self {
             incoming,
             slots: Semaphore::new(16),
+            drain_on_shutdown,
         }
     }
 
@@ -198,6 +200,14 @@ impl PairingHandler {
 }
 
 impl ProtocolHandler for PairingHandler {
+    async fn shutdown(&self) {
+        // A one-shot issuer can exit immediately after the operator's answer.
+        // Let active handlers finish their QUIC replies before the router closes them.
+        if self.drain_on_shutdown {
+            let _ = timeout(CONNECT_TIMEOUT, self.slots.acquire_many(16)).await;
+        }
+    }
+
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         self.serve(conn)
             .await

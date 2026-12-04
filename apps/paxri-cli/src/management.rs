@@ -151,6 +151,8 @@ pub async fn pair(args: PairAction, ipc: &Path) -> Result<()> {
     };
     let show_code = qr_svg.is_some() || matches!(args, PairAction::Code | PairAction::Refresh);
     let command = match args {
+        PairAction::Listen(options) => return crate::pair_listen::run(options,
+            async |cmd| Ok(request(ipc, cmd).await?.pairing)).await,
         PairAction::Code | PairAction::Qr { .. } | PairAction::Status => Command::Status,
         PairAction::Refresh => Command::RefreshPairingCode,
         PairAction::Join { code } => Command::JoinPairing { code },

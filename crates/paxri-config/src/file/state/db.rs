@@ -231,6 +231,30 @@ impl Database {
         Ok(state)
     }
 
+    pub fn ensure_invitations(&self) -> Result<()> {
+        // This additive table can coexist with older v1 readers and writers.
+        self.conn.execute_batch("CREATE TABLE IF NOT EXISTS pairing_invitations (
+            profile BLOB PRIMARY KEY, ticket TEXT NOT NULL, nonce TEXT NOT NULL,
+            expires_at_ms INTEGER NOT NULL) WITHOUT ROWID")?;
+        Ok(())
+    }
+
+    pub fn invitation(&self) -> Result<Option<super::InvitationRecord>> {
+        Ok(self.conn.query_row(
+            "SELECT ticket, nonce, expires_at_ms FROM pairing_invitations WHERE profile=?1",
+            [&self.profile], |r| Ok(super::InvitationRecord {
+                ticket: r.get(0)?, nonce: r.get(1)?, expires_at_ms: r.get(2)?,
+            }),
+        ).optional()?)
+    }
+
+    pub fn save_invitation(&self, record: &super::InvitationRecord) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO pairing_invitations
+            (profile, ticket, nonce, expires_at_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![self.profile, record.ticket, record.nonce, record.expires_at_ms])?;
+        Ok(())
+    }
+
     pub fn local_address(&self) -> Result<Option<String>> {
         Ok(self.conn.query_row(
             "SELECT local_address FROM local_transport WHERE profile=?1",

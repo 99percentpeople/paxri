@@ -10,6 +10,7 @@ mod gateway_command;
 mod management;
 mod oneshot;
 mod output;
+mod pair_listen;
 mod shell;
 mod status;
 mod stdio;
@@ -34,14 +35,13 @@ fn main() -> anyhow::Result<()> {
 
 /// Run a command in the calling terminal, forwarding a remote program's exit status.
 fn run(args: Command, options: GatewayOptions) -> Result<()> {
-    anyhow::ensure!(!options.oneshot || matches!(args, Command::Exec { pipe: true, .. } | Command::Connect { .. }),
-        "--oneshot supports exec --pipe and connect");
-    if matches!(args, Command::Probe { .. }) {
+    if !options.oneshot && matches!(args, Command::Probe { .. }) {
         return paxri_client::run_sibling("paxri-gateway");
     }
     let uses_stdio = matches!(
         args,
         Command::Shell { .. } | Command::Exec { .. } | Command::Connect { .. }
+            | Command::Pair { action: paxri_args::PairAction::Listen(_) }
     );
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(dispatch(args, options));

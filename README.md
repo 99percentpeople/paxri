@@ -36,15 +36,19 @@ paxri gateway start
 | Where | Command | Result |
 | --- | --- | --- |
 | First computer | `paxri pair code` | Prints the current invitation |
+| First computer | `paxri pair listen` | Prints the invitation and asks whether to approve the requesting device |
 | First computer | `paxri pair qr` | Displays the current invitation as a QR code for Android |
 | Second computer | `paxri pair join "PAIRING_CODE"` | Sends an approval request |
+| Second computer, one-shot CLI | `paxri --oneshot pair join "PAIRING_CODE"` | Waits for approval, saves the peer, and exits |
 | Second computer | `paxri pair cancel` | Withdraws a request that is waiting for approval |
 | First computer | `paxri pair status` | Lists the requesting device and its short ID |
 | First computer | `paxri pair accept DEVICE_ID` | Saves the pairing on both devices (accepts a full ID or unique short prefix) |
 | Either computer | `paxri pair remove DEVICE` | Revokes local access immediately and requests confirmation from the other gateway |
 | Either computer | `paxri status` | Lists peers, short IDs, streams, and forwarding rules |
 
-For a small terminal, save the QR image with `paxri pair qr --svg > pairing.svg` and open it in a browser. Each code is valid for 60 seconds. In the desktop pairing dialog, the circle at the right of the device header empties as the code expires and refills when the QR code changes. For a fresh terminal QR or text invitation, run `paxri pair qr` or `paxri pair code` again. The gateway keeps invitations in memory. Restarting it invalidates the previous code. A request received in time can still be approved after the code changes. Use `paxri pair refresh` to replace the code immediately and dismiss pending approvals.
+For a small terminal, save the QR image with `paxri pair qr --svg > pairing.svg` and open it in a browser. Each code is valid for 60 seconds. In the desktop pairing dialog, the circle at the right of the device header empties as the code expires and refills when the QR code changes. For a fresh terminal QR or text invitation, run `paxri pair qr` or `paxri pair code` again. Restarting the same profile with the same device key restores the code and its original expiry. A request received in time can still be approved after the code changes. Use `paxri pair refresh` to replace the code immediately and dismiss pending approvals.
+
+Run `paxri --oneshot pair listen` to issue an invitation from a terminal without a resident gateway. Copy the printed code to the other device. The listener shows the requesting device’s name and public ID. Enter `yes` to approve it. By default the command exits after the first approval. `--max-devices 3` waits for three distinct approvals, `--timeout 90` limits the wait to 90 seconds, and Ctrl+C stops listening. `--auto-accept` grants access to devices that present the current invitation without prompting. New codes print on stdout as they rotate. Prompts and results go to stderr.
 
 `paxri pair accept` and `paxri pair decline` accept a full public ID or a unique hexadecimal prefix of at least four characters. Peer commands accept the displayed device name, the full public ID, or a unique hexadecimal prefix of at least four characters.
 
@@ -99,14 +103,15 @@ Inside a remote terminal, `paxri status` queries the gateway hosting that termin
 
 Use `exec --pipe` for scripts and binary tools. It streams stdin, stdout and stderr separately, forwards stdin EOF, and returns the remote exit code. Both gateways must support this mode. With a screenshot tool installed on the peer, an application can read its PNG directly from stdout. Use a binary-safe caller such as Python’s `subprocess.run(..., capture_output=True)`.
 
-**Temporary gateway.** Choose **Settings → Gateway → Startup behavior → While the app is open** to keep devices, pairing, terminals and forwarding available until the last desktop window closes. With the app closed, `paxri exec --pipe` and `paxri connect` each start a gateway for that command. You can also request this explicitly with an idle paired profile:
+**Temporary gateway.** Choose **Settings → Gateway → Startup behavior → While the app is open** to keep devices, pairing, terminals and forwarding available until the last desktop window closes. With the app closed, `pair code`, `pair refresh`, `pair listen`, `pair join`, `exec --pipe` and `connect` each start a gateway for that command. To pair a new profile and reuse it from a script, run these commands on the computer receiving the code.
 
 ```sh
-paxri --oneshot exec --pipe home -- uname -s
+paxri --oneshot --profile ./travel/node.toml pair join "PAIRING_CODE"
+paxri --oneshot --profile ./travel/node.toml exec --pipe home -- uname -s
 paxri --oneshot --profile ./travel/node.toml connect home 22
 ```
 
-The command uses the profile’s sibling `device.key`. A running gateway has exclusive use of that key. Omit `--oneshot` to share the running gateway.
+The issuer runs `paxri pair code` and approves the request with `paxri pair accept DEVICE_ID` or in the app. The joining CLI creates the profile and its sibling `device.key` on first use. Approval prints the saved peer alias (here, `home`). Press Ctrl+C while waiting to withdraw the request. A running gateway has exclusive use of that key. Omit `--oneshot` to share the running gateway.
 
 **Files.** `paxri cp` transfers in either direction. `peer:path` is relative to the gateway user’s home directory unless the path is absolute. Use `-r` for directories, `-p` for timestamps and supported Unix permission bits, `-n` to skip existing files, `-v` for per-file reporting, and `-q` for errors only. Multiple sources require an existing destination directory. An interrupted file keeps its previous contents. Completed files in the same transfer remain on disk. When both gateways support it and a regular file is at least 16 MiB, paxri can measure another route and use it for file copies. Your terminal and port forwards keep their existing streams. Run `paxri status PEER` to see the active paths.
 

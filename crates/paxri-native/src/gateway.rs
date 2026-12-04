@@ -196,6 +196,13 @@ impl NativeTransport {
         self.connections.forget(id);
     }
 
+    /// Derive the bearer token from the issuer's identity and the exact saved invitation.
+    pub fn invitation_token(&self, record: &paxri_config::file::InvitationRecord) -> String {
+        let message = format!("paxri/invitation/1\n{}\n{}\n{}", record.ticket, record.expires_at_ms, record.nonce);
+        let signature = self.endpoint.secret_key().sign(message.as_bytes());
+        signature.to_bytes()[..16].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     pub async fn initial_pairing_ticket(&self, direct_only: bool) -> Result<EndpointTicket> {
         crate::ticket(&self.endpoint, direct_only).await
     }
@@ -299,6 +306,20 @@ pub fn peer_ticket(name: &str, peer: &paxri_config::Peer) -> Result<EndpointTick
     Ok(ticket)
 }
 
+enum Services {
+    Outgoing,
+    Pairing(mpsc::Sender<pairing::Incoming>),
+    Gateway(mpsc::Sender<pairing::Incoming>),
+}
+
+pub async fn start_pairing(
+    key: SecretKey, profile: &Path, config: Arc<Config>, incoming: mpsc::Sender<pairing::Incoming>,
+) -> Result<(NativeTransport, Router, Option<LanMapping>)> {
+    let capabilities = DeviceCapabilities { forward_rules: Some(false), ..Default::default() };
+    start_transport(key, profile, config, false, capabilities, Services::Pairing(incoming),
+        mpsc::channel(1).0, mpsc::channel(1).0).await
+}
+
 pub async fn start(
     key: SecretKey,
     profile: &Path,
@@ -309,10 +330,10 @@ pub async fn start(
     streams: mpsc::Sender<IncomingStream<NativeSession>>,
     peer_addresses: mpsc::Sender<EndpointTicket>,
 ) -> Result<(NativeTransport, Router, Option<LanMapping>)> {
-    start_transport(key, profile, config, no_relay, capabilities, Some(incoming), streams, peer_addresses).await
+    start_transport(key, profile, config, no_relay, capabilities, Services::Gateway(incoming), streams, peer_addresses).await
 }
 
-/// Dial a paired device without registering incoming protocols or hosting application streams.
+/// Dial an invitation or a paired device without hosting incoming protocols.
 pub async fn start_outgoing(
     key: SecretKey,
     profile: &Path,
@@ -322,19 +343,10 @@ pub async fn start_outgoing(
     // The connection driver observes receiver closure as gateway shutdown.
     tokio::spawn(async move { while requests.recv().await.is_some() {} });
     let capabilities = DeviceCapabilities { forward_rules: Some(false), ..Default::default() };
-    start_transport(key, profile, config, false, capabilities, None, streams, mpsc::channel(1).0).await
+    start_transport(key, profile, config, false, capabilities, Services::Outgoing, streams, mpsc::channel(1).0).await
 }
 
-async fn start_transport(
-    key: SecretKey,
-    profile: &Path,
-    config: Arc<Config>,
-    no_relay: bool,
-    mut capabilities: DeviceCapabilities,
-    incoming: Option<mpsc::Sender<pairing::Incoming>>,
-    streams: mpsc::Sender<IncomingStream<NativeSession>>,
-    peer_addresses: mpsc::Sender<EndpointTicket>,
-) -> Result<(NativeTransport, Router, Option<LanMapping>)> {
+fn configured_peers(config: &Config, no_relay: bool) -> Result<BTreeMap<String, EndpointAddr>> {
     let mut peers = BTreeMap::new();
     let configured_relays = config.native.configured_relays();
     for (name, peer) in &config.peers {
@@ -353,8 +365,24 @@ async fn start_transport(
         }
         peers.insert(name.clone(), address);
     }
+    Ok(peers)
+}
+
+async fn start_transport(
+    key: SecretKey,
+    profile: &Path,
+    config: Arc<Config>,
+    no_relay: bool,
+    mut capabilities: DeviceCapabilities,
+    services: Services,
+    streams: mpsc::Sender<IncomingStream<NativeSession>>,
+    peer_addresses: mpsc::Sender<EndpointTicket>,
+) -> Result<(NativeTransport, Router, Option<LanMapping>)> {
+    let configured_relays = config.native.configured_relays();
+    let pairing_only = matches!(services, Services::Pairing(_));
+    let peers = if pairing_only { BTreeMap::new() } else { configured_peers(&config, no_relay)? };
     // Reusing the LAN socket port also keeps a router mapping useful across gateway restarts.
-    let reuse_ports = incoming.is_some() && (no_relay || config.native.allow_proxy_bypass);
+    let reuse_ports = !matches!(services, Services::Outgoing);
     let saved = if reuse_ports {
         let path = profile.to_owned();
         tokio::task::spawn_blocking(move || paxri_config::file::local_address_hint(&path))
@@ -373,7 +401,7 @@ async fn start_transport(
     capabilities.turn_local = turn.is_some();
     capabilities.turn_issuer = false;
     let bind = |reuse_saved: bool| -> Result<_> {
-        let discovery = if incoming.is_some() { crate::Discovery::PublishAndResolve } else { crate::Discovery::Resolve };
+        let discovery = if reuse_ports { crate::Discovery::PublishAndResolve } else { crate::Discovery::Resolve };
         let mut builder = crate::builder(key.clone(), &config.native, discovery, relays.as_ref());
         if let Some(network) = &turn {
             builder = builder.add_custom_transport(Arc::new(network.clone()))
@@ -427,10 +455,12 @@ async fn start_transport(
         direct,
     ));
     let mut router = Router::builder(endpoint.clone());
-    if let Some(incoming) = incoming {
-        router = router.accept(pairing::PROTOCOL, pairing::PairingHandler::new(incoming))
-            .accept(PROTOCOL, connections.clone())
-            .accept(connections::BULK_PROTOCOL, connections.clone());
+    if let Services::Gateway(incoming) | Services::Pairing(incoming) = services {
+        router = router.accept(pairing::PROTOCOL, pairing::PairingHandler::new(incoming, pairing_only));
+        if !pairing_only {
+            router = router.accept(PROTOCOL, connections.clone())
+                .accept(connections::BULK_PROTOCOL, connections.clone());
+        }
     }
     let router = router.spawn();
     Ok((

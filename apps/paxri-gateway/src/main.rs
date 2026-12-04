@@ -29,7 +29,7 @@ const STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Subcommand)]
 enum GatewayCommand {
-    /// Serve one outgoing exec --pipe or connect request on stdin/stdout
+    /// Serve a temporary pairing, exec --pipe or connect operation on stdin/stdout
     Stdio {
         #[arg(long)]
         config: PathBuf,
@@ -137,6 +137,33 @@ fn effective_device_name(config: &Config) -> String {
 }
 
 impl Gateway {
+    fn new(transport: NativeTransport, file: SettingsFile, config: Arc<Config>, direct_only: bool, user_managed: bool) -> Self {
+        transport.set_device_name(effective_device_name(&config));
+        Self {
+            desktops: tokio::sync::watch::channel(temporary::Lifetime::new(config.gateway.startup)).0,
+            active_native: config.native.clone(), user_managed, pairing: Default::default(),
+            config_io: Arc::new(Mutex::new(())), file, direct_only,
+            session_keep_alive: tokio::sync::watch::channel(config.gateway.session_keep_alive).0,
+            peer_changes: transport.subscribe_peer_changes(), device_info: transport.subscribe_device_info(),
+            transport: Arc::new(transport), listeners: BTreeMap::new(), reverse_routes: Routes::default(),
+            streams: Arc::new(Semaphore::new(config.gateway.limits.max_concurrent_streams)), config,
+        }
+    }
+
+    async fn receive_pair_request(gateway: &Mutex<Self>, request: paxri_native::gateway::pairing::Incoming) {
+        use paxri_native::gateway::pairing::Incoming;
+        match request {
+            Incoming::Join(join) => gateway.lock().await.pairing.receive(join),
+            Incoming::Unpair { authenticated_id, pairing_id, reply } => {
+                let result = unpair::receive_unpair(gateway, &authenticated_id, pairing_id.as_deref()).await;
+                let _ = reply.send(result.map_err(|e| {
+                    eprintln!("Unpairing {authenticated_id}: {e:#}");
+                    "Could not save the unpair request".into()
+                }));
+            }
+        }
+    }
+
     fn canonicalize_peer(&self, selector: &mut String) -> Result<()> {
         let (name, _) = self.config.resolve_peer(selector)?;
         if name != selector {
@@ -575,8 +602,8 @@ impl Gateway {
             .await
             .ok()
             .flatten();
+        let renewal = Self::ensure_invitation(gateway, false).await;
         let mut gateway = gateway.lock().await;
-        let renewal = gateway.renew_pairing_code();
         if let Some(local) = &local {
             gateway.desktops.send_if_modified(|state| state.set_startup(local.gateway.startup));
         }
@@ -860,7 +887,7 @@ async fn handle_client(
         }
         Command::SetNative { change } => {
             let result = async {
-                let _io = lock_config_io(&gateway).await;
+                let io = lock_config_io(&gateway).await;
                 let path = gateway.lock().await.file.path.clone();
                 let saved = tokio::task::spawn_blocking(move || {
                     paxri_config::file::set_native(&path, change, false)
@@ -872,6 +899,7 @@ async fn handle_client(
                     state.transport.directory.configure(saved.directory_urls.as_deref());
                     state.active_native.directory_urls = saved.directory_urls;
                 }
+                drop(io);
                 Ok(Gateway::status_snapshot(&gateway).await)
             }
             .await;
@@ -879,7 +907,7 @@ async fn handle_client(
         }
         Command::SetGateway { change } => {
             let result = async {
-                let _io = lock_config_io(&gateway).await;
+                let io = lock_config_io(&gateway).await;
                 let path = gateway.lock().await.file.path.clone();
                 let updated = tokio::task::spawn_blocking(move || {
                     paxri_config::file::set_gateway(&path, change, false)
@@ -891,6 +919,7 @@ async fn handle_client(
                     .await
                     .session_keep_alive
                     .send_replace(updated.session_keep_alive);
+                drop(io);
                 Ok(Gateway::status_snapshot(&gateway).await)
             }
             .await;
@@ -898,13 +927,14 @@ async fn handle_client(
         }
         Command::SetGui { change } => {
             let result = async {
-                let _io = lock_config_io(&gateway).await;
+                let io = lock_config_io(&gateway).await;
                 let path = gateway.lock().await.file.path.clone();
                 tokio::task::spawn_blocking(move || {
                     paxri_config::file::set_gui(&path, change, false)
                 })
                 .await
                 .context("set_gui task panicked")??;
+                drop(io);
                 Ok(Gateway::status_snapshot(&gateway).await)
             }
             .await;
@@ -919,13 +949,7 @@ async fn handle_client(
         | Command::JoinPairing { .. }
         | Command::AnswerPairing { .. } => {
             let outcome = match command {
-                Command::RefreshPairingCode => {
-                    // Order a refresh that dismisses requests against a concurrent approval write.
-                    let _io = lock_config_io(&gateway).await;
-                    let mut g = gateway.lock().await;
-                    let ticket = g.transport.current_ticket();
-                    g.issue_pairing_code(ticket, true)
-                }
+                Command::RefreshPairingCode => Gateway::ensure_invitation(&gateway, true).await,
                 Command::CancelPairing => async {
                     let finished = gateway.lock().await.pairing.cancel()?;
                     finished.await.context("Pairing task stopped")?.map_err(anyhow::Error::msg)
@@ -1191,37 +1215,18 @@ async fn run(
         address_tx,
     )
     .await?;
-    transport.set_device_name(effective_device_name(&config));
-    let routes = Routes::default();
     let mut clients = JoinSet::new();
-    let stream_config = transport.subscribe_config();
-    let mut peer_changes = transport.subscribe_peer_changes();
+    let state = Gateway::new(transport, SettingsFile { path: profile.canonicalize()?, text },
+        config.clone(), options.no_relay, options.user_managed);
+    let routes = state.reverse_routes.clone();
+    let stream_config = state.transport.subscribe_config();
+    let mut peer_changes = state.peer_changes.clone();
     peer_changes.mark_changed();
-    let mut device_info = transport.subscribe_device_info();
-    let (desktops, owners) = tokio::sync::watch::channel(temporary::Lifetime::new(config.gateway.startup));
-    let desktop_closed = temporary::last_desktop_closed(owners);
+    let mut device_info = state.device_info.clone();
+    let desktop_closed = temporary::last_desktop_closed(state.desktops.subscribe());
     tokio::pin!(desktop_closed);
-    let gateway = Arc::new(Mutex::new(Gateway {
-        desktops,
-        active_native: config.native.clone(),
-        user_managed: options.user_managed,
-        pairing: Default::default(),
-        config: config.clone(),
-        config_io: Arc::new(Mutex::new(())),
-        file: SettingsFile {
-            path: options.config.canonicalize()?,
-            text,
-        },
-        direct_only: options.no_relay,
-        transport: Arc::new(transport),
-        session_keep_alive: tokio::sync::watch::channel(config.gateway.session_keep_alive).0,
-        peer_changes: peer_changes.clone(),
-        device_info: device_info.clone(),
-        listeners: BTreeMap::new(),
-        reverse_routes: routes.clone(),
-        streams: Arc::new(Semaphore::new(config.gateway.limits.max_concurrent_streams)),
-    }));
-    if let Err(e) = Gateway::init_pairing(&gateway).await {
+    let gateway = Arc::new(Mutex::new(state));
+    if let Err(e) = Gateway::ensure_invitation(&gateway, false).await {
         gateway.lock().await.pairing.message = Some(format!("Pairing code unavailable: {e:#}"));
     }
     for name in config.forwards.keys() {
@@ -1303,19 +1308,11 @@ async fn run(
             () = &mut desktop_closed, if options.user_managed => break (Ok(()), None),
             Some(client) = requests.recv(), if shutdown.is_some() => break (Ok(()), Some(client)),
             Some(request) = pair_requests.recv() => {
-                use paxri_native::gateway::pairing::Incoming;
-                match request {
-                    Incoming::Join(join) => gateway.lock().await.pairing.receive(join),
-                    Incoming::Unpair { authenticated_id, pairing_id, reply } => {
-                        let gateway = gateway.clone();
-                        clients.spawn(async move {
-                            let result = unpair::receive_unpair(&gateway, &authenticated_id, pairing_id.as_deref()).await;
-                            let _ = reply.send(result.map_err(|e| {
-                                eprintln!("Unpairing {authenticated_id}: {e:#}");
-                                "Could not save the unpair request".into()
-                            }));
-                        });
-                    }
+                if matches!(request, paxri_native::gateway::pairing::Incoming::Join(_)) {
+                    Gateway::receive_pair_request(&gateway, request).await;
+                } else {
+                    let gateway = gateway.clone();
+                    clients.spawn(async move { Gateway::receive_pair_request(&gateway, request).await });
                 }
             }
 

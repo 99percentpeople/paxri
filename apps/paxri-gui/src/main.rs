@@ -640,7 +640,7 @@ fn main() -> anyhow::Result<()> {
         return paxri_client::run_sibling("paxri");
     }
 
-    anyhow::ensure!(!options.gateway.oneshot, "--oneshot requires exec --pipe or connect");
+    anyhow::ensure!(!options.gateway.oneshot, "--oneshot requires pair code/listen/join/refresh, exec --pipe or connect");
     #[cfg(windows)]
     release_launch_console();
     let runtime = tokio::runtime::Runtime::new().context("create desktop IPC runtime")?;
