@@ -1094,7 +1094,8 @@ impl Render for Mobile {
             })
             .child(main_screen)
             .children(floating_layers)
-            .children(modal_progress.and_then(|progress| self.modal_overlay(ui, progress, cx)))
-            .children(Toast::overlay(window, cx))
+            .children(modal_progress.and_then(|progress| self.modal_overlay(ui, progress, cx))
+                .map(|modal| deferred(modal).priority(2)))
+            .children(Toast::overlay(window, cx).map(|toast| deferred(toast).priority(3)))
     }
 }

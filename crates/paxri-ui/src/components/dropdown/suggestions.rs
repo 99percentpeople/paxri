@@ -52,7 +52,7 @@ impl DropdownState {
                     if menu.focus.is_focused(window) && !text.is_empty() {
                         menu.open(None, menu.item_count, window, cx);
                     }
-                    menu.show_row(None, cx);
+                    if menu.is_open() { menu.show_row(None, cx); }
                 }
             })
             .detach();
@@ -68,30 +68,38 @@ impl DropdownContent {
     }
 
     pub fn suggestions(
-        self,
         state: &Entity<DropdownState>,
         field: Div,
         input: &Entity<Input>,
+        options: impl FnOnce(&str) -> Self,
         submit_input: impl Fn(&mut App) + 'static,
         window: &mut Window,
         cx: &mut App,
     ) -> Stateful<Div> {
-        let actions: Vec<_> = self
+        let menu = state.read(cx);
+        let open = menu.is_open();
+        let progress = menu.progress(window, cx);
+        let rendered_query = input.read(cx).text().to_owned();
+        // The input clears on dismissal. Keep the filtered rows in place until their fade ends.
+        let query = if open { &rendered_query } else { &menu.dismissed_query };
+        let filtered = !query.trim().is_empty();
+        let content = if progress.is_some() { options(query) } else { Self::new() };
+        let actions: Vec<_> = content
             .items
             .iter()
             .map(|item| item.on_select.clone())
             .collect();
-        let rendered_query = input.read(cx).text().to_owned();
-        let filtered = !rendered_query.trim().is_empty();
         // Include the empty-result line and leave room for a footer divider.
-        let rows = (actions.len() + usize::from(self.hint.is_some())).max(1);
-        state.update(cx, |menu, _| menu.item_count = rows);
+        let rows = (actions.len() + usize::from(content.hint.is_some())).max(1);
+        state.update(cx, |menu, _| {
+            menu.item_count = rows;
+            if open || progress.is_none() { menu.dismissed_query.clear(); }
+        });
         let menu = state.read(cx);
         let highlighted = menu
             .highlighted
             .filter(|i| *i < actions.len())
             .or_else(|| (filtered && !actions.is_empty()).then_some(0));
-        let progress = menu.progress(window, cx);
         let measured = state.clone();
         let key_state = state.clone();
         let click_state = state.clone();
@@ -190,7 +198,7 @@ impl DropdownContent {
                         .bottom_0()
                         .left_0()
                         .size(px(0.))
-                        .child(self.popup(
+                        .child(content.popup(
                             state,
                             highlighted,
                             DropdownLayout::Suggestions,

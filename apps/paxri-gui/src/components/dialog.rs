@@ -1,6 +1,7 @@
 //! An owned native window for a form or a confirmation. The content model owns its draft.
 use super::{ButtonVariant::Secondary, Ui, focus::workspace_keyboard, observe_window_focus};
 use gpui::{prelude::*, *};
+use paxri_ui::components::OverlayMotion;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DialogMode {
@@ -60,28 +61,35 @@ impl Dialog {
     }
 
     /// A dialog blocks input only in its owning workspace. Other windows stay interactive.
-    pub(crate) fn guard_owner(content: impl IntoElement, owner: &Window, ui: Ui, cx: &App) -> Div {
+    pub(crate) fn guard_owner(content: impl IntoElement, owner: &mut Window, ui: Ui, cx: &mut App) -> Div {
         let root = div().relative().size_full().child(content);
-        let Some(child) = Self::modal_child(owner.window_handle(), cx) else {
-            return root;
-        };
-        let activate = move |w: &mut Window, cx: &mut App| {
-            w.prevent_default();
-            cx.stop_propagation();
-            let _ = child.update(cx, |_, w, _| w.activate_window());
-        };
-        root.capture_any_mouse_down(move |_, w, cx| activate(w, cx))
-            .capture_key_down(move |_, w, cx| activate(w, cx))
-            .child(
+        let child = Self::modal_child(owner.window_handle(), cx);
+        let motion = owner.use_keyed_state("modal-backdrop", cx, |_, _| OverlayMotion::default());
+        let progress = motion.update(cx, |motion, cx| {
+            motion.set_open(child.is_some(), cx);
+            motion.progress(owner, cx)
+        });
+        root.when_some(child, |root, child| {
+            let activate = move |w: &mut Window, cx: &mut App| {
+                w.prevent_default();
+                cx.stop_propagation();
+                let _ = child.update(cx, |_, w, _| w.activate_window());
+            };
+            root.capture_any_mouse_down(move |_, w, cx| activate(w, cx))
+                .capture_key_down(move |_, w, cx| activate(w, cx))
+        })
+        .when_some(progress, |root, opacity| {
+            root.child(
                 deferred(
                     div()
                         .absolute()
                         .inset_0()
-                        .occlude()
-                        .bg(rgba(ui.colors.modal_overlay)),
+                        .when(child.is_some(), |layer| layer.occlude())
+                        .bg(rgba(ui.colors.modal_overlay).opacity(opacity)),
                 )
-                .priority(1),
+                .priority(2),
             )
+        })
     }
 
     pub(crate) fn show_error(window: &Window, error: impl Into<String>, cx: &mut App) {

@@ -26,7 +26,8 @@ impl Motion {
         } else if reduce_motion {
             0.
         } else {
-            (1. - (elapsed - HOLD).div_duration_f32(FADE)).max(0.)
+            let remaining = (1. - (elapsed - HOLD).div_duration_f32(FADE)).max(0.);
+            super::super::OverlayMotion::opacity(remaining)
         }
     }
 }
@@ -82,7 +83,7 @@ mod tests {
             Motion::opacity(motion.elapsed(Some(40.), fling + HOLD / 2).unwrap(), false),
             1.
         );
-        assert_eq!(Motion::opacity(HOLD + FADE / 2, false), 0.5);
+        assert_eq!(Motion::opacity(HOLD + FADE / 2, false), 0.75);
         assert_eq!(Motion::opacity(HOLD + FADE, false), 0.);
         assert_eq!(Motion::opacity(HOLD, true), 0.);
         assert_eq!(motion.elapsed(None, fling + HOLD + FADE), None);

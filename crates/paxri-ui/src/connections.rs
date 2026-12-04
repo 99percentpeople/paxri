@@ -190,7 +190,7 @@ impl Metric {
 fn chart_segments(
     visible: &[(Instant, u64)],
     single_reading: bool,
-) -> impl Iterator<Item = &[(Instant, u64)]> {
+) -> impl Iterator<Item = &[(Instant, u64)]> + Clone {
     visible
         .chunk_by(|previous, next| next.0 - previous.0 <= MAX_LINE_GAP)
         .filter(move |segment| single_reading || segment.len() >= 2)
@@ -211,16 +211,40 @@ fn chart_window(points: &[(Instant, u64)], now: Instant) -> &[(Instant, u64)] {
     }
 }
 
+struct ChartScale {
+    bottom: f64,
+    span: f64,
+}
+
+impl ChartScale {
+    fn for_values(metric: Metric, mut values: impl Iterator<Item = u64>) -> Option<Self> {
+        let first = values.next()?;
+        let (min, max) = values.fold((first, first), |(min, max), value| {
+            (min.min(value), max.max(value))
+        });
+        let max = max as f64;
+        Some(match metric {
+            Metric::Upload | Metric::Download => Self { bottom: 0., span: max.max(1.) },
+            Metric::Latency => {
+                let min = min as f64;
+                let midpoint = (min + max) / 2.;
+                // Leave room around peaks and keep millisecond jitter in proportion.
+                let span = ((max - min) * 1.25).max(10.).max(midpoint * 0.2);
+                Self { bottom: (midpoint - span / 2.).max(0.), span }
+            }
+        })
+    }
+
+    fn y(&self, value: u64) -> f32 {
+        (1. - (value as f64 - self.bottom) / self.span) as f32
+    }
+}
+
 fn sparkline(samples: &VecDeque<Sample>, metric: Metric, ui: Ui) -> Option<impl IntoElement> {
     let points: Vec<_> = samples
         .iter()
         .filter_map(|s| Some((s.at, metric.value(s)?)))
         .collect();
-    let floor = if matches!(metric, Metric::Latency) {
-        10
-    } else {
-        1
-    };
     if points.is_empty() {
         return None;
     }
@@ -233,20 +257,17 @@ fn sparkline(samples: &VecDeque<Sample>, metric: Metric, ui: Ui) -> Option<impl 
                 }
                 let now = Instant::now();
                 let visible = chart_window(&points, now);
-                let Some(maximum) = visible.iter().map(|&(_, value)| value).max() else { return };
-                let mut segments = chart_segments(visible, points.len() == 1).peekable();
-                if segments.peek().is_none() {
-                    return;
-                }
+                let segments = chart_segments(visible, points.len() == 1);
+                let values = segments.clone().flatten().map(|&(_, value)| value);
+                let Some(scale) = ChartScale::for_values(metric, values) else { return };
                 if !cx.reduce_motion() {
                     window.request_animation_frame();
                 }
-                let ceiling = maximum.max(floor) as f32;
                 let inset = px(2.);
                 let color = rgb(ui.colors.muted_foreground);
                 let position = |(at, value): (Instant, u64)| {
                     let x = chart_x(at, now);
-                    let y = 1. - value as f32 / ceiling;
+                    let y = scale.y(value);
                     bounds.origin
                         + point(
                             (bounds.size.width - inset) * x,
@@ -257,9 +278,8 @@ fn sparkline(samples: &VecDeque<Sample>, metric: Metric, ui: Ui) -> Option<impl 
                     for segment in segments {
                         let first = position(segment[0]);
                         if segment.len() == 1 {
-                            let center = point(first.x, bounds.center().y);
                             let diameter = px(CHART_STROKE.line_width);
-                            let dot = Bounds::centered_at(center, size(diameter, diameter));
+                            let dot = Bounds::centered_at(first, size(diameter, diameter));
                             window.paint_quad(fill(dot, color).corner_radii(diameter / 2.));
                             continue;
                         }
@@ -282,12 +302,42 @@ fn sparkline(samples: &VecDeque<Sample>, metric: Metric, ui: Ui) -> Option<impl 
 
 #[cfg(test)]
 mod tests {
-    use super::{WINDOW, chart_segments, chart_window, chart_x, sample};
+    use super::{ChartScale, Metric, WINDOW, chart_segments, chart_window, chart_x, sample};
     use paxri_core::connection::{ConnectionTraffic, PathKind, PeerConnection};
     use std::{
         collections::VecDeque,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn steady_latency_is_centered_and_jitter_stays_in_proportion() {
+        for readings in [&[50][..], &[50, 50], &[49, 50, 51], &[299, 300, 301]] {
+            let scale = ChartScale::for_values(Metric::Latency, readings.iter().copied()).unwrap();
+            let midpoint = (readings[0] + readings[readings.len() - 1]) / 2;
+            assert_eq!(scale.y(midpoint), 0.5);
+            let height = scale.y(readings[0]) - scale.y(readings[readings.len() - 1]);
+            assert!((0.0..=0.21).contains(&height));
+            if readings[0] < midpoint {
+                assert!(height > 0.);
+            }
+        }
+        let spike = ChartScale::for_values(Metric::Latency, [50, 50, 150].into_iter()).unwrap();
+        assert!(0. < spike.y(150) && spike.y(150) < 0.2);
+        assert!(0.8 < spike.y(50) && spike.y(50) < 1.);
+    }
+
+    #[test]
+    fn submillisecond_latency_and_idle_traffic_have_a_zero_baseline() {
+        let lan = ChartScale::for_values(Metric::Latency, [0, 1, 2].into_iter()).unwrap();
+        assert_eq!(lan.y(0), 1.);
+        assert!(lan.y(2) < lan.y(1) && lan.y(1) < lan.y(0));
+        for metric in [Metric::Upload, Metric::Download] {
+            let rates = ChartScale::for_values(metric, [128, 256, 512].into_iter()).unwrap();
+            assert_eq!((rates.y(0), rates.y(256), rates.y(512)), (1., 0.5, 0.));
+            assert_eq!(ChartScale::for_values(metric, [0].into_iter()).unwrap().y(0), 1.);
+        }
+        assert!(ChartScale::for_values(Metric::Latency, std::iter::empty()).is_none());
+    }
 
     #[test]
     fn chart_breaks_only_across_gaps_longer_than_five_seconds() {

@@ -1,6 +1,9 @@
 //! Reversible visibility transition for transient overlays.
 use gpui::*;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const ENTER: Duration = Duration::from_millis(180);
+const EXIT: Duration = Duration::from_millis(140);
 
 #[derive(Default)]
 pub struct OverlayMotion {
@@ -19,9 +22,10 @@ impl OverlayMotion {
     }
 
     fn phase(&self, now: Instant) -> f32 {
-        let elapsed = self
-            .changed
-            .map_or(0., |at| now.duration_since(at).as_secs_f32() / 0.15);
+        let duration = if self.open { ENTER } else { EXIT };
+        let elapsed = self.changed.map_or(0., |at| {
+            now.saturating_duration_since(at).div_duration_f32(duration)
+        });
         if self.open {
             (self.start + elapsed).min(1.)
         } else {
@@ -30,11 +34,14 @@ impl OverlayMotion {
     }
 
     pub fn set_open(&mut self, open: bool, cx: &App) {
+        self.set_open_at(open, Instant::now(), cx.reduce_motion());
+    }
+
+    fn set_open_at(&mut self, open: bool, now: Instant, reduced: bool) {
         if self.open == open {
             return;
         }
-        let now = Instant::now();
-        self.start = if cx.reduce_motion() {
+        self.start = if reduced {
             u8::from(open) as f32
         } else {
             self.phase(now)
@@ -43,18 +50,66 @@ impl OverlayMotion {
         self.open = open;
     }
 
+    fn progress_at(&self, now: Instant, reduced: bool) -> Option<f32> {
+        let phase = if reduced {
+            u8::from(self.open) as f32
+        } else {
+            self.phase(now)
+        };
+        (self.open || phase > 0.).then_some(Self::opacity(phase))
+    }
+
+    // A quadratic ease-out on entry becomes an ease-in when traversed backwards.
+    pub(super) fn opacity(phase: f32) -> f32 {
+        phase * (2. - phase)
+    }
+
     /// Keep closing content mounted until its last visible frame.
     pub fn progress(&self, window: &Window, cx: &App) -> Option<f32> {
-        let target = u8::from(self.open) as f32;
-        let phase = if cx.reduce_motion() {
-            target
-        } else {
-            self.phase(Instant::now())
-        };
-        if phase != target {
+        let progress = self.progress_at(Instant::now(), cx.reduce_motion());
+        if progress.is_some_and(|value| value != u8::from(self.open) as f32) {
             window.request_animation_frame();
         }
-        (self.open || phase > 0.).then_some(phase * phase * (3. - 2. * phase))
+        progress
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ENTER, EXIT, OverlayMotion};
+    use std::time::Instant;
+
+    #[test]
+    fn entry_settles_and_exit_accelerates_to_completion() {
+        let start = Instant::now();
+        let mut motion = OverlayMotion::default();
+        motion.set_open_at(true, start, false);
+        assert_eq!(motion.progress_at(start, false), Some(0.));
+        assert_eq!(motion.progress_at(start + ENTER / 2, false), Some(0.75));
+        let close = start + ENTER;
+        assert_eq!(motion.progress_at(close, false), Some(1.));
+        motion.set_open_at(false, close, false);
+        assert_eq!(motion.progress_at(close + EXIT / 2, false), Some(0.75));
+        assert_eq!(motion.progress_at(close + EXIT, false), None);
+    }
+
+    #[test]
+    fn a_reversal_keeps_the_displayed_frame_and_reduced_motion_finishes_immediately() {
+        let start = Instant::now();
+        let mut motion = OverlayMotion::default();
+        motion.set_open_at(true, start, false);
+        let close = start + ENTER / 2;
+        motion.set_open_at(false, close, false);
+        assert_eq!(motion.progress_at(close, false), Some(0.75));
+        let reopen = close + EXIT / 4;
+        let visible = motion.progress_at(reopen, false);
+        motion.set_open_at(true, reopen, false);
+        assert_eq!(motion.progress_at(reopen, false), visible);
+        assert_eq!(motion.progress_at(reopen, true), Some(1.));
+        motion.set_open_at(false, reopen, true);
+        assert_eq!(motion.progress_at(reopen, false), None);
+        motion.set_open_at(true, reopen, true);
+        assert_eq!(motion.progress_at(reopen, false), Some(1.));
     }
 }
 

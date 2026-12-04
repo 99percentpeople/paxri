@@ -1,4 +1,4 @@
-use super::Ui;
+use super::{OverlayMotion, Ui};
 use crate::theme::{CONTROL_RADIUS, SPACE_2, SPACE_3, SPACE_4, TextRole, TypographyExt, safe_area};
 use gpui::{prelude::*, *};
 use std::{collections::HashMap, time::Duration};
@@ -11,6 +11,12 @@ pub struct Toast {
 }
 
 impl Global for Toast {}
+
+#[derive(Default)]
+struct ToastOverlay {
+    message: Option<SharedString>,
+    motion: OverlayMotion,
+}
 
 impl Toast {
     #[cfg(target_os = "android")]
@@ -46,11 +52,21 @@ impl Toast {
         });
     }
 
-    pub fn overlay(window: &Window, cx: &App) -> Option<Div> {
-        let (message, _) = cx
-            .try_global::<Self>()?
-            .visible
-            .get(&window.window_handle())?;
+    pub fn overlay(window: &mut Window, cx: &mut App) -> Option<Div> {
+        let message = cx.try_global::<Self>()?.visible.get(&window.window_handle())
+            .map(|(text, _)| text.clone());
+        let state = window.use_keyed_state("toast-overlay", cx, |_, _| ToastOverlay::default());
+        let (message, opacity) = state.update(cx, |state, cx| {
+            state.motion.set_open(message.is_some(), cx);
+            if let Some(text) = message {
+                state.message = Some(text);
+            }
+            let Some(opacity) = state.motion.progress(window, cx) else {
+                state.message = None;
+                return None;
+            };
+            Some((state.message.clone()?, opacity))
+        })?;
         let colors = &Ui::new(window, cx).colors.primary;
         let safe = safe_area(cx);
         let layer = div().absolute().left(safe.left).right(safe.right);
@@ -75,7 +91,8 @@ impl Toast {
                         .bg(rgb(colors.background))
                         .text_color(rgb(colors.foreground))
                         .text_role(TextRole::Body)
-                        .child(message.clone()),
+                        .opacity(opacity)
+                        .child(message),
                 ),
         )
     }

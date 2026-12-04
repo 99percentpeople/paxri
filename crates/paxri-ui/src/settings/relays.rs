@@ -400,8 +400,8 @@ impl NodeEditor {
         choices(self.list, candidates.cloned(), query)
     }
 
-    fn options(&self, ui: Ui, cx: &Context<Self>) -> DropdownContent {
-        let query = self.input.read(cx).text().trim();
+    fn options(&self, query: &str, ui: Ui, editor: &Entity<Self>) -> DropdownContent {
+        let query = query.trim();
         let choices = self.choices(query);
         let mut menu = DropdownContent::new();
         if choices.custom.is_none() && choices.matches.is_empty() {
@@ -414,7 +414,7 @@ impl NodeEditor {
             });
         }
         if let Some(url) = choices.custom {
-            let editor = cx.entity();
+            let editor = editor.clone();
             menu = menu.item(
                 "add-custom",
                 div().truncate().child(format!("Add “{query}”")),
@@ -445,7 +445,7 @@ impl NodeEditor {
                         .when(checked, |check| check.child(Icon::Check.draw(14.))),
                 )
                 .child(label.render(ui).flex_1());
-            let editor = cx.entity();
+            let editor = editor.clone();
             menu = menu.item(
                 ("node-option", i),
                 option
@@ -458,7 +458,7 @@ impl NodeEditor {
             );
         }
         if query.is_empty() && self.selection.desired.is_some() {
-            let editor = cx.entity();
+            let editor = editor.clone();
             menu = menu.separator().item("reset-nodes", "Reset", move |_, cx| {
                 editor.update(cx, Self::reset)
             });
@@ -555,17 +555,14 @@ impl Render for NodeEditor {
                         .draw(14.),
                     ),
             );
-        let options = if open {
-            self.options(ui, cx)
-        } else {
-            DropdownContent::new()
-        };
         let editor = cx.entity();
-        let field = options.suggestions(
+        let submit = editor.clone();
+        let field = DropdownContent::suggestions(
             &menu,
             field,
             &self.input,
-            move |cx| editor.update(cx, Self::submit_input),
+            |query| self.options(query, ui, &editor),
+            move |cx| submit.update(cx, Self::submit_input),
             window,
             cx,
         );

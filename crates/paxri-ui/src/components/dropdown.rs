@@ -17,12 +17,14 @@ impl Global for ActiveDropdown {}
 pub struct DropdownState {
     focus: FocusHandle,
     input: Option<WeakEntity<input::Input>>,
+    dismissed_query: String,
     motion: OverlayMotion,
     item_count: usize,
     highlighted: Option<usize>,
     parent_row: Option<usize>,
     scroll: ScrollHandle,
     trigger_bounds: Option<Bounds<Pixels>>,
+    select_field: bool,
     opening_index: usize,
     expansion_up: Pixels,
     expansion_down: Pixels,
@@ -46,9 +48,8 @@ impl DropdownState {
     }
 
     pub fn dismiss_active(cx: &mut App) {
-        if let Some(menu) = cx.try_global::<ActiveDropdown>().and_then(|a| a.0.as_ref()?.upgrade()) {
-            menu.update(cx, Self::hide_immediately);
-            cx.set_global(ActiveDropdown(None));
+        if let Some(menu) = Self::active(cx) {
+            menu.update(cx, Self::dismiss);
         }
     }
 
@@ -87,12 +88,14 @@ impl DropdownState {
         Self {
             focus,
             input: None,
+            dismissed_query: String::new(),
             motion: OverlayMotion::default(),
             item_count: 0,
             highlighted: None,
             parent_row: None,
             scroll: ScrollHandle::new(),
             trigger_bounds: None,
+            select_field: false,
             opening_index: 0,
             expansion_up: px(0.),
             expansion_down: px(0.),
@@ -103,6 +106,10 @@ impl DropdownState {
         self.motion.is_open()
     }
 
+    fn field_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.trigger_bounds.filter(|_| self.select_field || self.input.is_some())
+    }
+
     pub(super) fn progress(&self, window: &Window, cx: &App) -> Option<f32> {
         self.motion.progress(window, cx)
     }
@@ -111,21 +118,18 @@ impl DropdownState {
         if self.is_open() {
             self.motion.set_open(false, cx);
             if let Some(input) = &self.input {
-                let _ = input.update(cx, |field, cx| field.set_text("", cx));
+                let _ = input.update(cx, |field, cx| {
+                    field.text().clone_into(&mut self.dismissed_query);
+                    field.set_text("", cx);
+                });
             }
-            // Notify Android's back handler while retaining the outgoing menu for its fade.
             if cx.try_global::<ActiveDropdown>().and_then(|active| active.0.as_ref())
                 .is_some_and(|menu| menu.entity_id() == cx.entity_id())
             {
-                cx.set_global(ActiveDropdown(Some(cx.weak_entity())));
+                cx.set_global(ActiveDropdown(None));
             }
             cx.notify();
         }
-    }
-
-    fn hide_immediately(&mut self, cx: &mut Context<Self>) {
-        self.motion = OverlayMotion::default();
-        cx.notify();
     }
 
     pub(super) fn parent_row(&self) -> Option<usize> {
@@ -176,9 +180,9 @@ impl DropdownState {
             .filter(|menu| menu.entity_id() != current);
         cx.set_global(ActiveDropdown(Some(cx.weak_entity())));
         if let Some(previous) = previous {
-            let _ = previous.update(cx, Self::hide_immediately);
+            let _ = previous.update(cx, Self::dismiss);
         }
-        if self.input.is_none() && let Some(trigger) = self.trigger_bounds {
+        if self.select_field && let Some(trigger) = self.trigger_bounds {
             let placement = self.field_placement(trigger, count, window, cx);
             self.scroll.set_offset(point(px(0.), -placement.opening_scroll));
             self.highlighted = selected;
@@ -193,7 +197,7 @@ impl DropdownState {
             self.open(Some(index), count, window, cx);
             return;
         }
-        if let Some(trigger) = self.trigger_bounds {
+        if let Some(trigger) = self.field_bounds() {
             let placement = self.field_placement(trigger, count, window, cx);
             let offset = -self.scroll.offset().y;
             let start = MENU_ROW_HEIGHT * index as f32;
@@ -215,7 +219,7 @@ impl DropdownState {
     pub fn active_field_popup_top(window: &Window, cx: &App) -> Option<Pixels> {
         let menu = Self::active(cx)?;
         let menu = menu.read(cx);
-        menu.trigger_bounds.map(|trigger| {
+        menu.field_bounds().map(|trigger| {
             if menu.input.is_some() {
                 suggestions::placement(trigger, menu.item_count, window, cx).top
             } else {
@@ -378,7 +382,6 @@ impl<T: InteractiveElement + IntoElement> DropdownTrigger<T> {
         on_open: Option<SelectAction>,
         cx: &App,
     ) -> T {
-        let open = state.read(cx).is_open();
         if actions.is_empty() {
             return self.0.tab_stop(false);
         }
@@ -404,8 +407,7 @@ impl<T: InteractiveElement + IntoElement> DropdownTrigger<T> {
             })
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 let opened = state.update(cx, |menu, cx| {
-                    // Outside dismissal may already have run on this same press.
-                    let opened = if open {
+                    let opened = if menu.is_open() {
                         menu.dismiss(cx);
                         false
                     } else {
@@ -568,9 +570,13 @@ impl DropdownContent {
         let mut height = safe_height;
         let mut offset = SPACE_1;
         const MAX_MENU_WIDTH: Pixels = px(320.);
-        let mut list = ui
-            .popover("content")
-            .opacity(progress)
+        let interactive = menu.is_open();
+        let surface = if interactive {
+            ui.popover("content")
+        } else {
+            ui.popover_surface("content").overflow_hidden()
+        };
+        let mut list = surface.opacity(progress)
             .flex_none()
             .whitespace_nowrap()
             .max_w(MAX_MENU_WIDTH.min(safe_width));
@@ -608,22 +614,27 @@ impl DropdownContent {
         }
         list = list
             .track_scroll(&menu.scroll)
-            .when(layout != DropdownLayout::Field, |list| list.smooth_scroll_wheel())
+            .when(interactive && layout != DropdownLayout::Field, |list| list.smooth_scroll_wheel())
             .max_h(height)
-            .on_mouse_down_out(move |event, window, cx| outside.update(cx, |menu, cx| {
-                if layout == DropdownLayout::Suggestions {
-                    if menu.trigger_bounds.is_some_and(|b| b.contains(&event.position)) { return; }
-                    if menu.focus.is_focused(window) { window.blur(cx); }
-                }
-                menu.dismiss(cx);
+            .when(interactive, |list| list.on_mouse_down_out(move |event, window, cx| {
+                outside.update(cx, |menu, cx| {
+                    // The trigger handles its own press, including a press between animation frames.
+                    if !menu.is_open() || menu.trigger_bounds.is_some_and(|b| b.contains(&event.position)) {
+                        return;
+                    }
+                    if layout == DropdownLayout::Suggestions && menu.focus.is_focused(window) {
+                        window.blur(cx);
+                    }
+                    menu.dismiss(cx);
+                });
             }));
-        if layout == DropdownLayout::Suggestions {
+        if interactive && layout == DropdownLayout::Suggestions {
             list = list.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default());
         }
         if let Some(hint) = self.hint {
             list = list.child(ui.muted(hint).h(MENU_ROW_HEIGHT).px(SPACE_2).flex().items_center());
         }
-        if layout == DropdownLayout::Field {
+        if interactive && layout == DropdownLayout::Field {
             let state = state.clone();
             // A wheel or touch-pan delta is shared between expanding into safe space and scrolling.
             // Clip and position rows with the handle, without GPUI also applying that delta.
@@ -644,10 +655,15 @@ impl DropdownContent {
             if item.separator && index > 0 {
                 list = list.child(ui.separator().my(px(2.)));
             }
+            let mut row = ui.menu_item(item.id, item.label, Some(index) == highlighted);
+            if !interactive {
+                row.style().mouse_cursor = None;
+                list = list.child(row);
+                continue;
+            }
             let hover = state.clone();
             let select = state.clone();
-            let row = ui
-                .menu_item(item.id, item.label, Some(index) == highlighted)
+            let row = row
                 .when_some(item.accessible_name, |row, name| row.role(Role::MenuItem).aria_label(name))
                 .when(layout == DropdownLayout::Filters, |row| {
                     row.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -694,7 +710,7 @@ impl DropdownContent {
                 factors: size(if layout == DropdownLayout::Field { 1. } else { scale }, scale),
                 anchor,
             }.into_any_element(),
-        })
+        }).priority(usize::from(interactive))
     }
 }
 
@@ -1051,19 +1067,16 @@ impl<T: InteractiveElement + IntoElement> RenderOnce for Dropdown<T> {
         let measured = state.clone();
         let progress = state.read(cx).progress(window, cx);
         div()
-            .when(field, |root| {
-                root.on_children_prepainted(move |children, _, cx| {
-                    if let Some(trigger) = children.first() {
-                        measured.update(cx, |menu, cx| {
-                            if menu.trigger_bounds != Some(*trigger) {
-                                menu.trigger_bounds = Some(*trigger);
-                                if menu.is_open() {
-                                    cx.notify();
-                                }
-                            }
-                        });
-                    }
-                })
+            .on_children_prepainted(move |children, _, cx| {
+                let Some(&trigger) = children.first() else { return };
+                let menu = measured.read(cx);
+                if menu.trigger_bounds != Some(trigger) || menu.select_field != field {
+                    measured.update(cx, |menu, cx| {
+                        menu.trigger_bounds = Some(trigger);
+                        menu.select_field = field;
+                        if field && menu.is_open() { cx.notify(); }
+                    });
+                }
             })
             .id(("dropdown", state.entity_id()))
             .relative()

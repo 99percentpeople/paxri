@@ -34,10 +34,14 @@ impl Ui {
     }
 
     pub fn popover(self, id: impl Into<ElementId>) -> Stateful<Div> {
-        let panel = div().id(id).occlude().flex().flex_col().overflow_y_scroll();
+        let panel = self.popover_surface(id).occlude().overflow_y_scroll();
         #[cfg(target_os = "android")]
         let panel = panel.restrict_scroll_to_axis();
         panel
+    }
+
+    pub(super) fn popover_surface(self, id: impl Into<ElementId>) -> Stateful<Div> {
+        div().id(id).flex().flex_col()
             .p(MENU_PADDING)
             .rounded(PANEL_RADIUS)
             .border_1()
