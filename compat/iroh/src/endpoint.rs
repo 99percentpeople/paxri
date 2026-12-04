@@ -1036,6 +1036,11 @@ impl Endpoint {
         self.inner.insert_relay(relay, config).await
     }
 
+    /// Try authenticated connections to configured relays if latency probes found no home.
+    pub async fn try_home_relays(&self) {
+        self.inner.try_home_relays().await;
+    }
+
     /// Removes the configuration from the [`RelayMap`] for the provided [`RelayUrl`].
     ///
     /// Returns any existing configuration if it exists. Will also return `None` if the endpoint is closed.

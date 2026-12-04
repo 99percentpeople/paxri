@@ -1247,6 +1247,10 @@ impl EndpointInner {
         trace!("socket closed");
     }
 
+    pub(crate) async fn try_home_relays(&self) {
+        let _ = self.actor_sender.send(ActorMessage::TryHomeRelays).await;
+    }
+
     pub(crate) async fn insert_relay(
         &self,
         relay: RelayUrl,
@@ -1417,6 +1421,7 @@ impl EndpointInner {
 enum ActorMessage {
     NetworkChange,
     RelayMapChange,
+    TryHomeRelays,
     #[debug("ResolveRemote(..)")]
     ResolveRemote(
         EndpointAddr,
@@ -1835,6 +1840,7 @@ impl Actor {
             ActorMessage::NetworkChange => {
                 self.network_monitor.network_change().await.ok();
             }
+            ActorMessage::TryHomeRelays => self.transports_network_change.try_home_relays(),
             ActorMessage::RelayMapChange => {
                 self.handle_relay_map_change();
             }

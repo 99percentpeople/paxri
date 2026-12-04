@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode, Watcher,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr, Watcher,
     endpoint::{Connection, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
@@ -162,10 +162,21 @@ async fn prefer_home_relay(endpoint: &Endpoint, no_relay: bool) {
     }
 }
 
+fn ticket_addresses(endpoint: &Endpoint) -> impl Watcher<Value = EndpointAddr> + use<> {
+    endpoint.watch_addr().or(endpoint.home_relay_status()).map(|(mut addr, status)| {
+        // iroh exposes the chosen home URL as soon as dialing starts.
+        addr.addrs.retain(|candidate| match candidate {
+            TransportAddr::Relay(url) => status.iter().any(|r| r.url() == url && r.is_connected()),
+            _ => true,
+        });
+        addr
+    })
+}
+
 pub async fn ticket(endpoint: &Endpoint, no_relay: bool) -> Result<EndpointTicket> {
     let ready = async {
         prefer_home_relay(endpoint, no_relay).await;
-        let mut candidates = endpoint.watch_addr().map(|addr| (!addr.is_empty()).then_some(addr));
+        let mut candidates = ticket_addresses(endpoint).map(|addr| (!addr.is_empty()).then_some(addr));
         candidates.initialized().await
     };
     tokio::select! {

@@ -9,7 +9,7 @@ use iroh_relay::{
     tls::{CaTlsConfig, default_provider},
 };
 use paxri_core::connection::{RelayNodeStatus, unix_time_ms};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet}, time::Duration};
 use tokio::sync::watch;
 use tokio::{
     task::JoinSet,
@@ -135,6 +135,21 @@ impl RelayPool {
         )
     }
 
+    async fn sync_home_relays(&self, ep: &Endpoint, installed: &mut BTreeSet<RelayUrl>) {
+        let mut desired = BTreeSet::new();
+        for relay in self.candidates.relays::<Vec<_>>() {
+            if self.selected.as_ref().is_some_and(|home| home != &relay.url) { continue; }
+            desired.insert(relay.url.clone());
+            if !installed.contains(&relay.url) {
+                ep.insert_relay(relay.url.clone(), relay).await;
+            }
+        }
+        for old in installed.difference(&desired) {
+            ep.remove_relay(old).await;
+        }
+        *installed = desired;
+    }
+
     #[cfg(test)]
     pub(crate) fn monitor(self, ep: Endpoint) -> watch::Sender<Vec<RelayNodeStatus>> {
         self.monitor_directory(ep, None)
@@ -179,7 +194,10 @@ impl RelayPool {
             let mut reports = ep.net_report();
             let mut last_observations = None;
             let mut rank_now = self.selected.is_none();
-            let mut previous_nodes = Vec::new();
+            let mut installed = self.mode().relay_map().urls::<BTreeSet<_>>();
+            if self.selected.is_some() {
+                ep.try_home_relays().await;
+            }
             if let Some(rx) = &mut directory { rx.mark_changed(); }
             loop {
                 // get() also acknowledges changes that arrived during the latency probes.
@@ -213,11 +231,19 @@ impl RelayPool {
                             paxri_config::nodes::NodeList::Relays.extend(&mut urls, &extra);
                             let next = Self::map(&urls);
                             if next.urls::<Vec<_>>() == self.candidates.urls::<Vec<_>>() { continue; }
-                            previous_nodes = self.candidates.urls::<Vec<_>>();
+                            let previous_nodes = self.candidates.urls::<Vec<_>>();
                             // NetReportConfig holds the same map for UDP address discovery.
                             self.candidates.extend(&next);
                             for old in &previous_nodes {
                                 if !next.contains(old) { self.candidates.remove(old); }
+                            }
+                            let online = status.get().iter().any(|s| s.is_connected() && next.contains(s.url()));
+                            if !online || self.selected.as_ref().is_some_and(|url| !next.contains(url)) {
+                                self.selected = None;
+                            }
+                            self.sync_home_relays(&ep, &mut installed).await;
+                            if !online {
+                                ep.try_home_relays().await;
                             }
                             updates.send_modify(|rows| {
                                 let old = std::mem::take(rows);
@@ -271,31 +297,16 @@ impl RelayPool {
                     }
                 });
                 let next = fastest(&times, self.selected.as_ref());
-                if next == self.selected && previous_nodes.is_empty() {
-                    continue;
-                }
-                // Install alternatives first. When every probe fails, leave all configured relays
-                // available for iroh's normal reconnect and direct-address discovery.
-                for relay in self.candidates.relays::<Vec<_>>() {
-                    if next.as_ref().is_none_or(|u| u == &relay.url) {
-                        ep.insert_relay(relay.url.clone(), relay).await;
+                if next != self.selected {
+                    if let Some(url) = &next {
+                        eprintln!("Relay {url} selected ({:.0} ms median ping)", times[url].as_secs_f64() * 1000.);
                     }
+                    self.selected = next;
+                    self.sync_home_relays(&ep, &mut installed).await;
                 }
-                for old in previous_nodes.drain(..) {
-                    if self.candidates.get(&old).is_none() { ep.remove_relay(&old).await; }
-                }
-                if let Some(url) = &next {
-                    for old in self.candidates.urls::<Vec<_>>() {
-                        if &old != url {
-                            ep.remove_relay(&old).await;
-                        }
-                    }
-                    eprintln!(
-                        "Relay {url} selected ({:.0} ms median ping)",
-                        times[url].as_secs_f64() * 1000.
-                    );
-                }
-                self.selected = next;
+                // A missing RTT does not rule out an authenticated connection via a proxy.
+                // The endpoint reuses a connected home and only dials from its current map.
+                ep.try_home_relays().await;
             }
         });
         rows
@@ -423,6 +434,58 @@ mod tests {
         router.abort();
         home_server.shutdown().await?;
         other_server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn home_dials_reuse_the_issuers_authenticated_connection() -> Result<()> {
+        use iroh_relay::server::{Access, AccessControl, ClientRequest, RelayConfig, Server, ServerConfig};
+        use std::{net::Ipv4Addr, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
+        use tokio::sync::Notify;
+
+        #[derive(Debug)]
+        struct Admission {
+            issuer: iroh::EndpointId,
+            attempts: AtomicUsize,
+            requested: Notify,
+            allow: Notify,
+        }
+        impl AccessControl for Admission {
+            async fn on_connect(&self, req: &ClientRequest) -> Access {
+                if req.endpoint_id() != self.issuer {
+                    return Access::Deny { reason: None };
+                }
+                self.attempts.fetch_add(1, Ordering::Relaxed);
+                self.requested.notify_one();
+                self.allow.notified().await;
+                Access::Allow
+            }
+        }
+
+        let key = SecretKey::generate();
+        let admission = Arc::new(Admission {
+            issuer: key.public(), attempts: AtomicUsize::new(0), requested: Notify::new(), allow: Notify::new(),
+        });
+        let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.access = admission.clone();
+        let mut config = ServerConfig::default();
+        config.relay = Some(relay);
+        let server = Server::spawn(config).await?;
+        let url: RelayUrl = format!("http://{}", server.http_addr().unwrap()).parse()?;
+        let ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(key).clear_ip_transports().relay_mode(RelayMode::custom([url.clone()]))
+            .bind().await?;
+        ep.try_home_relays().await;
+        timeout(Duration::from_secs(4), admission.requested.notified()).await?;
+        assert!(crate::ticket_addresses(&ep).get().is_empty());
+        ep.try_home_relays().await;
+        admission.allow.notify_one();
+        let issued = timeout(Duration::from_secs(3), crate::ticket(&ep, false)).await??;
+        assert_eq!(issued.endpoint_addr().relay_urls().collect::<Vec<_>>(), [&url]);
+        assert_eq!(issued.endpoint_addr().ip_addrs().count(), 0);
+        assert_eq!(admission.attempts.load(Ordering::Relaxed), 1);
+        ep.close().await;
+        server.shutdown().await?;
         Ok(())
     }
 

@@ -27,7 +27,7 @@
 #[cfg(test)]
 use std::net::SocketAddr;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     net::IpAddr,
     pin::{Pin, pin},
@@ -55,7 +55,7 @@ use n0_future::{
 };
 use n0_watcher::Watchable;
 use netwatch::interfaces;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
 use url::Url;
@@ -147,6 +147,8 @@ struct ActiveRelayActor {
     /// The home relay server needs to maintain it's connection to the relay server, even if
     /// the relay actor is otherwise idle.
     is_home_relay: bool,
+    /// Also expose the authenticated state while this relay is a candidate for home.
+    connection_state: watch::Sender<RelayConnectionState>,
     /// When this expires the actor has been idle and should shut down.
     ///
     /// Unless it is managing the home relay connection.  Inactivity is only tracked on the
@@ -289,6 +291,7 @@ impl ActiveRelayActor {
             relay_interface,
             relay_client_builder,
             is_home_relay: false,
+            connection_state: watch::Sender::new(RelayConnectionState::Connecting),
             inactive_timeout: Box::pin(time::sleep(RELAY_INACTIVE_CLEANUP_TIME)),
             stop_token,
             metrics,
@@ -357,10 +360,7 @@ impl ActiveRelayActor {
             debug!("{err:#}");
             let was_established = matches!(err, RelayConnectionError::Established { .. });
             let last_failure = Some(Arc::new(RelayConnectionFailure::new(err)));
-            self.my_relay.set_status(
-                &self.url,
-                RelayConnectionState::Disconnected { last_failure },
-            );
+            self.set_connection_state(RelayConnectionState::Disconnected { last_failure });
             if !was_established {
                 // If dialing failed, or if the relay connection failed before we received a pong,
                 // we wait an exponentially increasing time until we attempt to reconnect again.
@@ -416,6 +416,11 @@ impl ActiveRelayActor {
         }
     }
 
+    fn set_connection_state(&self, state: RelayConnectionState) {
+        self.connection_state.send_replace(state.clone());
+        self.my_relay.set_status(&self.url, state);
+    }
+
     fn build_backoff() -> impl Backoff {
         ExponentialBuilder::new()
             .with_min_delay(Duration::from_millis(10))
@@ -432,8 +437,7 @@ impl ActiveRelayActor {
     /// be retried with a backoff.
     #[allow(clippy::result_large_err)]
     async fn run_once(&mut self) -> Result<(), RelayConnectionError> {
-        self.my_relay
-            .set_status(&self.url, RelayConnectionState::Connecting);
+        self.set_connection_state(RelayConnectionState::Connecting);
         let client = match self.run_dialing().instrument(info_span!("dialing")).await {
             Some(Ok(client)) => client,
             Some(Err(err)) => {
@@ -442,8 +446,7 @@ impl ActiveRelayActor {
             }
             None => return Ok(()),
         };
-        self.my_relay
-            .set_status(&self.url, RelayConnectionState::Connected);
+        self.set_connection_state(RelayConnectionState::Connected);
         self.metrics.relay_conns_success.inc();
         let res = self
             .run_connected(client)
@@ -925,6 +928,7 @@ impl ConnectedRelayState {
 pub(super) enum RelayActorMessage {
     MaybeCloseRelaysOnRebind,
     HomeRelay(Option<RelayUrl>),
+    TryHomeRelays,
     /// Trigger an immediate health check on all relay connections.
     ///
     /// Sent after a major network change to detect broken connections faster
@@ -942,7 +946,18 @@ pub(crate) struct RelaySendItem {
     pub(crate) datagrams: Datagrams,
 }
 
+/// Actual relay connections being tried while network reports have no usable home.
+#[derive(Default)]
+struct HomeDials {
+    pending: VecDeque<RelayUrl>,
+    candidates: BTreeSet<RelayUrl>,
+    results: JoinSet<RelayUrl>,
+    /// Only actors created for this round and still unused by outbound traffic.
+    idle: BTreeSet<RelayUrl>,
+}
+
 pub(super) struct RelayActor {
+    home_dials: HomeDials,
     config: Config,
     /// Queue on which to put received datagrams.
     relay_datagram_recv_queue: mpsc::Sender<RelayRecvDatagram>,
@@ -1148,6 +1163,7 @@ impl RelayActor {
         Self {
             config,
             relay_datagram_recv_queue,
+            home_dials: HomeDials::default(),
             active_relays: Default::default(),
             active_relay_tasks: JoinSet::new(),
             cancel_token,
@@ -1182,6 +1198,21 @@ impl RelayActor {
                     let cancel_token = self.cancel_token.child_token();
                     cancel_token.run_until_cancelled(self.handle_msg(msg)).await;
                 }
+                Some(Ok(url)) = self.home_dials.results.join_next() => {
+                    if let Some(home) = self.connected_home() {
+                        self.finish_home_dials(&home);
+                    } else if self.config.relay_map.contains(&url)
+                        && self.active_relays.get(&url).is_some_and(|h| h.connection_state.borrow().is_connected())
+                    {
+                        self.finish_home_dials(&url);
+                        self.update_home_relay(Some(url)).await;
+                    } else {
+                        if self.home_dials.idle.remove(&url) {
+                            self.stop_idle_dial(&url);
+                        }
+                        self.fill_home_dials();
+                    }
+                }
                 // Only poll for new datagrams if we are not blocked on sending them.
                 item = datagram_send_channel.recv(), if datagram_send_fut.is_none() => {
                     let Some(item) = item else {
@@ -1214,7 +1245,27 @@ impl RelayActor {
     async fn handle_msg(&mut self, msg: RelayActorMessage) {
         match msg {
             RelayActorMessage::HomeRelay(home) => {
+                // An empty or stale report may arrive just after a successful dial.
+                let home = home.filter(|url| self.config.relay_map.contains(url))
+                    .or_else(|| self.connected_home());
+                if let Some(url) = &home {
+                    // The report now owns this actor, even if another dial wins the race.
+                    self.home_dials.idle.remove(url);
+                }
                 self.update_home_relay(home).await;
+            }
+            RelayActorMessage::TryHomeRelays => {
+                if self.connected_home().is_none() {
+                    if self.home_dials.results.is_empty() {
+                        self.home_dials.candidates.clear();
+                    }
+                    for url in self.config.relay_map.urls::<Vec<_>>() {
+                        if self.home_dials.candidates.insert(url.clone()) {
+                            self.home_dials.pending.push_back(url);
+                        }
+                    }
+                    self.fill_home_dials();
+                }
             }
             RelayActorMessage::MaybeCloseRelaysOnRebind => {
                 self.maybe_close_relays_on_rebind().await;
@@ -1223,6 +1274,43 @@ impl RelayActor {
                 self.check_connection_after_network_change().await;
             }
         }
+    }
+
+    fn connected_home(&self) -> Option<RelayUrl> {
+        self.config.my_relay.get()
+            .filter(|s| s.is_connected() && self.config.relay_map.contains(s.url()))
+            .map(|s| s.url().clone())
+    }
+
+    fn fill_home_dials(&mut self) {
+        // Allow the built-in nodes and newly discovered alternatives to overlap.
+        const MAX_PARALLEL_HOME_DIALS: usize = 8;
+        while self.home_dials.results.len() < MAX_PARALLEL_HOME_DIALS {
+            let Some(url) = self.home_dials.pending.pop_front() else { break };
+            if !self.config.relay_map.contains(&url) { continue; }
+            if !self.active_relays.contains_key(&url) {
+                self.home_dials.idle.insert(url.clone());
+            }
+            let mut state = self.active_relay_handle(url.clone()).connection_state;
+            self.home_dials.results.spawn(async move {
+                let _ = state.wait_for(|s| !matches!(s, RelayConnectionState::Connecting)).await;
+                url
+            });
+        }
+    }
+
+    fn stop_idle_dial(&mut self, url: &RelayUrl) {
+        if let Some(handle) = self.active_relays.remove(url) {
+            handle.stop.cancel();
+        }
+    }
+
+    fn finish_home_dials(&mut self, winner: &RelayUrl) {
+        self.home_dials.idle.remove(winner);
+        for url in std::mem::take(&mut self.home_dials.idle) {
+            self.stop_idle_dial(&url);
+        }
+        self.home_dials = HomeDials::default();
     }
 
     /// Sends datagrams to the correct [`ActiveRelayActor`], or returns a future.
@@ -1312,6 +1400,7 @@ impl RelayActor {
         remote_endpoint: &EndpointId,
     ) -> ActiveRelayHandle {
         if let Some(handle) = self.active_relays.get(url) {
+            self.home_dials.idle.remove(url);
             return handle.clone();
         }
 
@@ -1345,6 +1434,7 @@ impl RelayActor {
             }
         }
         let url = found_relay.unwrap_or(url.clone());
+        self.home_dials.idle.remove(&url);
         self.active_relay_handle(url)
     }
 
@@ -1405,6 +1495,8 @@ impl RelayActor {
             my_relay: self.config.my_relay.clone(),
         };
         let actor = ActiveRelayActor::new(opts);
+        let connection_state = actor.connection_state.subscribe();
+        let stop = actor.stop_token.clone();
         self.active_relay_tasks.spawn(
             async move {
                 actor.run().await;
@@ -1412,6 +1504,8 @@ impl RelayActor {
             .instrument(span),
         );
         let handle = ActiveRelayHandle {
+            connection_state,
+            stop,
             prio_inbox_addr: prio_inbox_tx,
             inbox_addr: inbox_tx,
             datagrams_send_queue: send_datagram_tx,
@@ -1522,6 +1616,8 @@ fn log_active_relay_task_result(res: Result<(), JoinError>) {
 /// Handle to one [`ActiveRelayActor`].
 #[derive(Debug, Clone)]
 struct ActiveRelayHandle {
+    connection_state: watch::Receiver<RelayConnectionState>,
+    stop: CancellationToken,
     prio_inbox_addr: mpsc::Sender<ActiveRelayPrioMessage>,
     inbox_addr: mpsc::Sender<ActiveRelayMessage>,
     datagrams_send_queue: mpsc::Sender<RelaySendItem>,

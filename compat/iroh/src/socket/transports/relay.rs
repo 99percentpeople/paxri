@@ -251,6 +251,10 @@ pub(super) struct RelayNetworkChangeSender {
 }
 
 impl RelayNetworkChangeSender {
+    pub(super) fn try_home_relays(&self) {
+        self.send_relay_actor(RelayActorMessage::TryHomeRelays);
+    }
+
     pub(super) fn set_home_relay(&self, home: Option<RelayUrl>) {
         self.send_relay_actor(RelayActorMessage::HomeRelay(home));
     }

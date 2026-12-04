@@ -295,7 +295,8 @@ impl NativeTransport {
         self.turn_probes.subscribe()
     }
     pub fn current_ticket(&self) -> EndpointTicket {
-        EndpointTicket::new(self.endpoint.addr())
+        use iroh::Watcher;
+        EndpointTicket::new(crate::ticket_addresses(&self.endpoint).get())
     }
 }
 

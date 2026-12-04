@@ -2,7 +2,7 @@
 
 paxri authenticates a device by its public key. An endpoint ticket provides its identity, relay hints, and IP candidates. When the default public infrastructure is enabled, the gateway can also look up the peer’s current address. A relay gives the two endpoints an initial path. iroh checks direct IPv4 and IPv6 UDP paths while the same encrypted connection carries traffic.
 
-When a one-shot gateway needs a new pairing code, it waits up to 20 seconds for its first address candidate. With relays enabled, it gives the home relay up to 8 seconds to connect before using a direct address. Both waits share the 20-second limit. With relays disabled, the first direct address is enough. The code’s 60-second lifetime starts when the gateway issues it. A valid saved invitation keeps its original expiry.
+When a one-shot gateway needs a new pairing code, it waits up to 20 seconds for its first address candidate. With relays enabled, it gives the home relay up to 8 seconds to connect before using a direct address. Both waits share the 20-second limit. If the four-second latency checks time out, the gateway tries authenticated connections to eligible relays in parallel. Automatic selection includes the built-in relays and relays received from a node directory. A new invitation includes a relay only after the device has authenticated on that connection. With relays disabled, the first direct address is enough. The code’s 60-second lifetime starts when the gateway issues it. A valid saved invitation keeps its original expiry.
 
 ## TURN candidates
 
@@ -119,6 +119,8 @@ scripts/check-nat.sh --ipv6-only
 scripts/check-nat.sh --gateway
 scripts/check-nat.sh --roam
 ```
+
+To reproduce first pairing over a slow HTTP CONNECT proxy, run `python3 scripts/check-slow-relay-pairing.py`. It uses the binaries in `target/debug`, including `iroh-relay`. Use `--case directory` for a relay learned from the default directory, `--case explicit` for a single configured relay or `--case denied` for failed relay authentication. The fixture runs entirely in a new Linux network namespace and delays CONNECT responses by 6.25 seconds.
 
 Each client gets its own isolated LAN and router. The routers’ external addresses are on a documentation network. A private HTTPS relay with a temporary test CA also provides UDP address discovery. Calibration sends packets from one socket to distinct destination addresses and ports, then checks which third-party senders can reach the mapping.
 

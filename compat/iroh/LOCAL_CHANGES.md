@@ -5,6 +5,7 @@ This directory contains the library sources and normalized Cargo manifest from `
 The gateway uses these extensions to the native endpoint.
 
 - `NetReportConfig::qad_servers` supplies an independent set of QUIC address discovery servers. The network report probes them from its existing QUIC endpoint and compares observations from distinct destination IPs per address family. The data relay map still determines which servers are eligible to be the home relay.
+- `Endpoint::try_home_relays` lets the gateway start ordinary authenticated relay connections when latency measurements cannot select a home. The relay actor tries a bounded number from its current map, promotes an authenticated connection in place and stops unused attempts. Connections used by peer traffic stay active.
 - Removing the current home relay from the relay map withdraws its advertised address and demotes the relay connection. In-flight network reports check the current map before selecting or retaining a home relay.
 - `PortmapperConfig::Custom` passes the selected mapping protocols to the portmapper client.
 - `Endpoint::watch_network_interfaces` shares the endpoint's OS network notifications. `Endpoint::set_ipv4_source` selects a physical source for new IPv4 paths on the wildcard UDP socket and refreshes address discovery. QUIC can retain its endpoint, existing authenticated connections and explicit path source addresses.
