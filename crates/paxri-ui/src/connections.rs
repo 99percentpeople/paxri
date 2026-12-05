@@ -1,12 +1,10 @@
-//! Live connection paths and recent traffic and latency samples for device details.
+//! Route summaries and recent traffic and latency samples for device details.
 pub(crate) mod route;
-use route::RouteDetails;
-use crate::components::{Ui, heading, single_line, tooltip};
+use crate::components::{Icon, ListItem, Ui, single_line, tooltip};
 use crate::theme::{TextRole, TypographyExt};
 use gpui::{prelude::*, *};
 use lyon_path::LineJoin;
 use paxri_core::{
-    StreamKind,
     connection::{ConnectionTraffic, PathKind, PeerConnection, format_bytes},
 };
 use std::{
@@ -23,22 +21,17 @@ const CHART_STROKE: StrokeOptions = StrokeOptions::DEFAULT
     .with_line_join(LineJoin::Round);
 
 #[derive(Hash, PartialEq, Eq)]
-struct Route {
-    peer_id: String,
-    protocol: String,
-    kind: PathKind,
-    address: Option<String>,
-    connected_at_ms: Option<i64>,
+enum ConnectionId {
+    Reported(u64),
+    // Older gateways may only report the connection role and its opening time.
+    Legacy(String, Option<i64>),
 }
 
-impl Route {
-    fn new(id: &str, path: &PeerConnection) -> Self {
-        Self {
-            peer_id: id.into(),
-            protocol: path.protocol.clone(),
-            kind: path.path,
-            address: path.address.clone(),
-            connected_at_ms: path.traffic.map(|t| t.connected_at_ms),
+impl From<&PeerConnection> for ConnectionId {
+    fn from(conn: &PeerConnection) -> Self {
+        match conn.connection_id {
+            Some(id) => Self::Reported(id),
+            None => Self::Legacy(conn.protocol.clone(), conn.traffic.map(|t| t.connected_at_ms)),
         }
     }
 }
@@ -61,7 +54,7 @@ fn sample(samples: &mut VecDeque<Sample>, now: Instant, path: &PeerConnection) {
     }
     let rates = samples
         .back()
-        .filter(|last| now - last.at <= WINDOW)
+        .filter(|last| now - last.at <= MAX_LINE_GAP)
         .and_then(|last| path.traffic?.rates_since(last.traffic?, now - last.at));
     samples.push_back(Sample {
         at: now,
@@ -73,39 +66,86 @@ fn sample(samples: &mut VecDeque<Sample>, now: Instant, path: &PeerConnection) {
 }
 
 #[derive(Default)]
+struct Series {
+    opened_at_ms: Option<i64>,
+    samples: VecDeque<Sample>,
+}
+
+impl Series {
+    fn record(&mut self, now: Instant, conn: &PeerConnection) {
+        if let Some(traffic) = conn.traffic {
+            // A gateway can reuse a physical ID after the original connection closes.
+            if self.opened_at_ms.is_some_and(|opened| opened != traffic.connected_at_ms) {
+                self.samples.clear();
+            }
+            self.opened_at_ms = Some(traffic.connected_at_ms);
+        }
+        sample(&mut self.samples, now, conn);
+    }
+}
+
+#[derive(Default)]
 pub struct ConnectionHistory {
-    routes: HashMap<Route, VecDeque<Sample>>,
+    connections: HashMap<(String, ConnectionId), Series>,
 }
 
 impl ConnectionHistory {
     pub fn record_peer(&mut self, id: &str, paths: &[PeerConnection]) {
-        let now = Instant::now();
-        let routes: Vec<_> = paths.iter().map(|path| Route::new(id, path)).collect();
-        self.routes
-            .retain(|route, _| route.peer_id != id || routes.contains(route));
-        for (route, path) in routes.into_iter().zip(paths) {
-            sample(self.routes.entry(route).or_default(), now, path);
-        }
+        self.record([(id, paths)]);
     }
 
-    /// Replace the current set of routes, retaining samples only for connections still present.
     pub fn record<'a>(&mut self, peers: impl IntoIterator<Item = (&'a str, &'a [PeerConnection])>) {
-        let now = Instant::now();
-        let mut previous = std::mem::take(&mut self.routes);
+        self.record_at(peers, Instant::now());
+    }
+
+    fn record_at<'a>(&mut self, peers: impl IntoIterator<Item = (&'a str, &'a [PeerConnection])>, now: Instant) {
+        // A snapshot can briefly omit a connection while its path is being selected.
+        self.connections.retain(|_, series| {
+            series.samples.back().is_some_and(|last| now - last.at <= WINDOW)
+        });
         for (id, paths) in peers {
             for path in paths {
-                let route = Route::new(id, path);
-                let mut samples = previous.remove(&route).unwrap_or_default();
-                sample(&mut samples, now, path);
-                self.routes.insert(route, samples);
+                self.connections.entry((id.to_owned(), path.into())).or_default().record(now, path);
             }
         }
     }
 
-    fn metrics(&self, id: &str, path: Option<&PeerConnection>, ui: Ui) -> Div {
-        let history = path.and_then(|p| self.routes.get(&Route::new(id, p)));
+    fn samples(&self, id: &str, path: &PeerConnection) -> Option<&VecDeque<Sample>> {
+        self.connections.get(&(id.to_owned(), path.into())).map(|s| &s.samples)
+    }
+
+    pub fn device_section(
+        &self,
+        id: &str,
+        paths: &[PeerConnection],
+        state: &'static str,
+        ui: Ui,
+        open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Div {
+        let summary = paths.first().map_or_else(
+            || state.to_string(),
+            |path| route::Route::selected(path).0.summary(),
+        );
+        let entry = ListItem::new("Connection")
+            .leading(Icon::Globe.draw(18.))
+            .detail(summary.clone())
+            .chevron(ui)
+            .button(ui, "device-connection", format!("Connection: {summary}. View in Network status").into())
+            .on_click(open);
+        let mut section = div().w_full().min_w_0().flex().flex_col().gap_3().child(entry);
+        for (index, path) in paths.iter().enumerate() {
+            let group = div().id(("device-traffic", index)).min_w_0().flex().flex_col().gap_1()
+                .when(paths.len() > 1, |group| group.child(ui.caption(path.protocol.clone())))
+                .child(self.metrics(id, path, ui));
+            section = section.child(group);
+        }
+        section
+    }
+
+    fn metrics(&self, id: &str, path: &PeerConnection, ui: Ui) -> Div {
+        let history = self.samples(id, path);
         let last = history.and_then(|h| h.back());
-        let traffic = path.and_then(|p| p.traffic);
+        let traffic = path.traffic;
         let mut row = div()
             .w_full()
             .min_w_0()
@@ -122,7 +162,7 @@ impl ConnectionHistory {
                 last.and_then(|s| s.download),
                 traffic.map(|t| t.received_bytes),
             ),
-            (Metric::Latency, path.and_then(|p| p.rtt_ms), None),
+            (Metric::Latency, path.rtt_ms, None),
         ] {
             let value = match (metric, rate) {
                 (Metric::Latency, rtt) => latency_label(rtt),
@@ -304,7 +344,7 @@ fn sparkline(samples: &VecDeque<Sample>, metric: Metric, ui: Ui) -> Option<impl 
 
 #[cfg(test)]
 mod tests {
-    use super::{ChartScale, Metric, WINDOW, chart_segments, chart_window, chart_x, sample};
+    use super::{ChartScale, ConnectionHistory, Metric, WINDOW, chart_segments, chart_window, chart_x, sample};
     use paxri_core::connection::{ConnectionTraffic, PathKind, PeerConnection};
     use std::{
         collections::VecDeque,
@@ -386,12 +426,11 @@ mod tests {
         assert_eq!(chart_window(&after_gap, between + WINDOW), &after_gap[1..]);
     }
 
-    #[test]
-    fn rates_use_elapsed_time_and_expire_with_the_history() {
-        let mut path = PeerConnection {
+    fn connection(id: Option<u64>) -> PeerConnection {
+        PeerConnection {
             path_candidates: Vec::new(),
             protocol: "test".into(),
-            connection_id: None,
+            connection_id: id,
             streams: Default::default(),
             path: PathKind::Direct,
             address: None,
@@ -401,7 +440,72 @@ mod tests {
                 sent_bytes: 100,
                 received_bytes: 200,
             }),
-        };
+        }
+    }
+
+    #[test]
+    fn switching_routes_and_relay_nodes_keeps_the_same_samples() {
+        for id in [Some(7), None] {
+            let start = Instant::now();
+            let mut history = ConnectionHistory::default();
+            let mut conn = connection(id);
+            history.record_at([("peer", std::slice::from_ref(&conn))], start);
+            for (i, (kind, address, rtt)) in [
+                (PathKind::Selecting, None, None),
+                (PathKind::Turn, Some("192.0.2.1:54321"), Some(52)),
+                (PathKind::Relay, Some("https://relay-a.example"), Some(80)),
+                (PathKind::Relay, Some("https://relay-b.example"), Some(60)),
+            ].into_iter().enumerate() {
+                conn.path = kind;
+                conn.address = address.map(str::to_owned);
+                conn.rtt_ms = rtt;
+                let traffic = conn.traffic.as_mut().unwrap();
+                traffic.sent_bytes += 512;
+                traffic.received_bytes += 128;
+                let now = start + Duration::from_secs(i as u64 + 1);
+                history.record_at([("peer", std::slice::from_ref(&conn))], now);
+                let samples = history.samples("peer", &conn).unwrap();
+                assert_eq!(samples.len(), i + 2);
+                assert_eq!(samples.front().unwrap().latency, Some(4));
+                let last = samples.back().unwrap();
+                assert_eq!((last.upload, last.download, last.latency), (Some(512), Some(128), rtt));
+            }
+        }
+    }
+
+    #[test]
+    fn missing_snapshots_parallel_connections_and_reused_ids_keep_separate_baselines() {
+        let start = Instant::now();
+        let mut history = ConnectionHistory::default();
+        let mut primary = connection(Some(7));
+        let bulk = connection(Some(8));
+        let both = [primary.clone(), bulk.clone()];
+        history.record_at([("peer", both.as_slice()), ("other", std::slice::from_ref(&primary))], start);
+        history.record_at([], start + Duration::from_secs(1));
+        primary.traffic.as_mut().unwrap().sent_bytes += 600;
+        history.record_at([("peer", std::slice::from_ref(&primary))], start + Duration::from_secs(2));
+        let samples = history.samples("peer", &primary).unwrap();
+        assert_eq!((samples.len(), samples[1].upload), (2, Some(300)));
+        assert_eq!(history.samples("peer", &bulk).unwrap().len(), 1);
+        assert_eq!(history.samples("other", &primary).unwrap().len(), 1);
+
+        let traffic = primary.traffic.take().unwrap();
+        history.record_at([("peer", std::slice::from_ref(&primary))], start + Duration::from_secs(3));
+        assert_eq!(history.samples("peer", &primary).unwrap().len(), 3);
+        primary.traffic = Some(ConnectionTraffic { connected_at_ms: 2, ..traffic });
+        history.record_at([("peer", std::slice::from_ref(&primary))], start + Duration::from_secs(4));
+        let samples = history.samples("peer", &primary).unwrap();
+        assert_eq!((samples.len(), samples[0].upload), (1, None));
+
+        history.record_at([("peer", std::slice::from_ref(&primary))], start + Duration::from_secs(12));
+        assert_eq!(history.samples("peer", &primary).unwrap()[1].download, None);
+        history.record_at([], start + WINDOW + Duration::from_secs(13));
+        assert!(history.connections.is_empty());
+    }
+
+    #[test]
+    fn rates_use_elapsed_time_and_expire_with_the_history() {
+        let mut path = connection(None);
         let start = Instant::now();
         let mut samples = VecDeque::new();
         sample(&mut samples, start, &path);
@@ -421,90 +525,6 @@ mod tests {
         sample(&mut samples, start + Duration::from_secs(70), &path);
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].download, None);
-    }
-}
-
-impl ConnectionHistory {
-    pub fn connection_section(
-        &self,
-        peer_id: &str,
-        paths: Option<&[PeerConnection]>,
-        presence: bool,
-        ui: Ui,
-    ) -> Div {
-        let phase = if paths.is_some_and(|paths| !paths.is_empty()) {
-            paxri_core::connection::ConnectionPhase::Connected
-        } else {
-            paxri_core::connection::ConnectionPhase::Disconnected
-        };
-        self.connection_section_with_phase(peer_id, paths, phase, presence, ui)
-    }
-
-    pub fn connection_section_with_phase(
-        &self,
-        peer_id: &str,
-        paths: Option<&[PeerConnection]>,
-        phase: paxri_core::connection::ConnectionPhase,
-        presence: bool,
-        ui: Ui,
-    ) -> Div {
-        let mut list = ui.section();
-        let details = |i: usize, route: Div, path: Option<&PeerConnection>| {
-            let title: SharedString = match path.filter(|_| i > 0) {
-                Some(path) => path.protocol.clone().into(),
-                None => "Connection".into(),
-            };
-            let mut header = div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(single_line(heading(title)).max_w(relative(0.65)).flex_none());
-            if let Some(path) = path {
-                let streams = path.stream_labels_matching(|kind| kind != StreamKind::Terminal)
-                    .collect::<Vec<_>>().join(", ");
-                if !streams.is_empty() {
-                    header = header.child(div()
-                        .id("path-streams")
-                        .min_w_0()
-                        .flex()
-                        .overflow_x_scroll()
-                        .tooltip(tooltip(streams.clone().into()))
-                        .child(ui.caption(streams).whitespace_nowrap().flex_none()));
-                }
-            }
-            ui.section()
-                .id((SharedString::from(peer_id.to_owned()), i))
-                .child(header)
-                .child(div().min_w_0().flex().flex_col().gap_2()
-                    .child(route.w_full().min_w_0())
-                    .child(self.metrics(peer_id, path, ui)))
-        };
-        let Some(paths) = paths.filter(|paths| !paths.is_empty()) else {
-            let label = if paths.is_none() {
-                "Unavailable"
-            } else {
-                phase.label(presence)
-            };
-            return list.child(details(0, div().child(ui.muted(label)), None));
-        };
-        for (i, path) in paths.iter().enumerate() {
-            let (route, address) = route::Route::selected(path);
-            let mut fields = route.fields();
-            if let Some(allocation) = route.remote_allocation(address) {
-                fields.push(("Remote TURN allocation".into(), allocation.to_owned()));
-            }
-            let route = div().child(RouteDetails {
-                id: format!("device-route-{peer_id}-{}-{:?}", path.protocol, path.connection_id).into(),
-                header: route.heading(ui),
-                fields,
-            });
-            list = list.when(i > 0, |d| d.child(ui.separator()))
-                .child(details(i, route, Some(path)));
-        }
-        list
     }
 }
 

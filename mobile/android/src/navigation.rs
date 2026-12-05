@@ -219,6 +219,10 @@ impl Drawer {
         changed
     }
 
+    pub(super) fn finish_motion(&mut self) {
+        *self = Self { open: self.open, ..Default::default() };
+    }
+
     pub(super) fn cancel_predictive_back(&mut self) -> bool {
         let Some(from) = self.predictive.take() else {
             return false;
@@ -248,14 +252,19 @@ impl Drawer {
         if width <= 1. {
             return;
         }
-        let start_fraction = if reduce_motion {
+        let start_fraction = self.take_drag_position(reduce_motion, now);
+        self.drag = Some(HorizontalDrag::new(x, start_fraction, width, now));
+    }
+
+    // Input takes over at the displayed position. Only rendering may schedule animation frames.
+    fn take_drag_position(&mut self, reduce_motion: bool, now: Instant) -> f32 {
+        let position = if reduce_motion {
             if self.open { 1. } else { 0. }
         } else {
             self.fraction_at(now)
         };
-        self.transition = None;
-        self.predictive = None;
-        self.drag = Some(HorizontalDrag::new(x, start_fraction, width, now));
+        self.finish_motion();
+        position
     }
 
     pub(super) fn update_drag(&mut self, x: f32) -> bool {
@@ -278,7 +287,18 @@ impl Drawer {
         };
         let velocity = drag.release_velocity(x, now);
         drag.update(x, now);
-        let fraction = drag.fraction;
+        self.settle_drag(drag.fraction, drag.width, velocity, cancelled, now);
+        true
+    }
+
+    fn settle_drag(
+        &mut self,
+        fraction: f32,
+        width: f32,
+        velocity: f32,
+        cancelled: bool,
+        now: Instant,
+    ) {
         let target_open = if cancelled {
             self.open
         } else if velocity >= FLING_VELOCITY_PX_PER_SEC {
@@ -295,19 +315,18 @@ impl Drawer {
         let distance = (target - fraction).abs();
         if distance <= 1e-4 {
             self.transition = None;
-            return true;
+            return;
         }
         let toward_velocity = if target_open { velocity } else { -velocity };
-        let duration = settle_duration(DRAWER_TRANSITION_SECS, distance, drag.width, toward_velocity);
+        let duration = settle_duration(DRAWER_TRANSITION_SECS, distance, width, toward_velocity);
         self.transition = Some(DrawerTransition {
             start: Some(now),
             from: fraction,
             duration,
         });
-        true
     }
 
-    pub(super) fn position(&mut self, window: &Window, cx: &App) -> f32 {
+    pub(super) fn render_position(&mut self, window: &Window, cx: &App) -> f32 {
         if let Some(drag) = &self.drag {
             return drag.fraction;
         }
@@ -448,6 +467,7 @@ impl Page {
             Page::Devices
             | Page::Sessions(None)
             | Page::Forwards(None)
+            | Page::Network
             | Page::Settings => 0,
             Page::Peer(_) | Page::ForwardEdit { scope: None, .. } => 1,
             Page::SettingsCategory(
@@ -544,9 +564,12 @@ impl Router {
         }
         let from_depth = from.depth();
         let to_depth = to.depth();
-        let kind = if to_depth > from_depth {
+        let kind = if explicit_back {
+            RouteKind::Pop
+        } else if to_depth > from_depth || matches!((&from, to), (Page::Peer(_), Page::Network)) {
+            // Network status is also a detail page when opened from a device's Connection row.
             RouteKind::Push
-        } else if to_depth < from_depth || explicit_back {
+        } else if to_depth < from_depth {
             RouteKind::Pop
         } else {
             RouteKind::CrossFade
@@ -794,6 +817,58 @@ pub(super) fn edge_divider(ui: Ui, opacity: f32) -> Div {
         .bg(rgb(ui.colors.border).opacity(opacity))
 }
 
+/// A single finger can move from Logs through Connections and into the left drawer.
+pub(super) struct NetworkDrag {
+    drag: HorizontalDrag,
+    page_width: f32,
+    drawer_width: f32,
+}
+
+impl NetworkDrag {
+    fn new(x: f32, tab: f32, drawer: f32, page_width: f32, drawer_width: f32, now: Instant) -> Self {
+        let width = page_width + drawer_width;
+        let position = (1. - tab) * page_width + drawer * drawer_width;
+        Self {
+            drag: HorizontalDrag::new(x, position / width, width, now),
+            page_width,
+            drawer_width,
+        }
+    }
+
+    /// Zero is the boundary between a fully visible Connections tab and the drawer.
+    fn offset(&self) -> f32 {
+        self.drag.fraction * self.drag.width - self.page_width
+    }
+
+    pub(super) fn tab_fraction(&self) -> f32 {
+        (-self.offset() / self.page_width).clamp(0., 1.)
+    }
+
+    pub(super) fn drawer_fraction(&self) -> f32 {
+        if self.drawer_width > 0. {
+            (self.offset() / self.drawer_width).clamp(0., 1.)
+        } else {
+            0.
+        }
+    }
+
+    fn finish(mut self, x: f32, cancelled: bool, tabs: &mut Drawer, drawer: &mut Drawer, now: Instant) {
+        let velocity = self.drag.release_velocity(x, now);
+        self.drag.update(x, now);
+        let tab = self.tab_fraction();
+        let reveal = self.drawer_fraction();
+        // Apply the fling only to the surface the finger actually moved into.
+        let tab_velocity = if tab > 0. && tab < 1. { -velocity } else { 0. };
+        let drawer_velocity = if reveal > 0. { velocity } else { 0. };
+        tabs.settle_drag(tab, self.page_width, tab_velocity, cancelled, now);
+        drawer.settle_drag(reveal, self.drawer_width, drawer_velocity, cancelled, now);
+    }
+}
+
+fn starts_in_page(start: f32, width: f32, back_insets: Option<[f32; 2]>) -> bool {
+    back_insets.is_some_and(|[left, right]| (left..width - right).contains(&start))
+}
+
 impl Mobile {
     pub(super) fn navigation_drawer(
         &self,
@@ -894,6 +969,7 @@ impl Mobile {
                 Icon::Forward,
                 Page::Forwards(None),
             ))
+            .child(destination("nav-network", "Network status", Icon::Globe, Page::Network))
             .child(destination(
                 "nav-settings",
                 "Settings",
@@ -955,19 +1031,35 @@ impl Mobile {
                             let dx = f32::from(event.position.x - event.start_position.x);
                             let dy = f32::from(event.position.y - event.start_position.y);
                             // Skip touch-down offers so taps and vertical scrolls proceed untouched.
-                            if dx == 0. {
+                            let start = f32::from(event.start_position.x);
+                            if dx == 0. || !starts_in_page(start, viewport_width, *BACK_INSETS.lock().unwrap()) {
                                 return;
                             }
                             let claimed = view.update(cx, |this, cx| {
                                 if this.modal.is_some() || DropdownState::has_open(cx) {
                                     return false;
                                 }
-                                let drawer_active = this.drawer.is_active();
-                                if drawer_active {
+                                if this.drawer.is_active() && (this.page != Page::Network || this.drawer.open) {
                                     if drawer_width <= 1. || dx.abs() <= dy.abs() {
                                         return false;
                                     }
                                     this.drawer.begin_drag(x, drawer_width, cx.reduce_motion());
+                                    cx.notify();
+                                    return true;
+                                }
+                                if this.page == Page::Network {
+                                    if viewport_width <= 1. || dx.abs() <= dy.abs() * 1.25
+                                        || this.route.is_active()
+                                    {
+                                        return false;
+                                    }
+                                    let now = Instant::now();
+                                    let reduce_motion = cx.reduce_motion();
+                                    let tab = this.network_pager.take_drag_position(reduce_motion, now);
+                                    let drawer = this.drawer.take_drag_position(reduce_motion, now);
+                                    let mut swipe = NetworkDrag::new(start, tab, drawer, viewport_width, drawer_width, now);
+                                    swipe.drag.update(x, now);
+                                    this.network_drag = Some(swipe);
                                     cx.notify();
                                     return true;
                                 }
@@ -996,6 +1088,10 @@ impl Mobile {
                         }
                         TouchPhase::Moved => {
                             let handled = view.update(cx, |this, cx| {
+                                if let Some(swipe) = &mut this.network_drag {
+                                    if swipe.drag.update(x, Instant::now()) { cx.notify(); }
+                                    return true;
+                                }
                                 if this.drawer.is_dragging() {
                                     if this.drawer.update_drag(x) {
                                         cx.notify();
@@ -1018,7 +1114,14 @@ impl Mobile {
                             let cancelled = event.phase == TouchPhase::Cancelled;
                             let handled = view.update(cx, |this, cx| {
                                 let was_open = this.drawer.open;
-                                if this.drawer.end_drag(x, cancelled) {
+                                let handled = if let Some(swipe) = this.network_drag.take() {
+                                    swipe.finish(x, cancelled, &mut this.network_pager, &mut this.drawer, Instant::now());
+                                    this.network_page.apply(paxri_ui::network::NetworkAction::Tab(this.network_pager.open));
+                                    true
+                                } else {
+                                    this.drawer.end_drag(x, cancelled)
+                                };
+                                if handled {
                                     if !was_open && this.drawer.open {
                                         this.dismiss_keyboard(Some(window), cx);
                                     }
@@ -1051,9 +1154,103 @@ impl Mobile {
 
 #[cfg(test)]
 mod tests {
-    use super::{BACK_PREVIEW_TRAVEL, Drawer, RouteState, Router};
+    use super::{BACK_PREVIEW_TRAVEL, Drawer, RouteKind, RouteState, Router};
     use crate::Page;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn network_status_transition_follows_its_entry_point_and_back_action() {
+        let peer = Page::Peer("paired-device".into());
+        let mut route = Router::default();
+        for (from, to, back, expected) in [
+            (peer.clone(), Page::Network, false, RouteKind::Push),
+            (Page::Network, peer, true, RouteKind::Pop),
+            (Page::Devices, Page::Network, false, RouteKind::CrossFade),
+            (Page::Network, Page::Devices, true, RouteKind::Pop),
+        ] {
+            route.transition(from, &to, back);
+            assert!(matches!(&route.state, RouteState::Animating(a) if a.kind == expected));
+        }
+    }
+
+    #[test]
+    fn a_new_drag_takes_over_a_settling_animation_without_a_render_frame() {
+        let start = Instant::now();
+        let now = start + Duration::from_millis(40);
+        for reduced in [false, true] {
+            let mut tabs = Drawer::default();
+            tabs.settle_drag(0.6, 400., 0., false, start);
+            let position = tabs.take_drag_position(reduced, now);
+            if reduced {
+                assert_eq!(position, 1.);
+            } else {
+                assert!(position > 0.6 && position < 1.);
+            }
+            assert!(tabs.transition.is_none());
+            let swipe = super::NetworkDrag::new(50., position, 0., 400., 300., now);
+            assert!((swipe.tab_fraction() - position).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn remaining_finger_travel_reveals_the_drawer_and_reverses_through_connections() {
+        let now = Instant::now();
+        let mut swipe = super::NetworkDrag::new(30., 0.25, 0., 400., 300., now);
+        swipe.drag.update(110., now);
+        assert!((swipe.tab_fraction() - 0.05).abs() < 1e-5);
+        assert_eq!(swipe.drawer_fraction(), 0.);
+        swipe.drag.update(190., now);
+        assert_eq!(swipe.tab_fraction(), 0.);
+        assert!((swipe.drawer_fraction() - 0.2).abs() < 1e-5);
+        swipe.drag.update(90., now);
+        assert_eq!(swipe.drawer_fraction(), 0.);
+        assert!((swipe.tab_fraction() - 0.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn connections_opens_the_drawer_and_logs_stops_at_the_far_end() {
+        let now = Instant::now();
+        for (logs, distance, cancelled, expected_drawer) in [
+            (false, 150., false, true),
+            (false, 150., true, false),
+            (false, 20., false, false),
+            (true, -150., false, false),
+        ] {
+            let mut tabs = Drawer { open: logs, ..Default::default() };
+            let mut drawer = Drawer::default();
+            let mut swipe = super::NetworkDrag::new(50., u8::from(logs) as f32, 0., 400., 300., now);
+            let x = 50. + distance;
+            swipe.drag.update(x, now + Duration::from_millis(200));
+            swipe.finish(x, cancelled, &mut tabs, &mut drawer, now + Duration::from_millis(300));
+            assert_eq!(tabs.open, logs);
+            assert_eq!(drawer.open, expected_drawer);
+        }
+    }
+
+    #[test]
+    fn page_gestures_start_outside_the_system_back_insets() {
+        let inside = |x| super::starts_in_page(x, 360., Some([24., 30.]));
+        assert!(!inside(0.) && !inside(23.9));
+        assert!(inside(24.) && inside(329.9));
+        assert!(!inside(330.) && !inside(359.));
+        assert!(super::starts_in_page(0., 360., Some([0., 0.])));
+        assert!(!super::starts_in_page(100., 360., None));
+    }
+
+    #[test]
+    fn back_interrupts_tab_motion_at_the_selected_tab() {
+        let now = Instant::now();
+        let mut pager = Drawer::default();
+        pager.set_open_at(true, now);
+        assert!(pager.is_active());
+        pager.finish_motion();
+        assert_eq!(pager.fraction_at(now), 1.);
+        pager.begin_drag_at(0., 400., false, now);
+        pager.update_drag_at(-160., now + Duration::from_millis(20));
+        pager.finish_motion();
+        assert_eq!(pager.fraction_at(now), 1.);
+        assert!(!pager.is_dragging());
+    }
 
     #[test]
     fn drag_follows_finger_and_reanchors_at_edges() {

@@ -83,6 +83,16 @@ pub enum TurnTransport {
     Tls,
 }
 
+impl TurnTransport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Udp => "UDP",
+            Self::Tcp => "TCP",
+            Self::Tls => "TLS",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnEndpoint {
     pub host: String,

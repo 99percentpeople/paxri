@@ -613,6 +613,7 @@ impl Gateway {
             udp_forwarding: true,
             dual_forwarding: true,
             adaptive_proxy_bypass: true,
+            network_log: true,
             network_restart_required: native.transport_changed(&self.active_native),
             native: Some(native.clone()),
             relays: Some(paxri_control::RelaySettingsStatus {
@@ -828,6 +829,31 @@ async fn serve_client(
                 gateway.lock().await.peer_status(&peer)
             };
             paxri_control::respond(&mut socket, snapshot).await
+        }
+        Command::WatchNetworkLog => {
+            use tokio::io::AsyncReadExt;
+            let state = gateway.lock().await;
+            let mut journal = state.transport.network_log();
+            let permit = state.streams.clone().try_acquire_owned();
+            drop(state);
+            drop(management_slot);
+            let Ok(_permit) = permit else {
+                return paxri_control::respond::<()>(&mut socket, Err(anyhow::anyhow!("gateway stream limit reached"))).await;
+            };
+            paxri_control::respond(&mut socket, Ok(())).await?;
+            let (mut reader, mut writer) = tokio::io::split(socket);
+            tokio::select! {
+                _ = reader.read_u8() => Ok(()),
+                result = async {
+                    let mut cursor = 0;
+                    loop {
+                        let rows: Vec<_> = journal.borrow_and_update().iter().filter(|r| r.seq > cursor).cloned().collect();
+                        if let Some(last) = rows.last() { cursor = last.seq; }
+                        paxri_control::write_network_log(&mut writer, &rows).await?;
+                        if journal.changed().await.is_err() { return Ok(()); }
+                    }
+                } => result,
+            }
         }
         Command::WatchPeerConnections | Command::WatchDesktop => {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};

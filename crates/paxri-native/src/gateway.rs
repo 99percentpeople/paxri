@@ -67,6 +67,10 @@ impl QueryTransport for NativeTransport {
 }
 
 impl NativeTransport {
+    pub fn network_log(&self) -> watch::Receiver<std::collections::VecDeque<paxri_core::network_log::NetworkEvent>> {
+        self.connections.journal.subscribe()
+    }
+
     pub fn online_session(&self, peer: &str) -> Result<NativeSession> {
         let peers = self.peers.read().expect("peer map");
         let address = peers.get(peer).context("unknown peer")?;
@@ -420,6 +424,7 @@ pub async fn start(
         turn,
         direct,
         policy,
+        directory.journal.clone(),
     ));
     let router = Router::builder(endpoint.clone())
         .accept(pairing::PROTOCOL, pairing::PairingHandler::new(incoming))

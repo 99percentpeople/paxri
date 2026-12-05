@@ -3,6 +3,7 @@ pub mod gateway;
 pub mod directory;
 pub use paxri_identity as identity;
 mod relay;
+mod journal;
 
 use std::time::{Duration, Instant};
 

@@ -4,6 +4,7 @@ mod sessions;
 pub(crate) use paxri_ui::components::forwarding::ForwardFilters;
 mod home;
 pub(crate) use home::DevicesPane;
+mod network;
 mod network_settings;
 mod port_actions;
 mod rules;

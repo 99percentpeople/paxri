@@ -248,10 +248,6 @@ impl Dashboard {
             Box::new(move || self.network_settings(ui, cx)),
         ));
         sources.push((
-            catalog::NETWORK_OVERVIEW,
-            Box::new(move || self.network_overview(ui)),
-        ));
-        sources.push((
             catalog::APPEARANCE,
             Box::new(move || self.appearance_settings(ui, cx)),
         ));

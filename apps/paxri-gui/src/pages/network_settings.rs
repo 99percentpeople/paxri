@@ -4,31 +4,9 @@ use crate::{Dashboard, components::Ui};
 use gpui::{prelude::*, *};
 use paxri_config::NativeChange;
 use paxri_control::Command;
-use paxri_ui::settings::{NetworkOverview, NetworkPeer, network_restart_hint};
+use paxri_ui::settings::network_restart_hint;
 
 impl Dashboard {
-    pub(super) fn network_overview(&self, ui: Ui) -> SettingsGroup {
-        let Some(status) = &self.status else { return NetworkOverview::default().group(ui) };
-        let relays = status.relays.as_ref();
-        let peers = status.peer_connections.as_ref().map(|all| {
-            let mut devices = std::collections::BTreeSet::new();
-            all.iter().filter_map(|(alias, connections)| {
-                let id = status.peers.get(alias).unwrap_or(alias);
-                devices.insert(id).then(|| NetworkPeer {
-                    key: alias, name: status.peer_display_name(alias), connections,
-                })
-            }).collect()
-        });
-        NetworkOverview {
-            peers,
-            relays: relays.map(|r| r.nodes.as_slice()),
-            directory: relays.and_then(|r| r.directory.as_ref()),
-            configured_turn: relays.and_then(|r| r.turn_urls.as_deref()),
-            turn_enabled: status.turn.as_ref().map(|turn| turn.enabled),
-            turn_probes: status.turn.as_ref().and_then(|turn| turn.probes.as_ref()),
-        }.group(ui)
-    }
-
     pub(crate) fn commit_relay_url(&mut self, cx: &mut Context<Self>) {
         if self.status.as_ref().is_some_and(|s| s.native.is_none()) {
             return;
@@ -110,7 +88,7 @@ impl Dashboard {
 
         let directories_supported = self.status.as_ref().is_none_or(|s| s.relays.as_ref().is_some_and(|r| r.directory.is_some()));
         if directories_supported {
-            self.node_editors.add_directory_row(&mut group, ui, cx);
+            self.node_editors.add_directory_row(&mut group);
         }
         if self.status.as_ref().is_none_or(|s| s.relays.is_some()) {
             group.setting(catalog::RELAY_NODES, div()).details = Some(self.node_editors.relays.clone().into_any_element());

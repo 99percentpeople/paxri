@@ -44,10 +44,11 @@ public final class PaxriActivity extends GpuiInputActivity {
     private static native void deviceNameChanged(String systemName);
     private static native void submitCode(String code);
     private static native void systemTextSizeChanged(float size);
-    private static native void insetsChanged(float left, float top, float right, float bottom);
+    private static native void insetsChanged(float left, float top, float right, float bottom,
+                                             float backLeft, float backRight);
     private static native boolean goBack();
-    private static native void backStarted(int edge);
-    private static native void backProgressed(float progress, int edge);
+    private static native void backStarted();
+    private static native void backProgressed(float progress);
     private static native void backCancelled();
     private static native void keybarSnapshot(long session, int width, int height, int[] argb);
     private static native void terminalKey(long session, String value, boolean named, int first, int rest);
@@ -77,6 +78,7 @@ public final class PaxriActivity extends GpuiInputActivity {
     private static int startedActivities;
     private String scannedCode;
     private Insets previousInsets;
+    private Insets previousGestures;
     private float insetDensity;
     private EditText terminalInput;
     private long terminalInputSession;
@@ -483,12 +485,14 @@ public final class PaxriActivity extends GpuiInputActivity {
         systemTextSizeChanged(pixels / metrics.density);
     }
 
-    private void reportInsets(Insets safe) {
+    private void reportInsets(Insets safe, Insets gestures) {
         float density = getResources().getDisplayMetrics().density;
-        if (safe.equals(previousInsets) && density == insetDensity) return;
+        if (safe.equals(previousInsets) && gestures.equals(previousGestures) && density == insetDensity) return;
         previousInsets = safe;
+        previousGestures = gestures;
         insetDensity = density;
-        insetsChanged(safe.left / density, safe.top / density, safe.right / density, safe.bottom / density);
+        insetsChanged(safe.left / density, safe.top / density, safe.right / density, safe.bottom / density,
+                gestures.left / density, gestures.right / density);
     }
 
     public void showTerminalKeyboard(long session) {
@@ -738,25 +742,26 @@ public final class PaxriActivity extends GpuiInputActivity {
 
                 @Override
                 public void onBackStarted(android.window.BackEvent event) {
-                    tracking = activity.gestures == null || !activity.gestures.hasSelection();
+                    // Some devices synthesize a left-edge start at the origin for the Back key.
+                    boolean touch = event.getTouchX() != 0f || event.getTouchY() != 0f;
+                    boolean selecting = activity.gestures != null && activity.gestures.hasSelection();
+                    tracking = touch && !selecting;
                     if (tracking) {
-                        backStarted(event.getSwipeEdge());
+                        backStarted();
                     }
                 }
 
                 @Override
                 public void onBackProgressed(android.window.BackEvent event) {
                     if (tracking) {
-                        backProgressed(event.getProgress(), event.getSwipeEdge());
+                        backProgressed(event.getProgress());
                     }
                 }
 
                 @Override
                 public void onBackCancelled() {
-                    if (tracking) {
-                        tracking = false;
-                        backCancelled();
-                    }
+                    if (tracking) backCancelled();
+                    tracking = false;
                 }
 
                 @Override

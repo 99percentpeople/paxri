@@ -15,7 +15,6 @@ use paxri_config::{
 use paxri_control::{Command, Endpoint, GuiChange, Status};
 type DesktopGateway = std::sync::Arc<tokio::sync::Mutex<gateway::DesktopGateway>>;
 use paxri_ui::components::directory::{DeviceFilters, SessionFilters};
-use paxri_ui::connections::ConnectionHistory;
 mod chrome;
 mod components;
 mod instance;
@@ -73,11 +72,15 @@ enum GatewayOffline {
 
 struct Dashboard {
     gateway: DesktopGateway,
+    connection_history: paxri_ui::connections::ConnectionHistory,
+    network_page: paxri_ui::network::NetworkPage,
+    network_tab_motion: paxri_ui::components::OverlayMotion,
+    network_log_online: bool,
+    network_watch: Option<(Endpoint, Task<()>)>,
     presence_watch: Option<(Endpoint, Task<()>)>,
     refresh_presence: bool,
     listing_forwards: bool,
     reconnecting_peers: std::collections::BTreeSet<String>,
-    connection_history: ConnectionHistory,
     terminal_sessions: BTreeMap<SharedString, workspace::PeerSessions>,
     session_titles: paxri_ui::terminal::title::SessionTitles,
     home_scroll: ScrollHandle,
@@ -353,6 +356,8 @@ impl Dashboard {
                     Err(_) if metrics => {}
                     Ok(RequestResult::Stopped(local)) => {
                         view.presence_watch = None;
+                        view.network_watch = None;
+                        view.network_log_online = false;
                         let name = local.as_ref().and_then(|s| s.device_name.as_deref());
                         view.sync_device_name(name, &gethostname::gethostname().to_string_lossy(), cx);
                         view.ipc_transport = local.as_ref().map(|s| s.gateway.ipc_transport).unwrap_or_default();
@@ -367,6 +372,8 @@ impl Dashboard {
                     }
                     Ok(RequestResult::OfflineGateway(settings)) => {
                         view.presence_watch = None;
+                        view.network_watch = None;
+                        view.network_log_online = false;
                         view.ipc_transport = settings.ipc_transport;
                         view.startup = settings.startup;
                         view.session_keep_alive = settings.session_keep_alive;
@@ -375,6 +382,8 @@ impl Dashboard {
                     }
                     Ok(RequestResult::OfflineNative(settings)) => {
                         view.presence_watch = None;
+                        view.network_watch = None;
+                        view.network_log_online = false;
                         view.profile_native = Some(settings);
                         view.status = None;
                         view.offline = Some(GatewayOffline::Stopped);
@@ -404,6 +413,7 @@ impl Dashboard {
                         view.connection_history.record(paths);
                         view.sync_peer_connections(&status, cx);
                         view.watch_presence(&status, cx);
+                        view.watch_network_log(&status, cx);
                         if let Some(peer) = saved_peer && view.forward_filters.scope.device.is_some() {
                             view.forward_filters.scope.device = Some(peer);
                         }
@@ -472,6 +482,8 @@ impl Dashboard {
                     }
                     Err(error) => {
                         view.presence_watch = None;
+                        view.network_watch = None;
+                        view.network_log_online = false;
                         view.status = None;
                         view.offline = Some(GatewayOffline::Failed(error));
                     }
@@ -532,16 +544,17 @@ impl Dashboard {
                 view.send(Command::SetNative { change: change.clone() }, cx);
             }).detach();
         }
-        cx.subscribe(&node_editors.sources, |v, _, _: &paxri_ui::settings::relays::RefreshDirectories, cx| {
-            v.send(Command::RefreshNodeDirectories, cx);
-        }).detach();
         let mut view = Self {
             node_editors,
+            connection_history: Default::default(),
+            network_page: Default::default(),
+            network_tab_motion: Default::default(),
+            network_watch: None,
+            network_log_online: false,
             presence_watch: None,
             refresh_presence: false,
             listing_forwards: false,
             reconnecting_peers: std::collections::BTreeSet::new(),
-            connection_history: Default::default(),
             terminal_sessions: BTreeMap::new(),
             session_titles: paxri_ui::terminal::title::SessionTitles::open(
                 paxri_config::file::user_config().or_else(|| config_path.clone())

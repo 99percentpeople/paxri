@@ -120,6 +120,10 @@ The requester opens a type 240 stream on the primary and samples it first, then 
 A capable file host also accepts a read-only `source_size` file request with a `path` and returns `size` with an optional `bytes` count for a regular file. It checks the same pairing and gateway account as a download. A client can use this hint for large downloads when it has a candidate to compare. Directory requests skip recursive size calculation.
 
 
+### Local connection diagnostics
+
+The local IPC status field `network_log` advertises `watch_network_log`. After the success reply, the gateway sends length-prefixed JSON arrays with the same framing as management replies. The first array replays the bounded in-memory journal and can be empty. Later arrays carry newer events in sequence order. Each event includes its sequence number, UTC timestamp in milliseconds, level, kind, message and an optional connection key (peer endpoint ID, local QUIC connection ID and opening time). Directory records are local to the gateway. Sequence numbers restart with the gateway. Closing the stream ends the subscription.
+
 ## Port forwarding
 
 On a type 1 stream the initiator sends a big-endian `u32` byte length and 1–4096 bytes of UTF-8 JSON. For example, `{"type":"OPEN_TCP","target":"127.0.0.1:3000"}` connects to port 3000 on the receiving gateway’s loopback interface (falling back to `[::1]:3000` if `127.0.0.1:3000` refuses the connection). The receiver checks pairing, validates the target and connects using its operating-system account. It responds with `{"type":"OK"}` or an error code such as `DENIED`, `TARGET_REFUSED`, `TARGET_TIMEOUT`, `TARGET_UNREACHABLE`, or `INVALID_REQUEST`. After `OK`, the stream carries raw TCP bytes. EOF finishes only that sending direction.

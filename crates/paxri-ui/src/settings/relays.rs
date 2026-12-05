@@ -1,18 +1,17 @@
 //! Shared multi-select editors for directory sources, native relays and TURN servers.
 use super::{SettingsGroup, catalog};
 use crate::components::{
-    ButtonVariant, DropdownContent, DropdownState, Icon, Ui, input::Input, tooltip,
+    DropdownContent, DropdownState, Icon, Ui, input::Input, tooltip,
 };
 use crate::theme::{CONTROL_RADIUS, SPACE_1, SPACE_2, TextRole, TypographyExt};
 use gpui::{prelude::*, *};
 use paxri_config::{
     NativeChange, Url,
-    nodes::{DirectoryStatus, NodeList, TurnEndpoint, TurnTransport, default_relay_urls, default_sources},
+    nodes::{DirectoryStatus, NodeList, TurnEndpoint, default_relay_urls, default_sources},
     relay_url_key,
 };
 use paxri_core::connection::RelayNodeStatus;
 
-pub struct RefreshDirectories;
 pub struct NodeEditors {
     pub sources: Entity<NodeEditor>,
     pub relays: Entity<NodeEditor>,
@@ -37,34 +36,8 @@ impl NodeEditors {
     pub fn all(&self) -> [&Entity<NodeEditor>; 3] {
         [&self.sources, &self.relays, &self.turn]
     }
-    pub fn add_directory_row(&self, group: &mut SettingsGroup, ui: Ui, cx: &App) {
-        let sources = self.sources.read(cx);
-        let running = sources
-            .directory
-            .as_ref()
-            .map(|d| d.sources.as_slice())
-            .unwrap_or_default();
-        let fetching = running.iter().any(|s| s.fetching);
-        let enabled = !fetching && !running.is_empty() && !sources.selected().is_empty();
-        let editor = self.sources.clone();
-        let refresh = ui
-            .button(
-                ButtonVariant::Secondary,
-                "refresh-directories",
-                if fetching {
-                    "Refreshing…"
-                } else {
-                    "Refresh now"
-                },
-            )
-            .icon(Icon::Refresh)
-            .disabled(!enabled)
-            .when(enabled, |button| {
-                button.on_click(move |_, _, cx| {
-                    editor.update(cx, |_, cx| cx.emit(RefreshDirectories))
-                })
-            });
-        group.setting(catalog::NODE_DIRECTORIES, refresh).details =
+    pub fn add_directory_row(&self, group: &mut SettingsGroup) {
+        group.setting(catalog::NODE_DIRECTORIES, div()).details =
             Some(self.sources.clone().into_any_element());
     }
 
@@ -98,7 +71,6 @@ pub struct NodeEditor {
 }
 
 impl EventEmitter<NativeChange> for NodeEditor {}
-impl EventEmitter<RefreshDirectories> for NodeEditor {}
 
 // Each group serializes compare-and-swap writes. Further clicks edit the visible
 // selection while the previous write is in flight, including a reset to automatic.
@@ -188,14 +160,9 @@ pub(crate) struct NodeLabel {
 impl NodeLabel {
     pub(crate) fn new(url: &Url) -> Self {
         if let Ok(server) = TurnEndpoint::parse(url) {
-            let transport = match server.transport {
-                TurnTransport::Udp => "UDP",
-                TurnTransport::Tcp => "TCP",
-                TurnTransport::Tls => "TLS",
-            };
             return Self {
                 title: format!("{}:{}", server.host, server.port),
-                transport: Some(transport),
+                transport: Some(server.transport.label()),
             };
         }
         let key = relay_url_key(url);

@@ -82,6 +82,7 @@ impl Page {
     fn sheet_id(&self) -> ElementId {
         match self {
             Self::Devices => "devices-page".into(),
+            Self::Network => "network-status-page".into(),
             Self::Settings => "settings-page".into(),
             Self::SettingsCategory(section) => (ElementId::from("settings-page"), section.title).into(),
             Self::Terminal(id) => ("terminal-page", *id).into(),
@@ -148,6 +149,7 @@ impl Mobile {
                 peer.as_ref().map(|_| "Back to device details"),
                 None,
             ),
+            Page::Network => (SharedString::from("Network status"), None, None, None),
             Page::Settings => (SharedString::from("Settings"), None, None, None),
             Page::SettingsCategory(section) => (
                 SharedString::from(section.title),
@@ -499,7 +501,19 @@ impl Mobile {
     fn peer(&self, id: &str, ui: Ui, cx: &Context<Self>) -> (AnyElement, Option<FloatingAction>) {
         let peer = &self.peers[id];
         let counts = self.device_counts(id);
-        let paths = self.presence.paths_for(id);
+        let connection_peer = id.to_owned();
+        let connection = self.connection_history.device_section(
+            id,
+            self.presence.paths_for(id).unwrap_or_default(),
+            self.peer_connection(id).phase().label(true),
+            ui,
+            cx.listener(move |this, _, _, cx| {
+                this.network_page.open_peer(connection_peer.clone());
+                this.network_pager = Default::default();
+                this.navigate(Page::Network, cx);
+                cx.notify();
+            }),
+        );
         let can_connect = self.presence.online(id) && peer.supports_shell();
         let sessions_peer = id.to_owned();
         let forwards_peer = id.to_owned();
@@ -517,13 +531,7 @@ impl Mobile {
                 Some((id, self.short_peer_id(id))),
             ))
             .child(ui.device_detail_sections(
-                self.connection_history.connection_section_with_phase(
-                    id,
-                    paths,
-                    self.peer_connection(id).phase(),
-                    true,
-                    ui,
-                ),
+                connection,
                 counts,
                 peer.supports_forward_rules(),
                 cx.listener(move |this, _, _, cx| {
@@ -868,6 +876,7 @@ impl Render for Mobile {
                         can_pair.then_some(FloatingAction::Pair),
                     )
                 }
+                Page::Network => (this.network_status(ui, window, cx).into_any_element(), None),
                 Page::Settings => (this.settings(None, active, ui, cx), None),
                 Page::SettingsCategory(section) => (this.settings(Some(section), active, ui, cx), None),
                 Page::ForwardEdit { owner, .. } => {
@@ -920,7 +929,10 @@ impl Render for Mobile {
             (sheet, floating_action)
         };
         let viewport_width = f32::from(window.viewport_size().width);
-        let drawer = self.drawer.position(window, cx);
+        let drawer = self.network_drag.as_ref().map_or_else(
+            || self.drawer.render_position(window, cx),
+            navigation::NetworkDrag::drawer_fraction,
+        );
         let drawer_visible = self.drawer.is_visible(drawer);
         let drawer_width = (viewport_width - right - 56.).clamp(0., 304. + left);
         let shift = drawer_width * drawer;

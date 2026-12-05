@@ -61,6 +61,7 @@ impl Drop for AbortOnDrop {
 
 #[derive(Default)]
 pub struct Presence {
+    pub network_log: Option<Vec<paxri_core::network_log::NetworkEvent>>,
     pub directory: Option<paxri_config::nodes::DirectoryStatus>,
     pub relays: Vec<paxri_core::connection::RelayNodeStatus>,
     pub turn_probes: paxri_core::connection::TurnProbes,
@@ -85,6 +86,7 @@ impl Presence {
 
 #[derive(Clone, Default, PartialEq)]
 struct ViewedPage {
+    network: bool,
     peer: Option<String>,
     list_interval: Option<Duration>,
 }
@@ -394,8 +396,9 @@ impl Client {
         self.viewed_peer.send_modify(|_| {});
     }
 
-    pub fn watch_peer(&self, id: Option<&str>, list_interval: Option<Duration>) {
+    pub fn watch_peer(&self, id: Option<&str>, list_interval: Option<Duration>, network: bool) {
         let page = ViewedPage {
+            network,
             peer: id.map(str::to_owned),
             list_interval,
         };
@@ -417,6 +420,8 @@ impl Client {
         let Some(transport) = weak.upgrade().map(|c| c.transport.clone()) else {
             return;
         };
+        let mut journal = transport.network_log();
+        let mut log_cursor = 0;
         let mut changes = transport.subscribe_peer_changes();
         let mut relays = transport.subscribe_relays();
         let mut turn_probes = transport.subscribe_turn_probes();
@@ -468,7 +473,14 @@ impl Client {
                 last_service_state = Some(state);
             }
             if visible {
+                let network_log = if page.network {
+                    let rows = journal.borrow_and_update();
+                    let events: Vec<_> = rows.iter().filter(|e| e.seq > log_cursor).cloned().collect();
+                    if let Some(last) = events.last() { log_cursor = last.seq; }
+                    (!events.is_empty()).then_some(events)
+                } else { None };
                 let snapshot = Presence {
+                    network_log,
                     relays: relays.borrow_and_update().clone(),
                     turn_probes: turn_probes.borrow_and_update().clone(),
                     directory: Some(catalog),
@@ -484,14 +496,15 @@ impl Client {
                 updates.send(Update::Presence(snapshot)).await;
             }
             tokio::select! {
+                result = journal.changed(), if visible && page.network => if result.is_err() { break; },
                 result = changes.changed() => if result.is_err() { break; },
                 result = relays.changed() => if result.is_err() { break; },
                 result = turn_probes.changed() => if result.is_err() { break; },
                 result = directory.changed() => if result.is_err() { break; },
                 result = phases.changed() => if result.is_err() { break; },
                 result = config.changed() => if result.is_err() { break; },
-                result = viewed.changed() => if result.is_err() { break; },
-                result = foreground.changed() => if result.is_err() { break; },
+                result = viewed.changed() => { if result.is_err() { break; } log_cursor = 0; },
+                result = foreground.changed() => { if result.is_err() { break; } log_cursor = 0; },
                 _ = tokio::time::sleep(interval), if visible => {}
             }
         }

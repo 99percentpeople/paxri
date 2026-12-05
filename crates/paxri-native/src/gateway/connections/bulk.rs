@@ -454,6 +454,8 @@ impl NativeSession {
             );
             state.link = Some(link.clone());
         }
+        let log = self.journal.for_link(&link.conn, link.since);
+        self.observe_routes(link.conn.clone(), log, "File-transfer connection");
         let session = self.clone();
         tokio::spawn(async move {
             let mut tasks = JoinSet::new();

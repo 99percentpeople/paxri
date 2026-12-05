@@ -2,6 +2,7 @@
 pub mod components;
 pub mod connections;
 pub mod settings;
+pub mod network;
 pub mod terminal;
 pub mod theme;
 

@@ -34,6 +34,7 @@ pub enum Command {
     Status,
     PeerStatus { peer: String, check: bool },
     WatchPeerConnections,
+    WatchNetworkLog,
     /// The desktop owns this subscription until its last window closes.
     WatchDesktop,
     ListForwards,
@@ -267,6 +268,8 @@ pub struct RelaySettingsStatus {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Status {
+    #[serde(default)]
+    pub network_log: bool,
     #[serde(default)]
     pub peer_presence: bool,
     /// The gateway accepts desktop ownership subscriptions.
@@ -574,6 +577,19 @@ pub async fn pairing_invitation(endpoint: &Endpoint, refresh: bool) -> Result<Pa
 pub async fn join_pairing_and_wait(endpoint: &Endpoint, code: String) -> Result<String> {
     let (_, alias) = begin(endpoint, Command::JoinPairingAndWait { code }, Duration::from_secs(150)).await?;
     Ok(alias)
+}
+
+pub async fn watch_network_log(endpoint: &Endpoint) -> Result<ControlStream> {
+    let (stream, ()) = begin(endpoint, Command::WatchNetworkLog, DEADLINE).await?;
+    Ok(stream)
+}
+
+pub async fn read_network_log(stream: &mut ControlStream) -> Result<Vec<paxri_core::network_log::NetworkEvent>> {
+    read(stream).await
+}
+
+pub async fn write_network_log(stream: &mut (impl AsyncWrite + Unpin), rows: &[paxri_core::network_log::NetworkEvent]) -> Result<()> {
+    write(stream, &rows).await
 }
 
 pub async fn watch_desktop(endpoint: &Endpoint) -> Result<ControlStream> {

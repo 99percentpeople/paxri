@@ -78,7 +78,7 @@ public final class PairingScannerActivity extends Activity {
         actions.addView(cancel);
         body.addView(actions);
         setContentView(body);
-        SystemBars.install(this, safe -> body.setPadding(safe.left, safe.top, safe.right, safe.bottom));
+        SystemBars.install(this, (safe, gestures) -> body.setPadding(safe.left, safe.top, safe.right, safe.bottom));
 
         if (state != null && state.getParcelable("reading") != null) {
             readImage(state.getParcelable("reading"));

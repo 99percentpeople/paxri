@@ -391,6 +391,7 @@ fn paired(
         Some(net),
         None,
         policy,
+        Default::default(),
     ));
     let router = Router::builder(local.clone())
         .accept(PROTOCOL, pool.clone())
@@ -678,6 +679,18 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
     })
     .await
     .context("original terminal after TURN failure")??;
+    for (pool, session) in [(&pa, &main), (&pb, &peer)] {
+        use paxri_core::network_log::EventKind;
+        let status = session.status();
+        let mut journal = pool.journal.subscribe();
+        timeout(Duration::from_secs(4), journal.wait_for(|records| {
+            let switches = records.iter().filter(|e| e.kind == EventKind::Route &&
+                e.connection.as_ref().is_some_and(|key| Some(key.id) == status.connection_id &&
+                    key.opened_ms == status.traffic.unwrap().connected_at_ms));
+            switches.clone().any(|e| e.message.starts_with("Switched from iroh Relay") && e.message.contains("to TURN"))
+                && switches.clone().any(|e| e.message.starts_with("Switched from TURN") && e.message.contains("to iroh Relay"))
+        })).await.context("observe relay, TURN and fallback in the physical connection journal")??;
+    }
     tokio::try_join!(ra.shutdown(), rb.shutdown())?;
     proxy.abort();
     bootstrap.shutdown().await?;

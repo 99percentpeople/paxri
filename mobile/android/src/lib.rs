@@ -5,6 +5,7 @@ mod forwards;
 mod gateway;
 mod keybar;
 mod navigation;
+mod network;
 mod profile;
 mod sessions;
 mod settings;
@@ -30,7 +31,6 @@ use paxri_ui::{
         directory::{DeviceFilters, SessionFilters, SessionListRequest},
         forwarding::ForwardFilters,
     },
-    connections::ConnectionHistory,
     terminal::{
         cursor::Preedit,
         emulator::{Emulator, GridSize},
@@ -87,8 +87,8 @@ enum Update {
     DeviceNameChanged,
     Gesture(u64, touch::Gesture),
     Close,
-    BackStarted(i32),
-    BackProgressed(f32, i32),
+    BackStarted,
+    BackProgressed(f32),
     BackCancelled,
     BatteryStatus(bool),
     Resumed,
@@ -119,6 +119,7 @@ enum Update {
 #[derive(Clone, PartialEq)]
 enum Page {
     Devices,
+    Network,
     Sessions(Option<String>),
     Settings,
     Forwards(Option<String>),
@@ -171,7 +172,6 @@ struct Mobile {
     peers: Peers,
     presence: Presence,
     lifecycles: BTreeMap<String, PeerLifecycle>,
-    connection_history: ConnectionHistory,
     forwards: forwards::ForwardList,
     rule_form: forwards::RuleForm,
     sessions: BTreeMap<u64, Session>,
@@ -192,6 +192,11 @@ struct Mobile {
     keybar_motion: ControlMotion<u64>,
     floating_motion: ControlMotion<views::FloatingAction>,
     drawer: Drawer,
+    network_pager: Drawer,
+    network_drag: Option<navigation::NetworkDrag>,
+    network_return_peer: Option<String>,
+    connection_history: paxri_ui::connections::ConnectionHistory,
+    network_page: paxri_ui::network::NetworkPage,
     modal: Option<Modal>,
     modal_motion: paxri_ui::components::OverlayMotion,
     name_input: Entity<paxri_ui::components::input::Input>,
@@ -366,6 +371,7 @@ impl Mobile {
             && !matches!(
                 self.page,
                 Page::Devices
+                    | Page::Network
                     | Page::Sessions(None)
                     | Page::Forwards(None)
                     | Page::Settings
@@ -392,6 +398,8 @@ impl Mobile {
             Page::ForwardEdit { ref scope, .. } => Page::Forwards(scope.clone()),
             Page::Forwards(Some(ref id)) => Page::Peer(id.clone()),
             Page::Sessions(Some(ref peer)) => Page::Peer(peer.clone()),
+            Page::Network => self.network_return_peer.as_ref().filter(|id| self.peers.contains_key(*id))
+                .map_or(Page::Devices, |id| Page::Peer(id.clone())),
             Page::Terminal(_) => self.terminal_return.clone(),
             _ => Page::Devices,
         };
@@ -636,6 +644,14 @@ impl Mobile {
             self.terminal_return = self.page.clone();
         }
         if self.page != page {
+            if self.page == Page::Network {
+                self.network_drag = None;
+                self.network_pager.finish_motion();
+            }
+            self.network_return_peer = match (&self.page, &page) {
+                (Page::Peer(id), Page::Network) => Some(id.clone()),
+                _ => None,
+            };
             self.keyboard_on_entry = match page {
                 Page::Terminal(id) => Some(id),
                 _ => None,
@@ -669,16 +685,17 @@ impl Mobile {
         if let Some(client) = &self.client {
             client.watch_peer(
                 match &self.page {
-                    Page::Peer(id) => Some(id),
+                    Page::Peer(id) => Some(id.as_str()),
                     Page::Terminal(id) => self.sessions.get(id).map(|s| s.peer.as_str()),
                     _ => None,
                 },
                 match self.page {
-                    Page::Sessions(_) | Page::SettingsCategory(paxri_ui::settings::catalog::NETWORK) =>
+                    Page::Sessions(_) | Page::Network =>
                         Some(std::time::Duration::from_secs(3)),
                     Page::Devices | Page::Forwards(_) => Some(std::time::Duration::from_secs(9)),
                     _ => None,
                 },
+                self.page == Page::Network,
             );
         }
     }
@@ -763,6 +780,8 @@ impl Mobile {
                 self.sync_forwards(false);
             }
             Update::Ready(client, peers) => {
+                self.network_page.receive([], true);
+                client.notify_ui_attached();
                 self.client = Some(client);
                 self.sync_relay_editor(cx);
                 self.peers = peers;
@@ -809,6 +828,7 @@ impl Mobile {
                         .get(id)
                         .is_some_and(|s| !peers.contains_key(&s.peer)),
                     Page::Devices
+                    | Page::Network
                     | Page::Settings
                     | Page::SettingsCategory(_)
                     | Page::Sessions(None)
@@ -915,7 +935,7 @@ impl Mobile {
                 }
                 self.back(cx);
             }
-            Update::BackStarted(_edge) => {
+            Update::BackStarted => {
                 if DropdownState::has_open(cx) || self.modal.is_some() {
                     return;
                 }
@@ -923,11 +943,15 @@ impl Mobile {
                     cx.notify();
                     return;
                 }
+                if self.page == Page::Network {
+                    self.network_drag = None;
+                    self.network_pager.finish_motion();
+                }
                 if let Some(target) = self.back_target() {
                     self.route.begin_predictive_back(target);
                 }
             }
-            Update::BackProgressed(progress, _edge) => {
+            Update::BackProgressed(progress) => {
                 if self.drawer.is_predictive() {
                     if !self.drawer.update_predictive_back(progress) {
                         return;
@@ -1220,7 +1244,8 @@ impl Mobile {
                     }
                 }
             }
-            Update::Presence(snapshot) => {
+            Update::Presence(mut snapshot) => {
+                if let Some(events) = snapshot.network_log.take() { self.network_page.receive(events, false); }
                 self.hosted.retain(|peer, _| snapshot.online(peer));
                 self.connection_history.record(
                     snapshot
@@ -1410,9 +1435,6 @@ fn android_main(android: AndroidApp) {
                         editor.update(cx, |e, cx| e.finish(&result, cx));
                     }).detach();
                 }
-                cx.subscribe(&node_editors.sources, |v: &mut Mobile, _, _: &paxri_ui::settings::relays::RefreshDirectories, _| {
-                    if let Some(client) = &v.client { client.refresh_directories(); }
-                }).detach();
                 use gpui_mobile::KeyboardType;
                 let device_filters = DeviceFilters::new("Search devices…", cx);
                 let forward_filters = ForwardFilters::for_forwards(cx);
@@ -1474,7 +1496,6 @@ fn android_main(android: AndroidApp) {
                     peers: initial_peers,
                     presence: Presence::default(),
                     lifecycles: BTreeMap::new(),
-                    connection_history: ConnectionHistory::default(),
                     sessions: BTreeMap::new(),
                     last_session_number: BTreeMap::new(),
                     hosted: BTreeMap::new(),
@@ -1491,6 +1512,11 @@ fn android_main(android: AndroidApp) {
                     keybar_motion: ControlMotion::new(),
                     floating_motion: ControlMotion::new(),
                     drawer: Drawer::default(),
+                    network_pager: Drawer::default(),
+                    network_drag: None,
+                    network_return_peer: None,
+                    connection_history: Default::default(),
+                    network_page: Default::default(),
                     modal: None,
                     modal_motion: Default::default(),
                     drawer_scroll: ScrollHandle::new(),

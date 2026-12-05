@@ -1,11 +1,9 @@
 //! Configuration sections and rows shared by the desktop and mobile settings screens.
 pub mod catalog;
-mod network_overview;
 pub mod relays;
 pub mod controls;
 pub mod terminal;
 pub mod shortcuts;
-pub use network_overview::{NetworkOverview, NetworkPeer};
 use crate::components::{Icon, Ui, actions, row};
 use crate::theme::{SPACE_1, SPACE_2, SPACE_3, SPACE_4, TextRole, TypographyExt};
 use catalog::page_for;

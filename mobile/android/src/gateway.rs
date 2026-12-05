@@ -296,7 +296,6 @@ impl MobileGateway {
                 self.rt.spawn(async move {
                     let _ = tx.send(Update::GatewayStatus(status)).await;
                     let peers = client.list().await;
-                    client.notify_ui_attached();
                     let _ = tx.send(Update::Ready(client, peers)).await;
                 });
             }

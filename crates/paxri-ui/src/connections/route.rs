@@ -1,7 +1,6 @@
 //! Route identity, visible labels and expandable diagnostics shared by both pages.
 use crate::components::{ButtonVariant, Icon, Ui};
 use crate::settings::relays::NodeLabel;
-use crate::theme::{SPACE_1, SPACE_2, TextRole, TypographyExt};
 use gpui::{prelude::*, *};
 use paxri_config::{Url, nodes::NodeList};
 use paxri_core::connection::{ConnectionPath, EgressRoute, PathKind, PeerConnection};
@@ -47,7 +46,7 @@ impl Route {
         }
     }
 
-    fn labels(&self) -> (&'static str, String, Option<&'static str>) {
+    pub(crate) fn labels(&self) -> (&'static str, String, Option<&'static str>) {
         match self {
             Self::Direct(address, ..) => ("Direct UDP", address.clone(), None),
             Self::Relay(url) => (
@@ -64,29 +63,17 @@ impl Route {
         }
     }
 
-    pub(crate) fn heading(&self, ui: Ui) -> Div {
+    pub(crate) fn summary(&self) -> String {
         let (kind, endpoint, transport) = self.labels();
-        div()
-            .min_w_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(SPACE_2)
-            .gap_y(SPACE_1)
-            .child(div().text_role(TextRole::Label).child(kind))
-            .when(!endpoint.is_empty(), |row| {
-                row.child(ui.muted(endpoint).min_w_0().max_w_full().truncate())
-            })
-            .when_some(transport, |row, transport| {
-                row.child(
-                    ui.caption(transport)
-                        .flex_none()
-                        .px(SPACE_1)
-                        .rounded_sm()
-                        .bg(rgb(ui.colors.secondary.background))
-                        .text_color(rgb(ui.colors.secondary.foreground)),
-                )
-            })
+        [
+            Some(kind),
+            (!endpoint.is_empty()).then_some(endpoint.as_str()),
+            transport,
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("  ")
     }
 
     pub(crate) fn fields(&self) -> Vec<(String, String)> {
@@ -122,73 +109,20 @@ impl Route {
     }
 }
 
-#[derive(IntoElement)]
-pub(crate) struct RouteDetails {
-    pub id: SharedString,
-    pub header: Div,
-    pub fields: Vec<(String, String)>,
-}
-
-impl RenderOnce for RouteDetails {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        if self.fields.is_empty() {
-            return self.header;
-        }
-        let ui = Ui::new(window, cx);
-        let expanded = window.use_keyed_state(self.id.clone(), cx, |_, _| false);
-        let open = *expanded.read(cx);
-        let toggle = ui
-            .button(ButtonVariant::Ghost, "route-details", self.header.flex_1())
-            .row()
-            .disclosure(open)
-            .aria_expanded(open)
-            .on_click(move |_, _, cx| {
-                expanded.update(cx, |open, cx| {
-                    *open = !*open;
-                    cx.notify();
-                })
-            });
-        let mut block = div()
-            .id(self.id)
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(toggle);
-        if open {
-            for (i, (label, value)) in self.fields.into_iter().enumerate() {
-                let text = div().text_role(TextRole::Label).child(value.clone());
-                let copy = ui
-                    .icon_button(
-                        ButtonVariant::Ghost,
-                        ("copy-route-value", i),
-                        Icon::Copy,
-                        format!("Copy {label}"),
-                    )
-                    .aria_label(format!("Copy {label}"))
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()))
-                    });
-                block = block.child(
-                    div()
-                        .min_w_0()
-                        .px(SPACE_2)
-                        .flex()
-                        .gap(SPACE_2)
-                        .items_center()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .child(ui.caption(label))
-                                .child(text),
-                        )
-                        .child(copy),
-                );
-            }
-        }
-        div().min_w_0().child(block)
-    }
+pub(crate) fn copy_address(
+    ui: Ui,
+    id: impl Into<ElementId>,
+    label: &str,
+    value: String,
+) -> crate::components::Button {
+    ui.icon_button(
+        ButtonVariant::Ghost,
+        id,
+        Icon::Copy,
+        format!("Copy {label}"),
+    )
+    .aria_label(format!("Copy {label}"))
+    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(value.clone())))
 }
 
 #[cfg(test)]
@@ -214,6 +148,7 @@ mod tests {
             route.labels(),
             ("TURN", "turn.example:443".into(), Some("TLS"))
         );
+        assert_eq!(route.summary(), "TURN  turn.example:443  TLS");
         assert_eq!(route.remote_allocation(address), Some(remote));
         connection.path_candidates.clear();
         let (route, address) = Route::selected(&connection);
@@ -231,6 +166,7 @@ mod tests {
             route.labels(),
             ("iroh Relay", "relay.example:8443".into(), None)
         );
+        assert_eq!(route.summary(), "iroh Relay  relay.example:8443");
         assert_eq!(
             route.fields(),
             [(

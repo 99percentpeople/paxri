@@ -19,6 +19,7 @@ pub(crate) enum DevicesPane {
     Peer(String),
     Forwards,
     Sessions,
+    Network,
 }
 
 impl Dashboard {
@@ -73,7 +74,10 @@ impl Dashboard {
 
     pub(super) fn show_devices_pane(&mut self, pane: DevicesPane, cx: &mut Context<Self>) {
         let forwards = pane == DevicesPane::Forwards;
+        let network = pane == DevicesPane::Network;
         self.devices_pane = Some(pane);
+        if !network { self.network_watch = None; }
+        if network && !self.busy { self.send(Command::Status, cx); }
         if forwards {
             self.refresh_forward_directory(cx);
             if self.busy { self.refresh_presence = true; }
@@ -126,14 +130,21 @@ impl Dashboard {
                         v.show_devices_pane(DevicesPane::Forwards, cx);
                     })),
             )
+            .child(ui.button(Ghost, "network-status", "Network status").icon(Icon::Globe).row()
+                .pressed(self.devices_pane == Some(DevicesPane::Network))
+                .on_click(cx.listener(|v, _, _, cx| v.show_devices_pane(DevicesPane::Network, cx))))
             .child(ui.separator())
             .child(ui.local_device_footer(self.local_name.clone(), status.map(|_| "Gateway online")));
         DockNavigation::new("Devices", body)
     }
 
-    pub(crate) fn home(&self, ui: Ui, width: Pixels, cx: &mut Context<Self>) -> DockPanel {
+    pub(crate) fn home(&self, ui: Ui, width: Pixels, window: &Window, cx: &mut Context<Self>) -> DockPanel {
         let transition = self.gateway_transition();
         let status = self.status.as_ref().filter(|_| transition.is_none());
+        if self.devices_pane == Some(DevicesPane::Network) {
+            return DockPanel::fill(self.network_status(status, ui, width, window, cx))
+                .with_navigation(self.device_sidebar(status, ui, cx));
+        }
         let (content, action) = match (&self.devices_pane, status) {
             (_, None) => self.gateway_notice(transition, ui, cx),
             (Some(DevicesPane::Sessions), Some(status)) => self.sessions_page(status, ui, cx),

@@ -239,6 +239,7 @@ pub(crate) static HARDWARE_CONTROLS: LazyLock<Mutex<TerminalControls>> =
     LazyLock::new(Mutex::default);
 pub(crate) static BRIDGE: Mutex<Option<Sender<Update>>> = Mutex::new(None);
 pub(crate) static SYSTEM_UI_REM: Mutex<f32> = Mutex::new(16.);
+pub(crate) static BACK_INSETS: Mutex<Option<[f32; 2]>> = Mutex::new(None);
 pub(crate) static EDGES: Mutex<[f32; 4]> = Mutex::new([0.; 4]);
 pub(crate) static CAN_GO_BACK: AtomicBool = AtomicBool::new(false);
 
@@ -350,7 +351,10 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_insetsChanged(
     top: f32,
     right: f32,
     bottom: f32,
+    back_left: f32,
+    back_right: f32,
 ) {
+    *BACK_INSETS.lock().unwrap() = Some([back_left, back_right]);
     *EDGES.lock().unwrap() = [left, top, right, bottom];
     post(Update::DisplayChanged);
 }
@@ -420,10 +424,9 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_goBack(
 pub extern "system" fn Java_org_paxri_android_PaxriActivity_backStarted(
     _env: EnvUnowned,
     _class: JClass,
-    edge: i32,
 ) {
     if CAN_GO_BACK.load(Ordering::Acquire) {
-        post(Update::BackStarted(edge));
+        post(Update::BackStarted);
     }
 }
 
@@ -432,10 +435,9 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_backProgressed(
     _env: EnvUnowned,
     _class: JClass,
     progress: f32,
-    edge: i32,
 ) {
     if CAN_GO_BACK.load(Ordering::Acquire) {
-        post(Update::BackProgressed(progress.clamp(0., 1.), edge));
+        post(Update::BackProgressed(progress.clamp(0., 1.)));
     }
 }
 

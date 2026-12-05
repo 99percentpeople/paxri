@@ -578,7 +578,7 @@ impl Workspace {
     fn active_panel(&self, ui: Ui, window: &mut Window, cx: &mut Context<Self>) -> DockPanel {
         let width = self.dock.read(cx).settings().page_width(window.viewport_size().width);
         match &self.active {
-            Page::Home => self.dashboard.update(cx, |d, cx| d.home(ui, width, cx)),
+            Page::Home => self.dashboard.update(cx, |d, cx| d.home(ui, width, window, cx)),
             Page::Settings => self.dashboard.update(cx, |d, cx| d.settings(ui, width, cx)),
             // A new Win32 window is still cloaked while its client size is
             // being set. Laying out the PTY here would resize the live session.

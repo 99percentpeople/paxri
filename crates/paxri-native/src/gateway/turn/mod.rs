@@ -4,6 +4,8 @@ mod credentials;
 mod probes;
 mod transport;
 
+use crate::journal::ConnectionLog;
+use paxri_core::network_log::Level;
 use anyhow::{Context, Result, ensure};
 use credentials::Credentials;
 use futures_util::{FutureExt, StreamExt};
@@ -35,6 +37,7 @@ const BACKUP_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub(super) struct Session {
+    journal: ConnectionLog,
     policy: super::paths::Policy,
     pub(super) measurements_changed: tokio::sync::Notify,
     network: Network,
@@ -50,9 +53,10 @@ impl Session {
         self.network.carrier(self.conn.remote_id(), addr)
     }
 
-    pub(super) fn new(network: Network, endpoint: Endpoint, conn: Connection, policy: super::paths::Policy) -> Arc<Self> {
+    pub(super) fn new(network: Network, endpoint: Endpoint, conn: Connection, policy: super::paths::Policy, journal: ConnectionLog) -> Arc<Self> {
         let this = Arc::new(Self {
             network,
+            journal,
             policy,
             measurements_changed: Default::default(),
             endpoint,
@@ -120,20 +124,20 @@ impl Session {
                         // the request. Its candidate proves that clock has started.
                         retry_at = Instant::now() + RETRY;
                         if let Err(err) = self.serve(prepared, tx, rx).await {
-                            log::warn!(
+                            self.journal.turn(Level::Warn, format!(
                                 "TURN route ended for {}: {err:#}",
                                 self.conn.remote_id().fmt_short()
-                            );
+                            ));
                         }
                     }
-                    Ok(Err(err)) => log::warn!(
+                    Ok(Err(err)) => self.journal.turn(Level::Warn, format!(
                         "TURN setup failed for {}: {err:#}",
                         self.conn.remote_id().fmt_short()
-                    ),
-                    Err(_) => log::warn!(
+                    )),
+                    Err(_) => self.journal.turn(Level::Warn, format!(
                         "TURN setup timed out for {}",
                         self.conn.remote_id().fmt_short()
-                    ),
+                    )),
                 }
                 tokio::time::sleep_until(retry_at).await;
             } else {
@@ -256,9 +260,9 @@ impl Session {
                     if let iroh::endpoint::PathEvent::Closed { id, remote_addr, reason: Some(reason), last_stats, .. } = event
                         && &remote_addr == target
                     {
-                        log::warn!("TURN path {id} closed for {} on connection {}: {reason:?}, RTT {:?}, lost {}/{} packets",
+                        self.journal.turn(Level::Warn, format!("TURN path {id} closed for {} on connection {}: {reason:?}, RTT {:?}, lost {}/{} packets",
                             self.conn.remote_id().fmt_short(), self.conn.stable_id(), last_stats.rtt,
-                            last_stats.lost_packets, last_stats.sent_packets);
+                            last_stats.lost_packets, last_stats.sent_packets));
                     }
                     continue;
                 }
@@ -267,8 +271,8 @@ impl Session {
                         anyhow::bail!("QUIC TURN validation failed after {attempts} probes: role={:?}, open_paths={}, last_request={request}, result={last_result}",
                             self.conn.side(), paths.len());
                     };
-                    log::debug!("requested TURN path validation for {} (attempt {})",
-                        self.conn.remote_id().fmt_short(), attempts + 1);
+                    self.journal.turn(Level::Debug, format!("requested TURN path validation for {} (attempt {})",
+                        self.conn.remote_id().fmt_short(), attempts + 1));
                     attempts += 1;
                     retry_at = Instant::now() + *delay;
                 }
@@ -314,12 +318,12 @@ impl Session {
                 Ok::<_, anyhow::Error>(())
             })
             .await??;
-            log::debug!(
+            self.journal.turn(Level::Debug, format!(
                 "TURN allocation ready for peer {} on connection {}: {:?}, {} via local {:?}, server {}, remote allocation {}",
                 self.conn.remote_id().fmt_short(), self.conn.stable_id(), self.conn.side(),
                 prepared.allocation.endpoint.url(), prepared.allocation.client.local,
                 prepared.allocation.client.server, prepared.peer.address
-            );
+            ));
             // Keep the allocation tied to this exact primary admission and to the peer's lease.
             let reason = tokio::select! {
                 result = self.maintain_path(&target) => { result?; "connection closed" }
@@ -332,7 +336,7 @@ impl Session {
                 _ = sleep(remaining.saturating_sub((remaining / 10).min(Duration::from_secs(120)))) => "credential renewal",
                 _ = interface.changed() => "outbound interface changed",
             };
-            log::debug!("retiring TURN allocation for {}: {reason}", self.conn.remote_id().fmt_short());
+            self.journal.turn(Level::Debug, format!("retiring TURN allocation for {}: {reason}", self.conn.remote_id().fmt_short()));
             tx.finish()?;
             Ok(())
         };

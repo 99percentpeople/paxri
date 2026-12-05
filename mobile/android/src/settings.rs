@@ -416,7 +416,7 @@ impl Mobile {
             groups.extend([appearance, terminal]);
         } else if selected == Some(catalog::NETWORK) {
             let mut network = SettingsGroup::new(catalog::NETWORK);
-            self.node_editors.add_directory_row(&mut network, ui, cx);
+            self.node_editors.add_directory_row(&mut network);
             for (spec, editor) in [(catalog::RELAY_NODES, &self.node_editors.relays), (catalog::TURN_NODES, &self.node_editors.turn)] {
                 network.setting(spec, div()).details = Some(editor.clone().into_any_element());
             }
@@ -433,18 +433,6 @@ impl Mobile {
                 network.footer = Some(network_restart_hint(ui, true));
             }
             groups.push(network);
-            let live = self.client.as_ref().filter(|_| self.gateway_status.is_running())
-                .and(self.presence.directory.as_ref());
-            groups.push(paxri_ui::settings::NetworkOverview {
-                peers: live.map(|_| self.presence.paths.iter().filter_map(|(id, paths)| {
-                    Some(paxri_ui::settings::NetworkPeer { key: id, name: &self.peers.get(id)?.name, connections: paths })
-                }).collect()),
-                relays: live.map(|_| self.presence.relays.as_slice()),
-                directory: live,
-                configured_turn: live.and(self.saved_native.turn.urls.as_deref()),
-                turn_enabled: Some(self.saved_native.turn.enabled),
-                turn_probes: live.map(|_| &self.presence.turn_probes),
-            }.group(ui));
         } else if selected == Some(catalog::TERMINAL_CONTROLS) {
             let view = cx.entity().downgrade();
             let change = move |change, _: &mut Window, cx: &mut App| {

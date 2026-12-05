@@ -196,17 +196,23 @@ impl Dashboard {
             || status.peer_supports_forward_rules(peer);
         let selected = peer.to_owned();
         let session_peer = peer.to_owned();
+        let connection_peer = id.clone();
+        let connection = self.connection_history.device_section(
+            id,
+            status.connections_for(peer).unwrap_or_default(),
+            status.peer_state(peer),
+            ui,
+            cx.listener(move |v, _, _, cx| {
+                v.network_page.open_peer(connection_peer.clone());
+                v.network_tab_motion = Default::default();
+                v.show_devices_pane(DevicesPane::Network, cx);
+            }),
+        );
         overview()
             .py_2()
             .child(header)
             .child(ui.device_detail_sections(
-                self.connection_history.connection_section_with_phase(
-                    id,
-                    status.connections_for(peer),
-                    status.peer_phase(peer),
-                    status.peer_presence,
-                    ui,
-                ),
+                connection,
                 counts,
                 show_forwards,
                 cx.listener(move |v, _, _, cx| v.show_sessions(Some(session_peer.clone()), cx)),

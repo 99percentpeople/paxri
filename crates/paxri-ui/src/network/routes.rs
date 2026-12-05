@@ -6,6 +6,7 @@ use paxri_core::connection::{EgressRtts, PathKind, PeerConnection};
 use std::collections::BTreeMap;
 
 pub struct NetworkPeer<'a> {
+    pub platform: paxri_config::DevicePlatform,
     pub name: &'a str,
     pub key: &'a str,
     pub connections: &'a [PeerConnection],
@@ -175,11 +176,13 @@ mod tests {
             let rows = collect(&NetworkOverview {
                 peers: Some(vec![
                     NetworkPeer {
+                        platform: paxri_config::DevicePlatform::Unknown,
                         name: "Desk",
                         key: "work",
                         connections: &laptop,
                     },
                     NetworkPeer {
+                        platform: paxri_config::DevicePlatform::Unknown,
                         name: "Desk",
                         key: "home",
                         connections: &other,
@@ -233,6 +236,7 @@ mod tests {
         ];
         let rows = collect(&NetworkOverview {
             peers: Some(vec![NetworkPeer {
+                platform: paxri_config::DevicePlatform::Unknown,
                 name: "Phone",
                 key: "phone",
                 connections: &paths,

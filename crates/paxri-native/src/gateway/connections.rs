@@ -1,6 +1,8 @@
 //! One logical session per identity with an optional measured file path. The smaller endpoint
 //! key serializes admission when both peers dial. Application streams open after selection.
 mod bulk;
+use crate::journal::{ConnectionLog, Journal};
+use paxri_core::network_log::{EventKind, Level};
 
 pub(super) use bulk::PROTOCOL as BULK_PROTOCOL;
 
@@ -34,6 +36,7 @@ use tokio::{
 
 #[derive(Clone, Debug)]
 pub struct NativeSession {
+    journal: ConnectionLog,
     conn: Connection,
     token: [u8; 16],
     bulk: Arc<bulk::Bulk>,
@@ -59,7 +62,9 @@ impl super::NativeTransport {
             let alive = session.check_liveness().await;
             let peer = session.conn.remote_id();
             if !alive && transport.connections.retire(peer, &session) {
-                log::warn!("Retiring unresponsive connection to {peer}");
+                let message = format!("Retiring unresponsive connection to {peer}");
+                log::warn!("{message}");
+                session.journal.write(EventKind::Connection, Level::Warn, message);
                 transport.refresh_presence();
             }
             let mut active = session.probe.lock().expect("connection probe");
@@ -128,6 +133,79 @@ impl AsyncWrite for NativeStream {
 }
 
 impl NativeSession {
+    fn observe_routes(&self, conn: Connection, journal: ConnectionLog, label: &'static str) {
+        journal.write(EventKind::Connection, Level::Info, format!("{label} opened"));
+        let session = self.clone();
+        let selected = |conn: &Connection| conn.paths().iter().find(|p| p.is_selected())
+            .map(|p| (p.id(), p.remote_addr().clone(), p.local_addr().clone()));
+        let mut events = conn.path_events();
+        let mut snapshot = selected(&conn);
+        tokio::spawn(async move {
+            use futures_util::StreamExt;
+            use iroh::endpoint::PathEvent;
+            let mut previous = None;
+            loop {
+                let (path_id, remote, local) = if let Some(path) = snapshot.take() {
+                    path
+                } else {
+                    // Drain queued selections before the close notification, including paths
+                    // that have already disappeared from the current metrics snapshot.
+                    tokio::select! {
+                        biased;
+                        event = events.next() => match event {
+                            Some(PathEvent::Selected { id, remote_addr, local_addr, .. }) => (id, remote_addr, local_addr),
+                            Some(PathEvent::Lagged { missed, .. }) => {
+                                journal.write(EventKind::Connection, Level::Warn,
+                                    format!("Missed at least {missed} path events; resuming from the current route"));
+                                previous = None;
+                                events = conn.path_events();
+                                snapshot = selected(&conn);
+                                continue;
+                            }
+                            Some(_) => continue,
+                            None => break,
+                        },
+                        _ = conn.closed() => break,
+                    }
+                };
+                if previous.as_ref().is_some_and(|(id, _)| *id == path_id) { continue; }
+                let rtt = conn.paths().iter().find(|p| p.id() == path_id).map(|p| p.rtt().as_millis() as u64);
+                let row = session.describe_address(&remote, &local, true, rtt.unwrap_or_default());
+                let route = match row.kind {
+                    PathKind::Turn => row.turn_url.as_ref()
+                        .and_then(|u| paxri_config::nodes::TurnEndpoint::parse(u).ok())
+                        .map_or_else(|| "TURN (local server unavailable)".into(), |server| {
+                            format!("TURN {}:{} {}", server.host, server.port, server.transport.label())
+                        }),
+                    PathKind::Relay => {
+                        let url = row.address.parse::<paxri_config::Url>().ok();
+                        let host = url.as_ref().and_then(|u| u.host_str()).unwrap_or(&row.address);
+                        match url.as_ref().and_then(|u| u.port()) {
+                            Some(port) => format!("iroh Relay {host}:{port}"),
+                            None => format!("iroh Relay {host}"),
+                        }
+                    }
+                    PathKind::Direct => format!("Direct UDP {}", row.address),
+                    kind => format!("{} {}", kind.label(), row.address),
+                };
+                let change = match &previous {
+                    Some((_, last)) if last == &route => format!("Selected a new path to {route}"),
+                    Some((_, last)) => format!("Switched from {last} to {route}"),
+                    None => format!("Initial route: {route}"),
+                };
+                previous = Some((path_id, route));
+                let address = row.turn_url.as_ref().map_or(row.address.as_str(), |u| u.as_str());
+                let measured = rtt.map(|ms| format!(" (peer RTT {ms} ms)")).unwrap_or_default();
+                log::info!(target: "paxri_native::gateway::paths", "Selected {:?} for {} on connection {}: {}, RTT {}",
+                    row.kind, conn.remote_id().fmt_short(), conn.stable_id(), address,
+                    rtt.map(|ms| format!("{ms} ms")).unwrap_or_else(|| "unavailable".into()));
+                journal.write(EventKind::Route, Level::Info, format!("{change}{measured}"));
+            }
+            journal.write(EventKind::Connection, Level::Info, format!("Connection closed: {}",
+                conn.close_reason().map_or_else(|| "path observer ended".into(), |e| e.to_string())));
+        });
+    }
+
     async fn check_liveness(&self) -> bool {
         let transfer_active = self.activity.lock().expect("session activity").keys()
             .any(|kind| *kind != StreamKind::Listen);
@@ -219,19 +297,22 @@ impl NativeSession {
     }
 
     fn describe_path(&self, path: iroh::endpoint::Path<'_>) -> ConnectionPath {
-        let remote = path.remote_addr();
+        self.describe_address(path.remote_addr(), path.local_addr(), path.is_selected(), path.rtt().as_millis() as u64)
+    }
+
+    fn describe_address(&self, remote: &TransportAddr, local: &iroh::endpoint::LocalTransportAddr, selected: bool, rtt_ms: u64) -> ConnectionPath {
         let mut row = ConnectionPath {
             kind: super::paths::kind(remote),
-            selected: path.is_selected(),
+            selected,
             address: String::new(),
-            rtt_ms: path.rtt().as_millis() as u64,
+            rtt_ms,
             local_ip: None,
             direct_route: None,
             turn_url: None,
         };
         row.address = match remote {
             TransportAddr::Ip(a) => {
-                if let iroh::endpoint::LocalTransportAddr::Ip(ip) = path.local_addr() {
+                if let iroh::endpoint::LocalTransportAddr::Ip(ip) = local {
                     row.local_ip = *ip;
                 }
                 row.direct_route = Some(EgressRoute::System);
@@ -495,6 +576,7 @@ impl PeerChanges {
 
 #[derive(Debug)]
 pub(super) struct Connections {
+    pub(super) journal: Journal,
     endpoint: Endpoint,
     slots: Mutex<BTreeMap<EndpointId, Arc<Slot>>>,
     config: watch::Receiver<Arc<Config>>,
@@ -520,6 +602,7 @@ impl Connections {
         turn: Option<super::turn::Network>,
         direct: Option<super::direct::DirectUdp>,
         policy: super::paths::Policy,
+        journal: Journal,
     ) -> Self {
         Self {
             endpoint,
@@ -530,6 +613,7 @@ impl Connections {
             slots: Default::default(),
             changes: PeerChanges::default(),
             phase_events: PhaseEvents::default(),
+            journal,
             local_info: watch::channel(local_info).0,
             peer_info: Default::default(),
             config,
@@ -826,26 +910,9 @@ impl Connections {
                     }
                 }
             };
-            let observe_paths = async {
-                use futures_util::StreamExt;
-                let mut previous = None;
-                let mut updates = std::pin::pin!(conn.paths_stream());
-                while let Some(paths) = updates.next().await {
-                    let Some(path) = paths.iter().find(|p| p.is_selected()) else { continue };
-                    if previous.as_ref() == Some(path.remote_addr()) { continue; }
-                    let Some(session) = slot.live().filter(|s| s.id() == conn.stable_id()) else { continue };
-                    previous = Some(path.remote_addr().clone());
-                    let row = session.describe_path(path);
-                    log::info!(target: "paxri_native::gateway::paths",
-                        "Selected {:?} for {} on connection {}: {}, RTT {} ms",
-                        row.kind, conn.remote_id().fmt_short(), conn.stable_id(),
-                        row.turn_url.as_ref().map_or(row.address.as_str(), |u| u.as_str()), row.rtt_ms);
-                }
-            };
             tokio::select! {
                 _ = conn.closed() => {}
                 _ = check => {}
-                _ = observe_paths, if log::log_enabled!(target: "paxri_native::gateway::paths", log::Level::Info) => {}
                 _ = super::device_info::publish(tx, local, policy.subscribe(), sharing.clone()) => {}
                 _ = receive => {}
             }
@@ -870,14 +937,17 @@ impl Connections {
                     == Some(ConnectionPhase::Connected),
             "peer no longer paired"
         );
+        let since = unix_time_ms();
+        let journal = ConnectionLog::new(&self.journal, &conn, since);
         let session = NativeSession {
+            journal: journal.clone(),
             direct: self.direct.clone(),
-            turn: self.turn.clone().map(|net| super::turn::Session::new(net, self.endpoint.clone(), conn.clone(), self.policy.clone())),
+            turn: self.turn.clone().map(|net| super::turn::Session::new(net, self.endpoint.clone(), conn.clone(), self.policy.clone(), journal.clone())),
             conn,
             token,
             bulk: Arc::new(bulk::Bulk::new(self.endpoint.clone(), self.incoming.clone(),
                 self.headers.clone(), self.bulk_budget.clone(), self.turn.clone())),
-            connected_at_ms: unix_time_ms(),
+            connected_at_ms: since,
             activity: Default::default(),
             probe: Default::default(),
         };
@@ -900,6 +970,7 @@ impl Connections {
                 self.endpoint.clone(), session.conn.clone(), self.peer_addresses.clone(),
             );
         }
+        session.observe_routes(session.conn.clone(), journal, "Shared connection");
         let incoming = self.incoming.clone();
         let headers = self.headers.clone();
         let changes = self.changes.clone();
@@ -928,7 +999,7 @@ impl Connections {
                             } else if tag == super::turn::TAG {
                                 drop(_permit);
                                 if let Some(turn) = &session.turn && let Err(err) = turn.accept(tx, rx).await {
-                                    log::warn!(target: "paxri_native::gateway::turn", "TURN offer ended for {}: {err:#}", session.conn.remote_id().fmt_short());
+                                    session.journal.turn(Level::Warn, format!("TURN offer ended for {}: {err:#}", session.conn.remote_id().fmt_short()));
                                 }
                             } else if let Ok(kind) = StreamKind::from_tag(tag) {
                                 let stream = session.stream(kind, rx, tx, None);
@@ -1014,6 +1085,7 @@ mod tests {
                 },
                 None,
                 None,
+                Default::default(),
                 Default::default(),
             )),
             rx,

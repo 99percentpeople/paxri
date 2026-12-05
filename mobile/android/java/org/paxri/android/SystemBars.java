@@ -12,12 +12,12 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 
-import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 
 final class SystemBars {
     private SystemBars() {}
 
-    static void install(Activity activity, Consumer<Insets> onSafeArea) {
+    static void install(Activity activity, BiConsumer<Insets, Insets> onInsets) {
         Window window = activity.getWindow();
         WindowManager.LayoutParams params = window.getAttributes();
         params.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= 30
@@ -38,7 +38,10 @@ final class SystemBars {
                     | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         }
         decor.setOnApplyWindowInsetsListener((view, insets) -> {
-            onSafeArea.accept(safeArea(view, insets));
+            Insets gestures = Build.VERSION.SDK_INT >= 30
+                    ? insets.getInsets(WindowInsets.Type.systemGestures())
+                    : insets.getSystemGestureInsets();
+            onInsets.accept(safeArea(view, insets), gestures);
             return view.onApplyWindowInsets(insets);
         });
         decor.requestApplyInsets();

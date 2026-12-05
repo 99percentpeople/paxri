@@ -135,6 +135,7 @@ struct Entry {
 }
 
 pub struct Directory {
+    pub(crate) journal: crate::journal::Journal,
     requests: watch::Sender<(Vec<Url>, u64)>,
     state: watch::Receiver<DirectoryStatus>,
     enabled: bool,
@@ -151,12 +152,15 @@ impl Directory {
         };
         let (requests, input) = watch::channel((urls, 0));
         let (publish, state) = watch::channel(DirectoryStatus::default());
+        let journal = crate::journal::Journal::default();
         tokio::spawn(run(
             profile.with_extension("nodes-cache.json"),
             input,
             publish,
+            journal.clone(),
         ));
         Self {
+            journal,
             requests,
             state,
             enabled,
@@ -288,6 +292,7 @@ async fn run(
     path: PathBuf,
     mut input: watch::Receiver<(Vec<Url>, u64)>,
     out: watch::Sender<DirectoryStatus>,
+    journal: crate::journal::Journal,
 ) {
     let mut cached = read_cache(&path);
     let mut entries = BTreeMap::<Url, Entry>::new();
@@ -346,13 +351,19 @@ async fn run(
                 let entry = entries.get_mut(&url).expect("active directory");
                 entry.fetching = false;
                 let now = unix_time_ms();
+                use paxri_core::network_log::{EventKind, Level};
+                let source = url.host_str().unwrap_or("directory");
                 match result {
                     Ok(list) => {
+                        crate::journal::append(&journal, None, EventKind::Directory, Level::Info,
+                            format!("Refreshed node directory {source}"));
                         entry.fetch_at_ms = list.next_deadline(0).unwrap_or(now);
                         entry.cache = Some(list);
                         entry.error = None;
                     }
                     Err(e) => {
+                        crate::journal::append(&journal, None, EventKind::Directory, Level::Warn,
+                            format!("Node directory {source} refresh failed: {e}"));
                         entry.error = Some(e.to_string());
                         entry.fetch_at_ms = entry.cache.as_ref().and_then(|c| c.next_deadline(now))
                             .unwrap_or(i64::MAX).min(now.saturating_add(RETRY_MS));

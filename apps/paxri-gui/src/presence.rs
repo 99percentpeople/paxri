@@ -11,6 +11,52 @@ impl Dashboard {
         self.status.as_ref().is_some_and(|s| s.can_open_shell(peer))
     }
 
+    pub(super) fn watch_network_log(&mut self, status: &Status, cx: &mut Context<Self>) {
+        let Some(address) = status.local_endpoint.as_ref().filter(|_| status.network_log &&
+            self.devices_pane == Some(crate::pages::DevicesPane::Network) &&
+            crate::Workspace::shows_devices(&cx.entity(), cx)) else {
+            self.network_watch = None;
+            self.network_log_online = false;
+            return;
+        };
+        if self.network_watch.as_ref().is_some_and(|(path, _)| path == address) { return; }
+        self.network_log_online = false;
+        let (sender, receiver) = async_channel::bounded(2);
+        let path = address.clone();
+        self.runtime.spawn(async move {
+            let Ok(mut stream) = (tokio::select! {
+                _ = sender.closed() => return,
+                result = paxri_control::watch_network_log(&path) => result,
+            }) else { return; };
+            loop {
+                tokio::select! {
+                    _ = sender.closed() => return,
+                    result = paxri_control::read_network_log(&mut stream) => match result {
+                        Ok(rows) => if sender.send(rows).await.is_err() { return; },
+                        Err(_) => return,
+                    }
+                }
+            }
+        });
+        let watch = cx.spawn(async move |this, cx| {
+            let mut first = true;
+            while let Ok(rows) = receiver.recv().await {
+                if this.update(cx, |v, cx| {
+                    v.network_page.receive(rows, first);
+                    v.network_log_online = true;
+                    cx.notify();
+                }).is_err() { return; }
+                first = false;
+            }
+            let _ = this.update(cx, |v, cx| {
+                v.network_watch = None;
+                v.network_log_online = false;
+                cx.notify();
+            });
+        });
+        self.network_watch = Some((address.clone(), watch));
+    }
+
     pub(super) fn watch_presence(&mut self, status: &Status, cx: &mut Context<Self>) {
         let Some(address) = status.local_endpoint.as_ref().filter(|_| status.peer_presence) else {
             self.presence_watch = None;
