@@ -7,14 +7,27 @@ use futures_util::{StreamExt, stream};
 use iroh::{Endpoint, Watcher};
 use paxri_config::nodes::TurnEndpoint;
 use paxri_core::connection::{TurnProbe, TurnProbes, unix_time_ms};
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 use tokio::{
     sync::watch,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep_until, timeout},
 };
 
 const RECHECK: Duration = Duration::from_secs(300);
+const CONFIRM: Duration = Duration::from_secs(10);
+const RETRY: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+// Publish the first usable RTT immediately, then confirm it after startup contention subsides.
+// Also confirm a large regression once. A second similar reading resumes the normal cadence.
+fn next_probe(previous: Option<u64>, current: Option<u64>) -> Duration {
+    match (previous, current) {
+        (_, None) => RETRY,
+        (None, Some(_)) => CONFIRM,
+        (Some(old), Some(new)) if new.saturating_sub(old) >= old.max(50) => CONFIRM,
+        _ => RECHECK,
+    }
+}
 
 impl Network {
     pub(in crate::gateway) fn monitor_probes(
@@ -40,6 +53,7 @@ impl Servers {
         let mut networks = endpoint.watch_network_interfaces();
         networks.get();
         let mut reset = true;
+        let mut deadlines = BTreeMap::new();
         loop {
             let selected = self.selected_urls();
             let endpoints: Vec<_> = selected
@@ -65,8 +79,13 @@ impl Servers {
                 *old = next;
                 true
             });
+            deadlines.retain(|url, _| !reset && self.probes.borrow().contains_key(url));
             let round = async {
-                let mut probes = stream::iter(endpoints)
+                let now = Instant::now();
+                let due = endpoints.into_iter().filter(|ep| {
+                    deadlines.get(&ep.url()).is_none_or(|at| *at <= now)
+                }).collect::<Vec<_>>();
+                let mut probes = stream::iter(due)
                     .map(|ep| async move {
                         let rtt_ms = self.routes.measure(&ep.url(), |route| {
                             let sample = self.measure_on(&ep, route);
@@ -82,19 +101,18 @@ impl Servers {
                         )
                     })
                     .buffer_unordered(4);
-                let mut reachable = false;
                 while let Some((url, probe)) = probes.next().await {
-                    reachable |= probe.rtt_ms.is_some();
+                    let previous = self.probes.borrow().get(&url).and_then(|p| p.rtt_ms);
+                    deadlines.insert(url.clone(), Instant::now() + next_probe(previous, probe.rtt_ms));
                     self.probes.send_modify(|rows| {
                         rows.insert(url, probe);
                     });
                 }
-                sleep(if reachable || selected.is_empty() {
-                    RECHECK
+                if let Some(at) = deadlines.values().min() {
+                    sleep_until(*at).await;
                 } else {
-                    Duration::from_secs(60)
-                })
-                .await;
+                    std::future::pending::<()>().await;
+                }
             };
             // Cancel in-flight probes when their interface or candidate list is superseded.
             reset = tokio::select! {
@@ -147,4 +165,20 @@ pub(super) fn rank(endpoints: &mut [TurnEndpoint], probes: &TurnProbes, now: i64
         Some(ms) => (false, ms),
         None => (true, 0),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cold_or_regressed_carrier_confirms_once_and_a_failed_carrier_retries() {
+        assert_eq!(next_probe(None, Some(857)), CONFIRM);
+        assert_eq!(next_probe(Some(857), Some(41)), RECHECK);
+        assert_eq!(next_probe(Some(41), Some(857)), CONFIRM);
+        assert_eq!(next_probe(Some(857), Some(850)), RECHECK);
+        assert_eq!(next_probe(Some(4), Some(9)), RECHECK);
+        assert_eq!(next_probe(Some(41), None), RETRY);
+        assert_eq!(next_probe(None, None), RETRY);
+    }
 }
