@@ -15,6 +15,7 @@ pub(super) enum FloatingAction {
     NewTerminal(String),
     Sessions(Vec<paxri_ui::components::directory::DeviceOption>),
     AddForward,
+    LatestLog,
 }
 
 fn app_bar_height(window: &Window) -> f32 {
@@ -875,7 +876,7 @@ impl Render for Mobile {
                         can_pair.then_some(FloatingAction::Pair),
                     )
                 }
-                Page::Network => (this.network_status(ui, window, cx).into_any_element(), None),
+                Page::Network => this.network_status(ui, window, cx),
                 Page::Settings => (this.settings(None, active, ui, cx), None),
                 Page::SettingsCategory(section) => (this.settings(Some(section), active, ui, cx), None),
                 Page::ForwardEdit { owner, .. } => {
@@ -1063,6 +1064,10 @@ impl Render for Mobile {
                 }
                 FloatingAction::Sessions(targets) => ui.session_launcher(targets.clone(),
                     cx.listener(|this, id: &String, w, cx| this.open(id.clone(), None, w, cx)))?,
+                FloatingAction::LatestLog => ui.go_to_latest_button().on_click(cx.listener(|this, _, _, cx| {
+                    this.network_page.apply(paxri_ui::network::NetworkAction::Latest);
+                    cx.notify();
+                })).into_any_element(),
                 FloatingAction::AddForward => ui.floating_action("add-forward", Icon::Plus, "Add forwarding rule")
                     .on_click(cx.listener(|this, _, _, cx| this.open_rule(None, cx))).into_any_element(),
             };

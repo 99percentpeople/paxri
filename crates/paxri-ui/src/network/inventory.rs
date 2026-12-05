@@ -1,4 +1,4 @@
-use super::{NetworkOverview, NodeFilter, directory_state, matches_query, routes};
+use super::{NetworkOverview, NodeFilter, directory_state, matches_query, page::NodeFilters, routes};
 use crate::{
     components::{Button, Icon, Ui},
     connections::{
@@ -11,19 +11,19 @@ use gpui::{prelude::*, *};
 use paxri_core::connection::{EgressRoute, PathKind, unix_time_ms};
 
 impl NetworkOverview<'_> {
-    pub(super) fn inventory(&self, ui: Ui, mut refresh: Option<Button>, filter: NodeFilter, query: &str) -> (Div, usize, usize) {
+    pub(super) fn inventory(&self, ui: Ui, mut refresh: Option<Button>, nodes: routes::Nodes<'_>,
+        filters: &NodeFilters, query: &str) -> (Div, usize, usize) {
         let mut list = div().w_full().min_w_0().flex().flex_col();
         let mut matches = 0;
-        let routes = routes::collect(self);
-        let total = routes.len() + self.directory.map_or(0, |d| d.sources.len());
-        if filter != NodeFilter::Directories {
-            for (route, row) in routes {
-                if !matches_node(filter, query, &route, &row) { continue; }
+        let total = nodes.total + self.directory.map_or(0, |d| d.sources.len());
+        if filters.kind != NodeFilter::Directories {
+            for (route, row) in nodes.rows {
+                if !matches_node(filters.kind, query, &route, &row) { continue; }
                 matches += 1;
                 list = list.child(node_entry(ui, route, row));
             }
         }
-        if matches!(filter, NodeFilter::All | NodeFilter::Directories)
+        if filters.device.is_none() && matches!(filters.kind, NodeFilter::All | NodeFilter::Directories)
             && let Some(directory) = self.directory
         {
             let now = unix_time_ms();
@@ -59,7 +59,7 @@ impl NetworkOverview<'_> {
             let message = if self.peers.is_none() && self.directory.is_none() && self.relays.is_none()
                 && self.turn_probes.is_none() && self.configured_turn.is_none() {
                 "Live node data unavailable."
-            } else if !query.is_empty() || filter != NodeFilter::All {
+            } else if !query.is_empty() || filters.kind != NodeFilter::All || filters.device.is_some() {
                 "No matching nodes or directories."
             } else {
                 "No nodes or directories."

@@ -1,4 +1,4 @@
-use crate::{Dashboard, components::Ui};
+use crate::{Dashboard, components::{Ui, dock::DockPanel}};
 use gpui::*;
 use paxri_control::Command;
 use paxri_ui::network::{NetworkAction, NetworkOverview, NetworkPeer};
@@ -11,7 +11,7 @@ impl Dashboard {
         width: Pixels,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> DockPanel {
         let relays = status.and_then(|s| s.relays.as_ref());
         let peers = status.and_then(|s| {
             let all = s.peer_connections.as_ref()?;
@@ -45,10 +45,11 @@ impl Dashboard {
             Some(_) => None,
         };
         let view = cx.entity().downgrade();
-        self.network_page.render(
+        let progress = self.network_page.render_position(window, cx);
+        let content = self.network_page.render(
             data,
             notice,
-            self.network_page.render_position(window, cx),
+            progress,
             &self.network_search,
             width,
             ui,
@@ -63,6 +64,12 @@ impl Dashboard {
                     }
                 });
             },
-        )
+        );
+        DockPanel::fill(content).with_action(self.network_page.show_latest_action(progress).then(|| {
+            ui.go_to_latest_button().on_click(cx.listener(|v, _, _, cx| {
+                v.network_page.apply(NetworkAction::Latest);
+                cx.notify();
+            })).into_any_element()
+        }))
     }
 }

@@ -1,11 +1,11 @@
-use super::NetworkOverview;
+use super::{NetworkOverview, routes};
 use crate::components::{ButtonVariant, FilterToolbar, ScrollArea, Select, Ui, input::Input};
 mod connections;
 mod journal;
 
 use gpui::{prelude::*, *};
-use paxri_core::network_log::{CAPACITY, ConnectionKey, EventKind, Level, NetworkEvent};
-use std::{cell::{Cell, RefCell}, collections::VecDeque, rc::Rc, time::{Duration, Instant}};
+use paxri_core::network_log::{CAPACITY, ConnectionKey, Level, NetworkEvent};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, VecDeque}, rc::Rc, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NetworkTab {
@@ -47,22 +47,22 @@ pub enum NetworkAction {
     Logs(ConnectionKey),
     AllConnections,
     Device(Option<String>),
-    Filter(LogFilter),
+    MinLevel(Level),
     Raw(bool),
     ClearLogFilters,
     Latest,
     NodeFilter(NodeFilter),
+    NodeDevice(Option<String>),
+    ClearNodeFilters,
     Refresh,
     Expand { peer: String, link: String },
     Collapse,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum LogFilter {
-    #[default]
-    All,
-    Warnings,
-    Routes,
+#[derive(Default)]
+pub(super) struct NodeFilters {
+    pub kind: NodeFilter,
+    pub device: Option<String>,
 }
 
 struct ExpandedConnection {
@@ -80,11 +80,11 @@ pub struct NetworkPage {
     scope: Option<ConnectionKey>,
     device: Option<String>,
     expanded: Option<ExpandedConnection>,
-    node_filter: NodeFilter,
+    node_filters: NodeFilters,
     node_query: String,
     log_query: String,
     nodes_scroll: ScrollHandle,
-    filter: LogFilter,
+    min_level: Level,
     raw: bool,
     entries: VecDeque<NetworkEvent>,
     journal_scroll: ScrollHandle,
@@ -168,7 +168,7 @@ impl NetworkPage {
         });
         self.reveal_peer.set(true);
         self.apply(NetworkAction::Device(Some(peer)));
-        self.filter = LogFilter::All;
+        self.min_level = Level::Debug;
     }
 
     fn expanded_peer(&self) -> Option<&str> {
@@ -185,7 +185,7 @@ impl NetworkPage {
                 self.device = Some(key.peer.clone());
                 self.scope = Some(key);
                 self.select_tab(NetworkTab::Logs);
-                self.filter = LogFilter::All;
+                self.min_level = Level::Debug;
                 self.journal_scroll.set_offset(Point::default());
             }
             NetworkAction::AllConnections => {
@@ -200,16 +200,24 @@ impl NetworkPage {
             NetworkAction::ClearLogFilters => {
                 self.scope = None;
                 self.device = None;
-                self.filter = LogFilter::All;
+                self.min_level = Level::Debug;
                 self.journal_scroll.set_offset(Point::default());
             }
             NetworkAction::Raw(raw) => self.raw = raw,
-            NetworkAction::Filter(filter) => {
-                self.filter = filter;
+            NetworkAction::MinLevel(level) => {
+                self.min_level = level;
                 self.journal_scroll.set_offset(Point::default());
             }
             NetworkAction::NodeFilter(filter) => {
-                self.node_filter = filter;
+                self.node_filters.kind = filter;
+                self.nodes_scroll.set_offset(Point::default());
+            }
+            NetworkAction::NodeDevice(device) => {
+                self.node_filters.device = device;
+                self.nodes_scroll.set_offset(Point::default());
+            }
+            NetworkAction::ClearNodeFilters => {
+                self.node_filters = NodeFilters::default();
                 self.nodes_scroll.set_offset(Point::default());
             }
             NetworkAction::Expand { peer, link } => {
@@ -257,11 +265,7 @@ impl NetworkPage {
                 .device
                 .as_ref()
                 .is_none_or(|peer| event.connection.as_ref().is_some_and(|k| &k.peer == peer))
-            && match self.filter {
-                LogFilter::All => true,
-                LogFilter::Warnings => event.level == Level::Warn,
-                LogFilter::Routes => event.kind == EventKind::Route,
-            }
+            && event.level >= self.min_level
     }
 
     pub fn render(
@@ -333,7 +337,7 @@ impl NetworkPage {
     }
     fn nodes(&self, data: &NetworkOverview<'_>, search: &Entity<Input>, controls: &Controls) -> Div {
         let action = controls.action.clone();
-        let filter = Select::new("network-node-filter", self.node_filter,
+        let filter = Select::new("network-node-filter", self.node_filters.kind,
             move |kind: &NodeFilter, w, cx| action(NetworkAction::NodeFilter(*kind), w, cx))
             .option(NodeFilter::All, "All types")
             .option(NodeFilter::Direct, "Direct")
@@ -344,12 +348,16 @@ impl NetworkPage {
             controls.button("network-refresh", "Refresh directories", ButtonVariant::Ghost, NetworkAction::Refresh)
                 .disabled(d.sources.iter().any(|s| s.fetching))
         });
-        let (list, shown, total) = data.inventory(controls.ui, refresh, self.node_filter, &self.node_query);
+        let nodes = routes::collect(data, self.node_filters.device.as_deref());
+        let devices = controls.device_filter("network-node-device", &self.node_filters.device,
+            &nodes.devices, NetworkAction::NodeDevice);
+        let (list, shown, total) = data.inventory(controls.ui, refresh, nodes, &self.node_filters, &self.node_query);
         let clear = controls.action.clone();
         let toolbar = FilterToolbar::new("network-node-filters", "Node filters", search,
-            usize::from(self.node_filter != NodeFilter::All))
+            usize::from(self.node_filters.kind != NodeFilter::All) + usize::from(self.node_filters.device.is_some()))
             .group("Type", filter)
-            .clear(move |w, cx| clear(NetworkAction::NodeFilter(NodeFilter::All), w, cx))
+            .group("Device", devices)
+            .clear(move |w, cx| clear(NetworkAction::ClearNodeFilters, w, cx))
             .results(shown, total);
         div().size_full().flex().flex_col()
             .child(div().px(controls.inset()).py_2().child(toolbar))
@@ -440,6 +448,23 @@ struct Controls {
 }
 
 impl Controls {
+    fn device_filter(&self, id: &'static str, selected: &Option<String>, names: &BTreeMap<&str, String>,
+        change: fn(Option<String>) -> NetworkAction) -> Select<Option<String>> {
+        let action = self.action.clone();
+        let mut devices = Select::new(id, Some(selected.clone()), move |value: &Option<String>, w, cx| {
+            action(change(value.clone()), w, cx)
+        }).option(None, "All devices");
+        let mut options: Vec<_> = names.iter().collect();
+        options.sort_by_key(|(_, name)| *name);
+        for (&id, name) in options {
+            devices = devices.option(Some(id.to_owned()), name.clone());
+        }
+        if let Some(id) = selected && !names.contains_key(id.as_str()) {
+            devices = devices.option(Some(id.clone()), id.chars().take(12).collect::<String>());
+        }
+        devices
+    }
+
     fn inset(&self) -> Pixels {
         px(if self.compact { 14. } else { 22. })
     }
@@ -465,7 +490,7 @@ fn time(ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{LogFilter, NetworkAction, NetworkPage, NetworkTab};
+    use super::{NetworkAction, NetworkPage, NetworkTab};
     use paxri_core::network_log::{CAPACITY, ConnectionKey, EventKind, Level, NetworkEvent};
 
     fn event(seq: u64, id: u64, opened_ms: i64, kind: EventKind) -> NetworkEvent {
@@ -497,21 +522,20 @@ mod tests {
             ],
             false,
         );
-        page.apply(NetworkAction::Filter(LogFilter::Routes));
         let selected: Vec<_> = page
             .entries
             .iter()
             .filter(|e| page.matches_event(e))
             .map(|e| e.seq)
             .collect();
-        assert_eq!(selected, [1]);
+        assert_eq!(selected, [1, 4]);
         page.apply(NetworkAction::AllConnections);
         assert_eq!(
             page.entries
                 .iter()
                 .filter(|e| page.matches_event(e))
                 .count(),
-            3
+            4
         );
     }
 
@@ -520,7 +544,7 @@ mod tests {
         let mut page = NetworkPage::default();
         let previous = event(1, 7, 0, EventKind::Route);
         page.apply(NetworkAction::Logs(previous.connection.clone().unwrap()));
-        page.apply(NetworkAction::Filter(LogFilter::Warnings));
+        page.apply(NetworkAction::MinLevel(Level::Warn));
 
         page.open_peer("other".into());
         assert_eq!(page.expanded_peer(), Some("other"));
@@ -545,14 +569,20 @@ mod tests {
         warning.message = "Validation failed".into();
         let mut local = event(3, 0, 0, EventKind::Directory);
         local.connection = None;
-        page.receive([event(1, 7, 0, EventKind::Route), warning, local], false);
+        let mut debug = event(1, 7, 0, EventKind::Route);
+        debug.level = Level::Debug;
+        page.receive([debug, warning, local], false);
         let ids = |page: &NetworkPage| page.visible_events(&names).map(|(row, _)| row.seq).collect::<Vec<_>>();
         assert_eq!(ids(&page), [3, 2, 1]);
+        page.apply(NetworkAction::MinLevel(Level::Info));
+        assert_eq!(ids(&page), [3, 2]);
+        page.apply(NetworkAction::MinLevel(Level::Warn));
+        assert_eq!(ids(&page), [2]);
         page.log_query = "flip3   failed #12 turn".into();
         page.apply(NetworkAction::Device(Some("peer".into())));
-        page.apply(NetworkAction::Filter(LogFilter::Warnings));
+        page.apply(NetworkAction::MinLevel(Level::Warn));
         assert_eq!(ids(&page), [2]);
-        page.apply(NetworkAction::Filter(LogFilter::Routes));
+        page.apply(NetworkAction::Device(Some("other".into())));
         assert!(ids(&page).is_empty());
         page.apply(NetworkAction::Raw(true));
         page.apply(NetworkAction::ClearLogFilters);

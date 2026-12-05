@@ -9,7 +9,9 @@ impl Mobile {
         })
     }
 
-    pub(super) fn network_status(&mut self, ui: Ui, window: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn network_status(
+        &self, ui: Ui, window: &Window, cx: &Context<Self>,
+    ) -> (AnyElement, Option<views::FloatingAction>) {
         let progress = self.network_drag.as_ref().map_or_else(
             || self.network_page.render_position(window, cx),
             navigation::NetworkDrag::tab_fraction,
@@ -37,7 +39,7 @@ impl Mobile {
             turn_probes: live.then_some(&self.presence.turn_probes),
         };
         let view = cx.entity().downgrade();
-        self.network_page.render(
+        let page = self.network_page.render(
             data,
             (!live).then_some("Gateway offline. Showing the last received events."),
             progress,
@@ -60,6 +62,8 @@ impl Mobile {
                     }
                 });
             },
-        )
+        );
+        let action = self.network_page.show_latest_action(progress).then_some(views::FloatingAction::LatestLog);
+        (page.into_any_element(), action)
     }
 }

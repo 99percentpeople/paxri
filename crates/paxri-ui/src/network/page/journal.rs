@@ -1,14 +1,27 @@
-use super::{Controls, LogFilter, NetworkAction, NetworkPage, time};
+use super::{Controls, NetworkAction, NetworkPage, NetworkTab, time};
 use crate::{
-    components::{ButtonVariant, FilterToolbar, ScrollArea, Select, input::Input},
-    network::{NetworkPeer, matches_query},
+    components::{Button, ButtonVariant, FLOATING_ACTION_CLEARANCE, FilterToolbar, Icon, ScrollArea, Select, Ui, input::Input},
+    network::{NetworkPeer, matches_query, routes},
     theme::{TextRole, TypographyExt},
 };
 use gpui::{prelude::*, *};
 use paxri_core::network_log::{Level, NetworkEvent};
 use std::{cell::Cell, collections::BTreeMap};
 
+impl Ui {
+    pub fn go_to_latest_button(self) -> Button {
+        let label = "Go to latest";
+        self.floating_action("network-log-latest", Icon::ChevronUp, label)
+            .role(Role::Button)
+            .aria_label(label)
+    }
+}
+
 impl NetworkPage {
+    pub fn show_latest_action(&self, progress: f32) -> bool {
+        self.tab == NetworkTab::Logs && progress == self.tab.position() && !self.at_latest()
+    }
+
     pub(super) fn log_view(
         &self,
         peers: &[NetworkPeer<'_>],
@@ -17,41 +30,24 @@ impl NetworkPage {
         controls: &Controls,
     ) -> Div {
         let ui = controls.ui;
-        let mut names = BTreeMap::new();
-        for peer in peers {
-            names.insert(peer.key, peer.name.to_owned());
-        }
+        let mut names = routes::device_names(peers);
         for id in self
             .entries
             .iter()
             .filter_map(|e| e.connection.as_ref().map(|c| c.peer.as_str()))
-            .chain(self.device.as_deref())
         {
             names
                 .entry(id)
                 .or_insert_with(|| id.chars().take(12).collect());
         }
-        let device_action = controls.action.clone();
-        let mut devices = Select::new(
-            "network-log-device",
-            Some(self.device.clone()),
-            move |v: &Option<String>, w, cx| device_action(NetworkAction::Device(v.clone()), w, cx),
-        )
-        .option(None, "All devices");
-        let mut options: Vec<_> = names.iter().collect();
-        options.sort_by_key(|(_, name)| *name);
-        for (&id, name) in options {
-            devices = devices.option(Some(id.to_owned()), name.clone());
-        }
-        let filter_action = controls.action.clone();
-        let filter = Select::new(
-            "network-log-filter",
-            self.filter,
-            move |value: &LogFilter, w, cx| filter_action(NetworkAction::Filter(*value), w, cx),
-        )
-        .option(LogFilter::All, "All events")
-        .option(LogFilter::Warnings, "Warnings")
-        .option(LogFilter::Routes, "Route selections");
+        let devices = controls.device_filter("network-log-device", &self.device, &names, NetworkAction::Device);
+        let level_action = controls.action.clone();
+        let levels = Select::new("network-log-level", self.min_level, move |level: &Level, w, cx| {
+            level_action(NetworkAction::MinLevel(*level), w, cx)
+        })
+        .option(Level::Debug, "Debug")
+        .option(Level::Info, "Info")
+        .option(Level::Warn, "Warn");
         let output_action = controls.action.clone();
         let output = Select::new("network-log-output", self.raw,
             move |raw: &bool, w, cx| output_action(NetworkAction::Raw(*raw), w, cx))
@@ -60,17 +56,12 @@ impl NetworkPage {
         let visible: Vec<_> = self.visible_events(&names).collect();
         let clear = controls.action.clone();
         let filters = FilterToolbar::new("network-log-filters", "Log filters", search,
-            usize::from(self.device.is_some()) + usize::from(self.filter != LogFilter::All))
+            usize::from(self.device.is_some()) + usize::from(self.min_level != Level::Debug))
             .group("Device", devices)
-            .group("Show", filter)
+            .group("Minimum level", levels)
             .group("Output", output)
             .clear(move |w, cx| clear(NetworkAction::ClearLogFilters, w, cx))
             .results(visible.len(), self.entries.len());
-        let toolbar = div().flex().items_center().gap_2()
-            .child(div().min_w_0().flex_1().child(filters))
-            .when(!self.at_latest(), |bar| bar.child(controls.button(
-                "network-log-latest", "Go to latest", ButtonVariant::Ghost, NetworkAction::Latest,
-            )));
         let mut header = div()
             .flex_none()
             .min_w_0()
@@ -79,7 +70,7 @@ impl NetworkPage {
             .gap_2()
             .px(controls.inset())
             .py_2()
-            .child(toolbar);
+            .child(filters);
         if let Some(key) = &self.scope {
             header = header.child(
                 div()
@@ -109,7 +100,8 @@ impl NetworkPage {
             .flex_col()
             .min_w_0()
             .px(controls.inset())
-            .pb_4();
+            .pb_4()
+            .when(!self.at_latest(), |list| list.pb(FLOATING_ACTION_CLEARANCE));
         if visible.is_empty() {
             list = list.child(ui.muted("No matching log entries.").py_3());
         }

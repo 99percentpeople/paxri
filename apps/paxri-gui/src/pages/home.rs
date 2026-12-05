@@ -145,7 +145,7 @@ impl Dashboard {
         let transition = self.gateway_transition();
         let status = self.status.as_ref().filter(|_| transition.is_none());
         if self.devices_pane == Some(DevicesPane::Network) {
-            return DockPanel::fill(self.network_status(status, ui, width, window, cx))
+            return self.network_status(status, ui, width, window, cx)
                 .with_navigation(self.device_sidebar(status, ui, cx));
         }
         let (content, action) = match (&self.devices_pane, status) {

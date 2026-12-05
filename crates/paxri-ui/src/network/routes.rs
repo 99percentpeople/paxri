@@ -46,7 +46,33 @@ pub(super) struct Use<'a> {
     pub rtt: Option<u64>,
 }
 
-pub(super) fn collect<'a>(overview: &NetworkOverview<'a>) -> Vec<(Route, Row<'a>)> {
+pub(super) struct Nodes<'a> {
+    pub devices: BTreeMap<&'a str, String>,
+    pub rows: Vec<(Route, Row<'a>)>,
+    pub total: usize,
+}
+
+pub(super) fn device_names<'a>(peers: &[NetworkPeer<'a>]) -> BTreeMap<&'a str, String> {
+    let mut names = BTreeMap::new();
+    for peer in peers {
+        *names.entry(peer.name).or_insert(0) += 1;
+    }
+    peers.iter().map(|peer| {
+        let device = if names[peer.name] > 1 && peer.key != peer.name {
+            let key = if peer.key.len() == 64 && peer.key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                &peer.key[..12]
+            } else {
+                peer.key
+            };
+            format!("{} ({key})", peer.name)
+        } else {
+            peer.name.to_owned()
+        };
+        (peer.key, device)
+    }).collect()
+}
+
+pub(super) fn collect<'a>(overview: &NetworkOverview<'a>, device: Option<&str>) -> Nodes<'a> {
     let mut rows = BTreeMap::<Route, Row>::new();
     for node in overview.relays.unwrap_or_default() {
         let probe = Probe {
@@ -83,26 +109,15 @@ pub(super) fn collect<'a>(overview: &NetworkOverview<'a>) -> Vec<(Route, Row<'a>
     }
 
     let peers = overview.peers.as_deref().unwrap_or_default();
-    let mut names = BTreeMap::new();
+    let devices = device_names(peers);
     for peer in peers {
-        *names.entry(peer.name).or_insert(0) += 1;
-    }
-    for peer in peers {
-        let device = if names[peer.name] > 1 && peer.key != peer.name {
-            let key = if peer.key.len() == 64 && peer.key.bytes().all(|b| b.is_ascii_hexdigit()) {
-                &peer.key[..12]
-            } else {
-                peer.key
-            };
-            format!("{} ({key})", peer.name)
-        } else {
-            peer.name.to_owned()
-        };
         for conn in peer.connections {
             let mut add = |route: Route, address, selected, rtt| {
                 let allocation = route.remote_allocation(address);
-                rows.entry(route).or_default().peers.push(Use {
-                    device: device.clone(),
+                let row = rows.entry(route).or_default();
+                if device.is_some_and(|id| id != peer.key) { return; }
+                row.peers.push(Use {
+                    device: devices[peer.key].clone(),
                     allocation,
                     protocol: &conn.protocol,
                     selected,
@@ -130,6 +145,8 @@ pub(super) fn collect<'a>(overview: &NetworkOverview<'a>) -> Vec<(Route, Row<'a>
         }
     }
 
+    let total = rows.len();
+    if device.is_some() { rows.retain(|_, row| !row.peers.is_empty()); }
     let mut rows: Vec<_> = rows.into_iter().collect();
     for (_, row) in &mut rows {
         row.peers.sort_by(|a, b| {
@@ -142,7 +159,7 @@ pub(super) fn collect<'a>(overview: &NetworkOverview<'a>) -> Vec<(Route, Row<'a>
         let rtt = row.latency(route).and_then(|(_, ms)| ms);
         (!active_direct, rtt.is_none(), rtt, !in_use, row.peers.is_empty())
     });
-    rows
+    Nodes { devices, rows, total }
 }
 
 #[cfg(test)]
@@ -183,7 +200,7 @@ mod tests {
         for direct_selected in [true, false] {
             laptop[0].path_candidates[0].selected = direct_selected;
             laptop[0].path_candidates[1].selected = !direct_selected;
-            let rows = collect(&NetworkOverview {
+            let overview = NetworkOverview {
                 peers: Some(vec![
                     NetworkPeer {
                         platform: paxri_config::DevicePlatform::Unknown,
@@ -200,7 +217,15 @@ mod tests {
                 ]),
                 relays: Some(&node),
                 ..Default::default()
-            });
+            };
+            let home = collect(&overview, Some("home"));
+            assert_eq!(home.total, 2);
+            assert_eq!(home.rows.len(), 1);
+            assert!(matches!(home.rows[0].0, Route::Relay(_)));
+            assert_eq!(home.rows[0].1.peers.len(), 1);
+            assert_eq!(home.rows[0].1.peers[0].device, "Desk (home)");
+            assert_eq!(home.devices["work"], "Desk (work)");
+            let rows = collect(&overview, None).rows;
             assert_eq!(rows.len(), 2);
             assert!(rows[0].1.peers.iter().any(|p| p.selected));
             assert_eq!(matches!(rows[0].0, Route::Direct(..)), direct_selected);
@@ -259,7 +284,7 @@ mod tests {
             relays: Some(&relays),
             turn_probes: Some(&probes),
             ..Default::default()
-        });
+        }, None).rows;
         let relay = |i: usize| Route::Relay(relays[i].url.clone());
         assert_eq!(rows.into_iter().map(|(route, _)| route).collect::<Vec<_>>(),
             [relay(2), Route::Turn(turn), relay(1), relay(0), relay(3)]);
@@ -287,7 +312,7 @@ mod tests {
             }]),
             configured_turn: Some(&urls),
             ..Default::default()
-        });
+        }, None).rows;
         assert_eq!(rows.len(), 3);
         let r = |target| &rows.iter().find(|(k, _)| *k == target).unwrap().1;
         assert!(r(Route::Turn(urls[0].clone())).peers.is_empty());

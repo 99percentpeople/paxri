@@ -19,12 +19,14 @@ pub enum EventKind {
     Turn,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Ordered from least to most severe for minimum-level filtering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
+    #[default]
+    Debug,
     Info,
     Warn,
-    Debug,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
