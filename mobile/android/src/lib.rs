@@ -192,7 +192,7 @@ struct Mobile {
     keybar_motion: ControlMotion<u64>,
     floating_motion: ControlMotion<views::FloatingAction>,
     drawer: Drawer,
-    network_pager: Drawer,
+    network_search: Entity<paxri_ui::components::input::Input>,
     network_drag: Option<navigation::NetworkDrag>,
     network_return_peer: Option<String>,
     connection_history: paxri_ui::connections::ConnectionHistory,
@@ -646,7 +646,7 @@ impl Mobile {
         if self.page != page {
             if self.page == Page::Network {
                 self.network_drag = None;
-                self.network_pager.finish_motion();
+                self.network_page.finish_motion();
             }
             self.network_return_peer = match (&self.page, &page) {
                 (Page::Peer(id), Page::Network) => Some(id.clone()),
@@ -945,7 +945,7 @@ impl Mobile {
                 }
                 if self.page == Page::Network {
                     self.network_drag = None;
-                    self.network_pager.finish_motion();
+                    self.network_page.finish_motion();
                 }
                 if let Some(target) = self.back_target() {
                     self.route.begin_predictive_back(target);
@@ -1439,7 +1439,9 @@ fn android_main(android: AndroidApp) {
                 let device_filters = DeviceFilters::new("Search devices…", cx);
                 let forward_filters = ForwardFilters::for_forwards(cx);
                 let session_filters = SessionFilters::new("Search sessions…", cx);
+                let network_search = paxri_ui::network::NetworkPage::search_input(|v: &mut Mobile| &mut v.network_page, cx);
                 let mut inputs = vec![
+                    (network_search.clone(), KeyboardType::Default),
                     (name_input.clone(), KeyboardType::Default),
                     (node_editors.relays.read(cx).input.clone(), KeyboardType::Default),
                     (node_editors.sources.read(cx).input.clone(), KeyboardType::Default),
@@ -1512,7 +1514,7 @@ fn android_main(android: AndroidApp) {
                     keybar_motion: ControlMotion::new(),
                     floating_motion: ControlMotion::new(),
                     drawer: Drawer::default(),
-                    network_pager: Drawer::default(),
+                    network_search,
                     network_drag: None,
                     network_return_peer: None,
                     connection_history: Default::default(),

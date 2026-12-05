@@ -1,10 +1,10 @@
 use super::*;
-use paxri_ui::network::{NetworkAction, NetworkOverview, NetworkPeer};
+use paxri_ui::network::{NetworkAction, NetworkOverview, NetworkPeer, NetworkTab};
 
 impl Mobile {
     pub(super) fn network_status(&mut self, ui: Ui, window: &Window, cx: &Context<Self>) -> Div {
         let progress = self.network_drag.as_ref().map_or_else(
-            || self.network_pager.render_position(window, cx),
+            || self.network_page.render_position(window, cx),
             navigation::NetworkDrag::tab_fraction,
         );
         let live = self.client.is_some() && self.gateway_status.is_running();
@@ -34,10 +34,11 @@ impl Mobile {
             data,
             (!live).then_some("Gateway offline. Showing the last received events."),
             progress,
+            &self.network_search,
             window.viewport_size().width,
             ui,
             cx,
-            move |action, _, cx| {
+            move |action, window, cx| {
                 let _ = view.update(cx, |v, cx| {
                     if matches!(action, NetworkAction::Refresh) {
                         if let Some(client) = &v.client {
@@ -45,8 +46,8 @@ impl Mobile {
                         }
                     } else {
                         v.network_page.apply(action);
-                        if v.network_pager.open != v.network_page.logs {
-                            v.network_pager.set_open(v.network_page.logs);
+                        if v.network_page.tab != NetworkTab::Nodes && v.editing_input.as_ref() == Some(&v.network_search) {
+                            v.dismiss_keyboard(Some(window), cx);
                         }
                         cx.notify();
                     }

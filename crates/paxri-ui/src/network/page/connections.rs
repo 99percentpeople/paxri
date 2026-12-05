@@ -81,50 +81,6 @@ impl NetworkPage {
                     .child(ui.caption("Disconnected")),
             ));
         }
-        if data.peers.is_some() || data.relays.is_some() || data.directory.is_some() {
-            let on_click = controls.action.clone();
-            let inventory = div()
-                .id("network-inventory")
-                .role(Role::Button)
-                .aria_expanded(self.inventory)
-                .focusable()
-                .tab_stop(true)
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap_2()
-                .min_h(px(40.))
-                .border_1()
-                .border_color(transparent_black())
-                .focus_visible(|s| s.border_color(rgb(ui.colors.ring)))
-                .on_click(move |_, w, cx| on_click(NetworkAction::Inventory, w, cx))
-                .child(
-                    if self.inventory {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronRight
-                    }
-                    .draw(14.),
-                )
-                .child("Nodes and directories");
-            body = body.child(div().mt_3().child(inventory));
-            if self.inventory {
-                let refresh = data
-                    .directory
-                    .filter(|d| !d.sources.is_empty())
-                    .map(|directory| {
-                        controls
-                            .button(
-                                "network-refresh",
-                                "Refresh directories",
-                                ButtonVariant::Ghost,
-                                NetworkAction::Refresh,
-                            )
-                            .disabled(directory.sources.iter().any(|s| s.fetching))
-                    });
-                body = body.child(data.inventory(ui, refresh));
-            }
-        }
         body
     }
 

@@ -204,7 +204,6 @@ impl Dashboard {
             ui,
             cx.listener(move |v, _, _, cx| {
                 v.network_page.open_peer(connection_peer.clone());
-                v.network_tab_motion = Default::default();
                 v.show_devices_pane(DevicesPane::Network, cx);
             }),
         );

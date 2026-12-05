@@ -509,7 +509,6 @@ impl Mobile {
             ui,
             cx.listener(move |this, _, _, cx| {
                 this.network_page.open_peer(connection_peer.clone());
-                this.network_pager = Default::default();
                 this.navigate(Page::Network, cx);
                 cx.notify();
             }),

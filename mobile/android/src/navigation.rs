@@ -1,4 +1,5 @@
 use super::*;
+use paxri_ui::network::{NetworkPage, NetworkTab};
 use paxri_ui::components::{ButtonVariant::Ghost, Icon, heading};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -826,8 +827,9 @@ pub(super) struct NetworkDrag {
 
 impl NetworkDrag {
     fn new(x: f32, tab: f32, drawer: f32, page_width: f32, drawer_width: f32, now: Instant) -> Self {
-        let width = page_width + drawer_width;
-        let position = (1. - tab) * page_width + drawer * drawer_width;
+        let last = NetworkTab::Logs.position();
+        let width = last * page_width + drawer_width;
+        let position = (last - tab) * page_width + drawer * drawer_width;
         Self {
             drag: HorizontalDrag::new(x, position / width, width, now),
             page_width,
@@ -837,11 +839,11 @@ impl NetworkDrag {
 
     /// Zero is the boundary between a fully visible Connections tab and the drawer.
     fn offset(&self) -> f32 {
-        self.drag.fraction * self.drag.width - self.page_width
+        self.drag.fraction * self.drag.width - NetworkTab::Logs.position() * self.page_width
     }
 
     pub(super) fn tab_fraction(&self) -> f32 {
-        (-self.offset() / self.page_width).clamp(0., 1.)
+        (-self.offset() / self.page_width).clamp(0., NetworkTab::Logs.position())
     }
 
     pub(super) fn drawer_fraction(&self) -> f32 {
@@ -852,15 +854,31 @@ impl NetworkDrag {
         }
     }
 
-    fn finish(mut self, x: f32, cancelled: bool, tabs: &mut Drawer, drawer: &mut Drawer, now: Instant) {
+    fn finish(mut self, x: f32, cancelled: bool, tabs: &mut NetworkPage, drawer: &mut Drawer, now: Instant) {
         let velocity = self.drag.release_velocity(x, now);
         self.drag.update(x, now);
         let tab = self.tab_fraction();
         let reveal = self.drawer_fraction();
         // Apply the fling only to the surface the finger actually moved into.
-        let tab_velocity = if tab > 0. && tab < 1. { -velocity } else { 0. };
+        let target = if cancelled {
+            tabs.tab
+        } else {
+            let lower = tab.floor();
+            let fraction = tab - lower;
+            let advance = if velocity.abs() >= FLING_VELOCITY_PX_PER_SEC {
+                velocity < 0. && fraction > 0.
+            } else if tab >= tabs.tab.position() {
+                fraction >= OPEN_COMMIT_FRACTION
+            } else {
+                fraction > CLOSE_COMMIT_FRACTION
+            };
+            NetworkTab::ALL[lower as usize + usize::from(advance)]
+        };
+        let distance = target.position() - tab;
+        let duration = settle_duration(DRAWER_TRANSITION_SECS, distance.abs(), self.page_width,
+            -velocity * distance.signum());
+        tabs.settle(target, tab, Duration::from_secs_f32(duration));
         let drawer_velocity = if reveal > 0. { velocity } else { 0. };
-        tabs.settle_drag(tab, self.page_width, tab_velocity, cancelled, now);
         drawer.settle_drag(reveal, self.drawer_width, drawer_velocity, cancelled, now);
     }
 }
@@ -1055,7 +1073,8 @@ impl Mobile {
                                     }
                                     let now = Instant::now();
                                     let reduce_motion = cx.reduce_motion();
-                                    let tab = this.network_pager.take_drag_position(reduce_motion, now);
+                                    let tab = this.network_page.position(reduce_motion);
+                                    this.network_page.finish_motion();
                                     let drawer = this.drawer.take_drag_position(reduce_motion, now);
                                     let mut swipe = NetworkDrag::new(start, tab, drawer, viewport_width, drawer_width, now);
                                     swipe.drag.update(x, now);
@@ -1115,8 +1134,10 @@ impl Mobile {
                             let handled = view.update(cx, |this, cx| {
                                 let was_open = this.drawer.open;
                                 let handled = if let Some(swipe) = this.network_drag.take() {
-                                    swipe.finish(x, cancelled, &mut this.network_pager, &mut this.drawer, Instant::now());
-                                    this.network_page.apply(paxri_ui::network::NetworkAction::Tab(this.network_pager.open));
+                                    swipe.finish(x, cancelled, &mut this.network_page, &mut this.drawer, Instant::now());
+                                    if this.network_page.tab != NetworkTab::Nodes && this.editing_input.as_ref() == Some(&this.network_search) {
+                                        this.dismiss_keyboard(Some(window), cx);
+                                    }
                                     true
                                 } else {
                                     this.drawer.end_drag(x, cancelled)
@@ -1210,19 +1231,25 @@ mod tests {
     #[test]
     fn connections_opens_the_drawer_and_logs_stops_at_the_far_end() {
         let now = Instant::now();
-        for (logs, distance, cancelled, expected_drawer) in [
-            (false, 150., false, true),
-            (false, 150., true, false),
-            (false, 20., false, false),
-            (true, -150., false, false),
+        use super::{NetworkPage, NetworkTab::*};
+        for (initial, distance, cancelled, target, expected_drawer) in [
+            (Connections, 150., false, Connections, true),
+            (Connections, 150., true, Connections, false),
+            (Connections, 20., false, Connections, false),
+            (Connections, -180., false, Nodes, false),
+            (Nodes, -180., false, Logs, false),
+            (Logs, 180., false, Nodes, false),
+            (Nodes, 180., false, Connections, false),
+            (Logs, -150., false, Logs, false),
         ] {
-            let mut tabs = Drawer { open: logs, ..Default::default() };
+            let mut tabs = NetworkPage::default();
+            tabs.tab = initial;
             let mut drawer = Drawer::default();
-            let mut swipe = super::NetworkDrag::new(50., u8::from(logs) as f32, 0., 400., 300., now);
+            let mut swipe = super::NetworkDrag::new(50., initial.position(), 0., 400., 300., now);
             let x = 50. + distance;
             swipe.drag.update(x, now + Duration::from_millis(200));
             swipe.finish(x, cancelled, &mut tabs, &mut drawer, now + Duration::from_millis(300));
-            assert_eq!(tabs.open, logs);
+            assert_eq!(tabs.tab, target);
             assert_eq!(drawer.open, expected_drawer);
         }
     }

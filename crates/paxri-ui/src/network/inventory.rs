@@ -1,4 +1,4 @@
-use super::{NetworkOverview, directory_state, routes};
+use super::{NetworkOverview, NodeFilter, directory_state, routes};
 use crate::{
     components::{Button, Icon, Ui},
     connections::{
@@ -11,38 +11,37 @@ use gpui::{prelude::*, *};
 use paxri_core::connection::{EgressRoute, PathKind, unix_time_ms};
 
 impl NetworkOverview<'_> {
-    pub(super) fn inventory(&self, ui: Ui, refresh: Option<Button>) -> Div {
-        let nodes = routes::collect(self);
-        let mut list = div().w_full().min_w_0().flex().flex_col().pl_2();
-        if nodes.is_empty() {
-            list = list.child(ui.caption("No route nodes.").py_2());
+    pub(super) fn inventory(&self, ui: Ui, mut refresh: Option<Button>, filter: NodeFilter, query: &str) -> Div {
+        let mut list = div().w_full().min_w_0().flex().flex_col();
+        let mut matches = 0;
+        if filter != NodeFilter::Directories {
+            for (route, row) in routes::collect(self) {
+                if !matches_node(filter, query, &route, &row) { continue; }
+                matches += 1;
+                list = list.child(node_entry(ui, route, row));
+            }
         }
-        for (route, row) in nodes {
-            list = list.child(node_entry(ui, route, row));
-        }
-        if let Some(directory) = self.directory {
-            let heading = div()
-                .min_w_0()
-                .mt_3()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_role(TextRole::Subtitle)
-                        .child("Node directories"),
-                )
-                .children(refresh);
-            list = list.child(heading);
+        if matches!(filter, NodeFilter::All | NodeFilter::Directories)
+            && let Some(directory) = self.directory
+        {
             let now = unix_time_ms();
+            let mut heading = true;
             for source in &directory.sources {
+                let state = directory_state(source, now);
+                if !matches_query(query, || format!("directory {} {state}", source.url)) { continue; }
+                matches += 1;
+                if heading {
+                    list = list.child(div().mt_3().flex().flex_wrap().items_center().justify_between()
+                        .child(div().text_role(TextRole::Subtitle).child("Node directories"))
+                        .children(refresh.take()));
+                    heading = false;
+                }
                 let url = &source.url;
                 let location = &url[url::Position::BeforeHost..url::Position::AfterPath];
                 let title = location.trim_end_matches('/');
                 let header = label(
                     title,
-                    ui.caption(directory_state(source, now))
+                    ui.caption(state)
                         .when(source.error.is_some() && !source.fetching, |s| {
                             s.text_color(rgb(ui.colors.warning))
                         }),
@@ -53,12 +52,46 @@ impl NetworkOverview<'_> {
                     details: vec![field(ui, 0, "Directory URL".into(), url.to_string())],
                 });
             }
-            if directory.sources.is_empty() {
-                list = list.child(ui.caption("No active node directories.").py_2());
-            }
+        }
+        if matches == 0 {
+            let message = if self.peers.is_none() && self.directory.is_none() && self.relays.is_none()
+                && self.turn_probes.is_none() && self.configured_turn.is_none() {
+                "Live node data unavailable."
+            } else if !query.is_empty() || filter != NodeFilter::All {
+                "No matching nodes or directories."
+            } else {
+                "No nodes or directories."
+            };
+            list = list.child(ui.caption(message).py_2());
         }
         list
     }
+}
+
+fn matches_query(query: &str, text: impl FnOnce() -> String) -> bool {
+    if query.is_empty() { return true; }
+    let text = text().to_lowercase();
+    query.split_whitespace().all(|term| text.contains(term))
+}
+
+fn matches_node(filter: NodeFilter, query: &str, route: &Route, row: &routes::Row<'_>) -> bool {
+    let kind = match route {
+        Route::Direct(..) | Route::Other(PathKind::Direct, _) => NodeFilter::Direct,
+        Route::Relay(_) | Route::Other(PathKind::Relay, _) => NodeFilter::Relay,
+        Route::Turn(_) | Route::Other(PathKind::Turn, _) => NodeFilter::Turn,
+        Route::Other(..) => NodeFilter::All,
+    };
+    (filter == NodeFilter::All || filter == kind) && matches_query(query, || {
+        let mut fields = vec![route.summary()];
+        fields.extend(route.fields().into_iter().map(|(_, value)| value));
+        if let Some(probe) = &row.probe { fields.push(probe.state.to_owned()); }
+        for path in &row.peers {
+            let state = if matches!(route, Route::Other(PathKind::Selecting, _)) { "Pending" }
+                else if path.selected { "In use" } else { "Standby" };
+            fields.push(format!("{} {} {state} {}", path.device, path.protocol, path.allocation.unwrap_or_default()));
+        }
+        fields.join(" ")
+    })
 }
 
 fn node_entry(ui: Ui, route: Route, row: routes::Row<'_>) -> InventoryEntry {
@@ -281,5 +314,24 @@ impl RenderOnce for InventoryEntry {
                     .children(self.details),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NodeFilter, Route, matches_node, matches_query, routes};
+
+    #[test]
+    fn type_and_search_terms_match_the_same_row() {
+        let row = routes::Row { peers: vec![routes::Use {
+            device: "Z Flip3".into(), allocation: Some("192.0.2.9:4500"),
+            protocol: "Shared connection", selected: false, rtt: Some(40),
+        }], ..Default::default() };
+        let route = Route::Turn("turn:Example.org:3478?transport=udp".parse().unwrap());
+        assert!(matches_node(NodeFilter::Turn, "flip3 udp 3478 standby", &route, &row));
+        assert!(matches_node(NodeFilter::All, "192.0.2.9", &route, &row));
+        assert!(!matches_node(NodeFilter::Relay, "", &route, &row));
+        assert!(!matches_node(NodeFilter::All, "flip3 tls", &route, &row));
+        assert!(matches_query("example refresh", || "https://Example.org/list Refresh due".into()));
     }
 }

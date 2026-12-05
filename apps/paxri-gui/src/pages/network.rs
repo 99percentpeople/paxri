@@ -48,7 +48,8 @@ impl Dashboard {
         self.network_page.render(
             data,
             notice,
-            self.network_tab_motion.progress(window, cx).unwrap_or(0.),
+            self.network_page.render_position(window, cx),
+            &self.network_search,
             width,
             ui,
             cx,
@@ -58,7 +59,6 @@ impl Dashboard {
                         v.send(Command::RefreshNodeDirectories, cx);
                     } else {
                         v.network_page.apply(action);
-                        v.network_tab_motion.set_open(v.network_page.logs, cx);
                         cx.notify();
                     }
                 });

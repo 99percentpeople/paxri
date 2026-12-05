@@ -2,7 +2,7 @@
 mod inventory;
 mod page;
 mod routes;
-pub use page::{LogFilter, NetworkAction, NetworkPage};
+pub use page::{LogFilter, NetworkAction, NetworkPage, NetworkTab, NodeFilter};
 use paxri_config::{
     Url,
     nodes::{DirectoryStatus, SourceStatus},

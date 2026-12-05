@@ -1,22 +1,56 @@
 use super::NetworkOverview;
-use crate::components::{ButtonVariant, ScrollArea, Ui};
+use crate::components::{ButtonVariant, ScrollArea, Select, Ui, input::Input};
 mod connections;
 mod journal;
 
 use gpui::{prelude::*, *};
 use paxri_core::network_log::{CAPACITY, ConnectionKey, EventKind, Level, NetworkEvent};
-use std::{cell::Cell, collections::VecDeque, rc::Rc};
+use std::{cell::Cell, collections::VecDeque, rc::Rc, time::{Duration, Instant}};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetworkTab {
+    #[default]
+    Connections,
+    Nodes,
+    Logs,
+}
+
+impl NetworkTab {
+    pub const ALL: [Self; 3] = [Self::Connections, Self::Nodes, Self::Logs];
+
+    pub fn position(self) -> f32 {
+        self as u8 as f32
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Connections => "Connections",
+            Self::Nodes => "Nodes",
+            Self::Logs => "Logs",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum NodeFilter {
+    #[default]
+    All,
+    Direct,
+    Turn,
+    Relay,
+    Directories,
+}
 
 #[derive(Clone)]
 pub enum NetworkAction {
-    Tab(bool),
+    Tab(NetworkTab),
     Logs(ConnectionKey),
     AllConnections,
     Device(Option<String>),
     Filter(LogFilter),
     Raw,
     Latest,
-    Inventory,
+    NodeFilter(NodeFilter),
     Refresh,
     Expand { peer: String, link: String },
     Collapse,
@@ -40,11 +74,14 @@ struct ExpandedConnection {
 pub struct NetworkPage {
     connections_scroll: ScrollHandle,
     reveal_peer: Cell<bool>,
-    pub logs: bool,
+    pub tab: NetworkTab,
+    motion: Option<(Instant, f32, Duration)>,
     scope: Option<ConnectionKey>,
     device: Option<String>,
     expanded: Option<ExpandedConnection>,
-    inventory: bool,
+    node_filter: NodeFilter,
+    query: String,
+    nodes_scroll: ScrollHandle,
     filter: LogFilter,
     raw: bool,
     entries: VecDeque<NetworkEvent>,
@@ -52,8 +89,53 @@ pub struct NetworkPage {
 }
 
 impl NetworkPage {
+    pub fn search_input<T: 'static>(page: fn(&mut T) -> &mut Self, cx: &mut Context<T>) -> Entity<Input> {
+        let input = Input::search("Filter nodes", cx);
+        cx.observe(&input, move |owner, field, cx| {
+            let query = field.read(cx).text().trim().to_lowercase();
+            let page = page(owner);
+            if page.query != query {
+                page.query = query;
+                page.nodes_scroll.set_offset(Point::default());
+                cx.notify();
+            }
+        }).detach();
+        input
+    }
+
+    pub fn position(&self, reduced: bool) -> f32 {
+        let target = self.tab.position();
+        let Some((start, from, duration)) = self.motion else { return target };
+        if reduced { return target; }
+        let remaining = (1. - start.elapsed().div_duration_f32(duration)).clamp(0., 1.);
+        target + (from - target) * remaining.powi(3)
+    }
+
+    pub fn render_position(&self, window: &Window, cx: &App) -> f32 {
+        let position = self.position(cx.reduce_motion());
+        if position != self.tab.position() { window.request_animation_frame(); }
+        position
+    }
+
+    pub fn finish_motion(&mut self) {
+        self.motion = None;
+    }
+
+    pub fn settle(&mut self, tab: NetworkTab, from: f32, duration: Duration) {
+        self.tab = tab;
+        self.motion = ((from - tab.position()).abs() > 1e-4 && !duration.is_zero())
+            .then(|| (Instant::now(), from, duration));
+    }
+
+    fn select_tab(&mut self, tab: NetworkTab) {
+        if self.tab != tab {
+            self.settle(tab, self.position(false), Duration::from_millis(240));
+        }
+    }
+
     pub fn open_peer(&mut self, peer: String) {
-        self.logs = false;
+        self.tab = NetworkTab::Connections;
+        self.finish_motion();
         self.expanded = Some(ExpandedConnection {
             peer: peer.clone(),
             link: None,
@@ -66,17 +148,17 @@ impl NetworkPage {
     fn expanded_peer(&self) -> Option<&str> {
         self.expanded
             .as_ref()
-            .filter(|_| !self.logs)
+            .filter(|_| self.tab == NetworkTab::Connections)
             .map(|e| e.peer.as_str())
     }
 
     pub fn apply(&mut self, action: NetworkAction) {
         match action {
-            NetworkAction::Tab(logs) => self.logs = logs,
+            NetworkAction::Tab(tab) => self.select_tab(tab),
             NetworkAction::Logs(key) => {
                 self.device = Some(key.peer.clone());
                 self.scope = Some(key);
-                self.logs = true;
+                self.select_tab(NetworkTab::Logs);
                 self.filter = LogFilter::All;
                 self.journal_scroll.scroll_to_bottom();
             }
@@ -87,7 +169,10 @@ impl NetworkPage {
             }
             NetworkAction::Raw => self.raw = !self.raw,
             NetworkAction::Filter(filter) => self.filter = filter,
-            NetworkAction::Inventory => self.inventory = !self.inventory,
+            NetworkAction::NodeFilter(filter) => {
+                self.node_filter = filter;
+                self.nodes_scroll.set_offset(Point::default());
+            }
             NetworkAction::Expand { peer, link } => {
                 self.expanded = Some(ExpandedConnection {
                     peer,
@@ -149,6 +234,7 @@ impl NetworkPage {
         data: NetworkOverview<'_>,
         log_notice: Option<&str>,
         progress: f32,
+        search: &Entity<Input>,
         width: Pixels,
         ui: Ui,
         cx: &App,
@@ -164,7 +250,7 @@ impl NetworkPage {
             action: Rc::new(action),
             compact: width <= px(480.),
         };
-        let progress = progress.clamp(0., 1.);
+        let progress = progress.clamp(0., NetworkTab::Logs.position());
         let header = div()
             .flex_none()
             .px_3()
@@ -182,23 +268,19 @@ impl NetworkPage {
                 .flex_col()
                 .bg(rgb(ui.colors.canvas.background))
         };
-        if progress < 1. {
-            pages = pages.child(
-                sheet(-progress).child(
-                    ScrollArea::new(
-                        "network-status-connections",
-                        self.connections(&data, log_notice, &controls),
-                    )
-                    .with_handle(self.connections_scroll.clone()),
-                ),
-            );
-        }
-        if progress > 0. {
-            pages = pages.child(sheet(1. - progress).child(self.log_view(
-                data.peers.as_deref().unwrap_or_default(),
-                log_notice,
-                &controls,
-            )));
+        for tab in NetworkTab::ALL {
+            let offset = tab.position() - progress;
+            if offset.abs() >= 1. { continue; }
+            let content = match tab {
+                NetworkTab::Connections => ScrollArea::new(
+                    "network-status-connections", self.connections(&data, log_notice, &controls),
+                ).with_handle(self.connections_scroll.clone()).into_any_element(),
+                NetworkTab::Nodes => self.nodes(&data, search, &controls).into_any_element(),
+                NetworkTab::Logs => self.log_view(
+                    data.peers.as_deref().unwrap_or_default(), log_notice, &controls,
+                ).into_any_element(),
+            };
+            pages = pages.child(sheet(offset).child(content));
         }
         div()
             .size_full()
@@ -208,16 +290,40 @@ impl NetworkPage {
             .child(ui.separator())
             .child(pages)
     }
+    fn nodes(&self, data: &NetworkOverview<'_>, search: &Entity<Input>, controls: &Controls) -> Div {
+        let action = controls.action.clone();
+        let filter = Select::new("network-node-filter", self.node_filter,
+            move |kind: &NodeFilter, w, cx| action(NetworkAction::NodeFilter(*kind), w, cx))
+            .option(NodeFilter::All, "All types")
+            .option(NodeFilter::Direct, "Direct")
+            .option(NodeFilter::Turn, "TURN")
+            .option(NodeFilter::Relay, "iroh Relay")
+            .option(NodeFilter::Directories, "Directories");
+        let refresh = data.directory.filter(|d| !d.sources.is_empty()).map(|d| {
+            controls.button("network-refresh", "Refresh directories", ButtonVariant::Ghost, NetworkAction::Refresh)
+                .disabled(d.sources.iter().any(|s| s.fetching))
+        });
+        div().size_full().flex().flex_col()
+            .child(div().px(controls.inset()).py_2().flex().items_center().gap_2()
+                .child(div().flex_1().min_w_0().child(search.clone()))
+                .child(div().w(px(140.)).flex_none().child(filter)))
+            .child(ScrollArea::new("network-status-nodes",
+                div().px(controls.inset()).pb_4().child(data.inventory(controls.ui, refresh, self.node_filter, &self.query)))
+                .with_handle(self.nodes_scroll.clone()))
+    }
+
     fn tab_strip(&self, progress: f32, controls: &Controls) -> Stateful<Div> {
         let colors = controls.ui.colors;
-        let tab = |id: &'static str, title: &'static str, logs: bool, emphasis: f32| {
+        let tab = |view: NetworkTab| {
+            let title = view.label();
+            let emphasis = (1. - (progress - view.position()).abs()).max(0.);
             let action = controls.action.clone();
             let foreground = rgb(colors.canvas.foreground);
             div()
-                .id(id)
+                .id(("network-tab", view as usize))
                 .role(Role::Tab)
                 .aria_label(title)
-                .aria_selected(self.logs == logs)
+                .aria_selected(self.tab == view)
                 .focusable()
                 .tab_stop(true)
                 .cursor_pointer()
@@ -232,17 +338,19 @@ impl NetworkPage {
                 .text_color(rgb(colors.muted_foreground).blend(foreground.opacity(emphasis)))
                 .hover(move |tab| tab.text_color(foreground))
                 .focus_visible(move |tab| tab.border_color(rgb(colors.ring)))
-                .on_click(move |_, w, cx| action(NetworkAction::Tab(logs), w, cx))
+                .on_click(move |_, w, cx| action(NetworkAction::Tab(view), w, cx))
                 .child(title)
         };
         let underline = Rc::new(Cell::new(None));
         let measured = underline.clone();
         div()
             .on_children_prepainted(move |tabs, _, _| {
-                if let [first, second, ..] = tabs.as_slice() {
+                let index = (progress.floor() as usize).min(NetworkTab::ALL.len() - 2);
+                let fraction = progress - index as f32;
+                if let Some([first, second]) = tabs.get(index..index + 2) {
                     let inset = crate::theme::SPACE_3;
-                    let left = first.left() + (second.left() - first.left()) * progress + inset;
-                    let right = first.right() + (second.right() - first.right()) * progress - inset;
+                    let left = first.left() + (second.left() - first.left()) * fraction + inset;
+                    let right = first.right() + (second.right() - first.right()) * fraction - inset;
                     measured.set(Some((left, right)));
                 }
             })
@@ -252,13 +360,7 @@ impl NetworkPage {
             .relative()
             .w_full()
             .flex()
-            .child(tab(
-                "network-connections",
-                "Connections",
-                false,
-                1. - progress,
-            ))
-            .child(tab("network-logs", "Logs", true, progress))
+            .children(NetworkTab::ALL.into_iter().map(tab))
             .child(
                 canvas(
                     |_, _, _| (),
@@ -318,7 +420,7 @@ fn time(ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{LogFilter, NetworkAction, NetworkPage};
+    use super::{LogFilter, NetworkAction, NetworkPage, NetworkTab};
     use paxri_core::network_log::{CAPACITY, ConnectionKey, EventKind, Level, NetworkEvent};
 
     fn event(seq: u64, id: u64, opened_ms: i64, kind: EventKind) -> NetworkEvent {
@@ -382,9 +484,9 @@ mod tests {
         let mut next = event(2, 8, 0, EventKind::Connection);
         next.connection.as_mut().unwrap().peer = "other".into();
         assert!(page.matches_event(&next));
-        page.apply(NetworkAction::Tab(true));
+        page.apply(NetworkAction::Tab(NetworkTab::Logs));
         assert_eq!(page.expanded_peer(), None);
-        page.apply(NetworkAction::Tab(false));
+        page.apply(NetworkAction::Tab(NetworkTab::Connections));
         assert_eq!(page.expanded_peer(), Some("other"));
     }
 
