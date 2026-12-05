@@ -269,10 +269,13 @@ impl NetworkPage {
                     format!("{}  —  {activity}", conn.protocol)
                 }),
         );
-        for path in conn.path_candidates.iter().filter(|p| !p.selected) {
+        let mut standby: Vec<_> = conn.path_candidates.iter().filter(|p| !p.selected).collect();
+        standby.sort_by_key(|p| p.rtt_ms);
+        for path in standby {
             detail = detail.child(ui.caption(format!(
-                "Standby  {}",
-                Route::from_path(path.kind, &path.address, Some(path)).summary()
+                "Standby  {}  ·  Peer RTT  {}",
+                Route::from_path(path.kind, &path.address, Some(path)).summary(),
+                latency_label(Some(path.rtt_ms))
             )));
         }
         let mut fields = route.fields();

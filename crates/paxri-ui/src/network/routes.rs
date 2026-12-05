@@ -24,6 +24,20 @@ pub(super) struct Row<'a> {
     pub peers: Vec<Use<'a>>,
 }
 
+impl Row<'_> {
+    pub(super) fn latency(&self, route: &Route) -> Option<(&'static str, Option<u64>)> {
+        if matches!(route, Route::Direct(..)) {
+            // Several connections can share this address. Prefer a measured path in use.
+            let best = self.peers.iter()
+                .filter_map(|p| p.rtt.map(|ms| (!p.selected, ms)))
+                .min();
+            Some(("Peer RTT", best.map(|(_, ms)| ms)))
+        } else {
+            self.probe.as_ref().map(|probe| ("Node RTT", probe.rtt))
+        }
+    }
+}
+
 pub(super) struct Use<'a> {
     pub device: String,
     pub allocation: Option<&'a str>,
@@ -122,15 +136,11 @@ pub(super) fn collect<'a>(overview: &NetworkOverview<'a>) -> Vec<(Route, Row<'a>
             (!a.selected, &a.device, a.protocol).cmp(&(!b.selected, &b.device, b.protocol))
         });
     }
-    // Stable order while latency readings change.
-    rows.sort_by_key(|(_, row)| {
-        if row.peers.iter().any(|p| p.selected) {
-            0
-        } else if row.peers.is_empty() {
-            2
-        } else {
-            1
-        }
+    rows.sort_by_cached_key(|(route, row)| {
+        let in_use = row.peers.iter().any(|p| p.selected);
+        let active_direct = in_use && matches!(route, Route::Direct(..));
+        let rtt = row.latency(route).and_then(|(_, ms)| ms);
+        (!active_direct, rtt.is_none(), rtt, !in_use, row.peers.is_empty())
     });
     rows
 }
@@ -193,17 +203,20 @@ mod tests {
             });
             assert_eq!(rows.len(), 2);
             assert!(rows[0].1.peers.iter().any(|p| p.selected));
+            assert_eq!(matches!(rows[0].0, Route::Direct(..)), direct_selected);
             let (key, direct_row) = rows
                 .iter()
                 .find(|(k, _)| matches!(k, Route::Direct(..)))
                 .unwrap();
             assert!(key.fields().contains(&("Local route".into(), "System".into())));
             assert_eq!(direct_row.peers[0].selected, direct_selected);
-            let (_, relay_row) = rows
+            assert_eq!(direct_row.latency(key), Some(("Peer RTT", Some(8))));
+            let (key, relay_row) = rows
                 .iter()
                 .find(|(k, _)| matches!(k, Route::Relay(_)))
                 .unwrap();
             assert_eq!(relay_row.probe.as_ref().unwrap().rtt, Some(3));
+            assert_eq!(relay_row.latency(key), Some(("Node RTT", Some(3))));
             assert_eq!(relay_row.peers.len(), 3);
             assert!(
                 relay_row
@@ -219,6 +232,37 @@ mod tests {
                 if direct_selected { 2 } else { 3 }
             );
         }
+    }
+
+    #[test]
+    fn node_rtt_orders_turn_and_native_relays_across_standby_and_unused_nodes() {
+        use paxri_core::connection::TurnProbe;
+        let relays = [("busy", Some(90)), ("slow", Some(50)), ("fast", Some(10)), ("unknown", None)]
+            .map(|(host, rtt_ms)| RelayNodeStatus {
+                url: format!("https://{host}.test/").parse().unwrap(),
+                rtt_ms, checked_at_ms: Some(1), connected: true, routes: None,
+            });
+        let turn = NodeList::Turn.parse("turn:t.test:3478").unwrap();
+        let probes = [(turn.clone(), TurnProbe {
+            rtt_ms: Some(20), checked_at_ms: Some(1), routes: None,
+        })].into();
+        let mut conn = connection("Shared connection", "relay", relays[0].url.as_str());
+        conn.path_candidates = serde_json::from_value(json!([
+            {"kind":"relay","address":relays[0].url,"selected":true,"rtt_ms":200},
+            {"kind":"relay","address":relays[1].url,"selected":false,"rtt_ms":100}
+        ])).unwrap();
+        let rows = collect(&NetworkOverview {
+            peers: Some(vec![NetworkPeer {
+                platform: paxri_config::DevicePlatform::Unknown, name: "Desk", key: "desk",
+                connections: std::slice::from_ref(&conn),
+            }]),
+            relays: Some(&relays),
+            turn_probes: Some(&probes),
+            ..Default::default()
+        });
+        let relay = |i: usize| Route::Relay(relays[i].url.clone());
+        assert_eq!(rows.into_iter().map(|(route, _)| route).collect::<Vec<_>>(),
+            [relay(2), Route::Turn(turn), relay(1), relay(0), relay(3)]);
     }
 
     #[test]

@@ -73,22 +73,17 @@ fn node_entry(ui: Ui, route: Route, row: routes::Row<'_>) -> InventoryEntry {
     }
     let mut fields = route.fields();
     let mut details = Vec::new();
-    let mut metric = None;
+    let metric = row.latency(&route).map(|(label, ms)| {
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_end()
+            .child(div().text_role(TextRole::Label).child(latency_label(ms)))
+            .child(ui.caption(label))
+    });
     if let Some(probe) = row.probe {
         meta = meta.child(ui.caption(probe.state));
-        metric = Some(
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .items_end()
-                .child(
-                    div()
-                        .text_role(TextRole::Label)
-                        .child(latency_label(probe.rtt)),
-                )
-                .child(ui.caption("Node RTT")),
-        );
         if let Some(rtts) = probe.routes {
             for (name, egress, ms) in [
                 ("System", EgressRoute::System, rtts.system_ms),
