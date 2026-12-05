@@ -27,14 +27,17 @@ impl Dashboard {
         if settings {
             return vec![self.settings_editor.search.clone()];
         }
+        let mut searches = Vec::new();
+        if self.devices_pane == Some(DevicesPane::Network) {
+            searches.extend(self.network_search.active(self.network_page.tab).cloned());
+        }
         let Some(status) = self
             .status
             .as_ref()
             .filter(|_| self.gateway_transition().is_none())
         else {
-            return Vec::new();
+            return searches;
         };
-        let mut searches = Vec::new();
         match self.devices_pane {
             Some(DevicesPane::Sessions) => searches.push(self.session_filters.search.clone()),
             Some(DevicesPane::Forwards) => searches.push(self.forward_filters.search.clone()),

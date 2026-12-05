@@ -1,11 +1,11 @@
 use super::NetworkOverview;
-use crate::components::{ButtonVariant, ScrollArea, Select, Ui, input::Input};
+use crate::components::{ButtonVariant, FilterToolbar, ScrollArea, Select, Ui, input::Input};
 mod connections;
 mod journal;
 
 use gpui::{prelude::*, *};
 use paxri_core::network_log::{CAPACITY, ConnectionKey, EventKind, Level, NetworkEvent};
-use std::{cell::Cell, collections::VecDeque, rc::Rc, time::{Duration, Instant}};
+use std::{cell::{Cell, RefCell}, collections::VecDeque, rc::Rc, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NetworkTab {
@@ -48,7 +48,8 @@ pub enum NetworkAction {
     AllConnections,
     Device(Option<String>),
     Filter(LogFilter),
-    Raw,
+    Raw(bool),
+    ClearLogFilters,
     Latest,
     NodeFilter(NodeFilter),
     Refresh,
@@ -80,29 +81,54 @@ pub struct NetworkPage {
     device: Option<String>,
     expanded: Option<ExpandedConnection>,
     node_filter: NodeFilter,
-    query: String,
+    node_query: String,
+    log_query: String,
     nodes_scroll: ScrollHandle,
     filter: LogFilter,
     raw: bool,
     entries: VecDeque<NetworkEvent>,
     journal_scroll: ScrollHandle,
+    journal_rows: RefCell<Vec<u64>>,
+}
+
+pub struct NetworkSearch {
+    pub nodes: Entity<Input>,
+    pub logs: Entity<Input>,
+}
+
+impl NetworkSearch {
+    pub fn new<T: 'static>(page: fn(&mut T) -> &mut NetworkPage, cx: &mut Context<T>) -> Self {
+        let mut search = |label, logs| {
+            let input = Input::search(label, cx);
+            cx.observe(&input, move |owner, field, cx| {
+                let page = page(owner);
+                let (query, scroll) = if logs {
+                    (&mut page.log_query, &page.journal_scroll)
+                } else {
+                    (&mut page.node_query, &page.nodes_scroll)
+                };
+                let value = field.read(cx).text().trim().to_lowercase();
+                if *query != value {
+                    *query = value;
+                    scroll.set_offset(Point::default());
+                    cx.notify();
+                }
+            }).detach();
+            input
+        };
+        Self { nodes: search("Search nodes…", false), logs: search("Search logs…", true) }
+    }
+
+    pub fn active(&self, tab: NetworkTab) -> Option<&Entity<Input>> {
+        match tab {
+            NetworkTab::Nodes => Some(&self.nodes),
+            NetworkTab::Logs => Some(&self.logs),
+            NetworkTab::Connections => None,
+        }
+    }
 }
 
 impl NetworkPage {
-    pub fn search_input<T: 'static>(page: fn(&mut T) -> &mut Self, cx: &mut Context<T>) -> Entity<Input> {
-        let input = Input::search("Filter nodes", cx);
-        cx.observe(&input, move |owner, field, cx| {
-            let query = field.read(cx).text().trim().to_lowercase();
-            let page = page(owner);
-            if page.query != query {
-                page.query = query;
-                page.nodes_scroll.set_offset(Point::default());
-                cx.notify();
-            }
-        }).detach();
-        input
-    }
-
     pub fn position(&self, reduced: bool) -> f32 {
         let target = self.tab.position();
         let Some((start, from, duration)) = self.motion else { return target };
@@ -160,15 +186,28 @@ impl NetworkPage {
                 self.scope = Some(key);
                 self.select_tab(NetworkTab::Logs);
                 self.filter = LogFilter::All;
-                self.journal_scroll.scroll_to_bottom();
+                self.journal_scroll.set_offset(Point::default());
             }
-            NetworkAction::AllConnections => self.scope = None,
+            NetworkAction::AllConnections => {
+                self.scope = None;
+                self.journal_scroll.set_offset(Point::default());
+            }
             NetworkAction::Device(device) => {
                 self.device = device;
                 self.scope = None;
+                self.journal_scroll.set_offset(Point::default());
             }
-            NetworkAction::Raw => self.raw = !self.raw,
-            NetworkAction::Filter(filter) => self.filter = filter,
+            NetworkAction::ClearLogFilters => {
+                self.scope = None;
+                self.device = None;
+                self.filter = LogFilter::All;
+                self.journal_scroll.set_offset(Point::default());
+            }
+            NetworkAction::Raw(raw) => self.raw = raw,
+            NetworkAction::Filter(filter) => {
+                self.filter = filter;
+                self.journal_scroll.set_offset(Point::default());
+            }
             NetworkAction::NodeFilter(filter) => {
                 self.node_filter = filter;
                 self.nodes_scroll.set_offset(Point::default());
@@ -184,21 +223,21 @@ impl NetworkPage {
                 self.expanded = None;
                 self.reveal_peer.set(false);
             }
-            NetworkAction::Latest => self.journal_scroll.scroll_to_bottom(),
+            NetworkAction::Latest => self.journal_scroll.set_offset(Point::default()),
             NetworkAction::Refresh => {}
         }
     }
 
-    fn at_bottom(&self) -> bool {
-        self.journal_scroll.max_offset().y + self.journal_scroll.offset().y <= px(2.)
+    fn at_latest(&self) -> bool {
+        self.journal_scroll.offset().y >= px(-2.)
     }
 
     pub fn receive(&mut self, rows: impl IntoIterator<Item = NetworkEvent>, reset: bool) {
-        let follow = self.at_bottom();
         if reset {
             self.entries.clear();
+            self.journal_rows.get_mut().clear();
+            self.journal_scroll.set_offset(Point::default());
         }
-        let mut changed = reset;
         for row in rows {
             if self.entries.back().is_some_and(|last| last.seq >= row.seq) {
                 continue;
@@ -207,10 +246,6 @@ impl NetworkPage {
                 self.entries.pop_front();
             }
             self.entries.push_back(row);
-            changed = true;
-        }
-        if changed && follow {
-            self.journal_scroll.scroll_to_bottom();
         }
     }
 
@@ -234,12 +269,13 @@ impl NetworkPage {
         data: NetworkOverview<'_>,
         log_notice: Option<&str>,
         progress: f32,
-        search: &Entity<Input>,
+        search: &NetworkSearch,
         width: Pixels,
         ui: Ui,
         cx: &App,
         action: impl Fn(NetworkAction, &mut Window, &mut App) + 'static,
     ) -> Div {
+        let log_search = search.logs.clone();
         let controls = Controls {
             ui,
             mono: cx
@@ -247,7 +283,12 @@ impl NetworkPage {
                 .default
                 .font
                 .clone(),
-            action: Rc::new(action),
+            action: Rc::new(move |event, w, cx| {
+                if matches!(event, NetworkAction::Logs(_)) {
+                    log_search.update(cx, |field, cx| field.set_text("", cx));
+                }
+                action(event, w, cx);
+            }),
             compact: width <= px(480.),
         };
         let progress = progress.clamp(0., NetworkTab::Logs.position());
@@ -275,9 +316,9 @@ impl NetworkPage {
                 NetworkTab::Connections => ScrollArea::new(
                     "network-status-connections", self.connections(&data, log_notice, &controls),
                 ).with_handle(self.connections_scroll.clone()).into_any_element(),
-                NetworkTab::Nodes => self.nodes(&data, search, &controls).into_any_element(),
+                NetworkTab::Nodes => self.nodes(&data, &search.nodes, &controls).into_any_element(),
                 NetworkTab::Logs => self.log_view(
-                    data.peers.as_deref().unwrap_or_default(), log_notice, &controls,
+                    data.peers.as_deref().unwrap_or_default(), log_notice, &search.logs, &controls,
                 ).into_any_element(),
             };
             pages = pages.child(sheet(offset).child(content));
@@ -303,12 +344,16 @@ impl NetworkPage {
             controls.button("network-refresh", "Refresh directories", ButtonVariant::Ghost, NetworkAction::Refresh)
                 .disabled(d.sources.iter().any(|s| s.fetching))
         });
+        let (list, shown, total) = data.inventory(controls.ui, refresh, self.node_filter, &self.node_query);
+        let clear = controls.action.clone();
+        let toolbar = FilterToolbar::new("network-node-filters", "Node filters", search,
+            usize::from(self.node_filter != NodeFilter::All))
+            .group("Type", filter)
+            .clear(move |w, cx| clear(NetworkAction::NodeFilter(NodeFilter::All), w, cx))
+            .results(shown, total);
         div().size_full().flex().flex_col()
-            .child(div().px(controls.inset()).py_2().flex().items_center().gap_2()
-                .child(div().flex_1().min_w_0().child(search.clone()))
-                .child(div().w(px(140.)).flex_none().child(filter)))
-            .child(ScrollArea::new("network-status-nodes",
-                div().px(controls.inset()).pb_4().child(data.inventory(controls.ui, refresh, self.node_filter, &self.query)))
+            .child(div().px(controls.inset()).py_2().child(toolbar))
+            .child(ScrollArea::new("network-status-nodes", div().px(controls.inset()).pb_4().child(list))
                 .with_handle(self.nodes_scroll.clone()))
     }
 
@@ -488,6 +533,33 @@ mod tests {
         assert_eq!(page.expanded_peer(), None);
         page.apply(NetworkAction::Tab(NetworkTab::Connections));
         assert_eq!(page.expanded_peer(), Some("other"));
+    }
+
+    #[test]
+    fn log_search_combines_with_filters_in_newest_first_order() {
+        use std::collections::BTreeMap;
+        let names = BTreeMap::from([("peer", "Z Flip3".to_owned())]);
+        let mut page = NetworkPage::default();
+        let mut warning = event(2, 12, 0, EventKind::Turn);
+        warning.level = Level::Warn;
+        warning.message = "Validation failed".into();
+        let mut local = event(3, 0, 0, EventKind::Directory);
+        local.connection = None;
+        page.receive([event(1, 7, 0, EventKind::Route), warning, local], false);
+        let ids = |page: &NetworkPage| page.visible_events(&names).map(|(row, _)| row.seq).collect::<Vec<_>>();
+        assert_eq!(ids(&page), [3, 2, 1]);
+        page.log_query = "flip3   failed #12 turn".into();
+        page.apply(NetworkAction::Device(Some("peer".into())));
+        page.apply(NetworkAction::Filter(LogFilter::Warnings));
+        assert_eq!(ids(&page), [2]);
+        page.apply(NetworkAction::Filter(LogFilter::Routes));
+        assert!(ids(&page).is_empty());
+        page.apply(NetworkAction::Raw(true));
+        page.apply(NetworkAction::ClearLogFilters);
+        assert_eq!(ids(&page), [2]);
+        assert!(page.raw);
+        page.log_query = "local directory".into();
+        assert_eq!(ids(&page), [3]);
     }
 
     #[test]

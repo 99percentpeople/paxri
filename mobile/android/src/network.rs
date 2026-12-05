@@ -1,7 +1,14 @@
 use super::*;
-use paxri_ui::network::{NetworkAction, NetworkOverview, NetworkPeer, NetworkTab};
+use paxri_ui::network::{NetworkAction, NetworkOverview, NetworkPeer};
 
 impl Mobile {
+    pub(super) fn editing_hidden_network_search(&self) -> bool {
+        self.editing_input.as_ref().is_some_and(|input| {
+            (input == &self.network_search.nodes || input == &self.network_search.logs)
+                && Some(input) != self.network_search.active(self.network_page.tab)
+        })
+    }
+
     pub(super) fn network_status(&mut self, ui: Ui, window: &Window, cx: &Context<Self>) -> Div {
         let progress = self.network_drag.as_ref().map_or_else(
             || self.network_page.render_position(window, cx),
@@ -46,7 +53,7 @@ impl Mobile {
                         }
                     } else {
                         v.network_page.apply(action);
-                        if v.network_page.tab != NetworkTab::Nodes && v.editing_input.as_ref() == Some(&v.network_search) {
+                        if v.editing_hidden_network_search() {
                             v.dismiss_keyboard(Some(window), cx);
                         }
                         cx.notify();

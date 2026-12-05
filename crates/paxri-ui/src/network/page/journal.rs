@@ -1,18 +1,19 @@
 use super::{Controls, LogFilter, NetworkAction, NetworkPage, time};
 use crate::{
-    components::{ButtonVariant, Icon, ScrollArea, Select},
-    network::NetworkPeer,
+    components::{ButtonVariant, FilterToolbar, ScrollArea, Select, input::Input},
+    network::{NetworkPeer, matches_query},
     theme::{TextRole, TypographyExt},
 };
 use gpui::{prelude::*, *};
 use paxri_core::network_log::{Level, NetworkEvent};
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap};
 
 impl NetworkPage {
     pub(super) fn log_view(
         &self,
         peers: &[NetworkPeer<'_>],
         notice: Option<&str>,
+        search: &Entity<Input>,
         controls: &Controls,
     ) -> Div {
         let ui = controls.ui;
@@ -51,75 +52,25 @@ impl NetworkPage {
         .option(LogFilter::All, "All events")
         .option(LogFilter::Warnings, "Warnings")
         .option(LogFilter::Routes, "Route selections");
-        let field = |label: &'static str, width: f32, select: AnyElement| {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .min_w_0()
-                .child(div().flex_none().text_role(TextRole::Label).child(label))
-                .child(div().min_w_0().w(px(width)).child(select))
-        };
-        let toggle = controls.action.clone();
-        let checkbox = div()
-            .id("network-log-raw")
-            .role(Role::CheckBox)
-            .aria_label("Raw output")
-            .aria_toggled(self.raw.into())
-            .focusable()
-            .tab_stop(true)
-            .cursor_pointer()
-            .flex_none()
-            .min_h(px(if controls.compact { 42. } else { 32. }))
-            .flex()
-            .items_center()
-            .gap_2()
-            .focus_visible(|s| s.bg(rgb(ui.colors.accent.background)))
-            .on_click(move |_, w, cx| toggle(NetworkAction::Raw, w, cx))
-            .child(
-                div()
-                    .size(px(16.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(ui.colors.input_border))
-                    .when(self.raw, |s| {
-                        s.bg(rgb(ui.colors.primary.background))
-                            .border_color(rgb(ui.colors.primary.background))
-                            .text_color(rgb(ui.colors.primary.foreground))
-                            .child(Icon::Check.draw(12.))
-                    }),
-            )
-            .child(div().text_role(TextRole::Label).child("Raw output"));
-        let filter_width = if controls.compact && self.filter != LogFilter::Routes {
-            112.
-        } else {
-            138.
-        };
-        let mut toolbar = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(if controls.compact { 10. } else { 18. }))
-            .gap_y_1()
-            .child(field(
-                "Device",
-                if controls.compact { 112. } else { 154. },
-                devices.into_any_element(),
-            ))
-            .child(field("Show", filter_width, filter.into_any_element()))
-            .child(checkbox);
-        if !self.at_bottom() {
-            toolbar = toolbar.child(controls.button(
-                "network-log-latest",
-                "Go to latest",
-                ButtonVariant::Ghost,
-                NetworkAction::Latest,
-            ));
-        }
+        let output_action = controls.action.clone();
+        let output = Select::new("network-log-output", self.raw,
+            move |raw: &bool, w, cx| output_action(NetworkAction::Raw(*raw), w, cx))
+            .option(false, "Formatted")
+            .option(true, "Raw output");
+        let visible: Vec<_> = self.visible_events(&names).collect();
+        let clear = controls.action.clone();
+        let filters = FilterToolbar::new("network-log-filters", "Log filters", search,
+            usize::from(self.device.is_some()) + usize::from(self.filter != LogFilter::All))
+            .group("Device", devices)
+            .group("Show", filter)
+            .group("Output", output)
+            .clear(move |w, cx| clear(NetworkAction::ClearLogFilters, w, cx))
+            .results(visible.len(), self.entries.len());
+        let toolbar = div().flex().items_center().gap_2()
+            .child(div().min_w_0().flex_1().child(filters))
+            .when(!self.at_latest(), |bar| bar.child(controls.button(
+                "network-log-latest", "Go to latest", ButtonVariant::Ghost, NetworkAction::Latest,
+            )));
         let mut header = div()
             .flex_none()
             .min_w_0()
@@ -127,8 +78,7 @@ impl NetworkPage {
             .flex_col()
             .gap_2()
             .px(controls.inset())
-            .pt(px(14.))
-            .pb(px(8.))
+            .py_2()
             .child(toolbar);
         if let Some(key) = &self.scope {
             header = header.child(
@@ -160,26 +110,51 @@ impl NetworkPage {
             .min_w_0()
             .px(controls.inset())
             .pb_4();
-        let mut visible = self
-            .entries
-            .iter()
-            .filter(|e| self.matches_event(e))
-            .peekable();
-        if visible.peek().is_none() {
+        if visible.is_empty() {
             list = list.child(ui.muted("No matching log entries.").py_3());
         }
-        for row in visible {
-            let source = row
-                .connection
-                .as_ref()
-                .and_then(|c| names.get(c.peer.as_str()))
-                .map(String::as_str)
-                .unwrap_or("Local");
+        let ids = visible.iter().map(|(event, _)| event.seq).collect();
+        for (row, source) in visible {
             list = list.child(self.log_row(row, source, controls));
         }
+        list = self.anchor_log_rows(list, ids);
         div().size_full().flex().flex_col().child(header).child(
             ScrollArea::new("network-log-entries", list).with_handle(self.journal_scroll.clone()),
         )
+    }
+
+    pub(super) fn visible_events<'a>(
+        &'a self, names: &'a BTreeMap<&str, String>,
+    ) -> impl Iterator<Item = (&'a NetworkEvent, &'a str)> {
+        self.entries.iter().rev().filter(|row| self.matches_event(row)).filter_map(move |row| {
+            let key = row.connection.as_ref();
+            let source = key.and_then(|k| names.get(k.peer.as_str())).map_or("Local", String::as_str);
+            matches_query(&self.log_query, || {
+                let connection = key.map(|k| format!("{} #{}", k.peer, k.id)).unwrap_or_default();
+                format!("{} {:?} {:?} {source} {connection} {}", time(row.time_ms), row.level, row.kind, row.message)
+            }).then_some((row, source))
+        })
+    }
+
+    // Keep the first visible event at its pixel offset when new, variable-height rows arrive.
+    fn anchor_log_rows(&self, list: Div, ids: Vec<u64>) -> Div {
+        let previous = self.journal_rows.replace(ids);
+        if self.at_latest() { return list; }
+        let handle = self.journal_scroll.clone();
+        let (old_index, inset) = handle.logical_scroll_top();
+        let Some(old_id) = previous.get(old_index) else { return list; };
+        let rows = self.journal_rows.borrow();
+        let Some(last) = rows.len().checked_sub(1) else { return list; };
+        let index = rows.partition_point(|id| id > old_id).min(last);
+        if index == old_index && rows.get(index) == Some(old_id) { return list; }
+        let pending = Cell::new(true);
+        list.on_children_prepainted(move |_, window, _| {
+            if pending.replace(false) && let Some(row) = handle.bounds_for_item(index) {
+                let y = (handle.bounds().top() + inset - row.top()).clamp(-handle.max_offset().y, px(0.));
+                handle.set_offset(point(handle.offset().x, y));
+                window.request_animation_frame();
+            }
+        })
     }
 
     fn log_row(&self, row: &NetworkEvent, source: &str, controls: &Controls) -> Div {

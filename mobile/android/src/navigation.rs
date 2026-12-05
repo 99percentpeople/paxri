@@ -1135,7 +1135,7 @@ impl Mobile {
                                 let was_open = this.drawer.open;
                                 let handled = if let Some(swipe) = this.network_drag.take() {
                                     swipe.finish(x, cancelled, &mut this.network_page, &mut this.drawer, Instant::now());
-                                    if this.network_page.tab != NetworkTab::Nodes && this.editing_input.as_ref() == Some(&this.network_search) {
+                                    if this.editing_hidden_network_search() {
                                         this.dismiss_keyboard(Some(window), cx);
                                     }
                                     true

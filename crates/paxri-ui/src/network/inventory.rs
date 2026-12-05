@@ -1,4 +1,4 @@
-use super::{NetworkOverview, NodeFilter, directory_state, routes};
+use super::{NetworkOverview, NodeFilter, directory_state, matches_query, routes};
 use crate::{
     components::{Button, Icon, Ui},
     connections::{
@@ -11,11 +11,13 @@ use gpui::{prelude::*, *};
 use paxri_core::connection::{EgressRoute, PathKind, unix_time_ms};
 
 impl NetworkOverview<'_> {
-    pub(super) fn inventory(&self, ui: Ui, mut refresh: Option<Button>, filter: NodeFilter, query: &str) -> Div {
+    pub(super) fn inventory(&self, ui: Ui, mut refresh: Option<Button>, filter: NodeFilter, query: &str) -> (Div, usize, usize) {
         let mut list = div().w_full().min_w_0().flex().flex_col();
         let mut matches = 0;
+        let routes = routes::collect(self);
+        let total = routes.len() + self.directory.map_or(0, |d| d.sources.len());
         if filter != NodeFilter::Directories {
-            for (route, row) in routes::collect(self) {
+            for (route, row) in routes {
                 if !matches_node(filter, query, &route, &row) { continue; }
                 matches += 1;
                 list = list.child(node_entry(ui, route, row));
@@ -64,14 +66,8 @@ impl NetworkOverview<'_> {
             };
             list = list.child(ui.caption(message).py_2());
         }
-        list
+        (list, matches, total)
     }
-}
-
-fn matches_query(query: &str, text: impl FnOnce() -> String) -> bool {
-    if query.is_empty() { return true; }
-    let text = text().to_lowercase();
-    query.split_whitespace().all(|term| text.contains(term))
 }
 
 fn matches_node(filter: NodeFilter, query: &str, route: &Route, row: &routes::Row<'_>) -> bool {

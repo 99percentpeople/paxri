@@ -2,7 +2,7 @@
 mod inventory;
 mod page;
 mod routes;
-pub use page::{LogFilter, NetworkAction, NetworkPage, NetworkTab, NodeFilter};
+pub use page::{LogFilter, NetworkAction, NetworkPage, NetworkSearch, NetworkTab, NodeFilter};
 use paxri_config::{
     Url,
     nodes::{DirectoryStatus, SourceStatus},
@@ -19,6 +19,12 @@ pub struct NetworkOverview<'a> {
     pub configured_turn: Option<&'a [Url]>,
     pub turn_enabled: Option<bool>,
     pub turn_probes: Option<&'a TurnProbes>,
+}
+
+fn matches_query(query: &str, text: impl FnOnce() -> String) -> bool {
+    if query.is_empty() { return true; }
+    let text = text().to_lowercase();
+    query.split_whitespace().all(|term| text.contains(term))
 }
 
 fn relay_state(node: &RelayNodeStatus) -> &'static str {

@@ -192,7 +192,7 @@ struct Mobile {
     keybar_motion: ControlMotion<u64>,
     floating_motion: ControlMotion<views::FloatingAction>,
     drawer: Drawer,
-    network_search: Entity<paxri_ui::components::input::Input>,
+    network_search: paxri_ui::network::NetworkSearch,
     network_drag: Option<navigation::NetworkDrag>,
     network_return_peer: Option<String>,
     connection_history: paxri_ui::connections::ConnectionHistory,
@@ -1439,9 +1439,10 @@ fn android_main(android: AndroidApp) {
                 let device_filters = DeviceFilters::new("Search devices…", cx);
                 let forward_filters = ForwardFilters::for_forwards(cx);
                 let session_filters = SessionFilters::new("Search sessions…", cx);
-                let network_search = paxri_ui::network::NetworkPage::search_input(|v: &mut Mobile| &mut v.network_page, cx);
+                let network_search = paxri_ui::network::NetworkSearch::new(|v: &mut Mobile| &mut v.network_page, cx);
                 let mut inputs = vec![
-                    (network_search.clone(), KeyboardType::Default),
+                    (network_search.nodes.clone(), KeyboardType::Default),
+                    (network_search.logs.clone(), KeyboardType::Default),
                     (name_input.clone(), KeyboardType::Default),
                     (node_editors.relays.read(cx).input.clone(), KeyboardType::Default),
                     (node_editors.sources.read(cx).input.clone(), KeyboardType::Default),
