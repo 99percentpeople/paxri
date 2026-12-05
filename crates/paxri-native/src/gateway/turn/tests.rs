@@ -341,9 +341,10 @@ async fn bootstrap() -> Result<(
     Ok((server, url, gate, task))
 }
 
-async fn endpoint(net: &Network, relay: RelayUrl, policy: &super::super::paths::Policy) -> Result<Endpoint> {
-    let ep = Endpoint::builder(presets::Minimal)
-        .clear_ip_transports()
+async fn endpoint(net: &Network, relay: RelayUrl, policy: &super::super::paths::Policy, direct: bool) -> Result<Endpoint> {
+    let builder = Endpoint::builder(presets::Minimal).clear_ip_transports();
+    let builder = if direct { builder.bind_addr((Ipv4Addr::LOCALHOST, 0))? } else { builder };
+    let ep = builder
         .relay_interface(net.servers.test_interface.clone().unwrap_or_default())
         .relay_mode(RelayMode::custom([relay]))
         .add_custom_transport(Arc::new(net.clone()))
@@ -352,6 +353,105 @@ async fn endpoint(net: &Network, relay: RelayUrl, policy: &super::super::paths::
         .await?;
     timeout(Duration::from_secs(6), ep.online()).await?;
     Ok(ep)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_connection_validates_turn_as_a_faster_relay_backup() -> Result<()> {
+    use crate::gateway::paths::Policy;
+    use paxri_core::connection::{RelayNodeStatus, TurnProbe, unix_time_ms};
+    let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
+    let port = socket.local_addr()?.port();
+    let turn = turn_server(socket, Ipv4Addr::LOCALHOST).await?;
+    let (relay, url, _gate, proxy) = bootstrap().await?;
+    let relays = watch::Sender::new(vec![RelayNodeStatus {
+        url: url.clone().into(), connected: true, checked_at_ms: Some(unix_time_ms()),
+        rtt_ms: Some(55), routes: None,
+    }]);
+    let bind = |user| {
+        let url = url.clone();
+        let relays = relays.subscribe();
+        async move {
+            let servers = Servers::fixture(&[port], None, None).with_fixture_login(user);
+            // TURN's two legs total 30 ms, between loopback direct and the 110 ms native relay.
+            let carrier = paxri_config::nodes::NodeList::Turn.key(&servers.selected_urls()[0]);
+            servers.probes.send_replace([(carrier, TurnProbe {
+                checked_at_ms: Some(unix_time_ms()), rtt_ms: Some(15), routes: None,
+            })].into());
+            let net = Network::new(servers);
+            let policy = Policy::new(Some(net.clone()));
+            let ep = endpoint(&net, url, &policy, true).await?;
+            policy.monitor(ep.clone(), relays, net.servers.probes.subscribe());
+            Ok::<_, anyhow::Error>((ep, net, policy))
+        }
+    };
+    let ((a, na, policy_a), (b, nb, policy_b)) =
+        tokio::try_join!(bind("device-0"), bind("device-1"))?;
+    let (pa, _rx_a, ra) = paired(&a, &b, na, policy_a)?;
+    let (pb, mut rx_b, rb) = paired(&b, &a, nb, policy_b)?;
+    for pool in [&pa, &pb] {
+        pool.local_info.send_modify(|i| {
+            i.capabilities.turn_paths = false;
+            i.capabilities.relay_rtts = true;
+        });
+    }
+    let session = pa.get(&a, b.addr()).await?;
+    let peer = pb.get(&b, a.addr()).await?;
+    for s in [&session, &peer] {
+        timeout(SETUP, async {
+            loop {
+                let status = s.status();
+                if status.path == PathKind::Direct && status.path_candidates.iter().any(|p| p.kind == PathKind::Relay) {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        }).await.context("direct primary with native relay standby")?;
+    }
+    for pool in [&pa, &pb] {
+        pool.local_info.send_modify(|i| i.capabilities.turn_paths = true);
+    }
+    for s in [&session, &peer] {
+        timeout(SETUP, async {
+            loop {
+                let status = s.status();
+                if status.path_candidates.iter().any(|p| p.kind == PathKind::Turn && !p.selected && p.rtt_ms < 110) {
+                    assert_eq!(status.path, PathKind::Direct);
+                    assert!(status.path_candidates.iter().any(|p| p.kind == PathKind::Relay && !p.selected));
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        }).await.context("validated TURN standby on direct connection")?;
+    }
+    let mut stream = session.open(StreamKind::Terminal).await?;
+    stream.write_u8(17).await?;
+    let mut incoming = timeout(SETUP, rx_b.recv()).await?.context("incoming stream")?.stream;
+    assert_eq!(incoming.read_u8().await?, 17);
+    let conn = session.quic_connection();
+    let direct = conn.paths().iter().find(|p| p.is_selected()).unwrap().remote_addr().clone();
+    let mut changes = std::pin::pin!(conn.path_events());
+    a.withdraw_remote_path(b.id(), direct.clone()).await;
+    timeout(Duration::from_secs(5), async {
+        while let Some(event) = changes.next().await {
+            if let iroh::endpoint::PathEvent::Selected { remote_addr, .. } = event
+                && remote_addr != direct
+            {
+                ensure!(super::super::paths::kind(&remote_addr) == PathKind::Turn, "unexpected backup {remote_addr}");
+                return Ok(());
+            }
+        }
+        anyhow::bail!("connection closed")
+    }).await.context("TURN takes over from direct")??;
+    timeout(Duration::from_secs(5), async {
+        incoming.write_u8(23).await?;
+        ensure!(stream.read_u8().await? == 23, "original stream after failover");
+        Ok::<_, anyhow::Error>(())
+    }).await??;
+    tokio::try_join!(ra.shutdown(), rb.shutdown())?;
+    proxy.abort();
+    relay.shutdown().await?;
+    turn.close().await?;
+    Ok(())
 }
 
 fn paired(
@@ -506,7 +606,7 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
     let relay_port = url.port().unwrap();
     let policy_a = super::super::paths::Policy::new(Some(net_a.clone()));
     let policy_b = super::super::paths::Policy::new(Some(net_b.clone()));
-    let (a, b) = tokio::try_join!(endpoint(&net_a, url.clone(), &policy_a), endpoint(&net_b, url.clone(), &policy_b))?;
+    let (a, b) = tokio::try_join!(endpoint(&net_a, url.clone(), &policy_a, false), endpoint(&net_b, url.clone(), &policy_b, false))?;
     // Exercise the production selector with observations specific to each active
     // carrier. Both ends use the same TURN hostname, one over UDP and one over TLS.
     let relay_rows = watch::Sender::new(vec![paxri_core::connection::RelayNodeStatus {

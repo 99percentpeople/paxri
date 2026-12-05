@@ -5,7 +5,7 @@ use super::{direct, turn};
 use iroh::{
     Endpoint, RelayUrl, TransportAddr,
     endpoint::{
-        Connection,
+        Connection, PathList,
         transports::{FourTuple, PathSelection, PathSelectionContext, PathSelector},
     },
 };
@@ -218,24 +218,6 @@ impl Policy {
         Some(local + other)
     }
 
-    pub(super) fn turn_path_sum(&self, id: usize, addr: &TransportAddr) -> Option<Duration> {
-        let TransportAddr::Custom(addr) = addr else {
-            return None;
-        };
-        let (local, peer) = self.turn.as_ref()?.measurement_keys(addr)?;
-        let now = unix_time_ms();
-        Some(
-            self.local.borrow().leg(&local, now)?
-                + self
-                    .remote
-                    .read()
-                    .expect("peer leg measurements")
-                    .get(&id)?
-                    .get(&peer?)?
-                    .fresh(now)?,
-        )
-    }
-
     fn score(
         &self,
         addr: &TransportAddr,
@@ -259,17 +241,32 @@ impl Policy {
         Score::new(kind(addr) == PathKind::Direct, rtt, local_rtt, peer_rtt)
     }
 
+    pub(super) fn relay_candidates(&self, id: usize, paths: &PathList<'_>) -> RelayCandidates {
+        let now = unix_time_ms();
+        let local = self.local.borrow();
+        let remote = self.remote.read().expect("peer leg measurements");
+        let peer = remote.get(&id);
+        let mut candidates = RelayCandidates::default();
+        for path in paths.iter() {
+            let score = self.score(path.remote_addr(), path.rtt(), &local, peer, now);
+            if path.is_selected() {
+                candidates.primary = Some(score);
+            }
+            if score.relay && candidates.best_relay.is_none_or(|old| score < old) {
+                candidates.best_relay = Some(score);
+            }
+        }
+        candidates
+    }
+
     pub(super) async fn recheck(&self, endpoint: &Endpoint, conn: &Connection, attempt: usize) {
         let now = unix_time_ms();
         let paths = conn.paths();
+        let open = self.relay_candidates(conn.stable_id(), &paths);
         let candidates = {
             let local = self.local.borrow();
             let remote = self.remote.read().expect("peer leg measurements");
             let peer = remote.get(&conn.stable_id());
-            let selected = paths
-                .iter()
-                .find(|p| p.is_selected())
-                .map(|p| self.score(p.remote_addr(), p.rtt(), &local, peer, now));
             let mut candidates: Vec<_> = local
                 .0
                 .iter()
@@ -284,7 +281,7 @@ impl Policy {
                     {
                         return None;
                     }
-                    if selected.is_some_and(|old| !old.fallback && !beats_direct(sum, old.cost)) {
+                    if !open.worth_probing(sum) {
                         return None;
                     }
                     Some((sum, RelayUrl::from(url.clone())))
@@ -330,8 +327,24 @@ struct Score {
     relay: bool,
 }
 
-pub(super) fn beats_direct(cost: Duration, direct: Duration) -> bool {
-    cost + MARGIN <= direct
+#[derive(Default)]
+pub(super) struct RelayCandidates {
+    primary: Option<Score>,
+    best_relay: Option<Score>,
+}
+
+impl RelayCandidates {
+    fn worth_probing(&self, sum: Duration) -> bool {
+        self.primary.is_none_or(|old| old.fallback || sum + MARGIN <= old.cost)
+            || (self.primary.is_some_and(|old| !old.relay)
+                && self.best_relay.is_none_or(|old| old.fallback || sum < old.cost))
+    }
+
+    pub(super) fn wants_turn(&self, estimate: impl FnOnce() -> Option<Duration>) -> bool {
+        self.primary.is_some_and(|old| {
+            old.relay || estimate().is_some_and(|sum| self.worth_probing(sum))
+        })
+    }
 }
 
 impl Score {
@@ -455,6 +468,25 @@ impl PathSelector for Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_can_improve_the_relay_backup_while_direct_stays_primary() {
+        let ms = Duration::from_millis;
+        let direct = Score::new(true, ms(8), None, None);
+        let relay = Score::new(false, ms(87), Some(ms(35)), Some(ms(40)));
+        let mut open = RelayCandidates { primary: Some(direct), best_relay: Some(relay) };
+        assert!(open.wants_turn(|| Some(ms(45))));
+        assert!(!open.wants_turn(|| Some(ms(87))));
+        assert!(!open.wants_turn(|| Some(ms(100))));
+        assert!(!open.wants_turn(|| None));
+        open.best_relay = None;
+        assert!(open.wants_turn(|| Some(ms(100))));
+        assert!(!open.wants_turn(|| None));
+        open.primary = Some(relay);
+        assert!(open.wants_turn(|| None));
+        open.primary = None;
+        assert!(!open.wants_turn(|| Some(ms(45))));
+    }
 
     #[test]
     fn initial_handshake_orders_direct_then_locally_fast_relays_without_peer_samples() {

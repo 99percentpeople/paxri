@@ -101,13 +101,10 @@ impl Session {
         let mut measurements = self.policy.subscribe();
         loop {
             let caps = *remote.borrow_and_update();
-            let current = self.conn.paths();
-            let selected = current.iter().find(|p| p.is_selected());
-            let worthwhile = selected.is_some_and(|p| {
-                let direct = super::paths::kind(p.remote_addr()) == paxri_core::connection::PathKind::Direct;
-                self.network.servers.can_allocate(|url| !direct || self.policy.turn_estimate(self.conn.stable_id(), url)
-                    .is_some_and(|sum| super::paths::beats_direct(sum, p.rtt())))
-            });
+            let id = self.conn.stable_id();
+            let open = self.policy.relay_candidates(id, &self.conn.paths());
+            let worthwhile = self.network.servers.can_allocate(|url|
+                open.wants_turn(|| self.policy.turn_estimate(id, url)));
             if worthwhile && caps.is_some_and(|c| c.turn_paths && self.initiates(c)) {
                 let mut retry_at = Instant::now() + RETRY;
                 let attempt = async {
@@ -218,7 +215,6 @@ impl Session {
     // Only the QUIC client can open it, so both gateways watch their own admission.
     async fn maintain_path(&self, target: &TransportAddr) -> Result<()> {
         let mut changes = std::pin::pin!(self.conn.path_events());
-        let mut measurements = self.policy.subscribe();
         let mut attempts = 0;
         let mut retry_at = Instant::now();
         let mut compare_at = Instant::now() + BACKUP_PROBE_INTERVAL;
@@ -230,9 +226,9 @@ impl Session {
             let direct = paths.iter().find(|p| p.is_selected()
                 && super::paths::kind(p.remote_addr()) == paxri_core::connection::PathKind::Direct);
             let candidate = paths.iter().find(|p| p.remote_addr() == target);
-            let worthwhile = direct.as_ref().is_none_or(|p| self.policy.turn_path_sum(self.conn.stable_id(), target)
-                .is_some_and(|sum| super::paths::beats_direct(sum, p.rtt())));
-            let missing = worthwhile && candidate.is_none();
+            // Both peers have committed their allocations. The QUIC client must
+            // validate the path even when only the other peer wanted the backup.
+            let missing = candidate.is_none();
             let backup = direct.is_none() && candidate.as_ref().is_some_and(|p| !p.is_selected());
             if !missing {
                 if attempts != 0 && candidate.is_some() {
@@ -248,11 +244,6 @@ impl Session {
                 outcome = &mut opening => {
                     last_result = outcome;
                     opening = std::future::pending().boxed();
-                    continue;
-                }
-                _ = self.measurements_changed.notified() => continue,
-                changed = measurements.changed() => {
-                    if changed.is_err() { return Ok(()); }
                     continue;
                 }
                 changed = changes.next() => {
