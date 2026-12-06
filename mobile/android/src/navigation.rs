@@ -818,7 +818,7 @@ pub(super) fn edge_divider(ui: Ui, opacity: f32) -> Div {
         .bg(rgb(ui.colors.border).opacity(opacity))
 }
 
-/// A single finger can move from Logs through Connections and into the left drawer.
+/// A single finger can move from Logs through Nodes and into the left drawer.
 pub(super) struct NetworkDrag {
     drag: HorizontalDrag,
     page_width: f32,
@@ -837,7 +837,7 @@ impl NetworkDrag {
         }
     }
 
-    /// Zero is the boundary between a fully visible Connections tab and the drawer.
+    /// Zero is the boundary between a fully visible Nodes tab and the drawer.
     fn offset(&self) -> f32 {
         self.drag.fraction * self.drag.width - NetworkTab::Logs.position() * self.page_width
     }
@@ -1214,7 +1214,7 @@ mod tests {
     }
 
     #[test]
-    fn remaining_finger_travel_reveals_the_drawer_and_reverses_through_connections() {
+    fn remaining_finger_travel_reveals_the_drawer_and_reverses_through_nodes() {
         let now = Instant::now();
         let mut swipe = super::NetworkDrag::new(30., 0.25, 0., 400., 300., now);
         swipe.drag.update(110., now);
@@ -1229,17 +1229,15 @@ mod tests {
     }
 
     #[test]
-    fn connections_opens_the_drawer_and_logs_stops_at_the_far_end() {
+    fn nodes_opens_the_drawer_and_logs_stops_at_the_far_end() {
         let now = Instant::now();
         use super::{NetworkPage, NetworkTab::*};
         for (initial, distance, cancelled, target, expected_drawer) in [
-            (Connections, 150., false, Connections, true),
-            (Connections, 150., true, Connections, false),
-            (Connections, 20., false, Connections, false),
-            (Connections, -180., false, Nodes, false),
+            (Nodes, 150., false, Nodes, true),
+            (Nodes, 150., true, Nodes, false),
+            (Nodes, 20., false, Nodes, false),
             (Nodes, -180., false, Logs, false),
             (Logs, 180., false, Nodes, false),
-            (Nodes, 180., false, Connections, false),
             (Logs, -150., false, Logs, false),
         ] {
             let mut tabs = NetworkPage::default();

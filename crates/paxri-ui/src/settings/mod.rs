@@ -5,7 +5,7 @@ pub mod controls;
 pub mod terminal;
 pub mod shortcuts;
 use crate::components::{Icon, Ui, actions, row};
-use crate::theme::{SPACE_1, SPACE_2, SPACE_3, SPACE_4, TextRole, TypographyExt};
+use crate::theme::{PANEL_RADIUS, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TextRole, TypographyExt};
 use catalog::page_for;
 use gpui::{prelude::*, *};
 
@@ -123,7 +123,17 @@ impl SettingRow {
                     .text_role(TextRole::Subtitle)
                     .child(self.title),
             )
-            .when_some(self.path, |d, path| d.child(ui.caption(path).min_w_0()));
+            .when_some(self.path, |d, path| {
+                d.child(
+                    div()
+                        .min_w_0()
+                        .rounded(px(4.))
+                        .bg(rgb(ui.colors.accent.background))
+                        .px(px(5.))
+                        .py(px(1.))
+                        .child(ui.caption(path).min_w_0()),
+                )
+            });
         let copy = div()
             .min_w_0()
             .max_w_full()
@@ -159,7 +169,7 @@ impl SettingRow {
             .py(if cfg!(target_os = "android") {
                 SPACE_3
             } else {
-                SPACE_4
+                px(14.)
             })
             .child(header)
             .when_some(self.details, |row, details| {
@@ -273,23 +283,20 @@ impl SettingsGroup {
     fn render(self, ui: Ui, page: SettingsSection) -> impl IntoElement {
         let section_needs_title =
             self.section.title != page.title || self.section.table != page.table;
-        let has_intro = section_needs_title || self.notice.is_some();
         let mut section = div()
-            .id((
-                ElementId::from("settings-table"),
-                self.section.title,
-            ))
+            .id((ElementId::from("settings-table"), self.section.title))
             .w_full()
             .min_w_0()
             .flex()
             .flex_col()
+            .gap(SPACE_2)
             .when(section_needs_title, |body| {
                 body.child(
                     actions()
-                        .pb(SPACE_2)
+                        .px_1()
                         .child(
                             div()
-                                .text_role(TextRole::Section)
+                                .text_role(TextRole::Subtitle)
                                 .child(self.section.title),
                         )
                         .when(self.section.table != page.table, |heading| {
@@ -298,25 +305,40 @@ impl SettingsGroup {
                 )
             })
             .children(self.notice);
-        let mut last_subsection = None;
-        for (index, row) in self.rows.into_iter().enumerate() {
-            if index > 0 {
-                section = section.child(ui.separator());
+        if !self.rows.is_empty() {
+            let mut card = div()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .rounded(PANEL_RADIUS)
+                .border_1()
+                .border_color(rgb(ui.colors.border))
+                .bg(rgb(ui.colors.card))
+                .px(px(if cfg!(target_os = "android") { 14. } else { 16. }));
+            let mut last_subsection = None;
+            for (index, row) in self.rows.into_iter().enumerate() {
+                if index > 0 {
+                    card = card.child(ui.separator());
+                }
+                if let Some(heading) = row.subsection
+                    && last_subsection != Some(heading)
+                {
+                    card = card.child(
+                        div()
+                            .pt(SPACE_3)
+                            .child(ui.caption(heading).font_weight(FontWeight::SEMIBOLD)),
+                    );
+                }
+                last_subsection = row.subsection;
+                card = card.child(row.render(ui));
             }
-            if let Some(heading) = row.subsection
-                && last_subsection != Some(heading)
-            {
-                section = section.child(
-                    div()
-                        .when(index > 0 || has_intro, |d| d.pt(SPACE_4))
-                        .text_role(TextRole::Subtitle)
-                        .child(heading),
-                );
-            }
-            last_subsection = row.subsection;
-            section = section.child(row.render(ui));
+            section = section.child(card);
         }
-        section.children(self.footer)
+        section.when_some(self.footer, |section, footer| {
+            section.child(div().pt(SPACE_1).child(footer))
+        })
     }
 }
 
@@ -378,11 +400,9 @@ impl SettingsPage {
             .min_w_0()
             .flex()
             .flex_col()
-            .when(layout == SettingsLayout::Desktop, |body| body.child(title.mb(SPACE_3)));
-        for (index, group) in self.groups.into_iter().enumerate() {
-            if index > 0 {
-                body = body.child(ui.separator().mb(SPACE_4));
-            }
+            .gap(SPACE_4)
+            .when(layout == SettingsLayout::Desktop, |body| body.child(title));
+        for group in self.groups {
             body = body.child(group.render(ui, section));
         }
         body

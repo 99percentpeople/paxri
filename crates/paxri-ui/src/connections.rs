@@ -1,14 +1,16 @@
 //! Route summaries and recent traffic and latency samples for device details.
 pub(crate) mod route;
-use crate::components::{Icon, ListItem, Ui, single_line, tooltip};
-use crate::theme::{TextRole, TypographyExt};
+use crate::components::{ButtonVariant, Ui, single_line, tooltip};
+use crate::theme::{CONTROL_RADIUS, PANEL_RADIUS, TextRole, TypographyExt};
 use gpui::{prelude::*, *};
 use lyon_path::LineJoin;
 use paxri_core::{
     connection::{ConnectionTraffic, PathKind, PeerConnection, format_bytes},
+    network_log::ConnectionKey,
 };
 use std::{
     collections::{HashMap, VecDeque},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -116,33 +118,357 @@ impl ConnectionHistory {
 
     pub fn device_section(
         &self,
-        id: &str,
-        paths: &[PeerConnection],
-        state: &'static str,
+        view: DeviceConnectionView<'_>,
         ui: Ui,
-        open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        recent_routes: impl Fn(&ConnectionKey) -> Vec<(SharedString, SharedString)>,
+        open_connection_logs: impl Fn(ConnectionKey, &mut Window, &mut App) + 'static,
+        open_device_logs: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Div {
-        let summary = paths.first().map_or_else(
-            || state.to_string(),
-            |path| route::Route::selected(path).0.summary(),
-        );
-        let entry = ListItem::new("Connection")
-            .leading(Icon::Globe.draw(18.))
-            .detail(summary.clone())
-            .chevron(ui)
-            .button(ui, "device-connection", format!("Connection: {summary}. View in Network status").into())
-            .on_click(open);
-        let mut section = div().w_full().min_w_0().flex().flex_col().gap_3().child(entry);
-        for (index, path) in paths.iter().enumerate() {
-            let group = div().id(("device-traffic", index)).min_w_0().flex().flex_col().gap_1()
-                .when(paths.len() > 1, |group| group.child(ui.caption(path.protocol.clone())))
-                .child(self.metrics(id, path, ui));
-            section = section.child(group);
+        let pad_x = px(if view.compact { 12. } else { 14. });
+        let open_conn = Rc::new(open_connection_logs);
+        let open_dev = Rc::new(open_device_logs);
+        let title = if view.paths.len() > 1 {
+            "Connections"
+        } else {
+            "Connection"
+        };
+        let mut heading = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().text_role(TextRole::Subtitle).child(title));
+        if view.paths.len() > 1 {
+            heading = heading.child(
+                div()
+                    .rounded_full()
+                    .bg(rgb(ui.colors.accent.background))
+                    .text_color(rgb(ui.colors.muted_foreground))
+                    .px(px(7.))
+                    .py(px(1.))
+                    .text_role(TextRole::Badge)
+                    .child(view.paths.len().to_string()),
+            );
+        }
+        let mut section = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading);
+        if view.paths.is_empty() {
+            let active_transition = matches!(view.state, "Connecting" | "Reconnecting");
+            let dot = div()
+                .size(px(7.))
+                .rounded_full()
+                .flex_none()
+                .border_1()
+                .border_color(rgb(if active_transition {
+                    ui.colors.warning
+                } else {
+                    ui.colors.muted_foreground
+                }))
+                .when(active_transition, |dot| dot.bg(rgb(ui.colors.warning)));
+            let open_dev = open_dev.clone();
+            let card = div()
+                .w_full()
+                .min_w_0()
+                .rounded(PANEL_RADIUS)
+                .border_1()
+                .border_color(rgb(ui.colors.border))
+                .bg(rgb(ui.colors.card))
+                .px(pad_x)
+                .py(px(12.))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(dot)
+                        .child(div().text_role(TextRole::Label).child(view.state)),
+                )
+                .child(
+                    div().flex().child(
+                        ui.button(ButtonVariant::Outline, "device-view-logs", "View device logs")
+                            .on_click(move |_, w, cx| open_dev(w, cx)),
+                    ),
+                );
+            return section.child(card);
+        }
+
+        for (index, path) in view.paths.iter().enumerate() {
+            let (route, address) = route::Route::selected(path);
+            let (_, endpoint, _) = route.labels();
+            let streams: Vec<_> = path.stream_labels_matching(|_| true).collect();
+            let mut header_top = div()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(div().text_role(TextRole::Subtitle).child(path.protocol.clone()));
+            for stream in streams {
+                header_top = header_top.child(
+                    div()
+                        .rounded_full()
+                        .bg(rgb(ui.colors.accent.background))
+                        .text_color(rgb(ui.colors.muted_foreground))
+                        .px_2()
+                        .py(px(1.))
+                        .text_role(TextRole::Badge)
+                        .child(stream),
+                );
+            }
+            let mut route_row = div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(route.badge(ui));
+            if !endpoint.is_empty() {
+                route_row = route_row.child(
+                    ui.caption(endpoint)
+                        .font(view.mono.clone())
+                        .min_w_0()
+                        .truncate()
+                        .text_ellipsis_middle(),
+                );
+            }
+            let card_header = div()
+                .w_full()
+                .min_w_0()
+                .px(pad_x)
+                .py(px(12.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(header_top)
+                .child(route_row);
+
+            let charts = div()
+                .id(("device-traffic", index))
+                .w_full()
+                .min_w_0()
+                .px(pad_x)
+                .py(px(12.))
+                .border_t_1()
+                .border_color(rgb(ui.colors.border))
+                .child(self.metrics(view.peer_id, path, ui, &view.mono));
+
+            let mut details = div()
+                .w_full()
+                .min_w_0()
+                .px(pad_x)
+                .py(px(12.))
+                .border_t_1()
+                .border_color(rgb(ui.colors.border))
+                .flex()
+                .flex_col()
+                .gap_3();
+
+            let mut fields = route.fields();
+            if let Some(addr) = route.remote_allocation(address) {
+                fields.push(("Remote TURN allocation".into(), addr.into()));
+            }
+            if !fields.is_empty() {
+                let mut list = div().w_full().min_w_0().flex().flex_col().gap_2();
+                for (field_ix, (label, value)) in fields.into_iter().enumerate() {
+                    let copy = route::copy_address(
+                        ui,
+                        SharedString::from(format!("device-copy-{index}-{field_ix}")),
+                        &label,
+                        value.clone(),
+                    );
+                    let copy = if view.compact {
+                        copy
+                    } else {
+                        copy.max_height(px(26.))
+                    };
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(ui.caption(label))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_role(TextRole::Caption)
+                                            .font(view.mono.clone())
+                                            .child(value),
+                                    ),
+                            )
+                            .child(copy),
+                    );
+                }
+                details = details.child(list);
+            }
+
+            let mut standby: Vec<_> = path.path_candidates.iter().filter(|p| !p.selected).collect();
+            standby.sort_by_key(|p| p.rtt_ms);
+            if !standby.is_empty() {
+                let mut list = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(ui.caption("Standby routes").font_weight(FontWeight::SEMIBOLD));
+                for candidate_path in standby {
+                    let candidate = route::Route::from_path(
+                        candidate_path.kind,
+                        &candidate_path.address,
+                        Some(candidate_path),
+                    );
+                    let (_, candidate_endpoint, _) = candidate.labels();
+                    let mut left = div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_role(TextRole::Badge)
+                                .child(candidate.tag()),
+                        );
+                    if !candidate_endpoint.is_empty() {
+                        left = left.child(
+                            ui.caption(candidate_endpoint)
+                                .font(view.mono.clone())
+                                .min_w_0()
+                                .truncate()
+                                .text_ellipsis_middle(),
+                        );
+                    }
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .rounded(CONTROL_RADIUS)
+                            .bg(rgb(ui.colors.accent.background))
+                            .px(px(9.))
+                            .py(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(left)
+                            .child(
+                                ui.caption(latency_label(Some(candidate_path.rtt_ms)))
+                                    .font(view.mono.clone())
+                                    .flex_none(),
+                            ),
+                    );
+                }
+                details = details.child(list);
+            }
+
+            if let (Some(cid), Some(traffic)) = (path.connection_id, path.traffic) {
+                let scope = ConnectionKey {
+                    peer: view.peer_id.into(),
+                    id: cid,
+                    opened_ms: traffic.connected_at_ms,
+                };
+                let recent = recent_routes(&scope);
+                let mut recent_section = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        ui.caption("Recent route selections")
+                            .font_weight(FontWeight::SEMIBOLD),
+                    );
+                if recent.is_empty() {
+                    recent_section = recent_section.child(ui.caption(
+                        view.log_notice
+                            .unwrap_or("No recorded route selections.")
+                            .to_owned(),
+                    ));
+                }
+                for (ts, message) in recent {
+                    recent_section = recent_section.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .when(view.compact, |row| row.flex_col())
+                            .when(!view.compact, |row| row.flex_wrap())
+                            .gap_x_2()
+                            .child(ui.caption(ts).font(view.mono.clone()).flex_none())
+                            .child(
+                                div()
+                                    .text_role(TextRole::Caption)
+                                    .font(view.mono.clone())
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .child(message),
+                            ),
+                    );
+                }
+                let open_conn = open_conn.clone();
+                details = details.child(recent_section).child(
+                    div().flex().child(
+                        ui.button(
+                            ButtonVariant::Outline,
+                            SharedString::from(format!("device-conn-logs-{index}")),
+                            "View connection logs",
+                        )
+                        .on_click(move |_, w, cx| open_conn(scope.clone(), w, cx)),
+                    ),
+                );
+            } else {
+                let open_dev = open_dev.clone();
+                details = details.child(
+                    div().flex().child(
+                        ui.button(
+                            ButtonVariant::Outline,
+                            SharedString::from(format!("device-logs-{index}")),
+                            "View device logs",
+                        )
+                        .on_click(move |_, w, cx| open_dev(w, cx)),
+                    ),
+                );
+            }
+
+            let card = div()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .rounded(PANEL_RADIUS)
+                .border_1()
+                .border_color(rgb(ui.colors.border))
+                .bg(rgb(ui.colors.card))
+                .overflow_hidden()
+                .child(card_header)
+                .child(charts)
+                .child(details);
+            section = section.child(card);
         }
         section
     }
 
-    fn metrics(&self, id: &str, path: &PeerConnection, ui: Ui) -> Div {
+    fn metrics(&self, id: &str, path: &PeerConnection, ui: Ui, mono: &Font) -> Div {
         let history = self.samples(id, path);
         let last = history.and_then(|h| h.back());
         let traffic = path.traffic;
@@ -190,7 +516,7 @@ impl ConnectionHistory {
                     .flex()
                     .flex_col()
                     .child(single_line(ui.caption(label)))
-                    .child(single_line(div()).text_role(TextRole::Label).child(value))
+                    .child(single_line(div()).text_role(TextRole::Label).font(mono.clone()).child(value))
                     .child(
                         div()
                             .w_full()
@@ -203,6 +529,15 @@ impl ConnectionHistory {
         }
         row
     }
+}
+
+pub struct DeviceConnectionView<'a> {
+    pub peer_id: &'a str,
+    pub paths: &'a [PeerConnection],
+    pub state: &'static str,
+    pub log_notice: Option<&'a str>,
+    pub compact: bool,
+    pub mono: Font,
 }
 
 #[derive(Clone, Copy)]

@@ -1,7 +1,7 @@
 use super::*;
 use paxri_config::{NativeChange, file, gui::GuiChange, startup::GatewayChange};
-use paxri_ui::components::{ButtonVariant, Icon, ListView, actions};
-use paxri_ui::settings::controls::theme_cards;
+use paxri_ui::components::{ButtonVariant, Icon, actions};
+use paxri_ui::settings::controls::{mobile_category_row, theme_cards};
 use paxri_ui::{
     settings::{SettingsGroup, SettingsLayout, SettingsPage, SettingsSection, catalog, network_restart_hint},
     theme::{self, Appearance, SPACE_2, SPACE_3},
@@ -440,44 +440,45 @@ impl Mobile {
             };
             groups.push(paxri_ui::settings::shortcuts::features_group(ui, cx, change));
         }
-        let mut body = Self::settings_column();
+        let mut body = Self::settings_column().gap_3();
         if selected.is_none() {
             let categories = [catalog::DEVICE, catalog::GATEWAY, catalog::NETWORK,
-                catalog::INTERFACE, catalog::TERMINAL_CONTROLS].into_iter().map(|section| {
-                paxri_ui::settings::controls::category_button(
-                    ui,
-                    Some(section),
-                    false,
-                    None,
-                    SettingsLayout::Mobile,
-                )
-                .role(Role::Button)
-                .aria_label(section.title)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.navigate(Page::SettingsCategory(section), cx);
-                    cx.notify();
-                }))
-            });
-            body = body.child(ListView::new().divided().children(categories));
+                catalog::INTERFACE, catalog::TERMINAL_CONTROLS]
+                .into_iter()
+                .enumerate()
+                .map(|(index, section)| {
+                    mobile_category_row(
+                        ui,
+                        section,
+                        index > 0,
+                        cx.listener(move |this, _, _, cx| {
+                            this.navigate(Page::SettingsCategory(section), cx);
+                            cx.notify();
+                        }),
+                    )
+                });
+            body = body.child(ui.grouped_card().children(categories));
         } else if let Some(section) = selected {
             let settings = SettingsPage { section, groups }.render(ui, SettingsLayout::Mobile);
             if section == catalog::TERMINAL_CONTROLS {
-                let keys = paxri_ui::settings::controls::category_button(
-                    ui, Some(keybar::SECTION), false, None, SettingsLayout::Mobile,
-                )
-                .role(Role::Button)
-                .aria_label("Terminal keys")
-                .on_click(cx.listener(|v, _, _, cx| v.open_keybar(cx)));
-                let shortcuts = paxri_ui::settings::controls::category_button(
-                    ui, Some(catalog::SHORTCUTS), false, None, SettingsLayout::Mobile,
-                )
-                .role(Role::Button)
-                .aria_label(catalog::SHORTCUTS.title)
-                .on_click(cx.listener(|v, _, _, cx| {
-                    v.navigate(Page::SettingsCategory(catalog::SHORTCUTS), cx);
-                    cx.notify();
-                }));
-                body = body.child(ListView::new().divided().child(settings).child(keys).child(shortcuts));
+                let keys = mobile_category_row(
+                    ui,
+                    keybar::SECTION,
+                    false,
+                    cx.listener(|v, _, _, cx| v.open_keybar(cx)),
+                );
+                let shortcuts = mobile_category_row(
+                    ui,
+                    catalog::SHORTCUTS,
+                    true,
+                    cx.listener(|v, _, _, cx| {
+                        v.navigate(Page::SettingsCategory(catalog::SHORTCUTS), cx);
+                        cx.notify();
+                    }),
+                );
+                body = body
+                    .child(settings)
+                    .child(ui.grouped_card().child(keys).child(shortcuts));
             } else {
                 body = body.child(settings);
             }

@@ -1,6 +1,7 @@
 //! Route identity, visible labels and expandable diagnostics shared by both pages.
 use crate::components::{ButtonVariant, Icon, Ui};
 use crate::settings::relays::NodeLabel;
+use crate::theme::{TextRole, TypographyExt};
 use gpui::{prelude::*, *};
 use paxri_config::{Url, nodes::NodeList};
 use paxri_core::connection::{ConnectionPath, EgressRoute, PathKind, PeerConnection};
@@ -61,6 +62,34 @@ impl Route {
             Self::Other(PathKind::Turn, _) => ("TURN", "Local server unavailable".into(), None),
             Self::Other(kind, address) => (kind.label(), address.clone(), None),
         }
+    }
+
+    pub(crate) fn tag(&self) -> String {
+        let (kind, _, transport) = self.labels();
+        match transport {
+            Some(carrier) => format!("{kind} {carrier}"),
+            None => kind.to_owned(),
+        }
+    }
+
+    pub(crate) fn badge(&self, ui: Ui) -> Div {
+        let dot = match self {
+            Self::Other(PathKind::Turn, _) => rgb(ui.colors.warning),
+            Self::Other(PathKind::Selecting, _) => rgb(ui.colors.muted_foreground),
+            _ => rgb(ui.colors.success),
+        };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded(px(5.))
+            .bg(rgb(ui.colors.accent.background))
+            .px(px(6.))
+            .py(px(1.))
+            .text_role(TextRole::Badge)
+            .child(div().size(px(5.)).rounded_full().bg(dot))
+            .child(self.tag())
     }
 
     pub(crate) fn summary(&self) -> String {

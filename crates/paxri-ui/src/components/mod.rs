@@ -24,7 +24,7 @@ pub use overlay_motion::OverlayMotion;
 mod modal;
 pub use modal::ModalDialog;
 mod scrollbar;
-pub use scrollbar::{ScrollArea, ScrollMetrics, ScrollSource, Scrollbar};
+pub use scrollbar::{ListScrollArea, ListScrollHandle, ScrollArea, ScrollMetrics, ScrollSource, Scrollbar};
 mod list_state;
 pub use list_state::ListState;
 pub mod forwarding;

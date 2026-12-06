@@ -286,11 +286,11 @@ fn col_route() -> Div {
 }
 
 fn col_state() -> Div {
-    div().min_w_0().w(px(96.)).flex_none().flex().items_center()
+    div().min_w_0().w(px(108.)).flex_none().flex().items_center()
 }
 
 fn state_dot(ui: Ui, state: ForwardRowState) -> Div {
-    let dot = div().size(px(7.)).rounded_full().flex_none();
+    let dot = div().size(px(6.)).rounded_full().flex_none();
     match state {
         ForwardRowState::Listening => dot.bg(rgb(ui.colors.success)),
         ForwardRowState::Connecting => dot.bg(rgb(ui.colors.warning)),
@@ -303,8 +303,8 @@ fn state_dot(ui: Ui, state: ForwardRowState) -> Div {
 
 fn state_indicator(ui: Ui, key: &str, state: ForwardRowState, error: Option<&str>) -> Stateful<Div> {
     let text_color = match state {
-        ForwardRowState::Listening => ui.colors.canvas.foreground,
-        ForwardRowState::Connecting | ForwardRowState::Paused => ui.colors.muted_foreground,
+        ForwardRowState::Listening | ForwardRowState::Connecting => ui.colors.canvas.foreground,
+        ForwardRowState::Paused => ui.colors.muted_foreground,
         ForwardRowState::Error => ui.colors.alert.foreground,
     };
     let tip = error.unwrap_or_else(|| state.label()).to_owned();
@@ -313,7 +313,11 @@ fn state_indicator(ui: Ui, key: &str, state: ForwardRowState, error: Option<&str
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(5.))
+        .rounded(px(5.))
+        .bg(rgb(ui.colors.accent.background))
+        .px(px(6.))
+        .py(px(1.))
         .tooltip(tooltip(tip.into()))
         .child(state_dot(ui, state))
         .child(
@@ -324,24 +328,10 @@ fn state_indicator(ui: Ui, key: &str, state: ForwardRowState, error: Option<&str
         )
 }
 
-fn direction_tag(ui: Ui, label: &'static str) -> Div {
-    div()
-        .flex_none()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(4.))
-        .bg(rgb(ui.colors.secondary.background))
-        .border_1()
-        .border_color(rgb(ui.colors.border))
-        .text_role(TextRole::Badge)
-        .text_color(rgb(ui.colors.muted_foreground))
-        .child(label)
-}
-
 impl Ui {
-    pub fn forwarding_table(self, list: ListView, narrow: bool, rows: Vec<Div>) -> ListView {
-        list.divided()
-            .when(!narrow, |list| list.child(self.forwarding_header()))
+    pub fn forwarding_table(self, narrow: bool, rows: Vec<Div>) -> Div {
+        self.grouped_card()
+            .when(!narrow, |card| card.child(self.forwarding_header()))
             .children(rows)
     }
 
@@ -359,19 +349,23 @@ impl Ui {
             .child(col_device().child(label("Device")))
             .child(col_route().child(label("Route")))
             .child(col_state().child(label("State")));
-        button::row_layout(div())
-            .min_h(px(28.))
-            .py(SPACE_1)
+        div()
+            .w_full()
+            .min_w_0()
+            .px(px(14.))
+            .py(px(8.))
+            .bg(rgb(self.colors.accent.background))
+            .border_b_1()
+            .border_color(rgb(self.colors.border))
             .flex_none()
             .flex()
             .items_center()
             .gap(SPACE_2)
-            .border_1()
-            .border_color(transparent_black())
             .child(div().min_w_0().flex_1().child(header))
             .child(div().w(BUTTON_HEIGHT).flex_none())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn forwarding_row(
         self,
         key: String,
@@ -380,6 +374,8 @@ impl Ui {
         display_name: &str,
         platform: DevicePlatform,
         narrow: bool,
+        divided: bool,
+        mono: &Font,
         actions: impl IntoElement,
     ) -> Div {
         let ui = self;
@@ -408,29 +404,46 @@ impl Ui {
             .id((ElementId::from("rule"), SharedString::from(key.clone())))
             .tooltip(tooltip(name.to_owned().into()));
         let protocol = f.protocol.label();
-        let item = if narrow {
+        let content = if narrow {
             let route = compact_narrow_route(f.direction, listen, &f.target, display_name);
-            let detail = if state == ForwardRowState::Listening {
-                format!("{protocol} · {route}")
-            } else {
-                format!("{protocol} · {} · {route}", state.label())
-            };
             let detail_tip = format!("{direction} · {protocol} · {}\n{full_route}", state.label());
-            let summary = div()
+            let top = div()
                 .min_w_0()
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .id((ElementId::from("route"), SharedString::from(key.clone())))
-                .tooltip(tooltip(detail_tip.into()))
-                .child(state_dot(ui, state))
-                .child(single_line(ui.caption(detail)).flex_1());
-            let body = div().min_w_0().flex().flex_col().gap(px(2.))
                 .child(title)
-                .child(summary);
-            ListItem::custom(body).when_some(error, |item, message| {
-                item.below_detail(ui.caption(message.to_owned()).text_color(rgb(ui.colors.alert.foreground)))
-            })
+                .child(ui.caption(protocol).font(mono.clone()).flex_none());
+            let bottom = div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(state_indicator(ui, &key, state, error))
+                .child(
+                    ui.caption(route)
+                        .font(mono.clone())
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_ellipsis_middle()
+                        .id((ElementId::from("route"), SharedString::from(key.clone())))
+                        .tooltip(tooltip(detail_tip.into())),
+                );
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(top)
+                .child(bottom)
+                .when_some(error, |body, message| {
+                    body.child(
+                        ui.caption(message.to_owned())
+                            .text_color(rgb(ui.colors.alert.foreground)),
+                    )
+                })
         } else {
             let route = format!(
                 "{} → {}",
@@ -455,20 +468,53 @@ impl Ui {
                 ));
             let fields = columns()
                 .child(col_rule().child(title))
-                .child(col_direction().child(direction_tag(ui, direction)))
-                .child(col_protocol().child(single_line(div())
-                    .text_role(TextRole::Label)
-                    .when(paused, |d| d.text_color(rgb(ui.colors.muted_foreground)))
-                    .child(protocol)))
+                .child(
+                    col_direction().child(
+                        single_line(div())
+                            .text_role(TextRole::Body)
+                            .when(paused, |d| d.text_color(rgb(ui.colors.muted_foreground)))
+                            .child(direction),
+                    ),
+                )
+                .child(
+                    col_protocol().child(
+                        single_line(div())
+                            .text_role(TextRole::Caption)
+                            .font(mono.clone())
+                            .when(paused, |d| d.text_color(rgb(ui.colors.muted_foreground)))
+                            .child(protocol),
+                    ),
+                )
                 .child(device)
-                .child(col_route().child(line("route", route, full_route, TextRole::Label)))
+                .child(
+                    col_route().child(
+                        line("route", route, full_route, TextRole::Caption).font(mono.clone()),
+                    ),
+                )
                 .child(col_state().child(state_indicator(ui, &key, state, error)));
-            ListItem::custom(fields)
+            div().min_w_0().flex_1().child(fields)
         };
-        item.trailing(actions)
-            .inset_row()
-            .rounded(CONTROL_RADIUS)
+        div()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(if narrow { px(10.) } else { SPACE_2 })
+            .px(px(if narrow { 12. } else { 14. }))
+            .py(px(if narrow { 11. } else { 10. }))
+            .when(divided, |row| {
+                row.border_t_1().border_color(rgb(ui.colors.border))
+            })
             .hover(|s| s.bg(rgb(ui.colors.accent.background)))
+            .when(narrow, |row| {
+                row.child(
+                    ui.icon_tile(Icon::Forward, 34., 18.)
+                        .when(paused, |icon| icon.opacity(0.55)),
+                )
+            })
+            .child(content)
+            .child(div().flex_none().child(actions))
     }
 }
 

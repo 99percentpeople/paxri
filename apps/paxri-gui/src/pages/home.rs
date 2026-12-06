@@ -78,8 +78,14 @@ impl Dashboard {
     pub(super) fn show_devices_pane(&mut self, pane: DevicesPane, cx: &mut Context<Self>) {
         let forwards = pane == DevicesPane::Forwards;
         let network = pane == DevicesPane::Network;
+        let watch_logs = matches!(pane, DevicesPane::Network | DevicesPane::Peer(_));
         self.devices_pane = Some(pane);
-        if !network { self.network_watch = None; }
+        if !watch_logs {
+            self.network_watch = None;
+            self.network_log_online = false;
+        } else {
+            self.sync_network_log(cx);
+        }
         if network && !self.busy { self.send(Command::Status, cx); }
         if forwards {
             self.refresh_forward_directory(cx);
@@ -153,7 +159,7 @@ impl Dashboard {
             (Some(DevicesPane::Sessions), Some(status)) => self.sessions_page(status, ui, cx),
             (Some(DevicesPane::Peer(peer)), Some(status)) => {
                 let action = self.can_open_shell(peer).then(|| self.new_session(peer, ui).into_any_element());
-                (self.device_detail(peer, status, ui, cx), action)
+                (self.device_detail(peer, status, ui, width, cx), action)
             }
             (Some(DevicesPane::Forwards), Some(status)) => {
                 let action = (!status.peers.is_empty()).then(|| ui.floating_action("add-rule", Icon::Plus, "Add forwarding rule")

@@ -8,7 +8,7 @@ use paxri_control::{Status, terminal::managed::Request};
 use paxri_ui::components::directory::{
     DeviceOption, DeviceSessions, SessionRow,
 };
-use paxri_ui::components::{DropdownContent, ListView};
+use paxri_ui::components::DropdownContent;
 use paxri_ui::terminal::lifecycle::{SessionAction, SessionStatus};
 
 impl Dashboard {
@@ -127,7 +127,7 @@ impl Dashboard {
             }
         });
         let mut rows = Vec::new();
-        for SessionRow { peer: alias, name, key, title, state, local } in directory.rows {
+        for (index, SessionRow { peer: alias, name, key, title, state, local }) in directory.rows.into_iter().enumerate() {
             let peer = SharedString::from(alias.to_owned());
             let actions = (local.is_some() || state == SessionStatus::Detached).then(|| {
                 let id = SharedString::from(format!(
@@ -154,6 +154,7 @@ impl Dashboard {
                 key,
                 title,
                 state,
+                index > 0,
                 actions,
                 move |_, w, cx| {
                     if let Some(ws) = w.root::<Workspace>().flatten() {
@@ -168,7 +169,7 @@ impl Dashboard {
             .when_some(warning, |section, message| section.child(ui.muted(message)))
             .when_some(notice, |d, state| d.child(state.render(ui)))
             .when(!rows.is_empty(), |page| {
-                page.child(ListView::new().divided().children(rows))
+                page.child(ui.grouped_card().children(rows))
             });
         (
             overview()

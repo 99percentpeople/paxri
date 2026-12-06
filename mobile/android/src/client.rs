@@ -473,7 +473,7 @@ impl Client {
                 last_service_state = Some(state);
             }
             if visible {
-                let network_log = if page.network {
+                let network_log = if page.network || page.peer.is_some() {
                     let rows = journal.borrow_and_update();
                     let events: Vec<_> = rows.iter().filter(|e| e.seq > log_cursor).cloned().collect();
                     if let Some(last) = events.last() { log_cursor = last.seq; }
@@ -496,7 +496,7 @@ impl Client {
                 updates.send(Update::Presence(snapshot)).await;
             }
             tokio::select! {
-                result = journal.changed(), if visible && page.network => if result.is_err() { break; },
+                result = journal.changed(), if visible && (page.network || page.peer.is_some()) => if result.is_err() { break; },
                 result = changes.changed() => if result.is_err() { break; },
                 result = relays.changed() => if result.is_err() { break; },
                 result = turn_probes.changed() => if result.is_err() { break; },

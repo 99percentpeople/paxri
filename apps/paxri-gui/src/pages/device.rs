@@ -9,7 +9,10 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use paxri_control::{Command, DevicePlatform, Status};
-use paxri_ui::{components::DeviceCounts, connections::reconnect_toast};
+use paxri_ui::{
+    components::DeviceCounts,
+    connections::{DeviceConnectionView, reconnect_toast},
+};
 
 impl Dashboard {
     pub(super) fn device_counts(&self, peer: &str, status: &Status) -> DeviceCounts {
@@ -161,6 +164,7 @@ impl Dashboard {
         peer: &str,
         status: &Status,
         ui: Ui,
+        width: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
         let Some(id) = status.peers.get(peer) else { return overview() };
@@ -196,16 +200,39 @@ impl Dashboard {
             || status.peer_supports_forward_rules(peer);
         let selected = peer.to_owned();
         let session_peer = peer.to_owned();
-        let connection_peer = id.clone();
+        let log_peer = id.clone();
+        let conn_view = cx.weak_entity();
+        let dev_view = cx.weak_entity();
+        let mono = cx
+            .global::<crate::theme::fonts::MonospaceFonts>()
+            .default
+            .font
+            .clone();
         let connection = self.connection_history.device_section(
-            id,
-            status.connections_for(peer).unwrap_or_default(),
-            status.peer_state(peer),
+            DeviceConnectionView {
+                peer_id: id,
+                paths: status.connections_for(peer).unwrap_or_default(),
+                state: status.peer_state(peer),
+                log_notice: self.network_log_notice(Some(status)),
+                compact: width <= px(480.),
+                mono,
+            },
             ui,
-            cx.listener(move |v, _, _, cx| {
-                v.network_page.open_peer(connection_peer.clone());
-                v.show_devices_pane(DevicesPane::Network, cx);
-            }),
+            |scope| self.network_page.recent_route_events(scope, 3),
+            move |scope, _, cx| {
+                let _ = conn_view.update(cx, |v, cx| {
+                    v.network_search.logs.update(cx, |f, cx| f.set_text("", cx));
+                    v.network_page.open_connection_logs(scope);
+                    v.show_devices_pane(DevicesPane::Network, cx);
+                });
+            },
+            move |_, cx| {
+                let _ = dev_view.update(cx, |v, cx| {
+                    v.network_search.logs.update(cx, |f, cx| f.set_text("", cx));
+                    v.network_page.open_device_logs(log_peer.clone());
+                    v.show_devices_pane(DevicesPane::Network, cx);
+                });
+            },
         );
         overview()
             .py_2()

@@ -187,3 +187,49 @@ pub fn category_button(
         .icon(icon)
         .pressed(selected)
 }
+
+/// Full-width category row for grouped settings cards on mobile.
+pub fn mobile_category_row(
+    ui: Ui,
+    section: super::SettingsSection,
+    divided: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    use crate::theme::{SPACE_3, TextRole, TypographyExt};
+    let id = (ElementId::from("settings-category"), section.table.label());
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(section.title)
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(SPACE_3)
+        .px(px(14.))
+        .py(px(12.))
+        .when(divided, |row| {
+            row.border_t_1().border_color(rgb(ui.colors.border))
+        })
+        .hover(|s| s.bg(rgb(ui.colors.accent.background)))
+        .focus_visible(|s| s.bg(rgb(ui.colors.accent.background)))
+        .on_click(on_click)
+        .child(ui.icon_tile(section.icon, 32., 16.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_role(TextRole::Subtitle)
+                .truncate()
+                .child(section.title),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(rgb(ui.colors.muted_foreground))
+                .child(Icon::ChevronRight.draw(15.)),
+        )
+}

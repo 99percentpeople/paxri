@@ -2,12 +2,12 @@ use super::*;
 use paxri_core::connection::unix_time_ms;
 use paxri_ui::components::{
     ButtonVariant::{Destructive, Ghost, Secondary},
-    DeviceCounts, Dropdown, DropdownContent, DropdownState, DropdownTrigger, FLOATING_ACTION_CLEARANCE, Icon, ListState, ListView,
-    ModalDialog, ScrollMetrics, ScrollSource, Scrollbar, floating_corner,
+    DeviceCounts, Dropdown, DropdownContent, DropdownState, DropdownTrigger, FLOATING_ACTION_CLEARANCE, Icon, ListState,
+    ModalDialog, ScrollArea, ScrollMetrics, ScrollSource, Scrollbar, floating_corner,
 };
-use paxri_ui::connections::presence_detail;
+use paxri_ui::connections::{DeviceConnectionView, presence_detail};
 use paxri_ui::terminal::display;
-use paxri_ui::theme::{TextRole, TypographyExt};
+use paxri_ui::theme::{PANEL_RADIUS, TextRole, TypographyExt};
 
 #[derive(PartialEq)]
 pub(super) enum FloatingAction {
@@ -376,27 +376,128 @@ impl Mobile {
         };
         let show_list = notice.is_none();
         let matched = peers.len();
-        let rows = peers.into_iter().map(|(id, peer, changed)| {
-            let id = id.clone();
-            let conn = self.peer_connection(&id);
-            ui.device_row(
-                id.clone(),
-                peer.platform,
-                peer.name.clone().into(),
-                conn.is_connected(),
-                presence_detail(conn.phase().label(true), now, changed),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.navigate(Page::Peer(id.clone()), cx);
-                cx.notify();
-            }))
+        let mono = cx
+            .global::<theme::fonts::MonospaceFonts>()
+            .default
+            .font
+            .clone();
+        let mut connected_cards = Vec::new();
+        let mut disconnected_peers = Vec::new();
+        for (id, peer, changed) in peers {
+            let paths = self.presence.paths_for(id).unwrap_or_default();
+            if paths.is_empty() {
+                disconnected_peers.push((id.clone(), peer, changed));
+            } else {
+                let target = id.clone();
+                connected_cards.push(ui.connected_device_card(
+                    SharedString::from(format!("device-{id}")),
+                    peer.platform,
+                    peer.name.clone().into(),
+                    paths,
+                    &mono,
+                    cx.listener(move |this, _, _, cx| {
+                        this.navigate(Page::Peer(target.clone()), cx);
+                        cx.notify();
+                    }),
+                ));
+            }
+        }
+        let has_connected = !connected_cards.is_empty();
+        let disconnected_count = disconnected_peers.len();
+        let disconnected_card = (!disconnected_peers.is_empty()).then(|| {
+            let mut card = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .rounded(PANEL_RADIUS)
+                .border_1()
+                .border_color(rgb(ui.colors.border))
+                .bg(rgb(ui.colors.card))
+                .overflow_hidden();
+            for (index, (id, peer, changed)) in disconnected_peers.into_iter().enumerate() {
+                let target = id.clone();
+                let phase = self.peer_connection(&id).phase().label(true);
+                let transitioning = matches!(phase, "Connecting" | "Reconnecting");
+                card = card.child(ui.disconnected_device_row(
+                    SharedString::from(format!("device-{id}")),
+                    peer.platform,
+                    peer.name.clone().into(),
+                    transitioning,
+                    presence_detail(phase, now, changed),
+                    index > 0,
+                    cx.listener(move |this, _, _, cx| {
+                        this.navigate(Page::Peer(target.clone()), cx);
+                        cx.notify();
+                    }),
+                ));
+            }
+            card
         });
+        let list_content = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px_3()
+            .pt_1()
+            .pb_4()
+            .when(can_pair, |list| list.pb(FLOATING_ACTION_CLEARANCE))
+            .when_some(awaiting_approval, |list, pending| {
+                let short_id = paxri_config::peer_id::default_prefix(&pending.peer_id);
+                let row = ui.device_item(
+                    paxri_config::DevicePlatform::Unknown,
+                    format!("Device {short_id}").into(),
+                    false,
+                    "Waiting for approval".into(),
+                );
+                let cancel = ui
+                    .button(Secondary, "cancel-pairing", "Cancel")
+                    .role(Role::Button)
+                    .aria_label("Cancel pairing request")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(cancel) = this.pairing.as_mut().and_then(|p| p.cancel.take()) {
+                            let _ = cancel.send(());
+                            cx.notify();
+                        }
+                    }));
+                list.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(PANEL_RADIUS)
+                        .border_1()
+                        .border_color(rgb(ui.colors.border))
+                        .bg(rgb(ui.colors.card))
+                        .px_3()
+                        .py_1()
+                        .child(row.trailing(cancel)),
+                )
+            })
+            .when(!connected_cards.is_empty(), |list| {
+                list.child(ui.section_heading("Connected", connected_cards.len()))
+                    .children(connected_cards)
+            })
+            .when_some(disconnected_card, |list, card| {
+                list.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .when(has_connected, |section| section.pt_1())
+                        .child(ui.section_heading("Disconnected", disconnected_count))
+                        .child(card),
+                )
+            });
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .px_3()
             .pt_2()
             .gap_2()
             .when(
@@ -407,64 +508,49 @@ impl Mobile {
                 |page| {
                     page.child(
                         div()
-                            .w_full()
                             .px_3()
-                            .py_2()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(ui.colors.border))
-                            .bg(rgb(ui.colors.card))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
                             .child(
-                                ui.muted(match &self.gateway_status {
-                                    GatewayStatus::Failed(err) => err.clone(),
-                                    _ => "Gateway is stopped.".to_owned(),
-                                })
-                                .flex_1()
-                                .min_w_0(),
-                            )
-                            .child(
-                                ui.button(Secondary, "devices-start-gateway", "Start gateway")
-                                    .on_click(cx.listener(|_, _, _, _| GATEWAY.start())),
+                                div()
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(rgb(ui.colors.border))
+                                    .bg(rgb(ui.colors.card))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        ui.muted(match &self.gateway_status {
+                                            GatewayStatus::Failed(err) => err.clone(),
+                                            _ => "Gateway is stopped.".to_owned(),
+                                        })
+                                        .flex_1()
+                                        .min_w_0(),
+                                    )
+                                    .child(
+                                        ui.button(Secondary, "devices-start-gateway", "Start gateway")
+                                            .on_click(cx.listener(|_, _, _, _| GATEWAY.start())),
+                                    ),
                             ),
                     )
                 },
             )
             .when(!self.peers.is_empty(), |page| {
                 page.child(
-                    filters
-                        .controls(|v| &mut v.device_filters, cx)
-                        .results(matched, self.peers.len()),
+                    div().px_3().child(
+                        filters
+                            .controls(|v| &mut v.device_filters, cx)
+                            .results(matched, self.peers.len()),
+                    ),
                 )
             })
-            .when_some(notice, |page, state| page.child(state.render(ui)))
-            .when(show_list, |page| page.child(
-                ListView::scrollable("paired-devices")
-                    .with_floating_action(can_pair)
-                    .when_some(awaiting_approval, |list, pending| {
-                        let short_id = paxri_config::peer_id::default_prefix(&pending.peer_id);
-                        let row = ui.device_item(
-                            paxri_config::DevicePlatform::Unknown,
-                            format!("Device {short_id}").into(),
-                            false,
-                            "Waiting for approval".into(),
-                        );
-                        let cancel = ui.button(Secondary, "cancel-pairing", "Cancel")
-                            .role(Role::Button)
-                            .aria_label("Cancel pairing request")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(cancel) = this.pairing.as_mut().and_then(|p| p.cancel.take()) {
-                                    let _ = cancel.send(());
-                                    cx.notify();
-                                }
-                            }));
-                        list.child(row.trailing(cancel).inset_row())
-                    })
-                    .children(rows),
-            ))
+            .when_some(notice, |page, state| page.child(div().px_3().flex_1().flex().child(state.render(ui))))
+            .when(show_list, |page| {
+                page.child(ScrollArea::new("paired-devices", list_content))
+            })
     }
 
     fn device_actions(&self, id: &str, ui: Ui, cx: &Context<Self>) -> AnyElement {
@@ -502,17 +588,42 @@ impl Mobile {
     fn peer(&self, id: &str, ui: Ui, cx: &Context<Self>) -> (AnyElement, Option<FloatingAction>) {
         let peer = &self.peers[id];
         let counts = self.device_counts(id);
-        let connection_peer = id.to_owned();
+        let live = self.client.is_some() && self.gateway_status.is_running();
+        let mono = cx
+            .global::<theme::fonts::MonospaceFonts>()
+            .default
+            .font
+            .clone();
+        let conn_view = cx.weak_entity();
+        let dev_view = cx.weak_entity();
+        let log_peer = id.to_owned();
         let connection = self.connection_history.device_section(
-            id,
-            self.presence.paths_for(id).unwrap_or_default(),
-            self.peer_connection(id).phase().label(true),
+            DeviceConnectionView {
+                peer_id: id,
+                paths: self.presence.paths_for(id).unwrap_or_default(),
+                state: self.peer_connection(id).phase().label(true),
+                log_notice: (!live).then_some("Gateway offline. Showing the last received events."),
+                compact: true,
+                mono,
+            },
             ui,
-            cx.listener(move |this, _, _, cx| {
-                this.network_page.open_peer(connection_peer.clone());
-                this.navigate(Page::Network, cx);
-                cx.notify();
-            }),
+            |scope| self.network_page.recent_route_events(scope, 3),
+            move |scope, _, cx| {
+                let _ = conn_view.update(cx, |this, cx| {
+                    this.network_search.logs.update(cx, |f, cx| f.set_text("", cx));
+                    this.network_page.open_connection_logs(scope);
+                    this.navigate(Page::Network, cx);
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                let _ = dev_view.update(cx, |this, cx| {
+                    this.network_search.logs.update(cx, |f, cx| f.set_text("", cx));
+                    this.network_page.open_device_logs(log_peer.clone());
+                    this.navigate(Page::Network, cx);
+                    cx.notify();
+                });
+            },
         );
         let can_connect = self.presence.online(id) && peer.supports_shell();
         let sessions_peer = id.to_owned();
@@ -523,6 +634,7 @@ impl Mobile {
             .flex_col()
             .gap_4()
             .pt_4()
+            .pb_4()
             .when(can_connect, |page| page.pb(FLOATING_ACTION_CLEARANCE))
             .child(ui.device_heading(
                 None,
@@ -548,7 +660,7 @@ impl Mobile {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(paxri_ui::components::ScrollArea::new("device-page", body));
+            .child(ScrollArea::new("device-page", body));
         let action = can_connect.then(|| FloatingAction::NewTerminal(id.to_owned()));
         (page.into_any_element(), action)
     }

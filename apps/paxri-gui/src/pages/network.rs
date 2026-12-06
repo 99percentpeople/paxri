@@ -4,6 +4,15 @@ use paxri_control::Command;
 use paxri_ui::network::{NetworkAction, NetworkOverview, NetworkPeer};
 
 impl Dashboard {
+    pub(super) fn network_log_notice(&self, status: Option<&paxri_control::Status>) -> Option<&'static str> {
+        match status {
+            None => Some("Gateway offline. Showing the last received events."),
+            Some(s) if !s.network_log => Some("Update the gateway to see connection logs."),
+            Some(_) if !self.network_log_online => Some("Connecting to the gateway log…"),
+            Some(_) => None,
+        }
+    }
+
     pub(super) fn network_status(
         &self,
         status: Option<&paxri_control::Status>,
@@ -38,12 +47,7 @@ impl Dashboard {
             turn_enabled: turn.map(|t| t.enabled),
             turn_probes: turn.and_then(|t| t.probes.as_ref()),
         };
-        let notice = match status {
-            None => Some("Gateway offline. Showing the last received events."),
-            Some(s) if !s.network_log => Some("Update the gateway to see connection logs."),
-            Some(_) if !self.network_log_online => Some("Connecting to the gateway log…"),
-            Some(_) => None,
-        };
+        let notice = self.network_log_notice(status);
         let view = cx.entity().downgrade();
         let progress = self.network_page.render_position(window, cx);
         let content = self.network_page.render(

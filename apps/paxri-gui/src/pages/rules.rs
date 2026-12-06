@@ -7,7 +7,7 @@ use crate::{
 use gpui::{prelude::*, *};
 use paxri_control::{Command, Direction, Forward, ForwardProtocol, PeerForward, Status};
 use paxri_ui::components::{
-    Icon, ListState, ListView,
+    Icon, ListState,
     directory::count_summary,
     forwarding::{
         NARROW_WIDTH, device_select, direction_help, direction_select, endpoint_labels,
@@ -364,9 +364,15 @@ impl Dashboard {
             };
             return page.child(table.child(state.render(ui)));
         }
+        let mono = cx
+            .global::<crate::theme::fonts::MonospaceFonts>()
+            .default
+            .font
+            .clone();
         let rows: Vec<_> = rows
             .into_iter()
-            .map(|(owner, id, rule)| {
+            .enumerate()
+            .map(|(index, (owner, id, rule))| {
                 let owner = owner.map(String::as_str);
                 let display_name = s.peer_display_name(&rule.peer);
                 let platform = s.peer_platform(&rule.peer);
@@ -379,10 +385,12 @@ impl Dashboard {
                     display_name,
                     platform,
                     narrow,
+                    index > 0,
+                    &mono,
                     actions,
                 )
             })
             .collect();
-        page.child(table.child(ui.forwarding_table(ListView::new(), narrow, rows)))
+        page.child(table.child(ui.forwarding_table(narrow, rows)))
     }
 }

@@ -3,7 +3,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use paxri_ui::components::directory::{
     DeviceOption, DeviceSessions, SessionRow, named_session_entries,
 };
-use paxri_ui::components::{DropdownContent, Icon, ListView};
+use paxri_ui::components::{DropdownContent, Icon};
 use paxri_ui::terminal::title::next_session_number;
 
 pub(super) use paxri_ui::terminal::lifecycle::{
@@ -710,7 +710,7 @@ impl Mobile {
         let warning = directory.warning();
         let launcher = (!directory.targets.is_empty()).then(|| views::FloatingAction::Sessions(directory.targets));
         let mut rows = Vec::new();
-        for SessionRow { peer, name, key, title, state, local } in directory.rows {
+        for (index, SessionRow { peer, name, key, title, state, local }) in directory.rows.into_iter().enumerate() {
             let id = SharedString::from(format!(
                 "session-actions-{peer}-{}-{}",
                 key.number, key.nonce
@@ -725,6 +725,7 @@ impl Mobile {
                 key,
                 title,
                 state,
+                index > 0,
                 Some(actions),
                 cx.listener(move |v, _, w, cx| {
                     if let Some(id) = local {
@@ -743,11 +744,10 @@ impl Mobile {
             .flex_1()
             .flex()
             .flex_col()
-            .px_3()
             .pt_2()
             .gap_2()
-            .child(filters.controls(&devices, |v| &mut v.session_filters, cx))
-            .when_some(warning, |d, message| d.child(ui.muted(message)))
+            .child(div().px_3().child(filters.controls(&devices, |v| &mut v.session_filters, cx)))
+            .when_some(warning, |d, message| d.child(div().px_3().child(ui.muted(message))))
             .when_some(
                 if self.gateway_status.is_transitioning() && rows.is_empty() {
                     Some(paxri_ui::components::ListState::loading("Loading sessions…"))
@@ -759,15 +759,20 @@ impl Mobile {
                 } else {
                     notice
                 },
-                |d, state| d.child(state.render(ui)),
+                |d, state| d.child(div().px_3().flex_1().flex().child(state.render(ui))),
             )
             .when(!rows.is_empty(), |page| {
-                page.child(
-                    ListView::scrollable("session-list")
-                        .divided()
-                        .with_floating_action(has_action)
-                        .children(rows),
-                )
+                let list_body = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .px_3()
+                    .pt_1()
+                    .pb_4()
+                    .when(has_action, |body| body.pb(paxri_ui::components::FLOATING_ACTION_CLEARANCE))
+                    .child(ui.grouped_card().children(rows));
+                page.child(paxri_ui::components::ScrollArea::new("session-list", list_body))
             });
         (page.into_any_element(), launcher, subtitle)
     }

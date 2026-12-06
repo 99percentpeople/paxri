@@ -2,7 +2,7 @@ use super::*;
 use paxri_control::{Direction, PeerForward, forwarding::Rules};
 use paxri_ui::components::{
     ButtonVariant::Ghost,
-    Icon, ListState, ListView,
+    FLOATING_ACTION_CLEARANCE, Icon, ListState, ScrollArea,
     forwarding::{
         NARROW_WIDTH, RuleAction, RuleMenu, device_select, direction_select, direction_summary,
         endpoint_labels, parse_endpoints,
@@ -176,9 +176,13 @@ impl Mobile {
             .map(|(id, peer)| (id.clone(), peer.name.clone(), peer.platform))
             .collect();
         options.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-        let mut body = ListView::scrollable("forward-list")
-            .with_floating_action(self.can_add_rule(filters.scope.device.as_deref()));
+        let can_add = self.can_add_rule(filters.scope.device.as_deref());
         let narrow = window.viewport_size().width < NARROW_WIDTH;
+        let mono = cx
+            .global::<theme::fonts::MonospaceFonts>()
+            .default
+            .font
+            .clone();
         let mut total = 0;
         let mut pending = false;
         let mut failures = Vec::new();
@@ -237,6 +241,7 @@ impl Mobile {
                                 }
                             });
                         });
+                    let divided = !rows.is_empty();
                     rows.push(ui.forwarding_row(
                         format!("{id}/{key}"),
                         &title,
@@ -244,11 +249,21 @@ impl Mobile {
                         name,
                         *platform,
                         narrow,
+                        divided,
+                        &mono,
                         menu,
                     ));
                 }
             }
         }
+        let page = div()
+            .min_h_0()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .pt_2()
+            .gap_2()
+            .child(div().px_3().child(filters.toolbar(&options, |v| &mut v.forward_filters, cx)));
         if rows.is_empty() {
             let selected = filters
                 .scope
@@ -282,29 +297,29 @@ impl Mobile {
                     .detail("Connect a device that shares forwarding rules.")
             } else if total > 0 {
                 ListState::filtered("No matching rules")
-            } else if !self.can_add_rule(filters.scope.device.as_deref()) {
+            } else if !can_add {
                 ListState::empty(Icon::Forward, "No forwarding rules")
                     .detail("Update the gateway to create forwarding rules.")
             } else {
                 ListState::empty(Icon::Forward, "No forwarding rules")
             };
-            body = body.child(state.render(ui));
-        } else {
-            for error in failures {
-                body = body.child(ui.muted(error));
-            }
-            body = ui.forwarding_table(body, narrow, rows);
+            return page.child(div().px_3().flex_1().flex().child(state.render(ui)));
         }
-        div()
-            .min_h_0()
-            .flex_1()
+        let mut content = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .px_3()
-            .pt_2()
             .gap_2()
-            .child(filters.toolbar(&options, |v| &mut v.forward_filters, cx))
-            .child(body)
+            .px_3()
+            .pt_1()
+            .pb_4()
+            .when(can_add, |body| body.pb(FLOATING_ACTION_CLEARANCE));
+        for error in failures {
+            content = content.child(ui.muted(error).px_1());
+        }
+        content = content.child(ui.forwarding_table(narrow, rows));
+        page.child(ScrollArea::new("forward-list", content))
     }
 }
 
@@ -518,13 +533,21 @@ impl Mobile {
             Icon::Forward,
         ));
         if form.existing.is_some() || form.saving {
-            fields.field(
-                "Device",
-                owner
-                    .and_then(|id| self.peers.get(id))
-                    .map(|p| p.name.clone())
-                    .unwrap_or_default(),
-            );
+            let device = owner.and_then(|id| self.peers.get(id));
+            let value = div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .when_some(device, |row, peer| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(ui.colors.muted_foreground))
+                            .child(Icon::device(peer.platform).draw(15.)),
+                    )
+                    .child(ui.muted(peer.name.clone()).whitespace_nowrap())
+                });
+            fields.add("", "Device", "", "", value);
         } else {
             let options: Vec<_> = self
                 .rule_devices()
@@ -572,13 +595,16 @@ impl Mobile {
         fields.field(target_label, target.clone());
         let mut page = Self::settings_column()
             .child(fields.render_rows(ui))
-            .child(ui.muted(direction_summary(form.direction, peer_name)));
+            .child(ui.caption(direction_summary(form.direction, peer_name)).px_1());
         if form.saving {
-            page = page.child(ui.muted("Saving…"));
+            page = page.child(ui.caption("Saving…").px_1());
         } else if owner.is_some_and(|id| !self.presence.online(id)) {
-            page = page.child(ui.muted("Device offline."));
+            page = page.child(ui.caption("Device offline.").px_1());
         } else if form.existing.is_none() && !self.can_add_rule(None) {
-            page = page.child(ui.muted("No connected devices can create forwarding rules."));
+            page = page.child(
+                ui.caption("No connected devices can create forwarding rules.")
+                    .px_1(),
+            );
         }
         self.settings_body("forward-edit-page", page, active)
     }

@@ -3,7 +3,9 @@ use super::Ui;
 use gpui::{prelude::*, *};
 use std::cell::Cell;
 
+mod list;
 mod mobile;
+pub use list::{ListScrollArea, ListScrollHandle};
 
 const TRACK_WIDTH: Pixels = px(12.);
 const MIN_THUMB: Pixels = px(24.);
@@ -69,6 +71,7 @@ pub trait ScrollSource: Clone + 'static {
         self.scroll_to(self.metrics(cx).page(forward), cx);
     }
     fn begin_drag(&self) {}
+    fn end_drag(&self) {}
 }
 
 impl ScrollSource for ScrollHandle {
@@ -231,7 +234,9 @@ impl<S: ScrollSource> RenderOnce for Scrollbar<S> {
             },
             move |bounds, measured, w, cx| {
                 if !w.is_window_active() || measured.is_none() {
-                    grab.read(cx).set(None);
+                    if grab.read(cx).take().is_some() {
+                        source.end_drag();
+                    }
                 }
                 let Some((thumb, hit, alpha)) = measured else { return };
                 let hovered = hit.is_hovered(w);
@@ -272,6 +277,8 @@ impl<S: ScrollSource> RenderOnce for Scrollbar<S> {
 
                 // Read the current range on each event so resizes and incoming text are reflected mid-drag.
                 let contact_source = source.clone();
+                let move_source = source.clone();
+                let up_source = source.clone();
                 let seek = move |y: Pixels, anchor: f32, cx: &mut App| {
                     let metrics = source.metrics(cx);
                     if let Some(thumb) = metrics.thumb(bounds.size.height) {
@@ -301,10 +308,14 @@ impl<S: ScrollSource> RenderOnce for Scrollbar<S> {
                         TouchPhase::Moved | TouchPhase::Ended => {
                             let Some(anchor) = contact_grab.read(cx).get() else { return };
                             contact_seek(event.position.y, anchor, cx);
-                            if event.phase == TouchPhase::Ended { contact_grab.read(cx).set(None); }
+                            if event.phase == TouchPhase::Ended {
+                                contact_grab.read(cx).set(None);
+                                contact_source.end_drag();
+                            }
                         }
                         TouchPhase::Cancelled => {
                             if contact_grab.read(cx).take().is_none() { return; }
+                            contact_source.end_drag();
                         }
                     }
                     w.prevent_default();
@@ -323,6 +334,7 @@ impl<S: ScrollSource> RenderOnce for Scrollbar<S> {
                             cx.stop_propagation();
                         } else {
                             move_grab.read(cx).set(None);
+                            move_source.end_drag();
                         }
                         cx.notify(owner);
                     } else if hovered != hit.is_hovered(w) {
@@ -337,6 +349,7 @@ impl<S: ScrollSource> RenderOnce for Scrollbar<S> {
                         if w.is_window_active() {
                             seek(event.position.y, anchor, cx);
                         }
+                        up_source.end_drag();
                         cx.stop_propagation();
                         cx.notify(owner);
                     }
