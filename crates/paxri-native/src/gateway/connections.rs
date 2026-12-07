@@ -913,10 +913,11 @@ impl Connections {
                 let mut attempt: usize = 0;
                 loop {
                     let paths = conn.paths();
+                    let unselected = !paths.is_empty() && !paths.iter().any(|p| p.is_selected());
                     // Refresh idle direct RTTs more often while a relay carries the data.
                     let relayed = paths.iter().any(|p| p.is_selected() && super::paths::kind(p.remote_addr()) != PathKind::Direct);
                     let direct = paths.iter().any(|p| super::paths::kind(p.remote_addr()) == PathKind::Direct);
-                    let interval = if policy.confirming(conn.stable_id()) {
+                    let interval = if unselected || policy.confirming(conn.stable_id()) {
                         std::time::Duration::from_millis(1200)
                     } else if relayed && direct {
                         std::time::Duration::from_secs(2)
@@ -936,7 +937,14 @@ impl Connections {
                             },
                         }
                     };
-                    if immediate || conn.paths().len() > 1 || (*sharing.borrow() && current_info.borrow().capabilities.relay_rtts) {
+                    let current_paths = conn.paths();
+                    let still_unselected =
+                        !current_paths.is_empty() && !current_paths.iter().any(|p| p.is_selected());
+                    if immediate
+                        || still_unselected
+                        || current_paths.len() > 1
+                        || (*sharing.borrow() && current_info.borrow().capabilities.relay_rtts)
+                    {
                         policy.recheck(&endpoint, &conn, attempt).await;
                         attempt = attempt.wrapping_add(1);
                     }

@@ -804,7 +804,7 @@ index 702a209..e4dd2b1 100644
          let mut map = (*self.biases).clone();
          map.insert(kind, bias);
 diff --git a/src/socket/remote_map/remote_state.rs b/src/socket/remote_map/remote_state.rs
-index 3e47658..a2fb99c 100644
+index 3e47658..f53415c 100644
 --- a/src/socket/remote_map/remote_state.rs
 +++ b/src/socket/remote_map/remote_state.rs
 @@ -33,7 +33,7 @@ pub use self::{
@@ -867,7 +867,7 @@ index 3e47658..a2fb99c 100644
              RemoteStateMessage::RemoteInfo(tx) => {
                  let addrs = self.state.paths.to_remote_addrs();
                  let info = RemoteInfo {
-@@ -375,6 +399,49 @@ impl RemoteStateActor {
+@@ -375,6 +399,52 @@ impl RemoteStateActor {
                  };
                  tx.send(info).ok();
              }
@@ -913,11 +913,14 @@ index 3e47658..a2fb99c 100644
 +                        }
 +                    }
 +                }
++                if self.state.selected_path.as_ref().is_some_and(|p| p.remote() == target) {
++                    self.select_path();
++                }
 +            }
              RemoteStateMessage::NetworkChange { is_major } => {
                  self.handle_msg_network_change(is_major);
              }
-@@ -417,6 +484,7 @@ impl RemoteStateActor {
+@@ -417,6 +487,7 @@ impl RemoteStateActor {
                  path_state: path_state_sender,
                  paths: Default::default(),
                  has_been_direct: false,
@@ -925,7 +928,19 @@ index 3e47658..a2fb99c 100644
              })
              .into_mut();
  
-@@ -599,7 +667,7 @@ impl RemoteStateActor {
+@@ -488,6 +559,11 @@ impl RemoteStateActor {
+         if self.connections.is_empty() {
+             trace!("last connection closed - clearing selected_path");
+             self.state.selected_path = None;
++        } else {
++            // A closed connection may have owned the only path matching `selected_path`
++            // (for example an old session's TURN allocation during reconnect). Re-select
++            // so surviving connections do not remain stuck with `selected = None`.
++            self.select_path();
+         }
+     }
+ 
+@@ -599,7 +675,7 @@ impl RemoteStateActor {
              }
              NoqPathEvent::Abandoned { id, reason, .. } => {
                  // Remove abandoned path from the conn state.
@@ -934,7 +949,7 @@ index 3e47658..a2fb99c 100644
                      debug!(%id, "path not in path_id_map");
                      return;
                  };
-@@ -608,10 +676,8 @@ impl RemoteStateActor {
+@@ -608,10 +684,8 @@ impl RemoteStateActor {
                  // paths are tracked by remote address only (we ignore the local
                  // IP). Therefore, we mark a remote addr as abandoned in the remote-global
                  // state only once no connections have any path to that remote addr.
@@ -947,7 +962,7 @@ index 3e47658..a2fb99c 100644
                  {
                      self.state.paths.abandoned_path(&network_path.remote());
                  }
-@@ -683,18 +749,22 @@ impl RemoteStateActor {
+@@ -683,18 +757,22 @@ impl RemoteStateActor {
      /// - Opens the selected path if it does not exist on the connection
      /// - Sets the selected path to [`PathStatus::Available`]
      fn apply_selected_path(&mut self) {
@@ -977,7 +992,7 @@ index 3e47658..a2fb99c 100644
              // Open path if it doesn't exist yet.
              self.state
                  .open_path_on_conn(*conn_id, conn_state, &conn, &selected);
-@@ -710,6 +780,7 @@ impl RemoteStateActor {
+@@ -710,6 +788,7 @@ impl RemoteStateActor {
                  // to avoid the client and server independently closing different paths
                  // and racing to abandon the last one.
                  if conn.side().is_client()
@@ -985,7 +1000,7 @@ index 3e47658..a2fb99c 100644
                      && path_fourtuple.is_ip()
                      && path_fourtuple != &selected
                      && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
-@@ -732,7 +803,9 @@ impl RemoteStateActor {
+@@ -732,7 +811,9 @@ impl RemoteStateActor {
  
                  // Set path status: The selected path becomes Available, all other paths
                  // become Backup.
@@ -996,7 +1011,7 @@ index 3e47658..a2fb99c 100644
              }
  
              // Record the new selected path in the path watcher.
-@@ -740,16 +813,6 @@ impl RemoteStateActor {
+@@ -740,16 +821,6 @@ impl RemoteStateActor {
          }
      }
  
@@ -1013,7 +1028,7 @@ index 3e47658..a2fb99c 100644
      /// Handles regularly checking if any paths need hole punching currently
      ///
      /// Currently we need to have 1 IP path, with a good enough latency.
-@@ -838,6 +901,7 @@ impl State {
+@@ -838,6 +909,7 @@ impl State {
                      targets.push(transports::FourTuple::from_remote(addr.clone()));
                  }
              }
@@ -1021,7 +1036,7 @@ index 3e47658..a2fb99c 100644
              // This message is received *before* a connection is added.  So we do
              // not yet have a connection to holepunch.  Instead we trigger
              // holepunching when AddConnection is received.
-@@ -1017,7 +1081,8 @@ impl State {
+@@ -1017,7 +1089,8 @@ impl State {
              debug!(?e, "failed to set relay path idle timeout");
          }
  
@@ -1031,7 +1046,7 @@ index 3e47658..a2fb99c 100644
          self.paths
              .insert_open_path(network_path.remote(), Source::Connection);
          Some(network_path)
-@@ -1028,8 +1093,9 @@ impl State {
+@@ -1028,8 +1101,9 @@ impl State {
          conn_id: ConnId,
          path: &noq::Path,
          network_path: &transports::FourTuple,
@@ -1042,7 +1057,7 @@ index 3e47658..a2fb99c 100644
          match path.set_status(status) {
              Err(error) => warn!(?error, ?network_path, ?status, "set_status failed"),
              Ok(prev_status) if prev_status != status => {
-@@ -1054,27 +1120,37 @@ impl State {
+@@ -1054,27 +1128,37 @@ impl State {
          conn_state: &ConnectionState,
          conn: &noq::Connection,
          open_4tuple: &transports::FourTuple,
@@ -1084,7 +1099,7 @@ index 3e47658..a2fb99c 100644
                  match ret {
                      Some(Err(PathError::RemoteCidsExhausted))
                      | Some(Err(PathError::MaxPathIdReached)) => {
-@@ -1083,29 +1159,19 @@ impl State {
+@@ -1083,29 +1167,19 @@ impl State {
                          // The number of distinct candidate 4-tuples for a remote is
                          // small (single digits), so `contains` is a short linear scan
                          // and bounds the queue to that set.
@@ -1118,7 +1133,7 @@ index 3e47658..a2fb99c 100644
      /// Returns the current set of local direct addresses.
      fn local_candidates(&mut self) -> BTreeSet<SocketAddr> {
          self.local_direct_addrs
-@@ -1218,6 +1284,17 @@ pub(crate) enum RemoteStateMessage {
+@@ -1218,6 +1292,17 @@ pub(crate) enum RemoteStateMessage {
      ///
      /// This currently only includes a list of all known transport addresses for the remote.
      RemoteInfo(oneshot::Sender<RemoteInfo>),
@@ -1136,7 +1151,7 @@ index 3e47658..a2fb99c 100644
      /// The network status has changed in some way
      NetworkChange { is_major: bool },
  }
-@@ -1279,9 +1356,18 @@ struct ConnectionState {
+@@ -1279,9 +1364,18 @@ struct ConnectionState {
      ///
      /// Used for recording metrics.
      has_been_direct: bool,
@@ -1155,7 +1170,7 @@ index 3e47658..a2fb99c 100644
      /// Tracks an open path for the connection.
      fn add_open_path(
          &mut self,
-@@ -1313,9 +1399,10 @@ impl ConnectionState {
+@@ -1313,9 +1407,10 @@ impl ConnectionState {
          &mut self,
          path_id: &PathId,
          conn: &noq::Connection,
@@ -1167,7 +1182,7 @@ index 3e47658..a2fb99c 100644
          Some(addr)
      }
  }
-@@ -1378,6 +1465,7 @@ impl<'a> PathSelectionContext<'a> {
+@@ -1378,6 +1473,7 @@ impl<'a> PathSelectionContext<'a> {
              PathsSource::Live(connections) => Box::new(
                  connections
                      .values()
@@ -1175,7 +1190,7 @@ index 3e47658..a2fb99c 100644
                      .filter_map(|state| state.handle.upgrade().map(|conn| (state, conn)))
                      .flat_map(|(state, conn)| {
                          state.paths.iter().map(move |(path_id, addr)| {
-@@ -1444,6 +1532,15 @@ impl<'a> PathSelectionData<'a> {
+@@ -1444,6 +1540,15 @@ impl<'a> PathSelectionData<'a> {
          }
      }
  
@@ -1191,7 +1206,7 @@ index 3e47658..a2fb99c 100644
      /// The network path of the candidate path.
      pub fn network_path(&self) -> &transports::FourTuple {
          self.network_path
-@@ -1464,6 +1561,9 @@ impl<'a> PathSelectionData<'a> {
+@@ -1464,6 +1569,9 @@ impl<'a> PathSelectionData<'a> {
  /// Most users do not need to provide their own selector.
  #[cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub))]
  pub trait PathSelector: Send + Sync + std::fmt::Debug + 'static {

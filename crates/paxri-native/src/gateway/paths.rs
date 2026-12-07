@@ -369,6 +369,8 @@ impl Policy {
                 }
             }
             endpoint.select_paths(conn.remote_id()).await;
+        } else if !active.is_empty() && !paths.iter().any(|p| p.is_selected()) {
+            endpoint.select_paths(conn.remote_id()).await;
         }
     }
 }

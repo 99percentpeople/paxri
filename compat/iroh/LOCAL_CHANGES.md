@@ -16,7 +16,8 @@ The gateway uses these extensions to the native endpoint.
 - `PathSelector::sort_initial_paths` orders the concurrent handshake sends. `PathSelectionData::connection_id` lets the gateway use measurements scoped to an admitted connection.
 - `Endpoint::connect_path_relay` opens a non-home relay actor for a path probe. `Endpoint::add_remote_hints` supplies refreshed candidates during an existing dial.
 - Android address lookup and network-report HTTP clients consult the same platform proxy selector as relay dials.
-- `Endpoint::withdraw_remote_path` retires expired allocations on the peer's connections and clears any file connection preference for that address. Either QUIC role can withdraw the exact failed carrier as soon as its local transport detects the failure.
+- `Endpoint::withdraw_remote_path` retires expired allocations on the peer's connections and clears any file connection preference for that address, re-running path selection if the withdrawn address was selected. Either QUIC role can withdraw the exact failed carrier as soon as its local transport detects the failure.
+- Closing one connection to a peer while another connection remains open immediately re-runs `select_path()` so replacement connections are never stranded on a stale `selected_path` from the closed connection.
 - `iroh::endpoint::Bbr3Config` is re-exported so gateways can configure BBRv3 congestion control via `QuicTransportConfigBuilder`.
 - Outbound relay transport send queues (`relay_datagram_send_channel` = 32, per-relay `send_datagram_tx` = 16, `SEND_DATAGRAM_BATCH_SIZE` = 8) are tightened so QUIC observes carrier backpressure before deep userspace queues inflate RTT.
 

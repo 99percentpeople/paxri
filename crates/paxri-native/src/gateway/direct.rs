@@ -442,4 +442,102 @@ mod tests {
         b.close().await;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn closing_replaced_connection_reselects_surviving_connection_path() -> Result<()> {
+        let local: SocketAddr = "127.0.0.1:0".parse()?;
+        let routes = Routes::with_networks(vec![super::super::egress::Network {
+            id: std::fs::read_to_string("/sys/class/net/lo/ifindex")?
+                .trim()
+                .parse()?,
+            addresses: vec![local.ip()],
+            dns: vec![],
+        }]);
+        let direct = DirectUdp::new(routes);
+        let builder = || {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr(local)
+        };
+        let a = builder()?
+            .add_custom_transport(Arc::new(direct.clone()))
+            .path_selector(Arc::new(crate::gateway::paths::Policy::default()))
+            .bind()
+            .await?;
+        let b = builder()?
+            .alpns(vec![b"reselect".to_vec()])
+            .path_selector(Arc::new(crate::gateway::paths::Policy::default()))
+            .bind()
+            .await?;
+        let peer = b.bound_sockets()[0];
+        let bypass_addr = direct
+            .sockets
+            .lock()
+            .unwrap()
+            .sockets
+            .first()
+            .context("loopback binding")?
+            .path(peer);
+        let bypass_local = direct
+            .sockets
+            .lock()
+            .unwrap()
+            .sockets
+            .first()
+            .context("loopback binding")?
+            .local;
+        let remote = EndpointAddr::new(b.id()).with_ip_addr(peer);
+
+        // First connection moves exclusively onto the bypass UDP socket so server `b`'s
+        // peer-wide `selected_path` points to `bypass_local`.
+        let (c1, s1) = tokio::try_join!(
+            async { Ok::<_, anyhow::Error>(a.connect(remote.clone(), b"reselect").await?) },
+            async { Ok::<_, anyhow::Error>(b.accept().await.context("server closed")?.await?) },
+        )?;
+        assert!(a.probe_connection_path(&c1, TransportAddr::Custom(bypass_addr)).await);
+        timeout(Duration::from_secs(6), async {
+            while !s1.paths().iter().any(|p| p.remote_addr() == &TransportAddr::Ip(bypass_local)) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("server sees bypass path on first connection")?;
+        // Withdraw the original system path on c1 so `s1` only keeps `bypass_local` selected.
+        a.withdraw_remote_path(b.id(), TransportAddr::Ip(peer)).await;
+        timeout(Duration::from_secs(6), async {
+            while !s1
+                .paths()
+                .iter()
+                .any(|p| p.is_selected() && p.remote_addr() == &TransportAddr::Ip(bypass_local))
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("server selects bypass_local on first connection")?;
+
+        // Open a replacement connection while `c1` is still open; `s2` uses `a`'s system
+        // socket, which differs from `b`'s current `selected_path` (`bypass_local`).
+        let (c2, s2) = tokio::try_join!(
+            async { Ok::<_, anyhow::Error>(a.connect(remote, b"reselect").await?) },
+            async { Ok::<_, anyhow::Error>(b.accept().await.context("server closed")?.await?) },
+        )?;
+
+        // Closing the old connection must immediately re-run path selection on `b` so
+        // `s2` does not stay stranded at `selected = None` ("Selecting path").
+        c1.close(0u32.into(), b"replaced");
+        timeout(Duration::from_secs(4), async {
+            while !s2.paths().iter().any(|p| p.is_selected()) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("surviving connection must select a path after old connection closes")?;
+
+        c2.close(0u32.into(), b"done");
+        a.close().await;
+        b.close().await;
+        Ok(())
+    }
 }
