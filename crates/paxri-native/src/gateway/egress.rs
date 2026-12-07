@@ -461,12 +461,20 @@ impl Routes {
             .filter_map(|(r, i, t)| Some((r, i, t?)))
             .collect();
         measured.sort_by_key(|(_, i, t)| (*t, *i));
+        // Require a clear latency advantage before replacing an already-measured route
+        // so routine jitter or stress-test queueing does not tear down live TURN/relay carriers.
+        let switch_margin = |fastest: Duration| {
+            if tx.rtts.is_some() {
+                (fastest / 4).max(Duration::from_millis(20))
+            } else {
+                Duration::from_millis(5)
+            }
+        };
         let winner = measured.first().and_then(|(_, _, fastest)| {
+            let keep_limit = fastest.saturating_add(switch_margin(*fastest));
             measured
                 .iter()
-                .find(|(r, _, t)| {
-                    route_matches(r, &current) && *t <= *fastest + Duration::from_millis(5)
-                })
+                .find(|(r, _, t)| route_matches(r, &current) && *t <= keep_limit)
                 .or_else(|| measured.first())
         });
         let next = winner.and_then(|(r, _, _)| r.clone());

@@ -312,6 +312,13 @@ impl CustomSender for DirectUdp {
         }
         Poll::Ready(Ok(()))
     }
+
+    fn is_path_recoverable(&self, addr: &CustomAddr, local_addrs: &[IpAddr]) -> bool {
+        let Some(local_ip) = self.local_ip(addr) else {
+            return false;
+        };
+        super::turn::local_ip_recoverable(Some(local_ip), local_addrs)
+    }
 }
 
 impl CustomEndpoint for DirectUdp {
@@ -538,6 +545,32 @@ mod tests {
         c2.close(0u32.into(), b"done");
         a.close().await;
         b.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_udp_recoverability_tracks_socket_presence() -> Result<()> {
+        let local: SocketAddr = "127.0.0.1:0".parse()?;
+        let routes = Routes::with_networks(vec![super::super::egress::Network {
+            id: std::fs::read_to_string("/sys/class/net/lo/ifindex")?
+                .trim()
+                .parse()?,
+            addresses: vec![local.ip()],
+            dns: vec![],
+        }]);
+        let direct = DirectUdp::new(routes);
+        let peer: SocketAddr = "127.0.0.1:54321".parse()?;
+        let active = direct
+            .sockets
+            .lock()
+            .unwrap()
+            .sockets
+            .first()
+            .context("loopback binding")?
+            .path(peer);
+        let unknown = CustomAddr::from_parts(ID, &[0u8; 22]);
+        assert!(direct.is_path_recoverable(&active, &[local.ip()]));
+        assert!(!direct.is_path_recoverable(&unknown, &[local.ip()]));
         Ok(())
     }
 }

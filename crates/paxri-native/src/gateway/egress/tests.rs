@@ -48,6 +48,57 @@ async fn compares_each_destination_and_reverts_to_a_faster_system_route() {
     assert_eq!(compare(relay, None, None).await, None);
 }
 
+#[tokio::test]
+async fn steady_state_egress_ignores_small_jitter_but_switches_on_clear_gain() {
+    let routes = Routes(Some(Default::default()));
+    let network = Network {
+        id: 9,
+        addresses: vec!["192.0.2.9".parse().unwrap()],
+        dns: vec![],
+    };
+    routes.replace(vec![network]);
+    let turn: Url = "turn:turn.test:443".parse().unwrap();
+    let compare = |system: Option<u64>, direct: Option<u64>| {
+        let routes = routes.clone();
+        let turn = turn.clone();
+        async move {
+            routes
+                .measure(&turn, |mut route| {
+                    let ms = if route.current().is_some() {
+                        direct
+                    } else {
+                        system
+                    };
+                    std::future::ready(ms.map(Duration::from_millis))
+                })
+                .await
+        }
+    };
+    let mut watch = routes.selected(&turn);
+    // Initial selection picks Bypass (40 ms vs 80 ms).
+    compare(Some(80), Some(40)).await;
+    watch.changed().await;
+    assert!(watch.current().is_some());
+
+    // Routine 15 ms jitter (< 20 ms steady-state floor) keeps Bypass without tearing down TURN.
+    compare(Some(30), Some(45)).await;
+    assert!(watch.current().is_some());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), watch.changed())
+            .await
+            .is_err()
+    );
+
+    // Higher RTT 20 ms difference (<= 25% of 100 ms) also keeps Bypass.
+    compare(Some(100), Some(120)).await;
+    assert!(watch.current().is_some());
+
+    // A clear advantage (35 ms faster, > max(20 ms, 25%)) switches to System.
+    compare(Some(35), Some(70)).await;
+    watch.changed().await;
+    assert!(watch.current().is_none());
+}
+
 /// The two listeners represent the same destination reached via a dedicated proxy
 /// or a locally bound socket. The child owns its proxy environment exclusively.
 #[cfg(target_os = "linux")]

@@ -190,6 +190,7 @@ impl RelayPool {
                 });
             };
             let mut interfaces = ep.watch_network_interfaces();
+            let mut last_network = interfaces.get();
             let mut egress = self.routes.changes();
             let mut reports = ep.net_report();
             let mut last_observations = None;
@@ -255,10 +256,16 @@ impl RelayPool {
                             });
                             break;
                         }
-                        update = interfaces.updated() => {
-                            if update.is_err() { return; }
-                            deadline = deadline.min(Instant::now() + Duration::from_secs(1));
-                        }
+                        update = interfaces.updated() => match update {
+                            Ok(state) => {
+                                let major = state.is_major_change(&last_network);
+                                last_network = state;
+                                if major {
+                                    deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+                                }
+                            }
+                            Err(_) => return,
+                        },
                         update = reports.updated() => {
                             let Ok(report) = update else { return };
                             if let Some(report) = report {

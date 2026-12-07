@@ -25,7 +25,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use transport::Candidate;
-pub(super) use transport::{ID, Network, address};
+pub(super) use transport::{ID, Network, address, local_ip_recoverable};
 
 pub(super) const TAG: u8 = 0xf1;
 const RETRY: Duration = Duration::from_secs(60);
@@ -192,7 +192,12 @@ impl Session {
         );
         transport::validate(&allocation, peer).await.with_context(|| format!(
             "TURN allocation challenge via {} to {}", allocation.endpoint.url(), peer.address))?;
-        let route = self.network.register(self.conn.remote_id(), peer, allocation.endpoint.url())?;
+        let route = self.network.register(
+            self.conn.remote_id(),
+            peer,
+            allocation.endpoint.url(),
+            allocation.client.local.map(|addr| addr.ip()),
+        )?;
         Ok(Prepared {
             route,
             allocation,

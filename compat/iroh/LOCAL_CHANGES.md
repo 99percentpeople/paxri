@@ -20,6 +20,7 @@ The gateway uses these extensions to the native endpoint.
 - Closing one connection to a peer while another connection remains open immediately re-runs `select_path()` so replacement connections are never stranded on a stale `selected_path` from the closed connection.
 - `iroh::endpoint::Bbr3Config` is re-exported so gateways can configure BBRv3 congestion control via `QuicTransportConfigBuilder`.
 - Outbound relay transport send queues (`relay_datagram_send_channel` = 32, per-relay `send_datagram_tx` = 16, `SEND_DATAGRAM_BATCH_SIZE` = 8) are tightened so QUIC observes carrier backpressure before deep userspace queues inflate RTT.
+- `CustomSender::is_path_recoverable` lets custom transports (TURN and interface-bound direct UDP) report whether an active custom path can probe liveness in place across an OS network-change notification instead of unconditionally abandoning the path with `UnusableAfterNetworkChange`.
 
 The application tests these APIs in `crates/paxri-native/src/relay.rs`, `crates/paxri-native/src/gateway/turn/tests.rs`, `scripts/check-nat.sh --roam` and `scripts/check-bulk-paths.py`. Compare these extensions against the published crate when updating iroh.
 

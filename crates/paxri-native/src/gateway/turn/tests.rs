@@ -719,7 +719,8 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
     .await
     .context("bidirectional application traffic through TURN")??;
     gate.send_replace(true);
-    // Retire just the QUIC path. The negotiated addresses and the relay sockets remain live.
+    // An OS network-change notification while the bound local IP stays valid must probe the
+    // active TURN path in place instead of abandoning it back to the native relay.
     let (endpoint, conn) = if main.quic_connection().side().is_client() == local_logins {
         (&a, main.quic_connection())
     } else {
@@ -732,6 +733,30 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
         .map(|p| (p.id(), p.remote_addr().clone()))
         .context("selected TURN path")?;
     let mut events = std::pin::pin!(conn.path_events());
+    a.network_change().await;
+    b.network_change().await;
+    timeout(Duration::from_secs(4), async {
+        stream.write_u8(42).await?;
+        assert_eq!(other.read_u8().await?, 42);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("traffic across TURN after non-destructive network change")??;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        conn.paths()
+            .iter()
+            .any(|p| p.id() == old_id && p.is_selected() && p.remote_addr() == &address),
+        "network_change abandoned an active recoverable TURN path: {:?}",
+        conn.paths().iter().map(|p| (p.id(), p.is_selected(), p.remote_addr().clone())).collect::<Vec<_>>()
+    );
+    while let Ok(Some(event)) = timeout(Duration::from_millis(20), events.next()).await {
+        assert!(
+            !matches!(event, iroh::endpoint::PathEvent::Closed { id, .. } if id == old_id),
+            "unexpected TURN path close on non-destructive network change: {event:?}"
+        );
+    }
+    // Retire just the QUIC path. The negotiated addresses and the relay sockets remain live.
     endpoint
         .withdraw_remote_path(conn.remote_id(), address.clone())
         .await;
@@ -808,12 +833,12 @@ fn routes_are_owned_by_one_pair_and_expire_with_the_lease() -> Result<()> {
     assert!(candidate.valid());
     let addr = candidate.custom();
     let url = "turn:relay.example:3478?transport=udp".parse::<paxri_config::Url>()?;
-    let lease = network.register(a, candidate, url.clone())?;
+    let lease = network.register(a, candidate, url.clone(), None)?;
     assert_eq!(network.carrier(a, &candidate.custom()), Some(url.clone()));
     assert_eq!(network.carrier(b, &candidate.custom()), None);
     assert!(network.active(a, &addr));
     assert!(!network.active(b, &addr));
-    assert!(network.register(b, candidate, url).is_err());
+    assert!(network.register(b, candidate, url, None).is_err());
     drop(lease);
     assert!(!network.active(a, &addr));
     Ok(())

@@ -51,7 +51,7 @@ impl Servers {
         let mut directory = self.directory.clone().filter(|_| self.urls.is_none());
         let mut interfaces = self.routes.changes();
         let mut networks = endpoint.watch_network_interfaces();
-        networks.get();
+        let mut last_network = networks.get();
         let mut reset = true;
         let mut deadlines = BTreeMap::new();
         loop {
@@ -114,11 +114,21 @@ impl Servers {
                     std::future::pending::<()>().await;
                 }
             };
+            let major_network_change = async {
+                loop {
+                    let state = networks.updated().await.ok()?;
+                    let major = state.is_major_change(&last_network);
+                    last_network = state;
+                    if major {
+                        return Some(());
+                    }
+                }
+            };
             // Cancel in-flight probes when their interface or candidate list is superseded.
             reset = tokio::select! {
                 _ = round => false,
                 _ = Routes::changed(&mut interfaces) => true,
-                update = networks.updated() => { if update.is_err() { return; } true },
+                update = major_network_change => { if update.is_none() { return; } true },
                 updated = async {
                     match &mut directory {
                         Some(d) => d.wait_for(|d| d.turn != selected).await.is_ok(),

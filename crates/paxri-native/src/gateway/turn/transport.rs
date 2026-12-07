@@ -7,9 +7,9 @@ use iroh::endpoint::transports::{
 use iroh_base::CustomAddr;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
     io,
-    net::{SocketAddr, SocketAddrV4},
+    net::{IpAddr, SocketAddr, SocketAddrV4},
     sync::{Arc, Mutex},
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -84,6 +84,7 @@ struct Packet {
 struct Destination {
     peer: iroh::EndpointId,
     carrier: paxri_config::Url,
+    local_ip: Option<IpAddr>,
     packets: mpsc::Sender<(Instant, Vec<u8>)>,
 }
 
@@ -135,14 +136,25 @@ impl Network {
             .filter(|route| route.peer == peer).map(|route| route.carrier.clone())
     }
 
-    pub(super) fn register(&self, peer: iroh::EndpointId, candidate: Candidate, carrier: paxri_config::Url) -> Result<Route> {
+    pub(super) fn register(
+        &self,
+        peer: iroh::EndpointId,
+        candidate: Candidate,
+        carrier: paxri_config::Url,
+        local_ip: Option<IpAddr>,
+    ) -> Result<Route> {
         let addr = candidate.custom();
         let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE);
         let mut routes = self.routes.lock().expect("TURN routes");
         let Entry::Vacant(entry) = routes.entry(addr.clone()) else {
             anyhow::bail!("duplicate TURN candidate");
         };
-        entry.insert(Destination { peer, carrier, packets: tx });
+        entry.insert(Destination {
+            peer,
+            carrier,
+            local_ip: local_ip.map(|ip| ip.to_canonical()),
+            packets: tx,
+        });
         Ok(Route {
             network: self.clone(),
             remote: addr,
@@ -226,17 +238,15 @@ impl Route {
             let mut buf = vec![0; 65535];
             let mut tick = interval(Duration::from_secs(10));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut expected = [0; 23];
-            let mut missed = 0;
+            let mut probes = PendingProbes::new();
             loop {
                 let (n, from) = tokio::select! {
                     msg = allocation.socket.recv_from(&mut buf) => msg?,
                     _ = tick.tick() => {
-                        if missed >= 3 { anyhow::bail!("TURN route stopped responding"); }
                         let ping = challenge()?;
-                        expected = ping;
-                        expected[6] = 1;
-                        missed += 1;
+                        if !probes.record_sent(ping) {
+                            anyhow::bail!("TURN route stopped responding");
+                        }
                         allocation.socket.send_to(&ping, addr).await?;
                         continue;
                     }
@@ -245,9 +255,7 @@ impl Route {
                     continue;
                 }
                 if n == 23 && buf.starts_with(PROBE) {
-                    if buf[..n] == expected {
-                        missed = 0;
-                    }
+                    probes.accept_reply(&buf[..n]);
                     if let Some(reply) = probe_reply(&buf[..n]) {
                         allocation.socket.send_to(&reply, addr).await?;
                     }
@@ -303,6 +311,14 @@ impl CustomSender for Network {
         }
         Poll::Ready(Ok(()))
     }
+
+    fn is_path_recoverable(&self, addr: &CustomAddr, local_addrs: &[IpAddr]) -> bool {
+        let routes = self.routes.lock().expect("TURN routes");
+        let Some(destination) = routes.get(addr) else {
+            return false;
+        };
+        local_ip_recoverable(destination.local_ip, local_addrs)
+    }
 }
 
 impl CustomEndpoint for Network {
@@ -350,6 +366,65 @@ fn should_drop_stale(queued_at: Instant, now: Instant, has_newer: bool) -> bool 
     has_newer && now.saturating_duration_since(queued_at) > MAX_OUTBOUND_SOJOURN
 }
 
+pub(in crate::gateway) fn local_ip_recoverable(
+    local_ip: Option<IpAddr>,
+    local_addrs: &[IpAddr],
+) -> bool {
+    let Some(ip) = local_ip.map(|ip| ip.to_canonical()) else {
+        return true;
+    };
+    if ip.is_unspecified() || ip.is_loopback() {
+        return true;
+    }
+    // Only mark a bound IP unusable when the OS actually enumerated non-loopback
+    // interfaces; restricted environments (such as mobile sandboxes) may report none.
+    !local_addrs
+        .iter()
+        .any(|addr| !addr.to_canonical().is_loopback())
+        || local_addrs.iter().any(|addr| addr.to_canonical() == ip)
+}
+
+struct PendingProbes {
+    expected: VecDeque<[u8; 23]>,
+    missed: u8,
+}
+
+impl PendingProbes {
+    fn new() -> Self {
+        Self {
+            expected: VecDeque::with_capacity(3),
+            missed: 0,
+        }
+    }
+
+    fn record_sent(&mut self, mut ping: [u8; 23]) -> bool {
+        if self.missed >= 3 {
+            return false;
+        }
+        ping[6] = 1;
+        if self.expected.len() == 3 {
+            self.expected.pop_front();
+        }
+        self.expected.push_back(ping);
+        self.missed += 1;
+        true
+    }
+
+    fn accept_reply(&mut self, packet: &[u8]) -> bool {
+        if self
+            .expected
+            .iter()
+            .any(|expected| expected.as_slice() == packet)
+        {
+            self.expected.clear();
+            self.missed = 0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +437,57 @@ mod tests {
         assert!(should_drop_stale(stale, now, true));
         assert!(!should_drop_stale(stale, now, false));
         assert!(!should_drop_stale(fresh, now, true));
+    }
+
+    #[test]
+    fn custom_sender_recoverability_matches_bound_local_ip() {
+        let network = Network::new(Servers::default());
+        let peer = iroh::SecretKey::generate().public();
+        let url: paxri_config::Url = "turn:relay.example:3478?transport=udp".parse().unwrap();
+        let bound_ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let other_ip: IpAddr = "198.51.100.5".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let mapped_v6: IpAddr = "::ffff:192.0.2.10".parse().unwrap();
+
+        let candidate = Candidate::new("1.1.1.1:40404".parse().unwrap()).unwrap();
+        let addr = candidate.custom();
+        let route = network
+            .register(peer, candidate, url.clone(), Some(bound_ip))
+            .unwrap();
+        assert!(network.is_path_recoverable(&addr, &[bound_ip, loopback]));
+        assert!(network.is_path_recoverable(&addr, &[mapped_v6]));
+        assert!(network.is_path_recoverable(&addr, &[loopback]));
+        assert!(network.is_path_recoverable(&addr, &[]));
+        assert!(!network.is_path_recoverable(&addr, &[other_ip, loopback]));
+        drop(route);
+        assert!(!network.is_path_recoverable(&addr, &[bound_ip, loopback]));
+
+        let proxied = Candidate::new("1.1.1.1:40405".parse().unwrap()).unwrap();
+        let proxied_addr = proxied.custom();
+        let _proxied_route = network
+            .register(peer, proxied, url, Some(loopback))
+            .unwrap();
+        assert!(network.is_path_recoverable(&proxied_addr, &[other_ip]));
+    }
+
+    #[test]
+    fn pending_probes_accept_delayed_reply_and_expire_after_three_misses() {
+        let mut tracker = PendingProbes::new();
+        let mut p1 = *b"PTURN1\0aaaaaaaaaaaaaaaa";
+        let mut p2 = *b"PTURN1\0bbbbbbbbbbbbbbbb";
+        assert!(tracker.record_sent(p1));
+        assert!(tracker.record_sent(p2));
+        p1[6] = 1;
+        assert!(tracker.accept_reply(&p1));
+        // Accepting an earlier in-flight reply resets the miss counter.
+        assert!(tracker.record_sent(p2));
+        p2[6] = 1;
+        assert!(tracker.accept_reply(&p2));
+
+        let p3 = *b"PTURN1\0cccccccccccccccc";
+        assert!(tracker.record_sent(p3));
+        assert!(tracker.record_sent(p3));
+        assert!(tracker.record_sent(p3));
+        assert!(!tracker.record_sent(p3));
     }
 }

@@ -554,7 +554,7 @@ index c19c3b6..39c8709 100644
              let (tx, rx) = watch::channel(None);
              Client::Disabled { _tx: tx, rx }
 diff --git a/src/socket.rs b/src/socket.rs
-index 137f4ed..dc272af 100644
+index 137f4ed..29a43a0 100644
 --- a/src/socket.rs
 +++ b/src/socket.rs
 @@ -176,6 +176,9 @@ pub(crate) struct Options {
@@ -709,7 +709,76 @@ index 137f4ed..dc272af 100644
      #[cfg(all(test, with_crypto_provider))]
      ForceNetworkChange(bool),
  }
-@@ -1760,6 +1826,9 @@ impl Actor {
+@@ -1702,6 +1768,12 @@ impl Actor {
+         #[derive(Debug)]
+         struct Hint {
+             local_addrs: FxHashSet<IpAddr>,
++            local_addrs_list: Vec<IpAddr>,
++            custom_addrs: mapped_addrs::AddrMap<
++                iroh_base::CustomAddr,
++                mapped_addrs::CustomMappedAddr,
++            >,
++            custom_senders: Vec<Arc<dyn transports::custom::CustomSender>>,
+         }
+ 
+         impl NetworkChangeHint for Hint {
+@@ -1731,28 +1803,39 @@ impl Actor {
+                             None => true,
+                         }
+                     }
+-                    MultipathMappedAddr::Custom(_) => {
+-                        // Assume it is unrecoverable for now
+-                        false
++                    MultipathMappedAddr::Custom(mapped) => {
++                        self.custom_addrs.lookup(&mapped).is_some_and(|addr| {
++                            self.custom_senders
++                                .iter()
++                                .find(|sender| sender.is_valid_send_addr(&addr))
++                                .is_some_and(|sender| {
++                                    sender.is_path_recoverable(&addr, &self.local_addrs_list)
++                                })
++                        })
+                     }
+                 }
+             }
+         }
+ 
++        #[cfg(not(wasm_browser))]
++        let local_addrs_list: Vec<IpAddr> = {
++            let interfaces = self.local_interfaces_watcher.get();
++            interfaces
++                .local_addresses
++                .regular
++                .iter()
++                .chain(interfaces.local_addresses.loopback.iter())
++                .copied()
++                .collect()
++        };
++        #[cfg(wasm_browser)]
++        let local_addrs_list: Vec<IpAddr> = Vec::new();
++
+         let hint = Hint {
+-            #[cfg(not(wasm_browser))]
+-            local_addrs: {
+-                let interfaces = self.local_interfaces_watcher.get();
+-                interfaces
+-                    .local_addresses
+-                    .regular
+-                    .iter()
+-                    .chain(interfaces.local_addresses.loopback.iter())
+-                    .copied()
+-                    .collect()
+-            },
+-            #[cfg(wasm_browser)]
+-            local_addrs: Default::default(),
++            local_addrs: local_addrs_list.iter().copied().collect(),
++            local_addrs_list,
++            custom_addrs: self.sock.mapped_addrs.custom_addrs.clone(),
++            custom_senders: self.transports_network_change.custom_senders(),
+         };
+ 
+         self.endpoint.handle_network_change(Some(Arc::new(hint)));
+@@ -1760,6 +1843,9 @@ impl Actor {
      }
  
      fn handle_relay_map_change(&mut self) {
@@ -719,7 +788,7 @@ index 137f4ed..dc272af 100644
          self.re_stun(UpdateReason::RelayMapChange);
      }
  
-@@ -1791,6 +1860,8 @@ impl Actor {
+@@ -1791,6 +1877,8 @@ impl Actor {
              ActorMessage::NetworkChange => {
                  self.network_monitor.network_change().await.ok();
              }
@@ -728,7 +797,7 @@ index 137f4ed..dc272af 100644
              ActorMessage::RelayMapChange => {
                  self.handle_relay_map_change();
              }
-@@ -1800,6 +1871,8 @@ impl Actor {
+@@ -1800,6 +1888,8 @@ impl Actor {
              ActorMessage::AddConnection(remote, conn, tx) => {
                  self.remote_map.add_connection(remote, conn, tx).await;
              }
@@ -737,7 +806,7 @@ index 137f4ed..dc272af 100644
              ActorMessage::DirectAddrRefresh => {
                  #[cfg(not(wasm_browser))]
                  {
-@@ -1845,6 +1918,9 @@ impl Actor {
+@@ -1845,6 +1935,9 @@ impl Actor {
  
          // Next add STUN addresses from the net_report report.
          if let Some(net_report_report) = net_report_report {
@@ -747,7 +816,7 @@ index 137f4ed..dc272af 100644
              if let Some(global_v4) = net_report_report.global_v4 {
                  addrs
                      .entry(global_v4.into())
-@@ -1977,11 +2053,10 @@ impl Actor {
+@@ -1977,11 +2070,10 @@ impl Actor {
      fn handle_net_report_report(&mut self, mut report: Option<net_report::Report>) {
          if let Some(ref mut r) = report {
              self.sock.ipv6_reported.store(r.udp_v6, Ordering::Relaxed);
@@ -763,7 +832,7 @@ index 137f4ed..dc272af 100644
  
              // Notify all transports
              self.transports_network_change.on_network_change(r);
-@@ -2182,6 +2257,8 @@ mod tests {
+@@ -2182,6 +2274,8 @@ mod tests {
                  TransportConfig::default_ipv6(),
              ],
              secret_key,
@@ -772,7 +841,7 @@ index 137f4ed..dc272af 100644
              proxy_url: None,
              dns_resolver: DnsResolver::new(),
              server_config,
-@@ -2601,6 +2678,8 @@ mod tests {
+@@ -2601,6 +2695,8 @@ mod tests {
              secret_key: secret_key.clone(),
              address_lookup_user_data: None,
              dns_resolver,
@@ -1255,10 +1324,32 @@ index 0dc321f..a418821 100644
                  } else {
                      warn!(
 diff --git a/src/socket/transports.rs b/src/socket/transports.rs
-index 4c72a57..1bb8f42 100644
+index 4c72a57..2990275 100644
 --- a/src/socket/transports.rs
 +++ b/src/socket/transports.rs
-@@ -511,8 +511,24 @@ impl NetworkChangeSender {
+@@ -493,6 +493,7 @@ impl Transports {
+                 .iter()
+                 .map(|t| t.create_network_change_sender())
+                 .collect(),
++            custom: self.custom.iter().map(|t| t.create_sender()).collect(),
+         }
+     }
+ }
+@@ -502,17 +503,38 @@ pub(crate) struct NetworkChangeSender {
+     #[cfg(not(wasm_browser))]
+     ip: Vec<IpNetworkChangeSender>,
+     relay: Vec<RelayNetworkChangeSender>,
++    custom: Vec<Arc<dyn CustomSender>>,
+ }
+ 
+ impl NetworkChangeSender {
++    pub(crate) fn custom_senders(&self) -> Vec<Arc<dyn CustomSender>> {
++        self.custom.clone()
++    }
++
+     pub(crate) fn on_network_change(&self, report: &Report) {
+         #[cfg(not(wasm_browser))]
+         for ip in &self.ip {
              ip.on_network_change(report);
          }
  
@@ -1266,7 +1357,8 @@ index 4c72a57..1bb8f42 100644
 +    }
 +
 +    pub(crate) fn connect_path_relay(&self, url: RelayUrl) {
-+        for relay in &self.relay {
+         for relay in &self.relay {
+-            relay.on_network_change(report);
 +            relay.connect_path_relay(url.clone());
 +        }
 +    }
@@ -1278,13 +1370,12 @@ index 4c72a57..1bb8f42 100644
 +    }
 +
 +    pub(crate) fn set_home_relay(&self, home: Option<&RelayUrl>) {
-         for relay in &self.relay {
--            relay.on_network_change(report);
++        for relay in &self.relay {
 +            relay.set_home_relay(home.cloned());
          }
      }
  
-@@ -1267,6 +1283,24 @@ impl noq::UdpSender for Sender {
+@@ -1267,6 +1289,24 @@ impl noq::UdpSender for Sender {
              }
          };
  
@@ -1309,6 +1400,32 @@ index 4c72a57..1bb8f42 100644
          let transmit = Transmit {
              ecn: noq_transmit.ecn,
              contents: noq_transmit.contents,
+diff --git a/src/socket/transports/custom.rs b/src/socket/transports/custom.rs
+index 4cfadf9..76fa3a5 100644
+--- a/src/socket/transports/custom.rs
++++ b/src/socket/transports/custom.rs
+@@ -4,6 +4,7 @@
+ 
+ use std::{
+     io,
++    net::IpAddr,
+     num::NonZeroUsize,
+     sync::Arc,
+     task::{Context, Poll},
+@@ -102,4 +103,13 @@ pub trait CustomSender: std::fmt::Debug + Send + Sync + 'static {
+         src: Option<&CustomAddr>,
+         transmit: &Transmit<'_>,
+     ) -> Poll<io::Result<()>>;
++
++    /// Whether a QUIC path using `addr` may stay open and probe liveness in place after an
++    /// OS network-change notification instead of being abandoned immediately.
++    ///
++    /// `local_addrs` contains the currently active local IP addresses reported by the OS
++    /// (or empty when interface enumeration is unavailable).
++    fn is_path_recoverable(&self, _addr: &CustomAddr, _local_addrs: &[IpAddr]) -> bool {
++        false
++    }
+ }
 diff --git a/src/socket/transports/relay.rs b/src/socket/transports/relay.rs
 index baebe46..74c33d8 100644
 --- a/src/socket/transports/relay.rs
