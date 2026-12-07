@@ -248,7 +248,7 @@ impl Policy {
         let peer = remote.get(&id);
         let mut candidates = RelayCandidates::default();
         for path in paths.iter() {
-            let score = self.score(path.remote_addr(), path.rtt(), &local, peer, now);
+            let score = self.score(path.remote_addr(), path.stats().min_rtt, &local, peer, now);
             if path.is_selected() {
                 candidates.primary = Some(score);
             }
@@ -411,21 +411,17 @@ impl PathSelector for Policy {
             let tuple = path.network_path();
             let addr: TransportAddr = tuple.remote().into();
             let peer = path.connection_id().and_then(|id| peers.get(&id));
-            let score = self.score(&addr, stats.rtt, &local, peer, now);
+            let score = self.score(&addr, stats.min_rtt, &local, peer, now);
             log::trace!(
-                "QUIC path {addr}: RTT {:?}, selection cost {:?}, fallback {}",
+                "QUIC path {addr}: RTT {:?}, min RTT {:?}, selection cost {:?}, fallback {}",
                 stats.rtt,
+                stats.min_rtt,
                 score.cost,
                 score.fallback
             );
             let sample = Sample {
                 acks: stats.frame_rx.acks.saturating_add(stats.frame_rx.path_acks),
-                stream_frames: stats.frame_rx.stream.saturating_add(stats.frame_tx.stream),
-                quiet_cost: if ctx.current() == Some(tuple) {
-                    self.score(&addr, stats.min_rtt, &local, peer, now).cost
-                } else { score.cost },
                 rtt: stats.rtt,
-                bytes: stats.udp_tx.bytes.saturating_add(stats.udp_rx.bytes),
             };
             if ctx.current() == Some(tuple) && current.as_ref().is_none_or(|(s, _, _)| score < *s) {
                 current = Some((score, sample, path.connection_id()));

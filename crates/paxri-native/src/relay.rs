@@ -42,7 +42,7 @@ async fn measure(url: RelayUrl, dns: DnsResolver, key: SecretKey, interface: Int
         *sample = start.elapsed();
     }
     samples.sort_unstable();
-    Ok(samples[1])
+    Ok(samples[0])
 }
 
 async fn latencies(map: &RelayMap, dns: DnsResolver, routes: &Routes) -> BTreeMap<RelayUrl, Duration> {
@@ -299,7 +299,7 @@ impl RelayPool {
                 let next = fastest(&times, self.selected.as_ref());
                 if next != self.selected {
                     if let Some(url) = &next {
-                        eprintln!("Relay {url} selected ({:.0} ms median ping)", times[url].as_secs_f64() * 1000.);
+                        eprintln!("Relay {url} selected ({:.0} ms min ping)", times[url].as_secs_f64() * 1000.);
                     }
                     self.selected = next;
                     self.sync_home_relays(&ep, &mut installed).await;

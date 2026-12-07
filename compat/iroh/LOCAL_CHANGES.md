@@ -16,6 +16,8 @@ The gateway uses these extensions to the native endpoint.
 - `Endpoint::connect_path_relay` opens a non-home relay actor for a path probe. `Endpoint::add_remote_hints` supplies refreshed candidates during an existing dial.
 - Android address lookup and network-report HTTP clients consult the same platform proxy selector as relay dials.
 - `Endpoint::withdraw_remote_path` retires expired allocations on the peer's connections and clears any file connection preference for that address. Either QUIC role can withdraw the exact failed carrier as soon as its local transport detects the failure.
+- `iroh::endpoint::Bbr3Config` is re-exported so gateways can configure BBRv3 congestion control via `QuicTransportConfigBuilder`.
+- Outbound relay transport send queues (`relay_datagram_send_channel` = 32, per-relay `send_datagram_tx` = 16, `SEND_DATAGRAM_BATCH_SIZE` = 8) are tightened so QUIC observes carrier backpressure before deep userspace queues inflate RTT.
 
 The application tests these APIs in `crates/paxri-native/src/relay.rs`, `crates/paxri-native/src/gateway/turn/tests.rs`, `scripts/check-nat.sh --roam` and `scripts/check-bulk-paths.py`. Compare these extensions against the published crate when updating iroh.
 

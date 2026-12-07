@@ -59,7 +59,7 @@ impl super::NativeTransport {
         let transport = self.clone();
         let session = session.clone();
         tokio::spawn(async move {
-            let alive = session.check_liveness().await;
+            let alive = paxri_core::probe_connection(&session).await;
             let peer = session.conn.remote_id();
             if !alive && transport.connections.retire(peer, &session) {
                 let message = format!("Retiring unresponsive connection to {peer}");
@@ -206,32 +206,6 @@ impl NativeSession {
         });
     }
 
-    async fn check_liveness(&self) -> bool {
-        let transfer_active = self.activity.lock().expect("session activity").keys()
-            .any(|kind| *kind != StreamKind::Listen);
-        // A queued control reply must not tear down a working upload. The peer
-        // advances flow control as its application consumes our stream data.
-        for _ in 0..if transfer_active { 2 } else { 1 } {
-            let before = self.conn.stats();
-            let opening = async {
-                let mut stream = self.open(StreamKind::Services).await?;
-                stream.io.writer_mut().set_priority(1)?;
-                Ok(stream)
-            };
-            if paxri_core::probe_service(opening).await { return true; }
-            if self.conn.close_reason().is_some() { return false; }
-            let after = self.conn.stats();
-            if transfer_active && (after.frame_rx.max_data > before.frame_rx.max_data
-                || after.frame_rx.max_stream_data > before.frame_rx.max_stream_data
-                || (after.frame_rx.stream > before.frame_rx.stream
-                    && after.udp_rx.bytes.saturating_sub(before.udp_rx.bytes) >= 64 * 1024))
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     pub fn id(&self) -> usize {
         self.conn.stable_id()
     }
@@ -269,6 +243,9 @@ impl NativeSession {
         if kind == StreamKind::Files {
             // Give queued terminal input and redraws precedence over bulk file bytes.
             let _ = tx.set_priority(-1);
+        } else if kind == StreamKind::Services {
+            // Keep health probes and lightweight service queries ahead of data streams.
+            let _ = tx.set_priority(1);
         }
         // Use established activity categories so older status clients can read the report.
         let kind = match kind {
@@ -1185,7 +1162,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unanswered_health_probe_preserves_a_transferring_connection() -> Result<()> {
+    async fn unanswered_health_probe_retires_unresponsive_connection() -> Result<()> {
         let a = endpoint().await?;
         let b = endpoint().await?;
         let (pa, _at_a, config_a) = pool(&a, &b);
@@ -1193,21 +1170,13 @@ mod tests {
         let ra = Router::builder(a.clone()).accept(PROTOCOL, pa.clone()).spawn();
         let rb = Router::builder(b.clone()).accept(PROTOCOL, pb).spawn();
         let transport = transport_for_peer(&a, &b, pa.clone(), config_a);
-        timeout(Duration::from_secs(12), async {
+        timeout(Duration::from_secs(10), async {
             let session = pa.get(&a, b.addr()).await?;
-            let mut stream = session.open(StreamKind::ForwardedTcp).await?;
-            let mut peer = at_b.recv().await.context("missing forwarded stream")?.stream;
             let mut probe = transport.start_connection_probe(&session);
-            let unanswered = at_b.recv().await.context("missing health probe")?;
-            assert_eq!(unanswered.kind, StreamKind::Services);
-            let block = vec![7u8; 128 * 1024];
-            let mut received = vec![0; block.len()];
-            tokio::try_join!(peer.write_all(&block), stream.read_exact(&mut received))?;
-            assert_eq!(block, received);
-            assert_eq!(*probe.wait_for(Option::is_some).await?, Some(true));
-            assert!(at_b.try_recv().is_err());
-            stream.write_u8(9).await?;
-            assert_eq!(peer.read_u8().await?, 9);
+            let _unanswered = at_b.recv().await.context("missing health probe")?;
+            assert_eq!(*probe.wait_for(Option::is_some).await?, Some(false));
+            assert!(pa.live(b.id()).is_none());
+            assert_eq!(pa.phase(b.id()), ConnectionPhase::Disconnected);
             anyhow::Ok(())
         }).await??;
         ra.shutdown().await?;

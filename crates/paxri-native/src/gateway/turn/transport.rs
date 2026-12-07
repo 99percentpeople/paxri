@@ -12,7 +12,7 @@ use std::{
     net::{SocketAddr, SocketAddrV4},
     sync::{Arc, Mutex},
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::mpsc,
@@ -20,7 +20,9 @@ use tokio::{
 };
 
 pub(in crate::gateway) const ID: u64 = 0x7061_7872_6954;
-const QUEUE: usize = 128;
+const OUTBOUND_QUEUE: usize = 24;
+const INBOUND_QUEUE: usize = 128;
+const MAX_OUTBOUND_SOJOURN: Duration = Duration::from_millis(100);
 const PROBE: &[u8; 6] = b"PTURN1";
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -83,7 +85,7 @@ struct Destination {
     peer: iroh::EndpointId,
     carrier: paxri_config::Url,
     keys: (String, Option<String>),
-    packets: mpsc::Sender<Vec<u8>>,
+    packets: mpsc::Sender<(Instant, Vec<u8>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -97,7 +99,7 @@ pub(in crate::gateway) struct Network {
 
 impl Network {
     pub(super) fn new(servers: Servers) -> Self {
-        let (inbound, receiver) = mpsc::channel(QUEUE);
+        let (inbound, receiver) = mpsc::channel(INBOUND_QUEUE);
         Self {
             servers,
             routes: Default::default(),
@@ -141,7 +143,7 @@ impl Network {
     pub(super) fn register(&self, peer: iroh::EndpointId, candidate: Candidate, carrier: paxri_config::Url,
         keys: (String, Option<String>)) -> Result<Route> {
         let addr = candidate.custom();
-        let (tx, rx) = mpsc::channel(QUEUE);
+        let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE);
         let mut routes = self.routes.lock().expect("TURN routes");
         let Entry::Vacant(entry) = routes.entry(addr.clone()) else {
             anyhow::bail!("duplicate TURN candidate");
@@ -158,7 +160,7 @@ impl Network {
 pub(super) struct Route {
     network: Network,
     remote: CustomAddr,
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<(Instant, Vec<u8>)>,
 }
 
 impl Drop for Route {
@@ -217,7 +219,11 @@ impl Route {
     pub(super) async fn forward(&mut self, allocation: &Allocation, peer: Candidate) -> Result<()> {
         let addr = SocketAddr::V4(peer.address);
         let sender = async {
-            while let Some(data) = self.rx.recv().await {
+            while let Some((queued_at, data)) = self.rx.recv().await {
+                // Drop stale backlog ahead of fresher packets so QUIC sees congestion promptly.
+                if should_drop_stale(queued_at, Instant::now(), !self.rx.is_empty()) {
+                    continue;
+                }
                 allocation.socket.send_to(&data, addr).await?;
             }
             anyhow::bail!("TURN route closed")
@@ -291,11 +297,12 @@ impl CustomSender for Network {
         let routes = self.routes.lock().expect("TURN routes");
         // Expired paths can still receive QUIC loss probes until they are retired.
         if let Some(destination) = routes.get(dst) {
+            let now = Instant::now();
             for segment in tx
                 .contents
                 .chunks(tx.segment_size.unwrap_or(tx.contents.len()).max(1))
             {
-                if destination.packets.try_send(segment.to_vec()).is_err() {
+                if destination.packets.try_send((now, segment.to_vec())).is_err() {
                     break;
                 }
             }
@@ -342,5 +349,24 @@ impl CustomEndpoint for Network {
             }
         }
         Poll::Ready(Ok(count))
+    }
+}
+
+fn should_drop_stale(queued_at: Instant, now: Instant, has_newer: bool) -> bool {
+    has_newer && now.saturating_duration_since(queued_at) > MAX_OUTBOUND_SOJOURN
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_outbound_packets_drop_only_when_newer_backlog_exists() {
+        let now = Instant::now();
+        let stale = now - MAX_OUTBOUND_SOJOURN - Duration::from_millis(1);
+        let fresh = now - MAX_OUTBOUND_SOJOURN / 2;
+        assert!(should_drop_stale(stale, now, true));
+        assert!(!should_drop_stale(stale, now, false));
+        assert!(!should_drop_stale(fresh, now, true));
     }
 }

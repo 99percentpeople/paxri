@@ -143,7 +143,7 @@ impl Servers {
             *sample = start.elapsed();
         }
         samples.sort_unstable();
-        Ok(samples[1])
+        Ok(samples[0])
     }
 }
 

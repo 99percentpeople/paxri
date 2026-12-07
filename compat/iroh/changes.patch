@@ -1,7 +1,7 @@
 Base: iroh 1.4.1 e3689cab508af9bcef7816c1201b403595ec6aa20e7d15e1f9683bb4be4a5b17
 
 diff --git a/src/endpoint.rs b/src/endpoint.rs
-index 4a0452e..5a2f1d3 100644
+index 4a0452e..f648ce6 100644
 --- a/src/endpoint.rs
 +++ b/src/endpoint.rs
 @@ -47,6 +47,21 @@ pub mod transports {
@@ -26,7 +26,19 @@ index 4a0452e..5a2f1d3 100644
  use self::hooks::EndpointHooksList;
  pub use super::socket::{
      BindError, DirectAddr, DirectAddrType,
-@@ -138,6 +153,8 @@ pub struct Builder {
+@@ -103,8 +118,9 @@ pub use self::{
+         RemoteEndpointIdError, RetryError, WeakConnectionHandle, ZeroRttStatus,
+     },
+     quic::{
+-        AcceptBi, AcceptUni, AckFrequencyConfig, ApplicationClose, Chunk, Closed, ClosedStream,
+-        ConnectionClose, ConnectionError, ConnectionStats, Controller, ControllerFactory,
++        AcceptBi, AcceptUni, AckFrequencyConfig, ApplicationClose, Bbr3Config, Chunk, Closed,
++        ClosedStream, ConnectionClose, ConnectionError, ConnectionStats, Controller,
++        ControllerFactory,
+         ControllerMetrics, CryptoError, DecryptedInitial, Dir, ExportKeyingMaterialError,
+         FrameStats, FrameType, HandshakeTokenKey, HeaderKey, IdleTimeout, IncomingAlpns, Keys,
+         MtuDiscoveryConfig, OpenBi, OpenUni, PacketKey, PathId, PathStats, QuicConnectError,
+@@ -138,6 +154,8 @@ pub struct Builder {
      /// Default address filter applied to all address lookup services added via
      /// [`Builder::address_lookup`].
      addr_filter: Option<AddrFilter>,
@@ -35,7 +47,7 @@ index 4a0452e..5a2f1d3 100644
      proxy_url: Option<Url>,
      ca_tls_config: Option<CaTlsConfig>,
      #[cfg(not(wasm_browser))]
-@@ -206,6 +223,8 @@ impl Builder {
+@@ -206,6 +224,8 @@ impl Builder {
              address_lookup: Default::default(),
              address_lookup_user_data: Default::default(),
              addr_filter: None,
@@ -44,7 +56,7 @@ index 4a0452e..5a2f1d3 100644
              proxy_url: None,
              ca_tls_config: None,
              #[cfg(not(wasm_browser))]
-@@ -272,6 +291,8 @@ impl Builder {
+@@ -272,6 +292,8 @@ impl Builder {
              transports: self.transports,
              secret_key,
              address_lookup_user_data: self.address_lookup_user_data,
@@ -53,7 +65,7 @@ index 4a0452e..5a2f1d3 100644
              proxy_url: self.proxy_url,
              #[cfg(not(wasm_browser))]
              dns_resolver,
-@@ -695,6 +716,13 @@ impl Builder {
+@@ -695,6 +717,13 @@ impl Builder {
          self
      }
  
@@ -67,7 +79,7 @@ index 4a0452e..5a2f1d3 100644
      /// Sets an explicit proxy url to proxy all HTTP(S) traffic through.
      pub fn proxy_url(mut self, url: Url) -> Self {
          self.proxy_url.replace(url);
-@@ -1006,6 +1034,11 @@ impl Endpoint {
+@@ -1006,6 +1035,11 @@ impl Endpoint {
          self.inner.insert_relay(relay, config).await
      }
  
@@ -79,7 +91,7 @@ index 4a0452e..5a2f1d3 100644
      /// Removes the configuration from the [`RelayMap`] for the provided [`RelayUrl`].
      ///
      /// Returns any existing configuration if it exists. Will also return `None` if the endpoint is closed.
-@@ -1016,6 +1049,21 @@ impl Endpoint {
+@@ -1016,6 +1050,21 @@ impl Endpoint {
          self.inner.remove_relay(relay).await
      }
  
@@ -101,7 +113,7 @@ index 4a0452e..5a2f1d3 100644
      /// Adds an external address on which this endpoint is directly reachable.
      ///
      /// This address will be advertised to peers together with any discovered external addresses
-@@ -1654,6 +1702,45 @@ impl Endpoint {
+@@ -1654,6 +1703,45 @@ impl Endpoint {
          self.inner.remote_info(endpoint_id).await
      }
  
@@ -147,6 +159,18 @@ index 4a0452e..5a2f1d3 100644
      // # Methods for less common state updates.
  
      /// Notifies the system of potential network changes.
+diff --git a/src/endpoint/quic.rs b/src/endpoint/quic.rs
+index 2d98570..e9402d5 100644
+--- a/src/endpoint/quic.rs
++++ b/src/endpoint/quic.rs
+@@ -67,6 +67,7 @@ pub use noq_proto::{
+     UdpStats,                         // noq::ConnectionStats
+     ValidationTokenConfig,            // iroh::endpoint::quic::::ServerConfig
+     congestion::{
++        Bbr3Config,        // iroh::endpoint::quic::QuicTransportConfig
+         Controller,        // iroh::endpoint::Connection
+         ControllerFactory, // iroh::endpoint::quic::QuicTransportConfig
+         ControllerMetrics, // noq_proto::congestion::Controller
 diff --git a/src/net_report.rs b/src/net_report.rs
 index 2646f14..e0ca8ef 100644
 --- a/src/net_report.rs
@@ -1217,9 +1241,18 @@ index 4c72a57..1bb8f42 100644
              ecn: noq_transmit.ecn,
              contents: noq_transmit.contents,
 diff --git a/src/socket/transports/relay.rs b/src/socket/transports/relay.rs
-index baebe46..ad4afe1 100644
+index baebe46..74c33d8 100644
 --- a/src/socket/transports/relay.rs
 +++ b/src/socket/transports/relay.rs
+@@ -51,7 +51,7 @@ impl std::fmt::Display for RelayTransport {
+ 
+ impl RelayTransport {
+     pub(crate) fn new(config: RelayActorConfig, cancel_token: CancellationToken) -> Self {
+-        let (relay_datagram_send_tx, relay_datagram_send_rx) = mpsc::channel(256);
++        let (relay_datagram_send_tx, relay_datagram_send_rx) = mpsc::channel(32);
+ 
+         let (relay_datagram_recv_tx, relay_datagram_recv_rx) = mpsc::channel(512);
+ 
 @@ -251,10 +251,16 @@ pub(super) struct RelayNetworkChangeSender {
  }
  
@@ -1251,7 +1284,7 @@ index baebe46..ad4afe1 100644
              ipv6_reported: Arc::new(AtomicBool::new(false)),
              tls_config: CaTlsConfig::insecure_skip_verify()
 diff --git a/src/socket/transports/relay/actor.rs b/src/socket/transports/relay/actor.rs
-index 5a991fb..3b05044 100644
+index 5a991fb..45eb48f 100644
 --- a/src/socket/transports/relay/actor.rs
 +++ b/src/socket/transports/relay/actor.rs
 @@ -27,7 +27,7 @@
@@ -1280,6 +1313,15 @@ index 5a991fb..3b05044 100644
  
  /// How long a non-home relay connection needs to be idle (last written to) before we close it.
  const RELAY_INACTIVE_CLEANUP_TIME: Duration = Duration::from_secs(60);
+@@ -78,7 +78,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(15);
+ /// This means while this batch is sending to the server no other relay protocol frames can
+ /// be sent to the server, e.g. no Ping frames or so.  While the maximum packet size is
+ /// rather large, each item can typically be expected to up to 1500 or the max GSO size.
+-const SEND_DATAGRAM_BATCH_SIZE: usize = 20;
++const SEND_DATAGRAM_BATCH_SIZE: usize = 8;
+ 
+ /// Timeout for establishing the relay connection.
+ ///
 @@ -139,12 +139,16 @@ struct ActiveRelayActor {
      /// The relay server for this actor.
      url: RelayUrl,
@@ -1604,7 +1646,7 @@ index 5a991fb..3b05044 100644
          self.active_relay_handle(url)
      }
  
-@@ -1350,6 +1475,8 @@ impl RelayActor {
+@@ -1350,14 +1475,16 @@ impl RelayActor {
              secret_key: self.config.secret_key.clone(),
              #[cfg(not(wasm_browser))]
              dns_resolver: self.config.dns_resolver.clone(),
@@ -1613,6 +1655,16 @@ index 5a991fb..3b05044 100644
              proxy_url: self.config.proxy_url.clone(),
              prefer_ipv6: self.config.ipv6_reported.clone(),
              tls_config: self.config.tls_config.clone(),
+             auth_token,
+         };
+ 
+-        // TODO: Replace 64 with PER_CLIENT_SEND_QUEUE_DEPTH once that's unused
+-        let (send_datagram_tx, send_datagram_rx) = mpsc::channel(64);
++        // Keep outbound userspace queueing shallow so QUIC sees carrier backpressure promptly.
++        let (send_datagram_tx, send_datagram_rx) = mpsc::channel(16);
+         let (prio_inbox_tx, prio_inbox_rx) = mpsc::channel(32);
+         let (inbox_tx, inbox_rx) = mpsc::channel(64);
+         let span = info_span!("active-relay", %url);
 @@ -1373,6 +1500,8 @@ impl RelayActor {
              my_relay: self.config.my_relay.clone(),
          };

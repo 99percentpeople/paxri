@@ -5,12 +5,12 @@ pub use paxri_identity as identity;
 mod relay;
 mod journal;
 
-use std::time::{Duration, Instant};
+use std::{sync::Arc, time::{Duration, Instant}};
 
 use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr, Watcher,
-    endpoint::{Connection, presets},
+    endpoint::{Bbr3Config, Connection, QuicTransportConfig, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 pub use iroh::SecretKey;
@@ -102,7 +102,11 @@ fn builder(
         Some(relays) => builder.net_report_config(relays.discovery()).relay_interface(relays.routes.relay_watch()),
         None => builder,
     };
+    let transport = QuicTransportConfig::builder()
+        .congestion_controller_factory(Arc::new(Bbr3Config::default()))
+        .build();
     builder
+        .transport_config(transport)
         .portmapper_config(iroh::endpoint::PortmapperConfig::Custom(mapping_protocols(config.upnp)))
         .ca_tls_config(iroh::tls::CaTlsConfig::system())
         .secret_key(key)

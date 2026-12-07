@@ -1,7 +1,7 @@
 Base: iroh-relay 1.4.1 7e5589e7c1475700686603a970275687f760df853bc6525c7eb1347aa31d7230
 
 diff --git a/Cargo.toml b/Cargo.toml
-index b429b8f..68bc5a3 100644
+index b429b8f..dfd3cfc 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -176,6 +176,7 @@ features = [
@@ -12,13 +12,14 @@ index b429b8f..68bc5a3 100644
  
  [dependencies.iroh-base]
  version = "1.4.1"
-@@ -438,3 +439,6 @@ check-cfg = [
+@@ -438,3 +439,7 @@ check-cfg = [
      "cfg(iroh_loom)",
      "cfg(skip_patchbay)",
  ]
 +
 +[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies.socket2]
 +version = "0.6"
++features = ["all"]
 diff --git a/src/client.rs b/src/client.rs
 index a61890f..98a91b2 100644
 --- a/src/client.rs
@@ -273,7 +274,7 @@ index 0000000..35b807d
 +    Ok((stream, local, remote))
 +}
 diff --git a/src/client/tls.rs b/src/client/tls.rs
-index 5403519..ef831f6 100644
+index 5403519..258a6c9 100644
 --- a/src/client/tls.rs
 +++ b/src/client/tls.rs
 @@ -34,7 +34,9 @@ pub(super) struct MaybeTlsStreamBuilder {
@@ -382,7 +383,7 @@ index 5403519..ef831f6 100644
      let resolve_stream = dns_resolver.resolve_host_all(url, DNS_TIMEOUT);
      tokio::pin!(resolve_stream);
      // Set to `true` once `resolve_stream` yielded `None`, to not poll it again after completion.
-@@ -284,11 +305,23 @@ async fn dial_happy_eyeballs(
+@@ -284,13 +305,27 @@ async fn dial_happy_eyeballs(
              dials.push(
                  async move {
                      trace!("connecting TCP stream");
@@ -410,8 +411,12 @@ index 5403519..ef831f6 100644
 +                    .inspect_err(|err| debug!("failed to connect: {err:#}"))?;
                      trace!("TCP stream connected");
                      stream.set_nodelay(true)?;
++                    #[cfg(any(target_os = "android", target_os = "linux"))]
++                    let _ = socket2::SockRef::from(&stream).set_tcp_notsent_lowat(32 * 1024);
                      Ok(stream)
-@@ -407,7 +440,7 @@ mod tests {
+                 }
+                 .instrument(info_span!("connect", %addr)),
+@@ -407,7 +442,7 @@ mod tests {
  
          let addrs = (1..5).map(dead_v4).chain([Ipv4Addr::LOCALHOST]).collect();
          let resolver = static_resolver(addrs, vec![]);
@@ -420,7 +425,7 @@ index 5403519..ef831f6 100644
              .await
              .expect("should skip the invalid addrs and still connect");
          assert_eq!(stream.peer_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
-@@ -420,7 +453,7 @@ mod tests {
+@@ -420,7 +455,7 @@ mod tests {
          let port = listener.local_addr().unwrap().port();
          let resolver = static_resolver(vec![Ipv4Addr::LOCALHOST], vec![dead_v6(1), dead_v6(2)]);
  
@@ -429,7 +434,7 @@ index 5403519..ef831f6 100644
              .await
              .expect("falls back to IPv4");
          assert!(stream.peer_addr().unwrap().is_ipv4());
-@@ -429,7 +462,7 @@ mod tests {
+@@ -429,7 +464,7 @@ mod tests {
      #[tokio::test]
      async fn errors_when_all_addresses_unreachable() {
          let resolver = static_resolver(vec![dead_v4(1), dead_v4(2)], vec![dead_v6(1)]);
@@ -438,7 +443,7 @@ index 5403519..ef831f6 100644
              .await
              .expect_err("nothing reachable");
          dbg!(&err);
-@@ -442,7 +475,7 @@ mod tests {
+@@ -442,7 +477,7 @@ mod tests {
      #[tokio::test]
      async fn errors_when_nothing_resolves() {
          let resolver = static_resolver(vec![], vec![]);

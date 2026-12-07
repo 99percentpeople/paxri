@@ -1,9 +1,269 @@
 Base: noq-proto 1.4.0 c01a35be3ed37558c8db69554419f24eff8a63599b54f711bbe3863ec727c47d
 
+diff --git a/src/congestion.rs b/src/congestion.rs
+index 3a23cf3..6748d89 100644
+--- a/src/congestion.rs
++++ b/src/congestion.rs
+@@ -1,6 +1,7 @@
+ //! Logic for controlling the rate at which data is sent
+ 
+ use crate::connection::RttEstimator;
++pub use crate::connection::SpaceKind;
+ use crate::{Duration, Instant};
+ use alloc::{boxed::Box, sync::Arc};
+ use core::any::Any;
+@@ -23,6 +24,12 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
+     #[allow(unused_variables)]
+     fn on_packet_sent(&mut self, now: Instant, bytes: u16, pn: u64) {}
+ 
++    /// One packet was just sent in the given packet number space
++    #[allow(unused_variables)]
++    fn on_packet_sent_in_space(&mut self, now: Instant, bytes: u16, pn: u64, space: SpaceKind) {
++        self.on_packet_sent(now, bytes, pn);
++    }
++
+     /// The connection had data to send but was blocked by the congestion window
+     ///
+     /// Reports the spec's `C.is_cwnd_limited` signal to the controller: the sender fully utilized
+@@ -45,6 +52,21 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
+     ) {
+     }
+ 
++    /// Packet deliveries were confirmed in the given packet number space
++    #[allow(unused_variables)]
++    fn on_ack_in_space(
++        &mut self,
++        now: Instant,
++        sent: Instant,
++        bytes: u64,
++        pn: u64,
++        space: SpaceKind,
++        app_limited: bool,
++        rtt: &RttEstimator,
++    ) {
++        self.on_ack(now, sent, bytes, pn, app_limited, rtt);
++    }
++
+     /// Packets are acked in batches, all with the same `now` argument. This indicates one of those
+     /// batches has completed.
+     #[allow(unused_variables)]
+@@ -57,6 +79,19 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
+     ) {
+     }
+ 
++    /// Packet acknowledgement batch completed in the given packet number space
++    #[allow(unused_variables)]
++    fn on_end_acks_in_space(
++        &mut self,
++        now: Instant,
++        in_flight: u64,
++        app_limited: bool,
++        largest_packet_num_acked: Option<u64>,
++        space: SpaceKind,
++    ) {
++        self.on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
++    }
++
+     /// Packets were deemed lost or marked congested
+     ///
+     /// `in_persistent_congestion` indicates whether all packets sent within the persistent
+@@ -75,10 +110,44 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
+         largest_lost_pn: u64,
+     );
+ 
++    /// Packets were deemed lost or marked congested in the given packet number space
++    #[allow(unused_variables)]
++    fn on_congestion_event_in_space(
++        &mut self,
++        now: Instant,
++        sent: Instant,
++        is_persistent_congestion: bool,
++        is_ecn: bool,
++        lost_bytes: u64,
++        largest_lost_pn: u64,
++        space: SpaceKind,
++    ) {
++        self.on_congestion_event(
++            now,
++            sent,
++            is_persistent_congestion,
++            is_ecn,
++            lost_bytes,
++            largest_lost_pn,
++        );
++    }
++
+     /// One packet was just lost
+     #[allow(unused_variables)]
+     fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {}
+ 
++    /// One packet was just lost in the given packet number space
++    #[allow(unused_variables)]
++    fn on_packet_lost_in_space(
++        &mut self,
++        lost_bytes: u16,
++        pn: u64,
++        space: SpaceKind,
++        now: Instant,
++    ) {
++        self.on_packet_lost(lost_bytes, pn, now);
++    }
++
+     /// Packets were incorrectly deemed lost
+     ///
+     /// This function is called when all packets that were deemed lost (for instance because
+diff --git a/src/congestion/bbr3/mod.rs b/src/congestion/bbr3/mod.rs
+index ceb9358..0dc0302 100644
+--- a/src/congestion/bbr3/mod.rs
++++ b/src/congestion/bbr3/mod.rs
+@@ -1660,7 +1660,7 @@ impl Bbr3 {
+         packet_number: u64,
+         space: SpaceKind,
+         _app_limited: bool,
+-        rtt: &RttEstimator,
++        _rtt: &RttEstimator,
+     ) {
+         self.check_recovery_done(sent);
+         self.delivered += bytes;
+@@ -1677,7 +1677,7 @@ impl Bbr3 {
+         {
+             p.acknowledged = true;
+             if let Some(mut rate_sample) = self.rs {
+-                rate_sample.rtt = now - p.send_time;
++                rate_sample.rtt = now.saturating_duration_since(p.send_time);
+                 if is_newest_packet {
+                     rate_sample.prior_delivered = p.delivered;
+                     rate_sample.is_app_limited = p.is_app_limited;
+@@ -1700,7 +1700,7 @@ impl Bbr3 {
+                 }
+             } else {
+                 let rate_sample = BbrRateSample {
+-                    rtt: rtt.get(),
++                    rtt: now.saturating_duration_since(p.send_time),
+                     interval: Duration::ZERO,
+                     delivery_rate: 0.0,
+                     is_app_limited: p.is_app_limited,
+@@ -1878,8 +1878,6 @@ impl Bbr3 {
+     }
+ }
+ 
+-// TODO(@divma): We need to expand the Controller trait to receive the SpaceKind. The current
+-// implementation simply uses SpaceKind::Data, which is wrong for PathId::Zero
+ impl Controller for Bbr3 {
+     fn on_congestion_event(
+         &mut self,
+@@ -1902,6 +1900,28 @@ impl Controller for Bbr3 {
+         );
+     }
+ 
++    fn on_congestion_event_in_space(
++        &mut self,
++        now: Instant,
++        sent: Instant,
++        is_persistent_congestion: bool,
++        is_ecn: bool,
++        lost_bytes: u64,
++        largest_lost_pn: u64,
++        space: SpaceKind,
++    ) {
++        Self::on_congestion_event(
++            self,
++            now,
++            sent,
++            is_persistent_congestion,
++            is_ecn,
++            lost_bytes,
++            largest_lost_pn,
++            space,
++        );
++    }
++
+     fn on_mtu_update(&mut self, new_mtu: u16) {
+         Self::on_mtu_update(self, new_mtu);
+     }
+@@ -1926,6 +1946,10 @@ impl Controller for Bbr3 {
+         Self::on_packet_sent(self, now, bytes, pn, SpaceKind::Data);
+     }
+ 
++    fn on_packet_sent_in_space(&mut self, now: Instant, bytes: u16, pn: u64, space: SpaceKind) {
++        Self::on_packet_sent(self, now, bytes, pn, space);
++    }
++
+     fn on_cwnd_limited(&mut self) {
+         Self::on_cwnd_limited(self);
+     }
+@@ -1951,6 +1975,19 @@ impl Controller for Bbr3 {
+         );
+     }
+ 
++    fn on_ack_in_space(
++        &mut self,
++        now: Instant,
++        sent: Instant,
++        bytes: u64,
++        pn: u64,
++        space: SpaceKind,
++        app_limited: bool,
++        rtt: &RttEstimator,
++    ) {
++        Self::on_ack(self, now, sent, bytes, pn, space, app_limited, rtt);
++    }
++
+     fn on_end_acks(
+         &mut self,
+         now: Instant,
+@@ -1968,10 +2005,38 @@ impl Controller for Bbr3 {
+         );
+     }
+ 
++    fn on_end_acks_in_space(
++        &mut self,
++        now: Instant,
++        in_flight: u64,
++        app_limited: bool,
++        largest_packet_num_acked: Option<u64>,
++        space: SpaceKind,
++    ) {
++        Self::on_end_acks(
++            self,
++            now,
++            in_flight,
++            app_limited,
++            largest_packet_num_acked,
++            space,
++        );
++    }
++
+     fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {
+         Self::on_packet_lost(self, lost_bytes, pn, SpaceKind::Data, now);
+     }
+ 
++    fn on_packet_lost_in_space(
++        &mut self,
++        lost_bytes: u16,
++        pn: u64,
++        space: SpaceKind,
++        now: Instant,
++    ) {
++        Self::on_packet_lost(self, lost_bytes, pn, space, now);
++    }
++
+     fn on_spurious_congestion_event(&mut self) {
+         Self::on_spurious_congestion_event(self)
+     }
 diff --git a/src/connection/mod.rs b/src/connection/mod.rs
-index 4dfc0ac..e1738b6 100644
+index 4dfc0ac..65e7a4b 100644
 --- a/src/connection/mod.rs
 +++ b/src/connection/mod.rs
+@@ -93,7 +93,7 @@ pub(crate) mod spaces;
+ pub use spaces::Retransmits;
+ #[cfg(not(fuzzing))]
+ use spaces::Retransmits;
+-pub(crate) use spaces::SpaceKind;
++pub use spaces::SpaceKind;
+ use spaces::{OpenStatus, PacketSpace, SendableFrames, SentPacket, ThinRetransmits};
+ 
+ mod stats;
 @@ -696,20 +696,7 @@ impl Connection {
              .path_abandon
              .insert(path_id, reason.error_code());
@@ -85,11 +345,142 @@ index 4dfc0ac..e1738b6 100644
          let path = self.paths.get(&path_id)?;
          let mut stats = self.path_stats.get(path_id).unwrap_or_default();
          stats.rtt = path.data.rtt.get();
-+        stats.min_rtt = path.data.rtt.min();
++        stats.min_rtt = path.data.rtt.windowed_min();
          stats.cwnd = path.data.congestion.window();
          stats.bandwidth_estimate = path.data.congestion.metrics().bandwidth_estimate;
          stats.current_mtu = path.data.mtud.current_mtu();
-@@ -5361,6 +5368,21 @@ impl Connection {
+@@ -3040,7 +3047,7 @@ impl Connection {
+                 // ACK_FREQUENCY frame
+                 self.ack_frequency.on_acked(path, packet);
+ 
+-                self.on_packet_acked(now, path, packet, info);
++                self.on_packet_acked(now, path, space.kind(), packet, info);
+             }
+         }
+ 
+@@ -3051,7 +3058,7 @@ impl Connection {
+ 
+         path_data
+             .congestion
+-            .on_end_acks(now, in_flight, app_limited, largest_ackd);
++            .on_end_acks_in_space(now, in_flight, app_limited, largest_ackd, space.kind());
+ 
+         if new_largest_pn.is_some() && ack_eliciting_acked {
+             let ack_delay = if space != SpaceId::Data {
+@@ -3071,7 +3078,7 @@ impl Connection {
+             let next_pn = self.spaces[space].for_path(path).next_packet_number;
+             let path_data = self.path_data_mut(path);
+             // TODO(@divma): should be a method of path, should be contained in a single place
+-            path_data.rtt.update(ack_delay, rtt);
++            path_data.rtt.update_at(now, ack_delay, rtt);
+             if path_data.first_packet_after_rtt_sample.is_none() {
+                 path_data.first_packet_after_rtt_sample = Some((space.kind(), next_pn));
+             }
+@@ -3186,21 +3193,31 @@ impl Connection {
+             Ok(false) => {}
+             Ok(true) => {
+                 self.path_stats.get_mut(path).congestion_events += 1;
+-                self.path_data_mut(path).congestion.on_congestion_event(
+-                    now,
+-                    largest_sent_time,
+-                    false,
+-                    true,
+-                    0,
+-                    largest_sent_pn,
+-                );
++                self.path_data_mut(path)
++                    .congestion
++                    .on_congestion_event_in_space(
++                        now,
++                        largest_sent_time,
++                        false,
++                        true,
++                        0,
++                        largest_sent_pn,
++                        space.kind(),
++                    );
+             }
+         }
+     }
+ 
+     // Not timing-aware, so it's safe to call this for inferred acks, such as arise from
+     // high-latency handshakes
+-    fn on_packet_acked(&mut self, now: Instant, path_id: PathId, pn: u64, info: SentPacket) {
++    fn on_packet_acked(
++        &mut self,
++        now: Instant,
++        path_id: PathId,
++        space: SpaceKind,
++        pn: u64,
++        info: SentPacket,
++    ) {
+         let path = self.path_data_mut(path_id);
+         let app_limited = path.app_limited;
+         path.remove_in_flight(&info);
+@@ -3209,8 +3226,15 @@ impl Connection {
+             // generation of the path. Otherwise we might be feeding ACKs from the previous
+             // 4-tuple into our congestion controller.
+             let rtt = path.rtt;
+-            path.congestion
+-                .on_ack(now, info.time_sent, info.size.into(), pn, app_limited, &rtt);
++            path.congestion.on_ack_in_space(
++                now,
++                info.time_sent,
++                info.size.into(),
++                pn,
++                space,
++                app_limited,
++                &rtt,
++            );
+         }
+ 
+         // Update state for confirmed delivery of frames
+@@ -3520,7 +3544,8 @@ impl Connection {
+                 let path = self.path_data_mut(path_id);
+                 path.pending |= info.path_retransmits;
+                 path.mtud.on_non_probe_lost(packet, info.size);
+-                path.congestion.on_packet_lost(info.size, packet, now);
++                path.congestion
++                    .on_packet_lost_in_space(info.size, packet, pn_space.kind(), now);
+ 
+                 self.spaces[pn_space].for_path(path_id).lost_packets.insert(
+                     packet,
+@@ -3549,14 +3574,17 @@ impl Connection {
+ 
+             if lost_ack_eliciting {
+                 self.path_stats.get_mut(path_id).congestion_events += 1;
+-                self.path_data_mut(path_id).congestion.on_congestion_event(
+-                    now,
+-                    largest_lost_sent,
+-                    in_persistent_congestion,
+-                    false,
+-                    size_of_lost_packets,
+-                    largest_lost,
+-                );
++                self.path_data_mut(path_id)
++                    .congestion
++                    .on_congestion_event_in_space(
++                        now,
++                        largest_lost_sent,
++                        in_persistent_congestion,
++                        false,
++                        size_of_lost_packets,
++                        largest_lost,
++                        pn_space.kind(),
++                    );
+             }
+         }
+ 
+@@ -4636,7 +4664,7 @@ impl Connection {
+ 
+                 let space = &mut self.spaces[SpaceId::Initial];
+                 if let Some(info) = space.for_path(PathId::ZERO).take(0) {
+-                    self.on_packet_acked(now, PathId::ZERO, 0, info);
++                    self.on_packet_acked(now, PathId::ZERO, SpaceKind::Initial, 0, info);
+                 };
+ 
+                 self.discard_space(now, SpaceKind::Initial); // Make sure we clean up after
+@@ -5361,6 +5389,21 @@ impl Connection {
                          Ok(()) => {
                              trace!("peer abandoned path");
                          }
@@ -111,15 +502,187 @@ index 4dfc0ac..e1738b6 100644
                          Err(ClosePathError::ClosedPath) => {
                              trace!("peer abandoned already closed path");
                          }
+diff --git a/src/connection/pacing.rs b/src/connection/pacing.rs
+index 99afa62..bcb4675 100644
+--- a/src/connection/pacing.rs
++++ b/src/connection/pacing.rs
+@@ -189,7 +189,10 @@ impl Pacer {
+             warn!("received a timestamp early than a previous recorded time, ignoring");
+             Default::default()
+         });
+-        let new_tokens = (rate as f64 * time_elapsed.as_secs_f64()) as u64;
++        let new_tokens = u64::try_from(
++            u128::from(rate).saturating_mul(time_elapsed.as_nanos()) / 1_000_000_000,
++        )
++        .unwrap_or(u64::MAX);
+ 
+         // Advance `prev` only once whole bytes have been earned, so elapsed time too short to
+         // pay for a single byte is carried over rather than discarded. Without this, a slow
+@@ -206,10 +209,19 @@ impl Pacer {
+             return None;
+         }
+ 
+-        // Wait for the shortfall only. Deriving the delay from `bytes_to_send` would re-arm
+-        // the same interval on every poll and never retire, stalling the connection.
++        // Wait for the shortfall only, rounding up to whole nanoseconds so fast pacing rates
++        // (>1 GB/s) never return a zero delay that spins without earning tokens.
+         let deficit = target - self.tokens;
+-        Some(Duration::from_secs_f64(deficit as f64 / rate as f64))
++        let nanos = u128::from(deficit)
++            .saturating_mul(1_000_000_000)
++            .div_ceil(u128::from(rate));
++        let secs = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
++        let subsec_nanos = if secs == u64::MAX {
++            999_999_999
++        } else {
++            (nanos % 1_000_000_000) as u32
++        };
++        Some(Duration::new(secs, subsec_nanos))
+     }
+ }
+ 
+diff --git a/src/connection/packet_builder.rs b/src/connection/packet_builder.rs
+index 4a44327..c0e4aaf 100644
+--- a/src/connection/packet_builder.rs
++++ b/src/connection/packet_builder.rs
+@@ -323,7 +323,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
+                 conn.path_data_mut(path_id).permit_idle_reset = false;
+                 conn.path_data_mut(path_id)
+                     .congestion
+-                    .on_packet_sent(now, size, packet_number)
++                    .on_packet_sent_in_space(now, size, packet_number, space_id.kind())
+             }
+             conn.set_loss_detection_timer(now, path_id);
+             conn.path_data_mut(path_id).pacing.on_transmit(size);
+diff --git a/src/connection/paths.rs b/src/connection/paths.rs
+index b6cd584..6288214 100644
+--- a/src/connection/paths.rs
++++ b/src/connection/paths.rs
+@@ -754,6 +754,58 @@ impl RecoveryMetrics {
+     }
+ }
+ 
++const MIN_RTT_WINDOW: Duration = Duration::from_secs(15);
++
++/// Kathleen Nichols' 3-sample windowed minimum filter over [`MIN_RTT_WINDOW`].
++#[derive(Copy, Clone, Debug, Default)]
++struct MinRttFilter {
++    samples: [Option<(Instant, Duration)>; 3],
++}
++
++impl MinRttFilter {
++    fn get(&self, fallback: Duration) -> Duration {
++        self.samples[0].map_or(fallback, |(_, rtt)| rtt)
++    }
++
++    fn update(&mut self, now: Instant, rtt: Duration) {
++        let sample = (now, rtt);
++        let Some((t0, v0)) = self.samples[0] else {
++            self.samples = [Some(sample); 3];
++            return;
++        };
++        let (t1, v1) = self.samples[1].unwrap();
++        let (t2, v2) = self.samples[2].unwrap();
++
++        if rtt <= v0 || now.saturating_duration_since(t2) > MIN_RTT_WINDOW {
++            self.samples = [Some(sample); 3];
++            return;
++        }
++        if rtt <= v1 {
++            self.samples[1] = Some(sample);
++            self.samples[2] = Some(sample);
++        } else if rtt <= v2 {
++            self.samples[2] = Some(sample);
++        }
++
++        let dt = now.saturating_duration_since(t0);
++        if dt > MIN_RTT_WINDOW {
++            self.samples[0] = self.samples[1];
++            self.samples[1] = self.samples[2];
++            self.samples[2] = Some(sample);
++            if now.saturating_duration_since(self.samples[0].unwrap().0) > MIN_RTT_WINDOW {
++                self.samples[0] = self.samples[1];
++                self.samples[1] = self.samples[2];
++                self.samples[2] = Some(sample);
++            }
++        } else if t1 == t0 && dt > MIN_RTT_WINDOW / 4 {
++            self.samples[1] = Some(sample);
++            self.samples[2] = Some(sample);
++        } else if t2 == t1 && dt > MIN_RTT_WINDOW / 2 {
++            self.samples[2] = Some(sample);
++        }
++    }
++}
++
+ /// RTT estimation for a particular network path
+ #[derive(Copy, Clone, Debug)]
+ pub struct RttEstimator {
+@@ -765,6 +817,8 @@ pub struct RttEstimator {
+     var: Duration,
+     /// The minimum RTT seen in the connection, ignoring ack delay.
+     min: Duration,
++    /// The windowed minimum RTT seen recently, ignoring ack delay.
++    windowed_min: MinRttFilter,
+ }
+ 
+ impl RttEstimator {
+@@ -774,6 +828,7 @@ impl RttEstimator {
+             smoothed: None,
+             var: initial_rtt / 2,
+             min: initial_rtt,
++            windowed_min: MinRttFilter::default(),
+         }
+     }
+ 
+@@ -815,11 +870,22 @@ impl RttEstimator {
+         self.min
+     }
+ 
++    /// Minimum RTT registered over the recent filter window.
++    pub fn windowed_min(&self) -> Duration {
++        self.windowed_min.get(self.min)
++    }
++
+     /// PTO computed as described in RFC9002#6.2.1.
+     pub(crate) fn pto_base(&self) -> Duration {
+         self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
+     }
+ 
++    /// Records an RTT sample at `now`, updating both RFC6298 state and the windowed minimum.
++    pub(crate) fn update_at(&mut self, now: Instant, ack_delay: Duration, rtt: Duration) {
++        self.windowed_min.update(now, rtt);
++        self.update(ack_delay, rtt);
++    }
++
+     /// Records an RTT sample.
+     pub(crate) fn update(&mut self, ack_delay: Duration, rtt: Duration) {
+         self.latest = rtt;
+diff --git a/src/connection/spaces.rs b/src/connection/spaces.rs
+index 9cf669b..fadd05f 100644
+--- a/src/connection/spaces.rs
++++ b/src/connection/spaces.rs
+@@ -178,10 +178,10 @@ impl IndexMut<SpaceId> for [PacketSpace; 3] {
+ 
+ /// The three QUIC packet number space kinds
+ ///
+-/// Unlike [`SpaceId`], this always has exactly three variants — it represents the
++/// Unlike `SpaceId`, this always has exactly three variants — it represents the
+ /// encryption level / space kind, not a specific packet number space identity.
+ #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+-pub(crate) enum SpaceKind {
++pub enum SpaceKind {
+     /// Initial packets (client and server).
+     Initial = 0,
+     /// Handshake packets.
 diff --git a/src/connection/stats.rs b/src/connection/stats.rs
-index cdb911f..2a69a6f 100644
+index cdb911f..af84403 100644
 --- a/src/connection/stats.rs
 +++ b/src/connection/stats.rs
 @@ -217,6 +217,8 @@ impl core::fmt::Debug for FrameStats {
  pub struct PathStats {
      /// Current best estimate of this connection's latency (round-trip-time).
      pub rtt: Duration,
-+    /// Minimum RTT measured on the path, before adjustment for peer ACK delay.
++    /// Windowed minimum RTT measured on the path, before adjustment for peer ACK delay.
 +    pub min_rtt: Duration,
      /// Statistics about datagrams and bytes sent on this path.
      pub udp_tx: UdpStats,
@@ -141,10 +704,10 @@ index cdb911f..2a69a6f 100644
              udp_rx: path_udp_rx,
              frame_tx: path_frame_tx,
 diff --git a/src/tests/multipath.rs b/src/tests/multipath.rs
-index 1bb8c6a..5524822 100644
+index 1bb8c6a..41d08c1 100644
 --- a/src/tests/multipath.rs
 +++ b/src/tests/multipath.rs
-@@ -626,6 +626,25 @@ fn open_path_ensure_after_abandon() -> TestResult {
+@@ -626,6 +626,79 @@ fn open_path_ensure_after_abandon() -> TestResult {
      Ok(())
  }
  
@@ -164,6 +727,60 @@ index 1bb8c6a..5524822 100644
 +    let id = pair.open_path(Client, FourTuple::from_remote(pair.routes.public_server_addr()), PathStatus::Available)?;
 +    pair.drive();
 +    assert!(pair.paths(Server).contains(&id));
++    Ok(())
++}
++
++#[test]
++fn windowed_min_rtt_filters_queue_spikes_and_tracks_route_degradation() {
++    let start = crate::Instant::now();
++    let ms = Duration::from_millis;
++    let mut rtt = crate::RttEstimator::new(ms(333));
++    rtt.reset_initial_rtt(ms(30));
++    assert_eq!(rtt.windowed_min(), ms(30));
++
++    // Queue spikes stay filtered out while a fresh low sample arrives within the window.
++    rtt.update_at(start, Duration::ZERO, ms(25));
++    assert_eq!(rtt.windowed_min(), ms(25));
++    for sec in 1..=10 {
++        rtt.update_at(start + Duration::from_secs(sec), Duration::ZERO, ms(250));
++    }
++    assert_eq!(rtt.windowed_min(), ms(25));
++    rtt.update_at(start + Duration::from_secs(11), Duration::ZERO, ms(26));
++    assert_eq!(rtt.windowed_min(), ms(25));
++
++    // Once the old 25ms sample expires after 15s, the recent 26ms floor takes over.
++    rtt.update_at(start + Duration::from_secs(16), Duration::ZERO, ms(250));
++    assert_eq!(rtt.windowed_min(), ms(26));
++
++    // A sustained route degradation eventually raises windowed_min while lifetime min stays at 25ms.
++    for sec in 17..=40 {
++        rtt.update_at(start + Duration::from_secs(sec), Duration::ZERO, ms(140));
++    }
++    assert_eq!(rtt.min(), ms(25));
++    assert_eq!(rtt.windowed_min(), ms(140));
++}
++
++#[test]
++fn bbr3_transfers_data_with_per_space_packet_tracking() -> TestResult {
++    let mut transport = TransportConfig::default();
++    transport.congestion_controller_factory(Arc::new(crate::congestion::Bbr3Config::default()));
++    let mut pair = ConnPair::builder()
++        .enable_multipath()
++        .with_transport_cfg(transport)
++        .connect();
++    let stream = pair.conn_mut(Client).streams().open(Dir::Uni).unwrap();
++    let payload = vec![0x5a; 64 * 1024];
++    let mut sent = 0;
++    while sent < payload.len() {
++        if let Ok(n) = pair.conn_mut(Client).send_stream(stream).write(&payload[sent..]) {
++            sent += n;
++        }
++        pair.drive();
++    }
++    pair.conn_mut(Client).send_stream(stream).finish()?;
++    pair.drive();
++    let stats = pair.conn_mut(Client).path_stats(PathId::ZERO).unwrap();
++    assert!(stats.min_rtt <= stats.rtt);
 +    Ok(())
 +}
 +
