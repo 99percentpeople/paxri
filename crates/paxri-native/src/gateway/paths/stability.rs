@@ -95,7 +95,6 @@ mod tests {
             });
             let score = |ms| Score {
                 cost: Duration::from_millis(ms),
-                fallback: false,
                 relay: true,
             };
             Challenge::confirm(
@@ -124,7 +123,7 @@ mod tests {
         let start = Instant::now();
         let mut pending = None;
         let ms = Duration::from_millis;
-        let score = |cost| Score { cost: ms(cost), relay: true, fallback: false };
+        let score = |cost| Score { cost: ms(cost), relay: true };
         for i in 0..8 {
             // Active path SRTT spikes to 900 ms under load while its windowed min RTT stays 80 ms.
             let active = Sample { acks: i, rtt: ms(900) };

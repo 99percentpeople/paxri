@@ -378,7 +378,7 @@ async fn direct_connection_validates_turn_as_a_faster_relay_backup() -> Result<(
                 checked_at_ms: Some(unix_time_ms()), rtt_ms: Some(15), routes: None,
             })].into());
             let net = Network::new(servers);
-            let policy = Policy::new(Some(net.clone()));
+            let policy = Policy::default();
             let ep = endpoint(&net, url, &policy, true).await?;
             policy.monitor(ep.clone(), relays, net.servers.probes.subscribe());
             Ok::<_, anyhow::Error>((ep, net, policy))
@@ -604,8 +604,8 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
     };
     let (bootstrap, url, gate, proxy) = bootstrap().await?;
     let relay_port = url.port().unwrap();
-    let policy_a = super::super::paths::Policy::new(Some(net_a.clone()));
-    let policy_b = super::super::paths::Policy::new(Some(net_b.clone()));
+    let policy_a = super::super::paths::Policy::default();
+    let policy_b = super::super::paths::Policy::default();
     let (a, b) = tokio::try_join!(endpoint(&net_a, url.clone(), &policy_a, false), endpoint(&net_b, url.clone(), &policy_b, false))?;
     // Exercise the production selector with observations specific to each active
     // carrier. Both ends use the same TURN hostname, one over UDP and one over TLS.
@@ -625,7 +625,6 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
             policy.monitor(ep.clone(), relay_rows.subscribe(), net.servers.probes.subscribe());
         }
     }
-    let b_carriers = net_b.servers.probes.clone();
     let (pa, _rx_a, ra) = paired(&a, &b, net_a, policy_a)?;
     let (pb, mut rx_b, rb) = paired(&b, &a, net_b, policy_b)?;
     if !local_logins {
@@ -668,14 +667,6 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
         assert_eq!(selected.address.parse::<SocketAddr>()?.ip(), std::net::IpAddr::V4(peer_ip));
         assert_eq!(Some(&selected.address), status.address.as_ref());
         assert!(status.path_candidates.iter().any(|p| !p.selected && p.kind == PathKind::Relay));
-    }
-    if !local_logins {
-        for (ms, path) in [(200, PathKind::Relay), (2, PathKind::Turn)] {
-            b_carriers.send_modify(|rows| {
-                for sample in rows.values_mut() { sample.rtt_ms = Some(ms); }
-            });
-            tokio::try_join!(wait_path(&main, path, SETUP), wait_path(&peer, path, SETUP))?;
-        }
     }
     if let Some(issued) = issued {
         issued.await??;
@@ -817,12 +808,12 @@ fn routes_are_owned_by_one_pair_and_expire_with_the_lease() -> Result<()> {
     assert!(candidate.valid());
     let addr = candidate.custom();
     let url = "turn:relay.example:3478?transport=udp".parse::<paxri_config::Url>()?;
-    let lease = network.register(a, candidate, url.clone(), Default::default())?;
+    let lease = network.register(a, candidate, url.clone())?;
     assert_eq!(network.carrier(a, &candidate.custom()), Some(url.clone()));
     assert_eq!(network.carrier(b, &candidate.custom()), None);
     assert!(network.active(a, &addr));
     assert!(!network.active(b, &addr));
-    assert!(network.register(b, candidate, url, Default::default()).is_err());
+    assert!(network.register(b, candidate, url).is_err());
     drop(lease);
     assert!(!network.active(a, &addr));
     Ok(())

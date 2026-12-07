@@ -12,7 +12,7 @@ use iroh::{
 use paxri_config::{Url, nodes::TurnEndpoint, relay_url_key};
 use paxri_core::connection::{PathKind, RelayNodeStatus, TurnProbes, unix_time_ms};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
@@ -129,17 +129,10 @@ pub(super) struct Policy {
     local: watch::Sender<Observations>,
     // Keyed by the primary admission's live QUIC connection, including during replacement.
     remote: Arc<RwLock<BTreeMap<usize, PeerLegs>>>,
-    turn: Option<turn::Network>,
     challenges: Arc<Mutex<BTreeMap<usize, Option<Challenge>>>>,
 }
 
 impl Policy {
-    pub(super) fn new(turn: Option<turn::Network>) -> Self {
-        Self {
-            turn,
-            ..Self::default()
-        }
-    }
 
     pub(super) fn monitor(
         &self,
@@ -218,41 +211,17 @@ impl Policy {
         Some(local + other)
     }
 
-    fn score(
-        &self,
-        addr: &TransportAddr,
-        rtt: Duration,
-        local: &Observations,
-        peer: Option<&PeerLegs>,
-        now: i64,
-    ) -> Score {
-        let keys = match addr {
-            TransportAddr::Relay(url) => {
-                let key = fingerprint(relay_url_key(url).as_str());
-                Some((key.clone(), Some(key)))
-            }
-            TransportAddr::Custom(a) => self.turn.as_ref().and_then(|n| n.measurement_keys(a)),
-            _ => None,
-        };
-        let local_rtt = keys.as_ref().and_then(|(key, _)| local.leg(key, now));
-        let peer_rtt = keys
-            .as_ref()
-            .and_then(|(_, key)| peer?.get(key.as_ref()?)?.fresh(now));
-        Score::new(kind(addr) == PathKind::Direct, rtt, local_rtt, peer_rtt)
-    }
-
-    pub(super) fn relay_candidates(&self, id: usize, paths: &PathList<'_>) -> RelayCandidates {
-        let now = unix_time_ms();
-        let local = self.local.borrow();
-        let remote = self.remote.read().expect("peer leg measurements");
-        let peer = remote.get(&id);
+    pub(super) fn relay_candidates(&self, paths: &PathList<'_>) -> RelayCandidates {
         let mut candidates = RelayCandidates::default();
         for path in paths.iter() {
-            let score = self.score(path.remote_addr(), path.stats().min_rtt, &local, peer, now);
+            let score = Score::new(
+                kind(path.remote_addr()) == PathKind::Direct,
+                path.stats().min_rtt,
+            );
             if path.is_selected() {
                 candidates.primary = Some(score);
             }
-            if score.relay && candidates.best_relay.is_none_or(|old| score < old) {
+            if score.relay && candidates.best_relay.is_none_or(|old| score.rank() < old.rank()) {
                 candidates.best_relay = Some(score);
             }
         }
@@ -262,7 +231,7 @@ impl Policy {
     pub(super) async fn recheck(&self, endpoint: &Endpoint, conn: &Connection, attempt: usize) {
         let now = unix_time_ms();
         let paths = conn.paths();
-        let open = self.relay_candidates(conn.stable_id(), &paths);
+        let open = self.relay_candidates(&paths);
         let candidates = {
             let local = self.local.borrow();
             let remote = self.remote.read().expect("peer leg measurements");
@@ -290,6 +259,36 @@ impl Policy {
             candidates.sort_unstable();
             candidates
         };
+        let mut closed = BTreeSet::new();
+        if conn.side().is_client() {
+            let homes: Vec<_> = endpoint
+                .addr()
+                .relay_urls()
+                .map(|url| relay_url_key(url))
+                .collect();
+            let mut extra_relays: Vec<_> = paths
+                .iter()
+                .filter_map(|p| {
+                    if p.is_selected() {
+                        return None;
+                    }
+                    let TransportAddr::Relay(url) = p.remote_addr() else {
+                        return None;
+                    };
+                    if homes.iter().any(|h| *h == relay_url_key(url)) {
+                        return None;
+                    }
+                    Some((p.stats().min_rtt, p.remote_addr().clone()))
+                })
+                .collect();
+            if extra_relays.len() > 1 {
+                extra_relays.sort_unstable_by_key(|(rtt, _)| *rtt);
+                for (_, addr) in extra_relays.into_iter().skip(1) {
+                    endpoint.close_connection_path(conn, addr.clone()).await;
+                    closed.insert(addr);
+                }
+            }
+        }
         if let Some((_, first)) = candidates.first() {
             // Always try the best estimate. Rotate one fallback in case validation
             // fails even though both gateways can reach the server individually.
@@ -302,27 +301,62 @@ impl Policy {
                     .await;
             }
         }
-        for path in paths.iter() {
-            endpoint
-                .probe_connection_path(conn, path.remote_addr().clone())
-                .await;
+        let active: Vec<_> = paths
+            .iter()
+            .filter(|p| !closed.contains(p.remote_addr()))
+            .map(|p| {
+                let stats = p.stats();
+                let acks = stats.frame_rx.acks.saturating_add(stats.frame_rx.path_acks);
+                (p.remote_addr().clone(), acks, stats.rtt)
+            })
+            .collect();
+        for (addr, _, _) in &active {
+            endpoint.probe_connection_path(conn, addr.clone()).await;
         }
-        // A lone PING on an idle backup may wait for the peer's delayed-ACK
-        // timer. Give it a second packet to acknowledge, as on a busy path.
-        if paths.iter().any(|p| !p.is_selected()) {
+        // A lone PING on an idle path may wait for the peer's delayed-ACK timer.
+        // Send a second packet to every open path when comparing alternatives so
+        // neither the selected path nor any standby carries a delayed-ACK penalty.
+        if active.len() > 1 {
             tokio::time::sleep(Duration::from_millis(2)).await;
-            for path in paths.iter().filter(|p| !p.is_selected()) {
-                endpoint
-                    .probe_connection_path(conn, path.remote_addr().clone())
-                    .await;
+            for (addr, _, _) in &active {
+                endpoint.probe_connection_path(conn, addr.clone()).await;
             }
+            let wait = active
+                .iter()
+                .map(|(_, _, rtt)| *rtt)
+                .max()
+                .unwrap_or(Duration::from_millis(50))
+                .saturating_mul(2)
+                .clamp(Duration::from_millis(40), Duration::from_millis(500));
+            let deadline = tokio::time::Instant::now() + wait;
+            loop {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20).min(deadline - now)).await;
+                let current = conn.paths();
+                let ready = active.iter().all(|(addr, before, _)| {
+                    current.iter().find(|p| p.remote_addr() == addr).is_none_or(|p| {
+                        let stats = p.stats();
+                        stats.frame_rx.acks.saturating_add(stats.frame_rx.path_acks) > *before
+                    })
+                });
+                if ready {
+                    break;
+                }
+            }
+            endpoint.select_paths(conn.remote_id()).await;
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+fn bias(rtt: Duration) -> Duration {
+    MARGIN.max(rtt / 10)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Score {
-    fallback: bool,
     cost: Duration,
     relay: bool,
 }
@@ -335,9 +369,10 @@ pub(super) struct RelayCandidates {
 
 impl RelayCandidates {
     fn worth_probing(&self, sum: Duration) -> bool {
-        self.primary.is_none_or(|old| old.fallback || sum + MARGIN <= old.cost)
+        let candidate = Score::new(false, sum);
+        self.primary.is_none_or(|old| candidate.replaces(old))
             || (self.primary.is_some_and(|old| !old.relay)
-                && self.best_relay.is_none_or(|old| old.fallback || sum < old.cost))
+                && self.best_relay.is_none_or(|old| candidate.replaces(old)))
     }
 
     pub(super) fn wants_turn(&self, estimate: impl FnOnce() -> Option<Duration>) -> bool {
@@ -348,37 +383,27 @@ impl RelayCandidates {
 }
 
 impl Score {
-    fn new(direct: bool, rtt: Duration, local: Option<Duration>, peer: Option<Duration>) -> Self {
-        if direct {
-            return Self {
-                fallback: false,
-                cost: rtt,
-                relay: false,
-            };
-        }
-        match local.zip(peer) {
-            Some((a, b)) => Self {
-                fallback: false,
-                cost: rtt.max(a + b),
-                relay: true,
-            },
-            None => Self {
-                fallback: true,
-                cost: local.unwrap_or(rtt),
-                relay: true,
-            },
+    fn new(direct: bool, rtt: Duration) -> Self {
+        Self {
+            cost: rtt,
+            relay: !direct,
         }
     }
 
+    fn effective(self) -> Duration {
+        if self.relay {
+            self.cost.saturating_add(bias(self.cost))
+        } else {
+            self.cost
+        }
+    }
+
+    fn rank(self) -> (Duration, bool) {
+        (self.effective(), self.relay)
+    }
+
     fn replaces(self, old: Self) -> bool {
-        if self.fallback != old.fallback {
-            return !self.fallback;
-        }
-        // Prefer direct on a tie or near tie, even when a relay was selected first.
-        if !self.relay && old.relay {
-            return old.cost + MARGIN > self.cost;
-        }
-        self.cost + MARGIN <= old.cost
+        self.effective().saturating_add(bias(old.cost)) <= old.effective()
     }
 }
 
@@ -400,41 +425,32 @@ impl PathSelector for Policy {
     }
 
     fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
-        let now = unix_time_ms();
-        let local = self.local.borrow();
-        let peers = self.remote.read().expect("peer leg measurements");
-        let mut direct = None;
-        let mut relay = None;
-        let mut current = None;
+        let mut best: Option<(Score, _, Sample)> = None;
+        let mut current: Option<(Score, Sample, Option<usize>)> = None;
         for path in ctx.paths() {
             let Some(stats) = path.stats() else { continue };
             let tuple = path.network_path();
             let addr: TransportAddr = tuple.remote().into();
-            let peer = path.connection_id().and_then(|id| peers.get(&id));
-            let score = self.score(&addr, stats.min_rtt, &local, peer, now);
+            let score = Score::new(kind(&addr) == PathKind::Direct, stats.min_rtt);
             log::trace!(
-                "QUIC path {addr}: RTT {:?}, min RTT {:?}, selection cost {:?}, fallback {}",
+                "QUIC path {addr}: RTT {:?}, min RTT {:?}, effective {:?}",
                 stats.rtt,
                 stats.min_rtt,
-                score.cost,
-                score.fallback
+                score.effective(),
             );
             let sample = Sample {
                 acks: stats.frame_rx.acks.saturating_add(stats.frame_rx.path_acks),
                 rtt: stats.rtt,
             };
-            if ctx.current() == Some(tuple) && current.as_ref().is_none_or(|(s, _, _)| score < *s) {
+            if ctx.current() == Some(tuple)
+                && current.as_ref().is_none_or(|(s, _, _)| score.rank() < s.rank())
+            {
                 current = Some((score, sample, path.connection_id()));
             }
-            let best = if score.relay { &mut relay } else { &mut direct };
-            if best.as_ref().is_none_or(|(s, _, _)| score < *s) {
-                *best = Some((score, path, sample));
+            if best.as_ref().is_none_or(|(s, _, _)| score.rank() < s.rank()) {
+                best = Some((score, path, sample));
             }
         }
-        let best = match (direct, relay) {
-            (Some(d), Some(r)) => Some(if r.0.replaces(d.0) { r } else { d }),
-            (d, r) => d.or(r),
-        };
         let mut selection = PathSelection::none();
         if let Some((score, path, sample)) = best {
             let id = path.connection_id();
@@ -468,10 +484,12 @@ mod tests {
     #[test]
     fn turn_can_improve_the_relay_backup_while_direct_stays_primary() {
         let ms = Duration::from_millis;
-        let direct = Score::new(true, ms(8), None, None);
-        let relay = Score::new(false, ms(87), Some(ms(35)), Some(ms(40)));
+        let direct = Score::new(true, ms(8));
+        let relay = Score::new(false, ms(87));
         let mut open = RelayCandidates { primary: Some(direct), best_relay: Some(relay) };
         assert!(open.wants_turn(|| Some(ms(45))));
+        assert!(open.wants_turn(|| Some(ms(78))));
+        assert!(!open.wants_turn(|| Some(ms(82))));
         assert!(!open.wants_turn(|| Some(ms(87))));
         assert!(!open.wants_turn(|| Some(ms(100))));
         assert!(!open.wants_turn(|| None));
@@ -516,21 +534,38 @@ mod tests {
     }
 
     #[test]
-    fn a_relay_needs_two_fresh_legs_and_a_working_path_to_displace_direct() {
+    fn direct_bias_and_hysteresis_prevent_boundary_flapping() {
         let ms = Duration::from_millis;
-        let direct = Score::new(true, ms(60), None, None);
-        let relay = |a: Option<u64>, b: Option<u64>, path| {
-            Score::new(false, ms(path), a.map(ms), b.map(ms))
-        };
-        assert!(!relay(Some(1), None, 6).replaces(direct));
-        assert!(!relay(Some(1), Some(80), 6).replaces(direct));
-        assert!(!relay(Some(1), Some(8), 72).replaces(direct));
-        assert!(!relay(Some(20), Some(36), 30).replaces(direct));
-        assert!(relay(Some(20), Some(35), 30).replaces(direct));
-        assert!(direct.replaces(relay(Some(20), Some(36), 30)));
-        let first = relay(Some(1), None, 30);
-        assert!(first.replaces(relay(Some(20), None, 20)));
-        assert!(direct.replaces(first));
+        let direct = |r| Score::new(true, ms(r));
+        let relay = |r| Score::new(false, ms(r));
+
+        // On an exact tie at any RTT scale, direct always replaces relay.
+        for rtt in [1, 10, 40, 200] {
+            assert!(direct(rtt).replaces(relay(rtt)));
+            assert!(!relay(rtt).replaces(direct(rtt)));
+        }
+
+        // At 40 ms direct, relay needs <= 30 ms to displace direct (bias + hysteresis).
+        // Between 31 ms and 39 ms, neither side replaces the other (deadband).
+        assert!(relay(30).replaces(direct(40)));
+        for rtt in 31..=39 {
+            assert!(!relay(rtt).replaces(direct(40)));
+            assert!(!direct(40).replaces(relay(rtt)));
+        }
+
+        // At 200 ms direct, relative 10% bias + hysteresis applies (~163 ms threshold).
+        assert!(relay(163).replaces(direct(200)));
+        assert!(!relay(164).replaces(direct(200)));
+        assert!(!direct(200).replaces(relay(199)));
+        assert!(direct(200).replaces(relay(200)));
+
+        // Relay-to-relay and direct-to-direct require max(5 ms, 10%) improvement.
+        assert!(relay(35).replaces(relay(40)));
+        assert!(!relay(36).replaces(relay(40)));
+        assert!(relay(181).replaces(relay(200)));
+        assert!(!relay(182).replaces(relay(200)));
+        assert!(direct(180).replaces(direct(200)));
+        assert!(!direct(181).replaces(direct(200)));
     }
 
     #[test]

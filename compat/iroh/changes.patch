@@ -1,7 +1,7 @@
 Base: iroh 1.4.1 e3689cab508af9bcef7816c1201b403595ec6aa20e7d15e1f9683bb4be4a5b17
 
 diff --git a/src/endpoint.rs b/src/endpoint.rs
-index 4a0452e..f648ce6 100644
+index 4a0452e..961d2f6 100644
 --- a/src/endpoint.rs
 +++ b/src/endpoint.rs
 @@ -47,6 +47,21 @@ pub mod transports {
@@ -113,7 +113,7 @@ index 4a0452e..f648ce6 100644
      /// Adds an external address on which this endpoint is directly reachable.
      ///
      /// This address will be advertised to peers together with any discovered external addresses
-@@ -1654,6 +1703,45 @@ impl Endpoint {
+@@ -1654,6 +1703,54 @@ impl Endpoint {
          self.inner.remote_info(endpoint_id).await
      }
  
@@ -140,8 +140,7 @@ index 4a0452e..f648ce6 100644
 +    }
 +
 +    /// Validate an additional candidate on this connection without pinning the selected path.
-+    /// The QUIC client opens a missing path. For an open path either side sends a ping
-+    /// and re-evaluates current measurements with its normal selector.
++    /// The QUIC client opens a missing path. For an open path either side sends a ping.
 +    pub async fn probe_connection_path(&self, connection: &Connection, address: TransportAddr) -> bool {
 +        !matches!(self.probe_connection_path_detailed(connection, address).await, PathProbe::Retired)
 +    }
@@ -149,6 +148,16 @@ index 4a0452e..f648ce6 100644
 +    /// Probe a candidate and expose immediate errors and the asynchronous validation result.
 +    pub async fn probe_connection_path_detailed(&self, connection: &Connection, address: TransportAddr) -> PathProbe {
 +        self.inner.request_connection_path(connection.remote_id(), connection.stable_id(), address, false).await
++    }
++
++    /// Re-evaluate the peer's open paths with the configured selector.
++    pub async fn select_paths(&self, peer: EndpointId) {
++        self.inner.select_paths(peer).await;
++    }
++
++    /// Close an unselected non-pinned path on this connection from the QUIC client side.
++    pub async fn close_connection_path(&self, connection: &Connection, address: TransportAddr) {
++        self.inner.close_connection_path(connection.remote_id(), connection.stable_id(), address).await;
 +    }
 +
 +    /// Retire an expired private transport address on the peer's primary and auxiliary connections.
@@ -545,7 +554,7 @@ index c19c3b6..39c8709 100644
              let (tx, rx) = watch::channel(None);
              Client::Disabled { _tx: tx, rx }
 diff --git a/src/socket.rs b/src/socket.rs
-index 137f4ed..029f9c7 100644
+index 137f4ed..dc272af 100644
 --- a/src/socket.rs
 +++ b/src/socket.rs
 @@ -176,6 +176,9 @@ pub(crate) struct Options {
@@ -647,7 +656,7 @@ index 137f4ed..029f9c7 100644
      /// Adds an external address to advertise to peers.
      pub(crate) async fn add_external_addr(&self, addr: SocketAddr) {
          self.sock
-@@ -1347,6 +1381,20 @@ impl EndpointInner {
+@@ -1347,6 +1381,34 @@ impl EndpointInner {
          rx.await.ok()
      }
  
@@ -659,6 +668,20 @@ index 137f4ed..029f9c7 100644
 +        rx.await.unwrap_or(PathProbe::Retired)
 +    }
 +
++    pub(crate) async fn select_paths(&self, id: EndpointId) {
++        let Some(actor) = self.remote_actors.get(&id) else { return };
++        let (tx, rx) = oneshot::channel();
++        if actor.send(RemoteStateMessage::SelectPaths(tx)).await.is_ok() {
++            let _ = rx.await;
++        }
++    }
++
++    pub(crate) async fn close_connection_path(&self, id: EndpointId, conn: usize, addr: TransportAddr) {
++        if let Some(actor) = self.remote_actors.get(&id) {
++            let _ = actor.send(RemoteStateMessage::CloseConnectionPath(conn, addr)).await;
++        }
++    }
++
 +    pub(crate) async fn withdraw_remote_path(&self, id: EndpointId, addr: TransportAddr) {
 +        if let Some(actor) = self.remote_actors.get(&id) {
 +            let _ = actor.send(RemoteStateMessage::WithdrawRemotePath(addr)).await;
@@ -668,7 +691,7 @@ index 137f4ed..029f9c7 100644
      /// Registers the connection in the `RemoteStateActor`.
      ///
      /// The actor is responsible for holepunching and opening additional paths to this
-@@ -1378,6 +1426,8 @@ impl EndpointInner {
+@@ -1378,6 +1440,8 @@ impl EndpointInner {
  enum ActorMessage {
      NetworkChange,
      RelayMapChange,
@@ -677,7 +700,7 @@ index 137f4ed..029f9c7 100644
      #[debug("ResolveRemote(..)")]
      ResolveRemote(
          EndpointAddr,
-@@ -1391,6 +1441,8 @@ enum ActorMessage {
+@@ -1391,6 +1455,8 @@ enum ActorMessage {
      ),
      /// Re-evaluate direct addresses, e.g. after configured external addresses changed.
      DirectAddrRefresh,
@@ -686,7 +709,7 @@ index 137f4ed..029f9c7 100644
      #[cfg(all(test, with_crypto_provider))]
      ForceNetworkChange(bool),
  }
-@@ -1760,6 +1812,9 @@ impl Actor {
+@@ -1760,6 +1826,9 @@ impl Actor {
      }
  
      fn handle_relay_map_change(&mut self) {
@@ -696,7 +719,7 @@ index 137f4ed..029f9c7 100644
          self.re_stun(UpdateReason::RelayMapChange);
      }
  
-@@ -1791,6 +1846,8 @@ impl Actor {
+@@ -1791,6 +1860,8 @@ impl Actor {
              ActorMessage::NetworkChange => {
                  self.network_monitor.network_change().await.ok();
              }
@@ -705,7 +728,7 @@ index 137f4ed..029f9c7 100644
              ActorMessage::RelayMapChange => {
                  self.handle_relay_map_change();
              }
-@@ -1800,6 +1857,8 @@ impl Actor {
+@@ -1800,6 +1871,8 @@ impl Actor {
              ActorMessage::AddConnection(remote, conn, tx) => {
                  self.remote_map.add_connection(remote, conn, tx).await;
              }
@@ -714,7 +737,7 @@ index 137f4ed..029f9c7 100644
              ActorMessage::DirectAddrRefresh => {
                  #[cfg(not(wasm_browser))]
                  {
-@@ -1845,6 +1904,9 @@ impl Actor {
+@@ -1845,6 +1918,9 @@ impl Actor {
  
          // Next add STUN addresses from the net_report report.
          if let Some(net_report_report) = net_report_report {
@@ -724,7 +747,7 @@ index 137f4ed..029f9c7 100644
              if let Some(global_v4) = net_report_report.global_v4 {
                  addrs
                      .entry(global_v4.into())
-@@ -1977,11 +2039,10 @@ impl Actor {
+@@ -1977,11 +2053,10 @@ impl Actor {
      fn handle_net_report_report(&mut self, mut report: Option<net_report::Report>) {
          if let Some(ref mut r) = report {
              self.sock.ipv6_reported.store(r.udp_v6, Ordering::Relaxed);
@@ -740,7 +763,7 @@ index 137f4ed..029f9c7 100644
  
              // Notify all transports
              self.transports_network_change.on_network_change(r);
-@@ -2182,6 +2243,8 @@ mod tests {
+@@ -2182,6 +2257,8 @@ mod tests {
                  TransportConfig::default_ipv6(),
              ],
              secret_key,
@@ -749,7 +772,7 @@ index 137f4ed..029f9c7 100644
              proxy_url: None,
              dns_resolver: DnsResolver::new(),
              server_config,
-@@ -2601,6 +2664,8 @@ mod tests {
+@@ -2601,6 +2678,8 @@ mod tests {
              secret_key: secret_key.clone(),
              address_lookup_user_data: None,
              dns_resolver,
@@ -781,7 +804,7 @@ index 702a209..e4dd2b1 100644
          let mut map = (*self.biases).clone();
          map.insert(kind, bias);
 diff --git a/src/socket/remote_map/remote_state.rs b/src/socket/remote_map/remote_state.rs
-index 3e47658..17de5b7 100644
+index 3e47658..a2fb99c 100644
 --- a/src/socket/remote_map/remote_state.rs
 +++ b/src/socket/remote_map/remote_state.rs
 @@ -33,7 +33,7 @@ pub use self::{
@@ -818,7 +841,7 @@ index 3e47658..17de5b7 100644
                      }
                  }
                  _ = &mut scheduled_hp => {
-@@ -367,6 +372,26 @@ impl RemoteStateActor {
+@@ -367,6 +372,25 @@ impl RemoteStateActor {
              RemoteStateMessage::ResolveRemote(addrs, tx) => {
                  self.state.handle_msg_resolve_remote(addrs, tx);
              }
@@ -833,7 +856,6 @@ index 3e47658..17de5b7 100644
 +                        let existing = conn.paths.iter().find(|(_, addr)| addr.remote() == target);
 +                        if let Some(path) = existing.and_then(|(id, _)| handle.path(*id)) {
 +                            let result = path.ping();
-+                            self.select_path();
 +                            result.map_or_else(|e| PathProbe::Failed(e.to_string()), |()| PathProbe::Accepted)
 +                        } else {
 +                            self.state.open_path_on_conn(ConnId(id), conn, &handle, &transports::FourTuple::from_remote(target))
@@ -845,10 +867,36 @@ index 3e47658..17de5b7 100644
              RemoteStateMessage::RemoteInfo(tx) => {
                  let addrs = self.state.paths.to_remote_addrs();
                  let info = RemoteInfo {
-@@ -375,6 +400,23 @@ impl RemoteStateActor {
+@@ -375,6 +399,49 @@ impl RemoteStateActor {
                  };
                  tx.send(info).ok();
              }
++            RemoteStateMessage::SelectPaths(reply) => {
++                self.select_path();
++                let _ = reply.send(());
++            }
++            RemoteStateMessage::CloseConnectionPath(id, addr) => {
++                let Some(target) = to_transports_addr(self.state.endpoint_id, [addr]).next() else { return };
++                self.state
++                    .pending_open_paths
++                    .retain(|(conn_id, tuple)| *conn_id != ConnId(id) || tuple.remote() != target);
++                let Some(conn_state) = self.connections.get(&ConnId(id)) else { return };
++                if conn_state.preferred.is_some() || conn_state.paths.len() <= 1 {
++                    return;
++                }
++                let Some(conn) = conn_state.handle.upgrade() else { return };
++                if !conn.side().is_client() {
++                    return;
++                }
++                for (path_id, tuple) in &conn_state.paths {
++                    if tuple.remote() == target
++                        && self.state.selected_path.as_ref() != Some(tuple)
++                        && let Some(path) = conn.path(*path_id)
++                    {
++                        let _ = path.close();
++                    }
++                }
++            }
 +            RemoteStateMessage::WithdrawRemotePath(addr) => {
 +                let Some(target) = to_transports_addr(self.state.endpoint_id, [addr]).next() else { return };
 +                self.state.pending_open_paths.retain(|(_, tuple)| tuple.remote() != target);
@@ -869,7 +917,7 @@ index 3e47658..17de5b7 100644
              RemoteStateMessage::NetworkChange { is_major } => {
                  self.handle_msg_network_change(is_major);
              }
-@@ -417,6 +459,7 @@ impl RemoteStateActor {
+@@ -417,6 +484,7 @@ impl RemoteStateActor {
                  path_state: path_state_sender,
                  paths: Default::default(),
                  has_been_direct: false,
@@ -877,7 +925,7 @@ index 3e47658..17de5b7 100644
              })
              .into_mut();
  
-@@ -599,7 +642,7 @@ impl RemoteStateActor {
+@@ -599,7 +667,7 @@ impl RemoteStateActor {
              }
              NoqPathEvent::Abandoned { id, reason, .. } => {
                  // Remove abandoned path from the conn state.
@@ -886,7 +934,7 @@ index 3e47658..17de5b7 100644
                      debug!(%id, "path not in path_id_map");
                      return;
                  };
-@@ -608,10 +651,8 @@ impl RemoteStateActor {
+@@ -608,10 +676,8 @@ impl RemoteStateActor {
                  // paths are tracked by remote address only (we ignore the local
                  // IP). Therefore, we mark a remote addr as abandoned in the remote-global
                  // state only once no connections have any path to that remote addr.
@@ -899,7 +947,7 @@ index 3e47658..17de5b7 100644
                  {
                      self.state.paths.abandoned_path(&network_path.remote());
                  }
-@@ -683,18 +724,22 @@ impl RemoteStateActor {
+@@ -683,18 +749,22 @@ impl RemoteStateActor {
      /// - Opens the selected path if it does not exist on the connection
      /// - Sets the selected path to [`PathStatus::Available`]
      fn apply_selected_path(&mut self) {
@@ -929,7 +977,7 @@ index 3e47658..17de5b7 100644
              // Open path if it doesn't exist yet.
              self.state
                  .open_path_on_conn(*conn_id, conn_state, &conn, &selected);
-@@ -710,6 +755,7 @@ impl RemoteStateActor {
+@@ -710,6 +780,7 @@ impl RemoteStateActor {
                  // to avoid the client and server independently closing different paths
                  // and racing to abandon the last one.
                  if conn.side().is_client()
@@ -937,7 +985,7 @@ index 3e47658..17de5b7 100644
                      && path_fourtuple.is_ip()
                      && path_fourtuple != &selected
                      && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
-@@ -732,7 +778,9 @@ impl RemoteStateActor {
+@@ -732,7 +803,9 @@ impl RemoteStateActor {
  
                  // Set path status: The selected path becomes Available, all other paths
                  // become Backup.
@@ -948,7 +996,7 @@ index 3e47658..17de5b7 100644
              }
  
              // Record the new selected path in the path watcher.
-@@ -740,16 +788,6 @@ impl RemoteStateActor {
+@@ -740,16 +813,6 @@ impl RemoteStateActor {
          }
      }
  
@@ -965,7 +1013,7 @@ index 3e47658..17de5b7 100644
      /// Handles regularly checking if any paths need hole punching currently
      ///
      /// Currently we need to have 1 IP path, with a good enough latency.
-@@ -838,6 +876,7 @@ impl State {
+@@ -838,6 +901,7 @@ impl State {
                      targets.push(transports::FourTuple::from_remote(addr.clone()));
                  }
              }
@@ -973,7 +1021,7 @@ index 3e47658..17de5b7 100644
              // This message is received *before* a connection is added.  So we do
              // not yet have a connection to holepunch.  Instead we trigger
              // holepunching when AddConnection is received.
-@@ -1017,7 +1056,8 @@ impl State {
+@@ -1017,7 +1081,8 @@ impl State {
              debug!(?e, "failed to set relay path idle timeout");
          }
  
@@ -983,7 +1031,7 @@ index 3e47658..17de5b7 100644
          self.paths
              .insert_open_path(network_path.remote(), Source::Connection);
          Some(network_path)
-@@ -1028,8 +1068,9 @@ impl State {
+@@ -1028,8 +1093,9 @@ impl State {
          conn_id: ConnId,
          path: &noq::Path,
          network_path: &transports::FourTuple,
@@ -994,7 +1042,7 @@ index 3e47658..17de5b7 100644
          match path.set_status(status) {
              Err(error) => warn!(?error, ?network_path, ?status, "set_status failed"),
              Ok(prev_status) if prev_status != status => {
-@@ -1054,27 +1095,37 @@ impl State {
+@@ -1054,27 +1120,37 @@ impl State {
          conn_state: &ConnectionState,
          conn: &noq::Connection,
          open_4tuple: &transports::FourTuple,
@@ -1036,7 +1084,7 @@ index 3e47658..17de5b7 100644
                  match ret {
                      Some(Err(PathError::RemoteCidsExhausted))
                      | Some(Err(PathError::MaxPathIdReached)) => {
-@@ -1083,29 +1134,19 @@ impl State {
+@@ -1083,29 +1159,19 @@ impl State {
                          // The number of distinct candidate 4-tuples for a remote is
                          // small (single digits), so `contains` is a short linear scan
                          // and bounds the queue to that set.
@@ -1070,19 +1118,25 @@ index 3e47658..17de5b7 100644
      /// Returns the current set of local direct addresses.
      fn local_candidates(&mut self) -> BTreeSet<SocketAddr> {
          self.local_direct_addrs
-@@ -1218,6 +1259,11 @@ pub(crate) enum RemoteStateMessage {
+@@ -1218,6 +1284,17 @@ pub(crate) enum RemoteStateMessage {
      ///
      /// This currently only includes a list of all known transport addresses for the remote.
      RemoteInfo(oneshot::Sender<RemoteInfo>),
 +    /// Pin this connection independently from the endpoint-wide default.
 +    #[debug("RequestConnectionPath({_0}, {_1:?}, {_2})")]
 +    RequestConnectionPath(usize, TransportAddr, bool, oneshot::Sender<PathProbe>),
++    /// Re-evaluate open paths with the configured selector.
++    #[debug("SelectPaths")]
++    SelectPaths(oneshot::Sender<()>),
++    /// Close an unselected non-pinned path on one connection from the QUIC client side.
++    #[debug("CloseConnectionPath({_0}, {_1:?})")]
++    CloseConnectionPath(usize, TransportAddr),
 +    #[debug("WithdrawRemotePath({_0:?})")]
 +    WithdrawRemotePath(TransportAddr),
      /// The network status has changed in some way
      NetworkChange { is_major: bool },
  }
-@@ -1279,9 +1325,18 @@ struct ConnectionState {
+@@ -1279,9 +1356,18 @@ struct ConnectionState {
      ///
      /// Used for recording metrics.
      has_been_direct: bool,
@@ -1101,7 +1155,7 @@ index 3e47658..17de5b7 100644
      /// Tracks an open path for the connection.
      fn add_open_path(
          &mut self,
-@@ -1313,9 +1368,10 @@ impl ConnectionState {
+@@ -1313,9 +1399,10 @@ impl ConnectionState {
          &mut self,
          path_id: &PathId,
          conn: &noq::Connection,
@@ -1113,7 +1167,7 @@ index 3e47658..17de5b7 100644
          Some(addr)
      }
  }
-@@ -1378,6 +1434,7 @@ impl<'a> PathSelectionContext<'a> {
+@@ -1378,6 +1465,7 @@ impl<'a> PathSelectionContext<'a> {
              PathsSource::Live(connections) => Box::new(
                  connections
                      .values()
@@ -1121,7 +1175,7 @@ index 3e47658..17de5b7 100644
                      .filter_map(|state| state.handle.upgrade().map(|conn| (state, conn)))
                      .flat_map(|(state, conn)| {
                          state.paths.iter().map(move |(path_id, addr)| {
-@@ -1444,6 +1501,15 @@ impl<'a> PathSelectionData<'a> {
+@@ -1444,6 +1532,15 @@ impl<'a> PathSelectionData<'a> {
          }
      }
  
@@ -1137,7 +1191,7 @@ index 3e47658..17de5b7 100644
      /// The network path of the candidate path.
      pub fn network_path(&self) -> &transports::FourTuple {
          self.network_path
-@@ -1464,6 +1530,9 @@ impl<'a> PathSelectionData<'a> {
+@@ -1464,6 +1561,9 @@ impl<'a> PathSelectionData<'a> {
  /// Most users do not need to provide their own selector.
  #[cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub))]
  pub trait PathSelector: Send + Sync + std::fmt::Debug + 'static {

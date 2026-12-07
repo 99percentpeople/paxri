@@ -868,20 +868,36 @@ impl Connections {
                 }
             });
             let check = async {
+                use futures_util::StreamExt;
                 let mut measurements = policy.subscribe();
+                let mut path_events = std::pin::pin!(conn.path_events());
                 let mut attempt: usize = 0;
                 loop {
                     let paths = conn.paths();
                     // Refresh idle direct RTTs more often while a relay carries the data.
                     let relayed = paths.iter().any(|p| p.is_selected() && super::paths::kind(p.remote_addr()) != PathKind::Direct);
                     let direct = paths.iter().any(|p| super::paths::kind(p.remote_addr()) == PathKind::Direct);
-                    let seconds = if (relayed && direct) || policy.confirming(conn.stable_id()) { 2 } else { 10 };
-                    let report_changed = tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(seconds)) => false,
-                        _ = refresh.notified() => true,
-                        res = measurements.changed() => { if res.is_err() { return; } false },
+                    let interval = if policy.confirming(conn.stable_id()) {
+                        std::time::Duration::from_millis(1200)
+                    } else if relayed && direct {
+                        std::time::Duration::from_secs(2)
+                    } else {
+                        std::time::Duration::from_secs(10)
                     };
-                    if report_changed || paths.len() > 1 || (*sharing.borrow() && current_info.borrow().capabilities.relay_rtts) {
+                    let deadline = tokio::time::Instant::now() + interval;
+                    let immediate = loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(deadline) => break false,
+                            _ = refresh.notified() => break true,
+                            res = measurements.changed() => { if res.is_err() { return; } break false },
+                            event = path_events.next() => match event {
+                                None => return,
+                                Some(iroh::endpoint::PathEvent::Opened { .. } | iroh::endpoint::PathEvent::Lagged { .. }) => break true,
+                                Some(_) => {}
+                            },
+                        }
+                    };
+                    if immediate || conn.paths().len() > 1 || (*sharing.borrow() && current_info.borrow().capabilities.relay_rtts) {
                         policy.recheck(&endpoint, &conn, attempt).await;
                         attempt = attempt.wrapping_add(1);
                     }
@@ -1092,16 +1108,55 @@ mod tests {
         use iroh_relay::server::{RelayConfig, Server, ServerConfig};
         use paxri_core::connection::RelayNodeStatus;
 
-        async fn relay() -> Result<(Server, RelayUrl)> {
+        async fn relay(
+            initial_delay: Duration,
+        ) -> Result<(Server, RelayUrl, watch::Sender<Duration>, tokio::task::JoinHandle<()>)> {
+            use tokio::net::{TcpListener, TcpStream};
+            async fn delayed_copy(
+                mut rx: impl AsyncRead + Unpin,
+                mut tx: impl AsyncWrite + Unpin,
+                delay: watch::Receiver<Duration>,
+            ) -> Result<()> {
+                let mut buf = [0; 32768];
+                loop {
+                    let n = rx.read(&mut buf).await?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    let d = *delay.borrow();
+                    if !d.is_zero() {
+                        tokio::time::sleep(d).await;
+                    }
+                    tx.write_all(&buf[..n]).await?;
+                }
+            }
             let mut config = ServerConfig::default();
             config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
             let server = Server::spawn(config).await?;
-            let url = format!("http://{}", server.http_addr().unwrap()).parse()?;
-            Ok((server, url))
+            let dest = server.http_addr().unwrap();
+            let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let url = format!("http://{}", proxy.local_addr()?).parse()?;
+            let (delay, rx) = watch::channel(initial_delay);
+            let task = tokio::spawn(async move {
+                let mut copies = JoinSet::new();
+                while let Ok((client, _)) = proxy.accept().await {
+                    let rx = rx.clone();
+                    copies.spawn(async move {
+                        let server = TcpStream::connect(dest).await?;
+                        let (cr, cw) = client.into_split();
+                        let (sr, sw) = server.into_split();
+                        tokio::select! {
+                            r = delayed_copy(cr, sw, rx.clone()) => r,
+                            r = delayed_copy(sr, cw, rx) => r,
+                        }
+                    });
+                }
+            });
+            Ok((server, url, delay, task))
         }
 
-        let (first, home) = relay().await?;
-        let (second, shared) = relay().await?;
+        let (first, home, home_delay, home_proxy) = relay(Duration::from_millis(20)).await?;
+        let (second, shared, shared_delay, shared_proxy) = relay(Duration::ZERO).await?;
         let policy_a = Policy::default();
         let policy_b = Policy::default();
         let bind = |policy: &Policy| Endpoint::builder(presets::Minimal)
@@ -1115,8 +1170,8 @@ mod tests {
             url: url.clone().into(), connected: false, checked_at_ms: Some(unix_time_ms()),
             rtt_ms: Some(ms), routes: None,
         }).to_vec();
-        let local_a = watch::Sender::new(rows(2, 20));
-        let local_b = watch::Sender::new(rows(150, 15));
+        let local_a = watch::Sender::new(rows(40, 1));
+        let local_b = watch::Sender::new(rows(40, 1));
         let turn = watch::Sender::new(Default::default());
         policy_a.monitor(a.clone(), local_a.subscribe(), turn.subscribe());
         policy_b.monitor(b.clone(), local_b.subscribe(), turn.subscribe());
@@ -1133,29 +1188,34 @@ mod tests {
         assert_eq!(session.status().address, Some(home.to_string()));
         // A legacy capability set can serve traffic. New measurements become usable live.
         pb.local_info.send_modify(|i| i.capabilities.relay_rtts = true);
-        async fn wait_for_relay(session: &NativeSession, url: &RelayUrl) -> Result<()> {
+        async fn wait_for_relay(session: &NativeSession, url: &RelayUrl, limit: Duration) -> Result<()> {
             use futures_util::StreamExt;
             let addr = TransportAddr::Relay(url.clone());
             let mut paths = std::pin::pin!(session.conn.paths_stream());
-            timeout(Duration::from_secs(16), async {
+            timeout(limit, async {
                 while let Some(paths) = paths.next().await {
                     if paths.iter().any(|p| p.is_selected() && p.remote_addr() == &addr) { return Ok(()); }
                 }
                 anyhow::bail!("connection closed")
             }).await?
         }
-        wait_for_relay(&session, &shared).await.context("both legs favor the standby relay")?;
+        wait_for_relay(&session, &shared, Duration::from_secs(16)).await.context("faster shared relay wins")?;
         peer.write_u8(8).await?;
         assert_eq!(stream.read_u8().await?, 8);
         // The desktop's periodic shell-capability refresh must preserve transport capabilities.
         let transport = transport_for_peer(&a, &b, pa.clone(), config_a);
         transport.set_capabilities(Default::default());
         assert!(pa.local_info.borrow().capabilities.relay_rtts);
-        local_b.send_replace(rows(4, 180));
-        wait_for_relay(&session, &home).await.context("updated peer leg favors home")?;
+        // Degrade the shared relay and improve home; after the 15 s min-RTT window expires, traffic returns to home.
+        home_delay.send_replace(Duration::ZERO);
+        shared_delay.send_replace(Duration::from_millis(20));
+        local_b.send_replace(rows(1, 40));
+        wait_for_relay(&session, &home, Duration::from_secs(35)).await.context("degraded shared relay yields to home")?;
         stream.write_u8(9).await?;
         assert_eq!(peer.read_u8().await?, 9);
         tokio::try_join!(ra.shutdown(), rb.shutdown())?;
+        home_proxy.abort();
+        shared_proxy.abort();
         first.shutdown().await?;
         second.shutdown().await?;
         Ok(())

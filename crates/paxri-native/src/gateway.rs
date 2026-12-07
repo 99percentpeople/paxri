@@ -368,7 +368,7 @@ pub async fn start(
     capabilities.turn_local = turn.is_some();
     capabilities.turn_issuer = false;
     capabilities.relay_rtts = true;
-    let policy = paths::Policy::new(turn.clone());
+    let policy = paths::Policy::default();
     let bind = |reuse_saved: bool| -> Result<_> {
         let discovery = crate::Discovery::PublishAndResolve;
         let mut builder = crate::builder(key.clone(), &config.native, discovery, relays.as_ref())

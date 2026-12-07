@@ -14,7 +14,7 @@ use iroh::{
     endpoint::{Connection, PathProbe, RecvStream, SendStream},
 };
 use paxri_config::DeviceCapabilities;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -33,7 +33,6 @@ const SETUP: Duration = Duration::from_secs(25);
 const PATH_PROBE_DELAYS: [Duration; 3] = [
     Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10),
 ];
-const BACKUP_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub(super) struct Session {
@@ -102,7 +101,7 @@ impl Session {
         loop {
             let caps = *remote.borrow_and_update();
             let id = self.conn.stable_id();
-            let open = self.policy.relay_candidates(id, &self.conn.paths());
+            let open = self.policy.relay_candidates(&self.conn.paths());
             let worthwhile = self.network.servers.can_allocate(|url|
                 open.wants_turn(|| self.policy.turn_estimate(id, url)));
             if worthwhile && caps.is_some_and(|c| c.turn_paths && self.initiates(c)) {
@@ -182,12 +181,8 @@ impl Session {
     async fn prepare(&self, tx: &mut SendStream, rx: &mut RecvStream) -> Result<Prepared> {
         let allocation = self.network.servers.allocate(|url| self.policy.turn_estimate(self.conn.stable_id(), url)).await?;
         let local = Candidate::new(allocation.socket.local_addr()?)?;
-        let carrier = super::paths::fingerprint(allocation.endpoint.url().as_str());
-        let host = super::paths::fingerprint(&allocation.endpoint.host);
-        let share = self.remote.borrow().is_some_and(|c| c.relay_rtts);
-        write(tx, &Offer { candidate: local, node: share.then(|| (host.clone(), carrier.clone())) }).await?;
-        let offer: Offer = read(rx).await?;
-        let peer = offer.candidate;
+        write(tx, &local).await?;
+        let peer: Candidate = read(rx).await?;
         let valid = peer.valid();
         #[cfg(test)]
         let valid = valid || self.network.servers.fixture && peer.address.ip().is_loopback();
@@ -197,13 +192,7 @@ impl Session {
         );
         transport::validate(&allocation, peer).await.with_context(|| format!(
             "TURN allocation challenge via {} to {}", allocation.endpoint.url(), peer.address))?;
-        let peer_carrier = offer.node.and_then(|(other_host, key)| {
-            // A single TURN service can allocate on different IPs. The validated
-            // QUIC RTT includes forwarding between those allocations.
-            (share && host == other_host && key.len() == 32)
-                .then(|| other_host + &key)
-        });
-        let route = self.network.register(self.conn.remote_id(), peer, allocation.endpoint.url(), (host + &carrier, peer_carrier))?;
+        let route = self.network.register(self.conn.remote_id(), peer, allocation.endpoint.url())?;
         Ok(Prepared {
             route,
             allocation,
@@ -217,28 +206,21 @@ impl Session {
         let mut changes = std::pin::pin!(self.conn.path_events());
         let mut attempts = 0;
         let mut retry_at = Instant::now();
-        let mut compare_at = Instant::now() + BACKUP_PROBE_INTERVAL;
         let mut opening = std::future::pending::<String>().boxed();
         let mut last_result = String::from("no validation result yet");
         let mut request = String::new();
         loop {
             let paths = self.conn.paths();
-            let direct = paths.iter().find(|p| p.is_selected()
-                && super::paths::kind(p.remote_addr()) == paxri_core::connection::PathKind::Direct);
             let candidate = paths.iter().find(|p| p.remote_addr() == target);
             // Both peers have committed their allocations. The QUIC client must
             // validate the path even when only the other peer wanted the backup.
             let missing = candidate.is_none();
-            let backup = direct.is_none() && candidate.as_ref().is_some_and(|p| !p.is_selected());
             if !missing {
-                if attempts != 0 && candidate.is_some() {
+                if attempts != 0 {
                     last_result = "previous path validated".into();
                 }
                 attempts = 0;
                 retry_at = Instant::now();
-            }
-            if !backup {
-                compare_at = Instant::now() + BACKUP_PROBE_INTERVAL;
             }
             tokio::select! {
                 outcome = &mut opening => {
@@ -266,9 +248,6 @@ impl Session {
                         self.conn.remote_id().fmt_short(), attempts + 1));
                     attempts += 1;
                     retry_at = Instant::now() + *delay;
-                }
-                _ = tokio::time::sleep_until(compare_at), if backup => {
-                    compare_at = Instant::now() + BACKUP_PROBE_INTERVAL;
                 }
             }
             match self.endpoint.probe_connection_path_detailed(&self.conn, target.clone()).await {
@@ -341,14 +320,6 @@ impl Session {
             .await;
         result
     }
-}
-
-#[derive(Deserialize, Serialize)]
-struct Offer {
-    #[serde(flatten)]
-    candidate: Candidate,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    node: Option<(String, String)>,
 }
 
 struct Prepared {
