@@ -20,7 +20,7 @@ pub mod udp;
 
 pub mod session;
 pub use paxri_config::limits;
-pub use session::{PeerSession, StreamKind, Transport};
+pub use session::{PeerSession, StreamKind, StreamPriority, StreamRequest, Transport};
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const TARGET_CONNECT: Duration = Duration::from_secs(6);
 const MAX_FRAME: usize = 4096;
@@ -68,7 +68,7 @@ async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), frame: &impl Serial
 }
 
 pub async fn peer_platform(transport: &impl Transport, peer: &str) -> Result<DevicePlatform> {
-    let stream = transport.open(peer, StreamKind::Services).await?;
+    let stream = transport.open(peer, StreamRequest::ServiceProbe).await?;
     match device_info_reply(stream).await? {
         Answer::DeviceInfo { platform } => Ok(platform),
         Answer::Error { code } => bail!("remote device info: {code}"),
@@ -83,7 +83,7 @@ async fn device_info_reply(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> R
 
 /// Check the exact connection once using a service provided by both desktop and Android.
 pub async fn probe_connection(session: &impl PeerSession) -> bool {
-    probe_service(session.open(StreamKind::Services)).await
+    probe_service(session.open(StreamRequest::ServiceProbe)).await
 }
 
 /// Measure liveness on a specific physical route using the ordinary device information service.
@@ -171,10 +171,11 @@ pub async fn connect_tcp(target: &str) -> std::io::Result<TcpStream> {
 }
 
 async fn accept_tcp(
-    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    stream: &mut (impl AsyncRead + AsyncWrite + StreamPriority + Unpin),
     mut target: impl AsyncRead + AsyncWrite + Unpin,
 ) -> Result<()> {
     write_frame(stream, &Answer::Ok).await?;
+    stream.set_priority(0);
     tokio::io::copy_bidirectional(stream, &mut target).await?;
     Ok(())
 }
@@ -182,7 +183,7 @@ async fn accept_tcp(
 pub async fn serve(
     current_config: impl FnOnce() -> std::sync::Arc<Config>,
     authenticated_id: &str,
-    stream: impl AsyncRead + AsyncWrite + Unpin,
+    stream: impl AsyncRead + AsyncWrite + StreamPriority + Unpin,
 ) -> Result<()> {
     serve_services(current_config, authenticated_id, stream, true).await
 }
@@ -191,7 +192,7 @@ pub async fn serve(
 pub async fn serve_device_info(
     current_config: impl FnOnce() -> std::sync::Arc<Config>,
     authenticated_id: &str,
-    stream: impl AsyncRead + AsyncWrite + Unpin,
+    stream: impl AsyncRead + AsyncWrite + StreamPriority + Unpin,
 ) -> Result<()> {
     serve_services(current_config, authenticated_id, stream, false).await
 }
@@ -199,7 +200,7 @@ pub async fn serve_device_info(
 async fn serve_services(
     current_config: impl FnOnce() -> std::sync::Arc<Config>,
     authenticated_id: &str,
-    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    mut stream: impl AsyncRead + AsyncWrite + StreamPriority + Unpin,
     allow_forward: bool,
 ) -> Result<()> {
     let request = match read_frame(&mut stream).await {
@@ -253,6 +254,7 @@ async fn serve_services(
         Ok(address) if matches!(request, Request::OpenUdp { .. }) => match udp::connect(&address).await {
             Ok(socket) => {
                 write_frame(&mut stream, &Answer::Ok).await?;
+                stream.set_priority(0);
                 return Ok(udp::serve_target(stream, socket).await?);
             }
             Err(e) if e.kind() == ErrorKind::TimedOut => "TARGET_TIMEOUT",

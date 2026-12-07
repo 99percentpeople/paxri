@@ -20,7 +20,7 @@ use tokio::{
 };
 
 pub(in crate::gateway) const ID: u64 = 0x7061_7872_6954;
-const OUTBOUND_QUEUE: usize = 24;
+const OUTBOUND_QUEUE: usize = 128;
 const INBOUND_QUEUE: usize = 128;
 const MAX_OUTBOUND_SOJOURN: Duration = Duration::from_millis(100);
 const PROBE: &[u8; 6] = b"PTURN1";

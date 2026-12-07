@@ -132,6 +132,38 @@ impl AsyncWrite for NativeStream {
     }
 }
 
+impl paxri_core::session::StreamPriority for NativeStream {
+    fn set_priority(&self, priority: i32) {
+        let _ = self.io.writer().set_priority(priority);
+    }
+}
+
+const CONTROL_PRIORITY: i32 = 2;
+
+fn stream_priority(kind: StreamKind) -> i32 {
+    match kind {
+        StreamKind::ManagedTerminal
+        | StreamKind::Terminal
+        | StreamKind::ForwardRules
+        | StreamKind::Listen => 1,
+        StreamKind::Files => -1,
+        StreamKind::Services
+        | StreamKind::ForwardedTcp
+        | StreamKind::ForwardedUdp
+        | StreamKind::Command
+        | StreamKind::Pipe => 0,
+    }
+}
+
+fn incoming_stream_priority(kind: StreamKind) -> i32 {
+    match kind {
+        // Start incoming Services streams at probe priority so DeviceInfo replies
+        // jump ahead of bulk forwarding; serve_services demotes TCP/UDP forwards to 0.
+        StreamKind::Services => CONTROL_PRIORITY,
+        other => stream_priority(other),
+    }
+}
+
 impl NativeSession {
     fn observe_routes(&self, conn: Connection, journal: ConnectionLog, label: &'static str) {
         journal.write(EventKind::Connection, Level::Info, format!("{label} opened"));
@@ -239,14 +271,9 @@ impl NativeSession {
 
     fn stream(
         &self, kind: StreamKind, rx: RecvStream, tx: SendStream, bulk: Option<bulk::Lease>,
+        priority: i32,
     ) -> NativeStream {
-        if kind == StreamKind::Files {
-            // Give queued terminal input and redraws precedence over bulk file bytes.
-            let _ = tx.set_priority(-1);
-        } else if kind == StreamKind::Services {
-            // Keep health probes and lightweight service queries ahead of data streams.
-            let _ = tx.set_priority(1);
-        }
+        let _ = tx.set_priority(priority);
         // Use established activity categories so older status clients can read the report.
         let kind = match kind {
             StreamKind::Pipe => StreamKind::Command,
@@ -338,6 +365,10 @@ impl PeerSession for NativeSession {
     async fn open(&self, request: impl Into<StreamRequest> + Send) -> Result<NativeStream> {
         match request.into() {
             StreamRequest::File { direction, bytes } => self.open_file(direction, bytes).await,
+            StreamRequest::ServiceProbe => {
+                self.open_on_with_priority(&self.conn, StreamKind::Services, None, CONTROL_PRIORITY)
+                    .await
+            }
             StreamRequest::Kind(kind) => self.open_on(&self.conn, kind, None).await,
         }
     }
@@ -347,6 +378,12 @@ impl NativeSession {
     async fn open_on(
         &self, conn: &Connection, kind: StreamKind, bulk: Option<bulk::Lease>,
     ) -> Result<NativeStream> {
+        self.open_on_with_priority(conn, kind, bulk, stream_priority(kind)).await
+    }
+
+    async fn open_on_with_priority(
+        &self, conn: &Connection, kind: StreamKind, bulk: Option<bulk::Lease>, priority: i32,
+    ) -> Result<NativeStream> {
         timeout(CONNECT_TIMEOUT, async {
             let (mut tx, rx) = conn.open_bi().await.map_err(|error| match error {
                 // A local retirement can race the lookup of the current connection.
@@ -354,8 +391,9 @@ impl NativeSession {
                     std::io::Error::new(std::io::ErrorKind::NotConnected, error),
                 other => std::io::Error::from(other),
             })?;
+            let _ = tx.set_priority(priority);
             kind.write(&mut tx).await?;
-            Ok(self.stream(kind, rx, tx, bulk))
+            Ok(self.stream(kind, rx, tx, bulk, priority))
         })
         .await
         .context("opening peer stream timed out")?
@@ -825,6 +863,7 @@ impl Connections {
     }
 
     fn exchange_info(&self, slot: &Arc<Slot>, conn: &Connection, tx: SendStream, rx: RecvStream) {
+        let _ = tx.set_priority(CONTROL_PRIORITY);
         let slot = slot.clone();
         let conn = conn.clone();
         let local = self.local_info.subscribe();
@@ -995,7 +1034,7 @@ impl Connections {
                                     session.journal.turn(Level::Warn, format!("TURN offer ended for {}: {err:#}", session.conn.remote_id().fmt_short()));
                                 }
                             } else if let Ok(kind) = StreamKind::from_tag(tag) {
-                                let stream = session.stream(kind, rx, tx, None);
+                                let stream = session.stream(kind, rx, tx, None, incoming_stream_priority(kind));
                                 let _ = incoming.send(IncomingStream { session, kind, stream }).await;
                             }
                         });
@@ -1546,6 +1585,62 @@ mod tests {
         ra.shutdown().await?;
         b.close().await;
         announce.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_priorities_keep_probes_and_terminals_ahead_of_forwarding() -> Result<()> {
+        use paxri_core::session::StreamPriority as _;
+
+        let a = endpoint().await?;
+        let b = endpoint().await?;
+        let (pa, _at_a, _) = pool(&a, &b);
+        let (pb, mut at_b, _) = pool(&b, &a);
+        let ra = Router::builder(a.clone()).accept(PROTOCOL, pa.clone()).spawn();
+        let rb = Router::builder(b.clone()).accept(PROTOCOL, pb.clone()).spawn();
+        timeout(Duration::from_secs(10), async {
+            let session = pa.get(&a, b.addr()).await?;
+
+            let probe = session.open(StreamRequest::ServiceProbe).await?;
+            let terminal = session.open(StreamKind::ManagedTerminal).await?;
+            let forward = session.open(StreamKind::Services).await?;
+            let file = session.open(StreamKind::Files).await?;
+
+            assert_eq!(probe.io.writer().priority()?, CONTROL_PRIORITY);
+            assert_eq!(terminal.io.writer().priority()?, 1);
+            assert_eq!(forward.io.writer().priority()?, 0);
+            assert_eq!(file.io.writer().priority()?, -1);
+
+            // Incoming Services streams start at control priority for DeviceInfo replies
+            // and can be demoted to 0 before forwarding TCP/UDP traffic.
+            let mut saw_services = false;
+            let mut saw_terminal = false;
+            for _ in 0..4 {
+                let incoming = at_b.recv().await.context("missing incoming stream")?;
+                match incoming.kind {
+                    StreamKind::Services => {
+                        assert_eq!(incoming.stream.io.writer().priority()?, CONTROL_PRIORITY);
+                        incoming.stream.set_priority(0);
+                        assert_eq!(incoming.stream.io.writer().priority()?, 0);
+                        saw_services = true;
+                    }
+                    StreamKind::ManagedTerminal => {
+                        assert_eq!(incoming.stream.io.writer().priority()?, 1);
+                        saw_terminal = true;
+                    }
+                    StreamKind::Files => {
+                        assert_eq!(incoming.stream.io.writer().priority()?, -1);
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_services && saw_terminal);
+            drop((probe, terminal, forward, file));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        ra.shutdown().await?;
+        rb.shutdown().await?;
         Ok(())
     }
 }

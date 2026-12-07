@@ -108,7 +108,7 @@ impl Session {
                 let mut retry_at = Instant::now() + RETRY;
                 let attempt = async {
                     let (mut tx, mut rx) = self.conn.open_bi().await?;
-                    tx.set_priority(1)?;
+                    tx.set_priority(2)?;
                     tx.write_u8(TAG).await?;
                     write(&mut tx, &Credentials::default()).await?;
                     let setup = self.prepare(&mut tx, &mut rx).await?;
@@ -156,7 +156,7 @@ impl Session {
             .incoming
             .try_acquire()
             .context("TURN offer already active")?;
-        tx.set_priority(1)?;
+        tx.set_priority(2)?;
         let mut remote = self.remote.subscribe();
         let caps = timeout(Duration::from_secs(3), remote.wait_for(|v| v.is_some()))
             .await??

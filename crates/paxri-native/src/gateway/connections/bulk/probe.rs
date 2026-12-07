@@ -55,10 +55,11 @@ async fn measure(
         let echo = async {
             for _ in 0..12 {
                 let start = Instant::now();
-                if !paxri_core::probe_service(session.open_on(
+                if !paxri_core::probe_service(session.open_on_with_priority(
                     &session.conn,
                     paxri_core::StreamKind::Services,
                     None,
+                    super::super::CONTROL_PRIORITY,
                 ))
                 .await
                 {

@@ -14,7 +14,7 @@ Relays carry a direct-path bias of `max(5 ms, 10%)`, and replacing any healthy p
 
 A switch away from a healthy path requires the same candidate to win three consecutive comparisons, at least a second apart, with fresh observations on both paths. A different winner or a lost advantage restarts confirmation. When a new path opens, the gateway wakes immediately, sends paired PINGs to all open paths so idle paths do not carry a delayed-ACK penalty, waits briefly for ACKs and re-evaluates selection. While confirmation is in progress, it rechecks every 1.2 seconds. Comparing windowed minimum RTTs while BBRv3 periodically drains queues keeps transient queueing on an active path from favoring every idle standby in turn, while still letting a sustained route regression trigger a switch once the window expires. Once QUIC reports the current path lost, the gateway selects a surviving path immediately. A local TURN carrier error also withdraws the exact path immediately on either endpoint. A recovered TURN path competes normally.
 
-While a relay carries traffic, the gateway probes an open direct backup every two seconds so it can return to direct as conditions improve. Peers can validate a shared native relay even when it is neither gateway's home, and the QUIC client retires surplus unselected non-home relay paths while keeping the selected path, local home relay and best standby relay open. File transfers retain their separate, direction-specific throughput comparison.
+While a relay carries traffic, the gateway probes an open direct backup every two seconds so it can return to direct as conditions improve. Peers can validate a shared native relay even when it is neither gateway's home, and the QUIC client retires surplus unselected non-home relay and bypass direct paths while keeping the selected path, local home relay and best standby open so multipath slots remain available for TURN and relay validation. File transfers retain their separate, direction-specific throughput comparison.
 
 ## TURN candidates
 
@@ -28,7 +28,7 @@ Use `paxri status PEER` to see the selected path. A TURN-capable peer can show *
 
 ## Observe the actual path
 
-A connection health check runs on a prioritized control stream. Android logs shared-connection path changes under `paxri`, with the peer, connection ID, route and RTT.
+A connection health check and control traffic run at higher QUIC stream priority than interactive terminals, which in turn take precedence over forwarded TCP/UDP traffic and bulk file transfers. Android logs shared-connection path changes under `paxri`, with the peer, connection ID, route and RTT.
 
 A silent disconnect can leave a device listed as online until the gateway detects the loss. Unpairing revokes local access immediately in this state. Its background delivery window is two minutes. [Pairing and addressing](native-protocol.md#pairing-and-addressing)
 

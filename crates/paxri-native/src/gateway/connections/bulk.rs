@@ -476,7 +476,13 @@ impl NativeSession {
                             if matches!(timeout(CONNECT_TIMEOUT, StreamKind::read(&mut rx)).await, Ok(Ok(StreamKind::Files))) {
                                 let Some(lease) = link.lease() else { return };
                                 if tx.write_u8(1).await.is_err() { return; }
-                                let stream = session.stream(StreamKind::Files, rx, tx, Some(lease));
+                                let stream = session.stream(
+                                    StreamKind::Files,
+                                    rx,
+                                    tx,
+                                    Some(lease),
+                                    super::stream_priority(StreamKind::Files),
+                                );
                                 let _ = session.bulk.incoming.send(IncomingStream { session: session.clone(), kind: StreamKind::Files, stream }).await;
                             }
                         });

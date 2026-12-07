@@ -288,6 +288,28 @@ impl Policy {
                     closed.insert(addr);
                 }
             }
+            let mut extra_direct: Vec<_> = paths
+                .iter()
+                .filter_map(|p| {
+                    if p.is_selected() {
+                        return None;
+                    }
+                    if !matches!(
+                        p.remote_addr(),
+                        TransportAddr::Custom(a) if a.id() == super::direct::ID
+                    ) {
+                        return None;
+                    }
+                    Some((p.stats().min_rtt, p.remote_addr().clone()))
+                })
+                .collect();
+            if extra_direct.len() > 1 {
+                extra_direct.sort_unstable_by_key(|(rtt, _)| *rtt);
+                for (_, addr) in extra_direct.into_iter().skip(1) {
+                    endpoint.close_connection_path(conn, addr.clone()).await;
+                    closed.insert(addr);
+                }
+            }
         }
         if let Some((_, first)) = candidates.first() {
             // Always try the best estimate. Rotate one fallback in case validation

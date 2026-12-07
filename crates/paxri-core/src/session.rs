@@ -68,11 +68,20 @@ impl StreamKind {
 /// Local scheduling information. Only the stream kind is written to the peer.
 pub enum StreamRequest {
     Kind(StreamKind),
+    /// High-priority liveness or device-info query using `StreamKind::Services` on the wire.
+    ServiceProbe,
     File {
         direction: FileDirection,
         bytes: SizeHint,
     },
 }
+
+/// Optional local transmit scheduling hint for a session stream.
+pub trait StreamPriority {
+    fn set_priority(&self, _priority: i32) {}
+}
+
+impl StreamPriority for tokio::io::DuplexStream {}
 
 /// A backend can use the transfer size when available. A remote lookup stays lazy
 /// so a single-path backend can dispatch the request immediately.
@@ -97,13 +106,14 @@ impl StreamRequest {
     pub fn kind(self) -> StreamKind {
         match self {
             Self::Kind(kind) => kind,
+            Self::ServiceProbe => StreamKind::Services,
             Self::File { .. } => StreamKind::Files,
         }
     }
 }
 
 pub trait PeerSession: Clone + Send + Sync + 'static {
-    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+    type Stream: AsyncRead + AsyncWrite + StreamPriority + Unpin + Send + 'static;
     fn peer_id(&self) -> String;
     fn open(
         &self,

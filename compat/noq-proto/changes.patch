@@ -113,10 +113,61 @@ index 3a23cf3..6748d89 100644
      ///
      /// This function is called when all packets that were deemed lost (for instance because
 diff --git a/src/congestion/bbr3/mod.rs b/src/congestion/bbr3/mod.rs
-index ceb9358..0dc0302 100644
+index ceb9358..ea365b4 100644
 --- a/src/congestion/bbr3/mod.rs
 +++ b/src/congestion/bbr3/mod.rs
-@@ -1660,7 +1660,7 @@ impl Bbr3 {
+@@ -504,6 +504,9 @@ pub struct Bbr3 {
+     packets: [VecDeque<BbrPacket>; 3],
+     /// equivalent to RS: Per-ACK Rate Sample State <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-2.2>
+     rs: Option<BbrRateSample>,
++    /// Whether `on_ack` updated `rs` during the current ACK frame so `on_end_acks` should
++    /// fold the completed rate sample into the model and control parameters.
++    has_ack_sample: bool,
+     /// equivalent to BBR.rounds_since_bw_probe: rounds since last bw probe state.
+     rounds_since_bw_probe: u64,
+     /// equivalent to BBR.bw_probe_wait: random wait time before entering probing state again
+@@ -674,6 +677,7 @@ impl Bbr3 {
+             app_limited: 0,
+             lost: 0,
+             rs: None,
++            has_ack_sample: false,
+             packets: Default::default(),
+             rounds_since_bw_probe: 0,
+             bw_probe_wait: Duration::ZERO,
+@@ -850,7 +854,7 @@ impl Bbr3 {
+             return;
+         }
+         if let Some(rate_sample) = self.rs {
+-            if rate_sample.is_app_limited {
++            if rate_sample.is_app_limited || rate_sample.delivery_rate <= 0.0 {
+                 return;
+             }
+             if rate_sample.delivery_rate >= self.full_bw * FULL_BW_GROWTH {
+@@ -858,6 +862,8 @@ impl Bbr3 {
+                 self.full_bw = rate_sample.delivery_rate;
+                 return;
+             }
++        } else {
++            return;
+         }
+         self.full_bw_count += 1;
+         self.full_bw_now = self.full_bw_count >= MAX_FULL_BW_COUNT;
+@@ -1444,7 +1450,13 @@ impl Bbr3 {
+ 
+     /// equivalent to BBRSetPacingRateWithGain <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.2-7>
+     fn set_pacing_rate_with_gain(&mut self, gain: f64) {
+-        let rate = gain * self.bw * (100.0 - self.pacing_margin_percent) / 100.0;
++        if self.bw <= 0.0 {
++            return;
++        }
++        // Keep a floor of `min_pipe_cwnd` bytes/sec (4*SMSS/s) so pacing can never collapse
++        // to zero or near-zero and stall keepalives or recovery into an idle timeout.
++        let min_rate = self.min_pipe_cwnd as f64;
++        let rate = (gain * self.bw * (100.0 - self.pacing_margin_percent) / 100.0).max(min_rate);
+         if self.full_bw_reached || rate > self.pacing_rate {
+             self.pacing_rate = rate;
+         }
+@@ -1660,7 +1672,7 @@ impl Bbr3 {
          packet_number: u64,
          space: SpaceKind,
          _app_limited: bool,
@@ -125,7 +176,7 @@ index ceb9358..0dc0302 100644
      ) {
          self.check_recovery_done(sent);
          self.delivered += bytes;
-@@ -1677,7 +1677,7 @@ impl Bbr3 {
+@@ -1677,7 +1689,7 @@ impl Bbr3 {
          {
              p.acknowledged = true;
              if let Some(mut rate_sample) = self.rs {
@@ -134,7 +185,19 @@ index ceb9358..0dc0302 100644
                  if is_newest_packet {
                      rate_sample.prior_delivered = p.delivered;
                      rate_sample.is_app_limited = p.is_app_limited;
-@@ -1700,7 +1700,7 @@ impl Bbr3 {
+@@ -1689,18 +1701,11 @@ impl Bbr3 {
+                     self.first_send_time = Some(p.send_time);
+                     rate_sample.last_packet = *p;
+                     self.rs = Some(rate_sample);
+-                    self.update_model_and_state(rate_sample.last_packet, now);
+-                    self.update_control_parameters();
+-                    // Zero newly_acked after folding so each packet's bytes count once;
+-                    // one ACK covers many packets and the model steps run per packet.
+-                    if let Some(mut rate_sample) = self.rs {
+-                        rate_sample.newly_acked = 0;
+-                        self.rs = Some(rate_sample);
+-                    }
++                    self.has_ack_sample = true;
                  }
              } else {
                  let rate_sample = BbrRateSample {
@@ -143,7 +206,80 @@ index ceb9358..0dc0302 100644
                      interval: Duration::ZERO,
                      delivery_rate: 0.0,
                      is_app_limited: p.is_app_limited,
-@@ -1878,8 +1878,6 @@ impl Bbr3 {
+@@ -1716,13 +1721,7 @@ impl Bbr3 {
+                 };
+                 self.rs = Some(rate_sample);
+                 self.first_send_time = Some(p.send_time);
+-                self.update_model_and_state(rate_sample.last_packet, now);
+-                self.update_control_parameters();
+-                // Drain newly_acked after folding, as in the branch above.
+-                if let Some(mut rate_sample) = self.rs {
+-                    rate_sample.newly_acked = 0;
+-                    self.rs = Some(rate_sample);
+-                }
++                self.has_ack_sample = true;
+             }
+         }
+     }
+@@ -1730,7 +1729,7 @@ impl Bbr3 {
+     /// equivalent to GenerateRateSample <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-4.1.2.4>
+     fn on_end_acks(
+         &mut self,
+-        _now: Instant,
++        now: Instant,
+         in_flight: u64,
+         app_limited: bool,
+         largest_packet_num_acked: Option<u64>,
+@@ -1740,7 +1739,8 @@ impl Bbr3 {
+         if largest_packet_num_acked.is_some() {
+             if self.app_limited != 0 && self.delivered > self.app_limited {
+                 self.app_limited = 0;
+-            } else if app_limited {
++            }
++            if app_limited {
+                 self.app_limited = Ord::max(self.delivered + self.inflight, 1);
+             }
+             let round_count = self.round_count;
+@@ -1752,23 +1752,30 @@ impl Bbr3 {
+                     }
+                 }
+             }
++            let has_ack_sample = core::mem::take(&mut self.has_ack_sample);
+             if let Some(mut rate_sample) = self.rs {
+                 rate_sample.interval = Ord::max(rate_sample.send_elapsed, rate_sample.ack_elapsed);
+                 rate_sample.delivered = self.delivered.saturating_sub(rate_sample.prior_delivered);
+                 // ignore this condition on an initially high min rtt as per <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-4.1.2.3-5>
+-                if rate_sample.interval < self.min_rtt
+-                    && self.min_rtt != Duration::from_secs(u64::MAX)
++                if rate_sample.interval != Duration::ZERO
++                    && (self.min_rtt == Duration::from_secs(u64::MAX)
++                        || rate_sample.interval >= self.min_rtt)
+                 {
+-                    return;
+-                }
+-                if rate_sample.interval != Duration::ZERO {
+                     rate_sample.delivery_rate =
+                         rate_sample.delivered as f64 / rate_sample.interval.as_secs_f64();
++                } else {
++                    rate_sample.delivery_rate = 0.0;
+                 }
+                 self.rs = Some(rate_sample);
+-                rate_sample.newly_acked = 0;
+-                rate_sample.lost = 0;
+-                self.rs = Some(rate_sample);
++                if has_ack_sample {
++                    self.update_model_and_state(rate_sample.last_packet, now);
++                    self.update_control_parameters();
++                }
++                if let Some(mut rate_sample) = self.rs {
++                    rate_sample.newly_acked = 0;
++                    rate_sample.lost = 0;
++                    self.rs = Some(rate_sample);
++                }
+             }
+         }
+     }
+@@ -1878,8 +1885,6 @@ impl Bbr3 {
      }
  }
  
@@ -152,7 +288,7 @@ index ceb9358..0dc0302 100644
  impl Controller for Bbr3 {
      fn on_congestion_event(
          &mut self,
-@@ -1902,6 +1900,28 @@ impl Controller for Bbr3 {
+@@ -1902,6 +1907,28 @@ impl Controller for Bbr3 {
          );
      }
  
@@ -181,7 +317,7 @@ index ceb9358..0dc0302 100644
      fn on_mtu_update(&mut self, new_mtu: u16) {
          Self::on_mtu_update(self, new_mtu);
      }
-@@ -1926,6 +1946,10 @@ impl Controller for Bbr3 {
+@@ -1926,6 +1953,10 @@ impl Controller for Bbr3 {
          Self::on_packet_sent(self, now, bytes, pn, SpaceKind::Data);
      }
  
@@ -192,7 +328,7 @@ index ceb9358..0dc0302 100644
      fn on_cwnd_limited(&mut self) {
          Self::on_cwnd_limited(self);
      }
-@@ -1951,6 +1975,19 @@ impl Controller for Bbr3 {
+@@ -1951,6 +1982,19 @@ impl Controller for Bbr3 {
          );
      }
  
@@ -212,7 +348,7 @@ index ceb9358..0dc0302 100644
      fn on_end_acks(
          &mut self,
          now: Instant,
-@@ -1968,10 +2005,38 @@ impl Controller for Bbr3 {
+@@ -1968,10 +2012,38 @@ impl Controller for Bbr3 {
          );
      }
  
@@ -251,8 +387,109 @@ index ceb9358..0dc0302 100644
      fn on_spurious_congestion_event(&mut self) {
          Self::on_spurious_congestion_event(self)
      }
+@@ -6849,10 +6921,9 @@ mod test {
+                 inflight -= MSS;
+                 rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
+ 
+-                // update_max_bw runs inside on_ack, on the sample already pending from
+-                // the previous on_end_acks. Snapshot max_bw and state around on_ack, and
+-                // read that sample (bbr.rs) between on_ack and on_end_acks: that is
+-                // exactly what update_max_bw's guard consumed.
++                // update_max_bw runs inside on_end_acks once the current ACK's delivery rate
++                // has been computed. Snapshot max_bw and state around the full ACK event so
++                // `sample` reflects the exact rate sample update_max_bw's guard consumed.
+                 let state_before = bbr.state;
+                 let max_bw_before = bbr.max_bw;
+                 bbr.on_ack(
+@@ -6864,9 +6935,6 @@ mod test {
+                     app_limited_phase,
+                     &rtt_est,
+                 );
+-                let max_bw_after = bbr.max_bw;
+-                let state_after = bbr.state;
+-                let sample = bbr.rs;
+                 bbr.on_end_acks(
+                     at(now_ns),
+                     inflight,
+@@ -6874,6 +6942,9 @@ mod test {
+                     Some(p.pn),
+                     SpaceKind::Data,
+                 );
++                let max_bw_after = bbr.max_bw;
++                let state_after = bbr.state;
++                let sample = bbr.rs;
+ 
+                 // Flip to the application-limited phase the moment PROBE_BW is entered,
+                 // so the pipe drains to APP_WINDOW during PROBE_DOWN and the first
+@@ -6993,4 +7064,66 @@ mod test {
+              simulated {BW} (rel err {final_err})"
+         );
+     }
++
++    #[test]
++    fn idle_keepalives_stay_app_limited_and_preserve_pacing_rate() {
++        const MSS: u16 = 1200;
++        const PING_BYTES: u16 = 40;
++        const RTT: Duration = Duration::from_millis(44);
++        const INTERVAL: Duration = Duration::from_secs(5);
++
++        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), MSS);
++        let base = Instant::now();
++        let mut rtt_est = RttEstimator::new(RTT);
++
++        // Drive 24 idle keepalive rounds (120 s) using only the real on_packet_sent /
++        // on_ack / on_end_acks hooks (no manual bbr.app_limited mutation).
++        for pn in 0..24u64 {
++            let sent = base + INTERVAL * pn as u32;
++            let acked = sent + RTT;
++            bbr.on_packet_sent(sent, PING_BYTES, pn, SpaceKind::Data);
++            rtt_est.update(Duration::ZERO, RTT);
++            bbr.on_ack(
++                acked,
++                sent,
++                u64::from(PING_BYTES),
++                pn,
++                SpaceKind::Data,
++                true,
++                &rtt_est,
++            );
++            bbr.on_end_acks(acked, 0, true, Some(pn), SpaceKind::Data);
++            assert!(
++                !bbr.full_bw_reached,
++                "idle keepalive round {pn} falsely exited STARTUP (pacing_rate={})",
++                bbr.pacing_rate
++            );
++            assert!(
++                bbr.pacing_rate >= bbr.min_pipe_cwnd as f64,
++                "idle keepalive round {pn} collapsed pacing_rate to {}",
++                bbr.pacing_rate
++            );
++        }
++
++        // Even if STARTUP exits on high loss before a bandwidth estimate exists (bw == 0.0),
++        // pacing_rate must never collapse to zero.
++        bbr.full_bw_reached = true;
++        bbr.bw = 0.0;
++        bbr.enter_drain();
++        bbr.update_control_parameters();
++        assert!(
++            bbr.pacing_rate >= bbr.min_pipe_cwnd as f64,
++            "zero-bw drain collapsed pacing_rate to {}",
++            bbr.pacing_rate
++        );
++
++        // Even an abnormally tiny positive bandwidth estimate stays above the floor.
++        bbr.bw = 8.0;
++        bbr.update_control_parameters();
++        assert!(
++            bbr.pacing_rate >= bbr.min_pipe_cwnd as f64,
++            "tiny-bw drain collapsed pacing_rate to {}",
++            bbr.pacing_rate
++        );
++    }
+ }
 diff --git a/src/connection/mod.rs b/src/connection/mod.rs
-index 4dfc0ac..8155f7a 100644
+index 4dfc0ac..7ba9c63 100644
 --- a/src/connection/mod.rs
 +++ b/src/connection/mod.rs
 @@ -93,7 +93,7 @@ pub(crate) mod spaces;
@@ -400,7 +637,26 @@ index 4dfc0ac..8155f7a 100644
              let path = self.path_data(path_id);
              if path.in_flight.bytes + bytes_to_send > path.congestion.window() {
                  trace!(
-@@ -2230,7 +2270,23 @@ impl Connection {
+@@ -1995,7 +2035,17 @@ impl Connection {
+         }
+ 
+         // Pacing check.
+-        if let Some(delay) = self.path_data_mut(path_id).pacing_delay(bytes_to_send, now) {
++        // ACK-only packets are exempt from congestion control and pacing (RFC 9002 §7.7),
++        // so delaying stream sends never stalls the peer's loss detection or RTT samples.
++        let ack_only = !scheduling_info.is_abandoned
++            && !(can_send.close && scheduling_info.may_send_close)
++            && !need_loss_probe
++            && !can_send.space_specific
++            && !(can_send.other && scheduling_info.may_send_data)
++            && (can_send.path_acks || (can_send.acks && scheduling_info.may_send_data));
++        if !ack_only
++            && let Some(delay) = self.path_data_mut(path_id).pacing_delay(bytes_to_send, now)
++        {
+             let resume_time = now + delay;
+             self.timers.set(
+                 Timer::PerPath(path_id, PathTimer::Pacing),
+@@ -2230,7 +2280,23 @@ impl Connection {
  
          // Check for 1RTT space.
          if space_id == SpaceId::Data {
@@ -425,7 +681,7 @@ index 4dfc0ac..8155f7a 100644
              // Number of bytes available for frames if this is a 1-RTT packet. We're
              // guaranteed to be able to send an individual frame at least this large in the
              // next 1-RTT packet. This could be generalized to support every space, but it's
-@@ -2616,17 +2672,7 @@ impl Connection {
+@@ -2616,17 +2682,7 @@ impl Connection {
                              // The path was abandoned and 3*PTO has expired since.  Clean up all
                              // remaining state and install stateless reset token.
                              self.timers.stop_per_path(path_id, self.qlog.with_time(now));
@@ -444,7 +700,7 @@ index 4dfc0ac..8155f7a 100644
                              self.discard_path(path_id, now);
                          }
                      }
-@@ -2703,6 +2749,7 @@ impl Connection {
+@@ -2703,6 +2759,7 @@ impl Connection {
          let path = self.paths.get(&path_id)?;
          let mut stats = self.path_stats.get(path_id).unwrap_or_default();
          stats.rtt = path.data.rtt.get();
@@ -452,7 +708,7 @@ index 4dfc0ac..8155f7a 100644
          stats.cwnd = path.data.congestion.window();
          stats.bandwidth_estimate = path.data.congestion.metrics().bandwidth_estimate;
          stats.current_mtu = path.data.mtud.current_mtu();
-@@ -3040,7 +3087,7 @@ impl Connection {
+@@ -3040,7 +3097,7 @@ impl Connection {
                  // ACK_FREQUENCY frame
                  self.ack_frequency.on_acked(path, packet);
  
@@ -461,7 +717,7 @@ index 4dfc0ac..8155f7a 100644
              }
          }
  
-@@ -3051,7 +3098,7 @@ impl Connection {
+@@ -3051,7 +3108,7 @@ impl Connection {
  
          path_data
              .congestion
@@ -470,7 +726,7 @@ index 4dfc0ac..8155f7a 100644
  
          if new_largest_pn.is_some() && ack_eliciting_acked {
              let ack_delay = if space != SpaceId::Data {
-@@ -3071,7 +3118,7 @@ impl Connection {
+@@ -3071,7 +3128,7 @@ impl Connection {
              let next_pn = self.spaces[space].for_path(path).next_packet_number;
              let path_data = self.path_data_mut(path);
              // TODO(@divma): should be a method of path, should be contained in a single place
@@ -479,7 +735,7 @@ index 4dfc0ac..8155f7a 100644
              if path_data.first_packet_after_rtt_sample.is_none() {
                  path_data.first_packet_after_rtt_sample = Some((space.kind(), next_pn));
              }
-@@ -3186,21 +3233,31 @@ impl Connection {
+@@ -3186,21 +3243,31 @@ impl Connection {
              Ok(false) => {}
              Ok(true) => {
                  self.path_stats.get_mut(path).congestion_events += 1;
@@ -520,7 +776,7 @@ index 4dfc0ac..8155f7a 100644
          let path = self.path_data_mut(path_id);
          let app_limited = path.app_limited;
          path.remove_in_flight(&info);
-@@ -3209,8 +3266,15 @@ impl Connection {
+@@ -3209,8 +3276,15 @@ impl Connection {
              // generation of the path. Otherwise we might be feeding ACKs from the previous
              // 4-tuple into our congestion controller.
              let rtt = path.rtt;
@@ -538,7 +794,7 @@ index 4dfc0ac..8155f7a 100644
          }
  
          // Update state for confirmed delivery of frames
-@@ -3520,7 +3584,8 @@ impl Connection {
+@@ -3520,7 +3594,8 @@ impl Connection {
                  let path = self.path_data_mut(path_id);
                  path.pending |= info.path_retransmits;
                  path.mtud.on_non_probe_lost(packet, info.size);
@@ -548,7 +804,7 @@ index 4dfc0ac..8155f7a 100644
  
                  self.spaces[pn_space].for_path(path_id).lost_packets.insert(
                      packet,
-@@ -3549,14 +3614,17 @@ impl Connection {
+@@ -3549,14 +3624,17 @@ impl Connection {
  
              if lost_ack_eliciting {
                  self.path_stats.get_mut(path_id).congestion_events += 1;
@@ -574,7 +830,7 @@ index 4dfc0ac..8155f7a 100644
              }
          }
  
-@@ -4636,7 +4704,7 @@ impl Connection {
+@@ -4636,7 +4714,7 @@ impl Connection {
  
                  let space = &mut self.spaces[SpaceId::Initial];
                  if let Some(info) = space.for_path(PathId::ZERO).take(0) {
@@ -583,7 +839,7 @@ index 4dfc0ac..8155f7a 100644
                  };
  
                  self.discard_space(now, SpaceKind::Initial); // Make sure we clean up after
-@@ -5361,6 +5429,21 @@ impl Connection {
+@@ -5361,6 +5439,21 @@ impl Connection {
                          Ok(()) => {
                              trace!("peer abandoned path");
                          }
@@ -605,7 +861,7 @@ index 4dfc0ac..8155f7a 100644
                          Err(ClosePathError::ClosedPath) => {
                              trace!("peer abandoned already closed path");
                          }
-@@ -6109,13 +6192,46 @@ impl Connection {
+@@ -6109,13 +6202,46 @@ impl Connection {
          let is_multipath_negotiated = self.is_multipath_negotiated();
          let space_has_keys = self.crypto_state.has_keys(space_id.encryption_level());
          let is_0rtt = space_id == SpaceId::Data && !space_has_keys;
@@ -656,7 +912,7 @@ index 4dfc0ac..8155f7a 100644
  
          // HANDSHAKE_DONE
          if !is_0rtt
-@@ -6146,26 +6262,18 @@ impl Connection {
+@@ -6146,26 +6272,18 @@ impl Connection {
          }
  
          // ACK
@@ -695,7 +951,7 @@ index 4dfc0ac..8155f7a 100644
          }
  
          // ACK_FREQUENCY
-@@ -6992,6 +7100,7 @@ impl Connection {
+@@ -6992,6 +7110,7 @@ impl Connection {
          // All `false` fields are set in PacketSpace::can_send.
          SendableFrames {
              acks: false,
@@ -968,7 +1224,7 @@ index cdb911f..af84403 100644
              udp_rx: path_udp_rx,
              frame_tx: path_frame_tx,
 diff --git a/src/tests/multipath.rs b/src/tests/multipath.rs
-index 1bb8c6a..aacbbad 100644
+index 1bb8c6a..82652b2 100644
 --- a/src/tests/multipath.rs
 +++ b/src/tests/multipath.rs
 @@ -626,6 +626,79 @@ fn open_path_ensure_after_abandon() -> TestResult {
@@ -1051,7 +1307,7 @@ index 1bb8c6a..aacbbad 100644
  #[test]
  fn close_path() -> TestResult {
      let _guard = subscribe();
-@@ -2298,3 +2371,43 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
+@@ -2298,3 +2371,159 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
  
      Ok(())
  }
@@ -1092,6 +1348,122 @@ index 1bb8c6a..aacbbad 100644
 +        after_primary_rx, before_primary_rx,
 +        "backup path's PATH_ACK should not ride back over the active path"
 +    );
++
++    Ok(())
++}
++
++#[test]
++fn bbr3_idle_keepalives_and_burst_transfer_do_not_stall() -> TestResult {
++    let _guard = subscribe();
++    let mut transport = TransportConfig::default();
++    transport
++        .congestion_controller_factory(Arc::new(crate::congestion::Bbr3Config::default()))
++        .max_idle_timeout(Some(Duration::from_secs(30).try_into()?))
++        .default_path_max_idle_timeout(Some(Duration::from_secs(15)))
++        .default_path_keep_alive_interval(Some(Duration::from_secs(5)));
++    let mut pair = ConnPair::builder()
++        .with_transport_cfg(transport)
++        .enable_multipath()
++        .with_latency(Duration::from_millis(20))
++        .connect();
++
++    let server_addr = pair.routes.public_server_addr();
++    let backup = pair.open_path(
++        Client,
++        FourTuple::from_remote(server_addr),
++        PathStatus::Backup,
++    )?;
++    pair.drive();
++    while pair.poll(Client).is_some() {}
++    while pair.poll(Server).is_some() {}
++    let acks_before_idle = pair.path_stats(Client, backup).unwrap().frame_rx.path_acks;
++
++    // Keep both primary and backup paths idle for 90 simulated seconds with 5 s keepalives
++    // and a 15 s path idle timeout. Neither path may time out or collapse pacing.
++    let idle_end = pair.time + Duration::from_secs(90);
++    while pair.time < idle_end {
++        let next = pair
++            .conn_mut(Client)
++            .poll_timeout()
++            .into_iter()
++            .chain(pair.conn_mut(Server).poll_timeout())
++            .min()
++            .unwrap_or(idle_end)
++            .min(idle_end);
++        pair.time = pair.time.max(next);
++        pair.drive();
++        while let Some(ev) = pair.poll(Client) {
++            assert!(
++                !matches!(
++                    ev,
++                    Event::ConnectionLost { .. } | Event::Path(PathEvent::Abandoned { .. })
++                ),
++                "unexpected idle event on client at {:?}: {ev:?}",
++                pair.time - pair.epoch
++            );
++        }
++        while let Some(ev) = pair.poll(Server) {
++            assert!(
++                !matches!(
++                    ev,
++                    Event::ConnectionLost { .. } | Event::Path(PathEvent::Abandoned { .. })
++                ),
++                "unexpected idle event on server at {:?}: {ev:?}",
++                pair.time - pair.epoch
++            );
++        }
++    }
++    let backup_stats = pair
++        .path_stats(Client, backup)
++        .expect("backup path stayed open across 90 s idle");
++    assert!(
++        backup_stats.frame_rx.path_acks >= acks_before_idle + 10,
++        "expected >= 10 keepalive PATH_ACKs during 90 s idle, got {} -> {}",
++        acks_before_idle,
++        backup_stats.frame_rx.path_acks
++    );
++
++    // Immediately start a 256 KiB burst after the 90 s idle period.
++    let transfer_start = pair.time;
++    let stream = pair.conn_mut(Client).streams().open(Dir::Uni).unwrap();
++    let payload = vec![0xab; 256 * 1024];
++    let mut sent = 0;
++    let mut received = 0;
++    let mut server_stream = None;
++    while received < payload.len() {
++        while sent < payload.len() {
++            match pair.conn_mut(Client).send_stream(stream).write(&payload[sent..]) {
++                Ok(n) => sent += n,
++                Err(_) => break,
++            }
++        }
++        if sent == payload.len() {
++            let _ = pair.conn_mut(Client).send_stream(stream).finish();
++        }
++        pair.drive();
++        if server_stream.is_none() {
++            server_stream = pair.conn_mut(Server).streams().accept(Dir::Uni);
++        }
++        if let Some(s) = server_stream {
++            loop {
++                match pair.conn_mut(Server).recv_stream(s).read(true) {
++                    Ok(mut chunks) => match chunks.next(8192) {
++                        Ok(Some(chunk)) => received += chunk.bytes.len(),
++                        _ => {
++                            let _ = chunks.finalize();
++                            break;
++                        }
++                    },
++                    Err(_) => break,
++                }
++            }
++        }
++        let elapsed = pair.time - transfer_start;
++        assert!(
++            elapsed < Duration::from_secs(10),
++            "burst transfer stalled after idle: sent={sent}, received={received}, elapsed={elapsed:?}"
++        );
++    }
 +
 +    Ok(())
 +}

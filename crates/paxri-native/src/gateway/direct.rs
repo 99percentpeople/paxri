@@ -169,10 +169,13 @@ impl DirectUdp {
     }
 
     pub(super) fn monitor_peer(&self, endpoint: Endpoint, conn: Connection) {
+        const MAX_OPEN_PATHS: usize = 6;
+        const MAX_BYPASS_PATHS: usize = 2;
         let mut changes = self.changed.subscribe();
         let network = self.clone();
         tokio::spawn(async move {
             let mut previous = BTreeSet::new();
+            let mut tried = BTreeSet::new();
             let probe = async {
                 let mut tick = tokio::time::interval(Duration::from_secs(20));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -188,10 +191,6 @@ impl DirectUdp {
                             _ => None,
                         })
                         .collect::<BTreeSet<_>>();
-                    let relays = info.addrs().filter_map(|a| match a.addr() {
-                        addr @ TransportAddr::Relay(_) => Some(addr.clone()),
-                        _ => None,
-                    });
                     let mut next = BTreeSet::new();
                     {
                         let state = network.sockets.lock().expect("direct UDP sockets");
@@ -206,16 +205,58 @@ impl DirectUdp {
                             .withdraw_remote_path(conn.remote_id(), path.clone())
                             .await;
                     }
-                    // Existing paths get an RTT ping. QUIC validates new paths before selection.
-                    for path in peers
-                        .into_iter()
-                        .map(TransportAddr::Ip)
-                        .chain(relays)
-                        .chain(next.iter().cloned())
-                    {
-                        endpoint.probe_connection_path(&conn, path).await;
+                    tried.retain(|path| next.contains(path));
+                    previous = next.clone();
+
+                    // Only the QUIC client can open new paths; Policy::recheck already
+                    // refreshes RTTs on open paths with paired PINGs and manages relays.
+                    if !conn.side().is_client() {
+                        continue;
                     }
-                    previous = next;
+                    let open: BTreeSet<_> = conn
+                        .paths()
+                        .iter()
+                        .map(|p| p.remote_addr().clone())
+                        .collect();
+                    let has_direct = open
+                        .iter()
+                        .any(|addr| super::paths::kind(addr) == paxri_core::connection::PathKind::Direct);
+                    let open_bypass = open
+                        .iter()
+                        .filter(|addr| matches!(addr, TransportAddr::Custom(a) if a.id() == ID))
+                        .count();
+
+                    let mut budget = MAX_OPEN_PATHS.saturating_sub(open.len());
+                    if !has_direct {
+                        for addr in peers {
+                            if budget == 0 {
+                                break;
+                            }
+                            let path = TransportAddr::Ip(addr);
+                            if !open.contains(&path) {
+                                endpoint.probe_connection_path(&conn, path).await;
+                                budget -= 1;
+                            }
+                        }
+                        if next.is_subset(&tried) {
+                            tried.clear();
+                        }
+                    }
+
+                    let mut bypass_budget = MAX_BYPASS_PATHS
+                        .saturating_sub(open_bypass)
+                        .min(budget);
+                    for path in &next {
+                        if bypass_budget == 0 {
+                            break;
+                        }
+                        if open.contains(path) || tried.contains(path) {
+                            continue;
+                        }
+                        tried.insert(path.clone());
+                        endpoint.probe_connection_path(&conn, path.clone()).await;
+                        bypass_budget -= 1;
+                    }
                 }
             };
             tokio::select! { _ = conn.closed() => {}, _ = probe => {} }
