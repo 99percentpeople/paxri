@@ -4,17 +4,15 @@ use paxri_config::{
     gui::GuiChange,
     keybar::{KEYS, KeyHaptics, KeybarSettings, label, valid_key},
 };
-use paxri_ui::{
-    components::{
-        ButtonVariant::{Ghost, Outline},
-        Icon, Select, heading,
-        input::{EditingFinished, Input, NumberFormat, NumberStep},
-        row,
-    },
-    settings::{
-        SettingsGroup, SettingsSection, SettingsTable,
-        controls::{number_field, setting_field},
-    },
+use paxri_pages::settings::{
+    SettingsGroup, SettingsSection, SettingsTable,
+    controls::{number_field, setting_field},
+};
+use paxri_ui::components::{
+    ButtonVariant::{Ghost, Outline},
+    Icon, Select, heading,
+    input::{EditingFinished, Input, NumberFormat, NumberStep},
+    row,
 };
 
 pub(super) const SECTION: SettingsSection = SettingsSection::new(

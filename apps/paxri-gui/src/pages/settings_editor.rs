@@ -11,11 +11,11 @@ use crate::{
 use gpui::{prelude::*, *};
 
 use super::settings_catalog::GATEWAY;
-use paxri_ui::settings::{SettingsLayout, SettingsPage};
+use paxri_pages::settings::{SettingsLayout, SettingsPage};
 
 pub(crate) struct SettingsEditor {
     pub(crate) search: Entity<Input>,
-    pub(super) terminal: paxri_ui::settings::terminal::TerminalSettings,
+    pub(super) terminal: paxri_pages::settings::terminal::TerminalSettings,
     query: String,
     category: SettingsTable,
     search_category: Option<SettingsTable>,
@@ -37,7 +37,7 @@ impl SettingsEditor {
         })
         .detach();
         Self {
-            terminal: paxri_ui::settings::terminal::TerminalSettings::new(Dashboard::change_terminal_setting, cx),
+            terminal: paxri_pages::settings::terminal::TerminalSettings::new(Dashboard::change_terminal_setting, cx),
             search,
             query: String::new(),
             category: GATEWAY.table,
@@ -65,7 +65,7 @@ impl Dashboard {
         cx: &Context<Self>,
     ) -> crate::components::Button {
         let category = item.map(|section| section.table);
-        paxri_ui::settings::controls::category_button(ui, item, selected, count, SettingsLayout::Desktop)
+        paxri_pages::settings::controls::category_button(ui, item, selected, count, SettingsLayout::Desktop)
             .on_click(cx.listener(move |dashboard, _, _, cx| {
                 let editor = &mut dashboard.settings_editor;
                 if !editor.query.is_empty() {
@@ -121,7 +121,7 @@ impl Dashboard {
         let mut content = div()
             .flex_1()
             .min_w_0()
-            .max_w(paxri_ui::settings::MAX_WIDTH)
+            .max_w(paxri_pages::settings::MAX_WIDTH)
             .flex()
             .flex_col()
             .gap(SPACE_4)
@@ -168,7 +168,7 @@ impl Dashboard {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .max_w(paxri_ui::settings::MAX_WIDTH)
+                    .max_w(paxri_pages::settings::MAX_WIDTH)
                     .when(!compact, |d| d.px(SPACE_4))
                     .child(editor.search.clone()),
             );

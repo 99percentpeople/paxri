@@ -19,7 +19,7 @@ use paxri_native::{
     },
 };
 use paxri_terminal::Frame;
-use paxri_ui::terminal::lifecycle::PeerConnectionState;
+use paxri_pages::sessions::lifecycle::PeerConnectionState;
 use crate::profile::{self, SavedDevices};
 pub use crate::profile::{Peer, Peers};
 use tokio::{

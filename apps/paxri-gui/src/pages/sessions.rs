@@ -5,11 +5,12 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use paxri_control::{Status, terminal::managed::Request};
-use paxri_ui::components::directory::{
-    DeviceOption, DeviceSessions, SessionRow,
+use paxri_pages::{
+    devices,
+    directory::{self, DeviceOption, DeviceSessions, SessionRow},
+    sessions::lifecycle::{SessionAction, SessionStatus},
 };
 use paxri_ui::components::DropdownContent;
-use paxri_ui::terminal::lifecycle::{SessionAction, SessionStatus};
 
 impl Dashboard {
     pub(crate) fn show_sessions(&mut self, peer: Option<String>, cx: &mut Context<Self>) {
@@ -121,13 +122,13 @@ impl Dashboard {
         let subtitle = directory.subtitle(false);
         let notice = directory.notice();
         let warning = directory.warning();
-        let launcher = ui.session_launcher(directory.targets, |peer, window, cx| {
+        let launcher = directory::session_launcher(ui, directory.targets, |peer, window, cx| {
             if let Some(workspace) = window.root::<Workspace>().flatten() {
                 workspace.update(cx, |v, cx| v.new_terminal(peer.clone().into(), window, cx));
             }
         });
         let mut rows = Vec::new();
-        for (index, SessionRow { peer: alias, name, key, title, state, local }) in directory.rows.into_iter().enumerate() {
+        for SessionRow { peer: alias, name, key, title, state, local } in directory.rows {
             let peer = SharedString::from(alias.to_owned());
             let actions = (local.is_some() || state == SessionStatus::Detached).then(|| {
                 let id = SharedString::from(format!(
@@ -142,19 +143,19 @@ impl Dashboard {
                 };
                 let menu = DropdownContent::new();
                 let content = match action {
-                    SessionAction::End => menu.end_session(act),
+                    SessionAction::End => devices::end_session_item(menu, act),
                     SessionAction::Cancel => menu.item("cancel-session", Icon::Close.label("Cancel session"), act),
                     SessionAction::Close => menu.item("close-session", Icon::Close.label("Close session"), act),
                 };
                 ui.actions_menu(id, format!("Actions for {title}").into(), content)
             });
-            rows.push(ui.session_row(
+            rows.push(devices::session_row(
+                ui,
                 alias,
                 name,
                 key,
                 title,
                 state,
-                index > 0,
                 actions,
                 move |_, w, cx| {
                     if let Some(ws) = w.root::<Workspace>().flatten() {
@@ -169,7 +170,7 @@ impl Dashboard {
             .when_some(warning, |section, message| section.child(ui.muted(message)))
             .when_some(notice, |d, state| d.child(state.render(ui)))
             .when(!rows.is_empty(), |page| {
-                page.child(ui.grouped_card().children(rows))
+                page.child(ui.card_list(rows))
             });
         (
             overview()

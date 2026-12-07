@@ -9,6 +9,7 @@ name = "paxri_android"
 crate-type = ["cdylib"]
 
 [dependencies]
+paxri-pages = { path = "../../crates/paxri-pages" }
 paxri-ui = { path = "../../crates/paxri-ui" }
 alacritty_terminal = { version = "=0.26.0", default-features = false }
 android-activity = { version = "0.6", features = ["native-activity"] }

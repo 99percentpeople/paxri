@@ -4,7 +4,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use paxri_control::{Command, ForwardStatus, PeerForward};
-use paxri_ui::components::forwarding::{RuleAction, RuleMenu};
+use paxri_pages::forwarding::{RuleAction, RuleMenu};
 
 impl Dashboard {
     pub(super) fn port_actions(

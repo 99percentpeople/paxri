@@ -11,7 +11,7 @@ pub struct ListItem {
     trailing: Option<AnyElement>,
 }
 
-pub(super) fn list_title(text: impl Into<SharedString>) -> Div {
+pub fn list_title(text: impl Into<SharedString>) -> Div {
     single_line(div())
         .text_role(TextRole::Subtitle)
         .child(text.into())
@@ -22,7 +22,7 @@ impl ListItem {
         Self::custom(list_title(title))
     }
 
-    pub(super) fn custom(content: impl IntoElement) -> Self {
+    pub fn custom(content: impl IntoElement) -> Self {
         Self {
             body: div()
                 .min_w_0()

@@ -4,8 +4,10 @@ pub mod relays;
 pub mod controls;
 pub mod terminal;
 pub mod shortcuts;
-use crate::components::{Icon, Ui, actions, row};
-use crate::theme::{PANEL_RADIUS, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TextRole, TypographyExt};
+use paxri_ui::components::{Icon, Ui, actions, row};
+use paxri_ui::theme::{
+    BADGE_RADIUS, PANEL_RADIUS, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TextRole, TypographyExt,
+};
 use catalog::page_for;
 use gpui::{prelude::*, *};
 
@@ -127,7 +129,7 @@ impl SettingRow {
                 d.child(
                     div()
                         .min_w_0()
-                        .rounded(px(4.))
+                        .rounded(BADGE_RADIUS)
                         .bg(rgb(ui.colors.accent.background))
                         .px(px(5.))
                         .py(px(1.))

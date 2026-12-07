@@ -1,9 +1,9 @@
 //! Shared multi-select editors for directory sources, native relays and TURN servers.
 use super::{SettingsGroup, catalog};
-use crate::components::{
+use paxri_ui::components::{
     DropdownContent, DropdownState, Icon, Ui, input::Input, tooltip,
 };
-use crate::theme::{CONTROL_RADIUS, SPACE_1, SPACE_2, TextRole, TypographyExt};
+use paxri_ui::theme::{CONTROL_RADIUS, RADIUS_SM, SPACE_1, SPACE_2, TextRole, TypographyExt};
 use gpui::{prelude::*, *};
 use paxri_config::{
     NativeChange, Url,
@@ -481,7 +481,7 @@ impl Render for NodeEditor {
                     .max_w_full()
                     .flex()
                     .items_center()
-                    .rounded(SPACE_1)
+                    .rounded(RADIUS_SM)
                     .pl(SPACE_2)
                     .bg(rgb(ui.colors.secondary.background))
                     .text_role(TextRole::Label)

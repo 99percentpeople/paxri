@@ -1,10 +1,10 @@
 use super::{Controls, JournalCache, JournalEntry, NetworkAction, NetworkPage, NetworkTab, time};
-use crate::{
+use crate::network::{NetworkPeer, routes};
+use paxri_ui::{
     components::{
         Button, ButtonVariant, FLOATING_ACTION_CLEARANCE, FilterToolbar, Icon, ListScrollArea,
         Select, Ui, input::Input,
     },
-    network::{NetworkPeer, routes},
     theme::{TextRole, TypographyExt},
 };
 use gpui::{prelude::*, *};
@@ -114,13 +114,11 @@ impl JournalCache {
     }
 }
 
-impl Ui {
-    pub fn go_to_latest_button(self) -> Button {
-        let label = "Go to latest";
-        self.floating_action("network-log-latest", Icon::ChevronUp, label)
-            .role(Role::Button)
-            .aria_label(label)
-    }
+pub fn go_to_latest_button(ui: Ui) -> Button {
+    let label = "Go to latest";
+    ui.floating_action("network-log-latest", Icon::ChevronUp, label)
+        .role(Role::Button)
+        .aria_label(label)
 }
 
 impl NetworkPage {

@@ -65,6 +65,9 @@ opt-level = 2
 [profile.android-dev.package.paxri-ui]
 opt-level = 2
 
+[profile.android-dev.package.paxri-pages]
+opt-level = 2
+
 [profile.android-dev.package.paxri-android]
 opt-level = 2
 

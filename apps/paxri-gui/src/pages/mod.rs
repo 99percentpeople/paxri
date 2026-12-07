@@ -1,7 +1,7 @@
 mod device;
 mod device_list;
 mod sessions;
-pub(crate) use paxri_ui::components::forwarding::ForwardFilters;
+pub(crate) use paxri_pages::forwarding::ForwardFilters;
 mod home;
 pub(crate) use home::DevicesPane;
 mod network;
@@ -9,7 +9,7 @@ mod network_settings;
 mod port_actions;
 mod rules;
 mod settings;
-use paxri_ui::settings::catalog as settings_catalog;
+use paxri_pages::settings::catalog as settings_catalog;
 mod settings_editor;
 pub(crate) use settings_editor::SettingsEditor;
 mod terminal_settings;

@@ -1,5 +1,8 @@
-use crate::components::{Icon, Select, Ui};
-use crate::theme::{self, Appearance, SPACE_1, SPACE_2, TerminalScheme};
+use paxri_ui::components::{Button, ButtonVariant::Ghost, Icon, Select, Ui, single_line};
+use paxri_ui::theme::{
+    self, Appearance, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, TerminalScheme, TextRole,
+    TypographyExt,
+};
 use gpui::{prelude::*, *};
 
 fn appearance_preview(mode: Appearance) -> Div {
@@ -14,7 +17,7 @@ fn appearance_preview(mode: Appearance) -> Div {
         .h(px(48.))
         .flex()
         .overflow_hidden()
-        .rounded(SPACE_1)
+        .rounded(RADIUS_SM)
         .border_1()
         .border_color(rgb(sidebar.input_border))
         .child(
@@ -80,7 +83,7 @@ pub fn preview_label(preview: Div, label: &'static str) -> Div {
         .min_w_0()
         .flex()
         .items_center()
-        .gap(theme::SPACE_2)
+        .gap(SPACE_2)
         .child(preview)
         .child(div().min_w_0().truncate().child(label))
 }
@@ -116,33 +119,30 @@ pub fn setting_field(control: impl IntoElement) -> Div {
     div().w(px(224.)).max_w_full().min_w_0().child(control)
 }
 
-impl Ui {
-    pub fn setting_choice<T: Clone + PartialEq + 'static, L: Into<SharedString>>(
-        self,
-        id: &'static str,
-        selected: T,
-        values: impl IntoIterator<Item = T>,
-        label: impl Fn(T) -> L,
-        change: impl Fn(&T, &mut Window, &mut App) + 'static,
-    ) -> Div {
-        let mut select = Select::new(id, selected, change);
-        for value in values {
-            let name = label(value.clone());
-            select = select.option(value, name);
-        }
-        setting_field(select)
+pub fn setting_choice<T: Clone + PartialEq + 'static, L: Into<SharedString>>(
+    id: &'static str,
+    selected: T,
+    values: impl IntoIterator<Item = T>,
+    label: impl Fn(T) -> L,
+    change: impl Fn(&T, &mut Window, &mut App) + 'static,
+) -> Div {
+    let mut select = Select::new(id, selected, change);
+    for value in values {
+        let name = label(value.clone());
+        select = select.option(value, name);
     }
+    setting_field(select)
+}
 
-    pub fn setting_toggle(
-        self,
-        id: &'static str,
-        enabled: bool,
-        editable: bool,
-        change: impl Fn(&bool, &mut Window, &mut App) + 'static,
-    ) -> Div {
-        let switch = self.switch(id, enabled, change).disabled(!editable);
-        div().flex_none().flex().child(switch)
-    }
+pub fn setting_toggle(
+    ui: Ui,
+    id: &'static str,
+    enabled: bool,
+    editable: bool,
+    change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> Div {
+    let switch = ui.switch(id, enabled, change).disabled(!editable);
+    div().flex_none().flex().child(switch)
 }
 
 pub fn category_button(
@@ -151,8 +151,7 @@ pub fn category_button(
     selected: bool,
     count: Option<usize>,
     layout: super::SettingsLayout,
-) -> crate::components::Button {
-    use crate::components::{ButtonVariant::Ghost, single_line};
+) -> Button {
     let category = item.map(|section| section.table);
     let (label, icon) = item
         .map(|s| (s.title, s.icon))
@@ -192,10 +191,8 @@ pub fn category_button(
 pub fn mobile_category_row(
     ui: Ui,
     section: super::SettingsSection,
-    divided: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    use crate::theme::{SPACE_3, TextRole, TypographyExt};
     let id = (ElementId::from("settings-category"), section.table.label());
     div()
         .id(id)
@@ -211,9 +208,6 @@ pub fn mobile_category_row(
         .gap(SPACE_3)
         .px(px(14.))
         .py(px(12.))
-        .when(divided, |row| {
-            row.border_t_1().border_color(rgb(ui.colors.border))
-        })
         .hover(|s| s.bg(rgb(ui.colors.accent.background)))
         .focus_visible(|s| s.bg(rgb(ui.colors.accent.background)))
         .on_click(on_click)

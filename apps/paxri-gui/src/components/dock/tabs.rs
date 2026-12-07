@@ -322,7 +322,7 @@ pub fn tab_close(ui: Ui) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(SPACE_1)
+        .rounded(crate::theme::RADIUS_SM)
         .text_color(rgb(ui.colors.muted_foreground))
         .child(Icon::Close.draw(14.))
 }

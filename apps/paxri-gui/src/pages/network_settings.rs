@@ -4,7 +4,7 @@ use crate::{Dashboard, components::Ui};
 use gpui::{prelude::*, *};
 use paxri_config::NativeChange;
 use paxri_control::Command;
-use paxri_ui::settings::network_restart_hint;
+use paxri_pages::settings::{controls::setting_toggle, network_restart_hint};
 
 impl Dashboard {
     pub(crate) fn commit_relay_url(&mut self, cx: &mut Context<Self>) {
@@ -67,7 +67,8 @@ impl Dashboard {
                 NativeChange::AllowProxyBypass,
             ),
         ] {
-            let control = ui.setting_toggle(
+            let control = setting_toggle(
+                ui,
                 spec.key,
                 enabled,
                 legacy.is_none() && (spec.key != catalog::PROXY_BYPASS.key || bypass_supported),
@@ -107,7 +108,7 @@ impl Dashboard {
         if let Some(enabled) = self.status.as_ref().map_or(Some(settings.turn.enabled),
             |s| s.turn.as_ref().map(|turn| turn.enabled)) {
             let view = cx.entity().downgrade();
-            group.setting(catalog::TURN_ENABLED, ui.setting_toggle("turn-enabled", enabled, true, move |on, _, cx| {
+            group.setting(catalog::TURN_ENABLED, setting_toggle(ui, "turn-enabled", enabled, true, move |on, _, cx| {
                 let _ = view.update(cx, |v, cx| v.send(Command::SetNative { change: NativeChange::TurnEnabled(*on) }, cx));
             }));
         } else if legacy.is_none() {

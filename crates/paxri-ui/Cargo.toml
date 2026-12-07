@@ -5,19 +5,13 @@ version.workspace = true
 publish.workspace = true
 
 [dependencies]
-paxri-control = { path = "../paxri-control" }
 alacritty_terminal = { version = "0.26", default-features = false }
-lyon_path = { version = "1", default-features = false }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tempfile = "3"
-paxri-core = { path = "../paxri-core" }
-url = "2"
+gpui.workspace = true
 paxri-config = { path = "../paxri-config" }
 ttf-parser = "0.25"
 unicode-segmentation = "1"
 unicode-width = "0.2"
-gpui.workspace = true
+url = "2"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

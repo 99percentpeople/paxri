@@ -1,7 +1,7 @@
 use super::{DeviceOption, SessionStatus, SessionScope, contains_terms, count_summary};
-use crate::components::{Icon, ListState};
 use gpui::SharedString;
 use paxri_control::terminal::managed::Key;
+use paxri_ui::components::{Icon, ListState};
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicU64, Ordering},

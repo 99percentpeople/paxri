@@ -7,10 +7,11 @@ use crate::{
         ButtonVariant::{Ghost, Primary, Secondary},
         Dialog, DialogContent, DialogMode, DialogSuccess, Icon, ListItem, Ui, actions, heading, tooltip,
     },
-    theme::BUTTON_HEIGHT,
+    theme::{BUTTON_HEIGHT, PANEL_RADIUS},
 };
 use gpui::{prelude::*, *};
 use paxri_control::{Command, DevicePlatform, PAIRING_CODE_LIFETIME, PairingPeer, PairingStatus, Status};
+use paxri_pages::devices;
 use paxri_ui::components::{ListState, ListView};
 use std::time::Duration;
 
@@ -143,7 +144,7 @@ impl Dashboard {
                 .pressed(self.devices_pane == Some(DevicesPane::Network))
                 .on_click(cx.listener(|v, _, _, cx| v.show_devices_pane(DevicesPane::Network, cx))))
             .child(ui.separator())
-            .child(ui.local_device_footer(self.local_name.clone(), status.map(|_| "Gateway online")));
+            .child(devices::local_device_footer(ui, self.local_name.clone(), status.map(|_| "Gateway online")));
         DockNavigation::new("Devices", body)
     }
 
@@ -167,7 +168,8 @@ impl Dashboard {
                 (self.forwarding(status, ui, width, cx), action)
             }
             (_, Some(status)) => (overview()
-                .child(ui.device_heading(
+                .child(devices::device_heading(
+                    ui,
                     Some(ui.caption("This device").flex_none()),
                     self.local_name.clone(),
                     DevicePlatform::current(),
@@ -223,7 +225,7 @@ impl Dashboard {
             .flex_col()
             .gap_2()
             .p_3()
-            .rounded_lg()
+            .rounded(PANEL_RADIUS)
             .border_1()
             .border_color(rgb(ui.colors.border))
             .bg(rgb(ui.colors.card))

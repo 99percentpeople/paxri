@@ -1,8 +1,9 @@
 use super::{NetworkOverview, routes};
-use crate::components::{
-    ButtonVariant, FilterToolbar, ListScrollHandle, ScrollArea, Select, Ui, input::Input,
+use paxri_ui::components::{
+    Button, ButtonVariant, FilterToolbar, ListScrollHandle, ScrollArea, Select, Ui, input::Input,
 };
 mod journal;
+pub use journal::go_to_latest_button;
 
 use gpui::{prelude::*, *};
 use journal::{
@@ -475,7 +476,7 @@ impl NetworkPage {
         let controls = Controls {
             ui,
             mono: cx
-                .global::<crate::theme::fonts::MonospaceFonts>()
+                .global::<paxri_ui::theme::fonts::MonospaceFonts>()
                 .default
                 .font
                 .clone(),
@@ -587,8 +588,8 @@ impl NetworkPage {
                 .tab_stop(true)
                 .cursor_pointer()
                 .flex_none()
-                .px(crate::theme::SPACE_3)
-                .h(crate::theme::BUTTON_HEIGHT)
+                .px(paxri_ui::theme::SPACE_3)
+                .h(paxri_ui::theme::BUTTON_HEIGHT)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -607,7 +608,7 @@ impl NetworkPage {
                 let index = (progress.floor() as usize).min(NetworkTab::ALL.len() - 2);
                 let fraction = progress - index as f32;
                 if let Some([first, second]) = tabs.get(index..index + 2) {
-                    let inset = crate::theme::SPACE_3;
+                    let inset = paxri_ui::theme::SPACE_3;
                     let left = first.left() + (second.left() - first.left()) * fraction + inset;
                     let right = first.right() + (second.right() - first.right()) * fraction - inset;
                     measured.set(Some((left, right)));
@@ -686,7 +687,7 @@ impl Controls {
         label: &'static str,
         variant: ButtonVariant,
         event: NetworkAction,
-    ) -> crate::components::Button {
+    ) -> Button {
         let action = self.action.clone();
         self.ui
             .button(variant, id.into(), label)

@@ -1,10 +1,10 @@
 //! Route identity, visible labels and expandable diagnostics shared by both pages.
-use crate::components::{ButtonVariant, Icon, Ui};
 use crate::settings::relays::NodeLabel;
-use crate::theme::{TextRole, TypographyExt};
 use gpui::{prelude::*, *};
 use paxri_config::{Url, nodes::NodeList};
 use paxri_core::connection::{ConnectionPath, EgressRoute, PathKind, PeerConnection};
+use paxri_ui::components::{Button, ButtonVariant, Icon, Ui};
+use paxri_ui::theme::{BADGE_RADIUS, TextRole, TypographyExt};
 use std::net::IpAddr;
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -83,7 +83,7 @@ impl Route {
             .flex()
             .items_center()
             .gap(px(5.))
-            .rounded(px(5.))
+            .rounded(BADGE_RADIUS)
             .bg(rgb(ui.colors.accent.background))
             .px(px(6.))
             .py(px(1.))
@@ -143,7 +143,7 @@ pub(crate) fn copy_address(
     id: impl Into<ElementId>,
     label: &str,
     value: String,
-) -> crate::components::Button {
+) -> Button {
     ui.icon_button(
         ButtonVariant::Ghost,
         id,

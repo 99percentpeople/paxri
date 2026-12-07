@@ -5782,6 +5782,7 @@ dependencies = [
  "paxri-control",
  "paxri-core",
  "paxri-native",
+ "paxri-pages",
  "paxri-terminal",
  "paxri-ui",
  "rustls-platform-verifier",
@@ -5944,6 +5945,7 @@ dependencies = [
  "paxri-config",
  "paxri-control",
  "paxri-ipc",
+ "paxri-pages",
  "paxri-ui",
  "portable-pty",
  "qrcode",
@@ -6024,6 +6026,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "paxri-pages"
+version = "0.0.0-dev"
+dependencies = [
+ "gpui-pre",
+ "lyon_path",
+ "paxri-config",
+ "paxri-control",
+ "paxri-core",
+ "paxri-ui",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
+]
+
+[[package]]
 name = "paxri-terminal"
 version = "0.0.0-dev"
 dependencies = [
@@ -6044,14 +6062,8 @@ version = "0.0.0-dev"
 dependencies = [
  "alacritty_terminal",
  "gpui-pre",
- "lyon_path",
  "paxri-config",
- "paxri-control",
- "paxri-core",
  "raw-window-handle",
- "serde",
- "serde_json",
- "tempfile",
  "ttf-parser",
  "unicode-segmentation",
  "unicode-width",

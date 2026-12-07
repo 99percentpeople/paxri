@@ -3,7 +3,7 @@ use super::{
     SettingsGroup, catalog,
     controls::{number_field, preview_label, scheme_select, setting_field},
 };
-use crate::{
+use paxri_ui::{
     components::{
         Select, Ui,
         input::{EditingFinished, Input, NumberFormat, NumberStep},

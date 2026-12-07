@@ -1,11 +1,16 @@
 use super::*;
 use paxri_core::connection::unix_time_ms;
+use paxri_pages::{
+    connections::{DeviceConnectionView, presence_detail},
+    devices::{self, DeviceCounts},
+    directory,
+    network,
+};
 use paxri_ui::components::{
     ButtonVariant::{Destructive, Ghost, Secondary},
-    DeviceCounts, Dropdown, DropdownContent, DropdownState, DropdownTrigger, FLOATING_ACTION_CLEARANCE, Icon, ListState,
+    Dropdown, DropdownContent, DropdownState, DropdownTrigger, FLOATING_ACTION_CLEARANCE, Icon, ListState,
     ModalDialog, ScrollArea, ScrollMetrics, ScrollSource, Scrollbar, floating_corner,
 };
-use paxri_ui::connections::{DeviceConnectionView, presence_detail};
 use paxri_ui::terminal::display;
 use paxri_ui::theme::{PANEL_RADIUS, TextRole, TypographyExt};
 
@@ -13,7 +18,7 @@ use paxri_ui::theme::{PANEL_RADIUS, TextRole, TypographyExt};
 pub(super) enum FloatingAction {
     Pair,
     NewTerminal(String),
-    Sessions(Vec<paxri_ui::components::directory::DeviceOption>),
+    Sessions(Vec<directory::DeviceOption>),
     AddForward,
     LatestLog,
 }
@@ -158,7 +163,7 @@ impl Mobile {
                 Some(
                     if matches!(
                         *section,
-                        keybar::SECTION | paxri_ui::settings::catalog::SHORTCUTS
+                        keybar::SECTION | paxri_pages::settings::catalog::SHORTCUTS
                     ) {
                         "Back to terminal controls"
                     } else {
@@ -389,7 +394,8 @@ impl Mobile {
                 disconnected_peers.push((id.clone(), peer, changed));
             } else {
                 let target = id.clone();
-                connected_cards.push(ui.connected_device_card(
+                connected_cards.push(devices::connected_device_card(
+                    ui,
                     SharedString::from(format!("device-{id}")),
                     peer.platform,
                     peer.name.clone().into(),
@@ -405,34 +411,23 @@ impl Mobile {
         let has_connected = !connected_cards.is_empty();
         let disconnected_count = disconnected_peers.len();
         let disconnected_card = (!disconnected_peers.is_empty()).then(|| {
-            let mut card = div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .rounded(PANEL_RADIUS)
-                .border_1()
-                .border_color(rgb(ui.colors.border))
-                .bg(rgb(ui.colors.card))
-                .overflow_hidden();
-            for (index, (id, peer, changed)) in disconnected_peers.into_iter().enumerate() {
+            ui.card_list(disconnected_peers.into_iter().map(|(id, peer, changed)| {
                 let target = id.clone();
                 let phase = self.peer_connection(&id).phase().label(true);
                 let transitioning = matches!(phase, "Connecting" | "Reconnecting");
-                card = card.child(ui.disconnected_device_row(
+                devices::disconnected_device_row(
+                    ui,
                     SharedString::from(format!("device-{id}")),
                     peer.platform,
                     peer.name.clone().into(),
                     transitioning,
                     presence_detail(phase, now, changed),
-                    index > 0,
                     cx.listener(move |this, _, _, cx| {
                         this.navigate(Page::Peer(target.clone()), cx);
                         cx.notify();
                     }),
-                ));
-            }
-            card
+                )
+            }))
         });
         let list_content = div()
             .w_full()
@@ -446,7 +441,8 @@ impl Mobile {
             .when(can_pair, |list| list.pb(FLOATING_ACTION_CLEARANCE))
             .when_some(awaiting_approval, |list, pending| {
                 let short_id = paxri_config::peer_id::default_prefix(&pending.peer_id);
-                let row = ui.device_item(
+                let row = devices::device_item(
+                    ui,
                     paxri_config::DevicePlatform::Unknown,
                     format!("Device {short_id}").into(),
                     false,
@@ -514,7 +510,7 @@ impl Mobile {
                                     .w_full()
                                     .px_3()
                                     .py_2()
-                                    .rounded_lg()
+                                    .rounded(PANEL_RADIUS)
                                     .border_1()
                                     .border_color(rgb(ui.colors.border))
                                     .bg(rgb(ui.colors.card))
@@ -561,7 +557,8 @@ impl Mobile {
         let reconnect_view = cx.weak_entity();
         let id = id.to_owned();
         let view = cx.weak_entity();
-        ui.device_actions(
+        devices::device_actions(
+            ui,
             menu_id,
             name,
             move |_, cx| {
@@ -636,13 +633,15 @@ impl Mobile {
             .pt_4()
             .pb_4()
             .when(can_connect, |page| page.pb(FLOATING_ACTION_CLEARANCE))
-            .child(ui.device_heading(
+            .child(devices::device_heading(
+                ui,
                 None,
                 peer.name.clone().into(),
                 peer.platform,
                 Some((id, self.short_peer_id(id))),
             ))
-            .child(ui.device_detail_sections(
+            .child(devices::device_detail_sections(
+                ui,
                 connection,
                 counts,
                 peer.supports_forward_rules(),
@@ -1170,14 +1169,14 @@ impl Render for Mobile {
                 FloatingAction::Pair => Self::pairing_actions(ui, window, cx),
                 FloatingAction::NewTerminal(peer) => {
                     let target = peer.clone();
-                    ui.new_session_button()
+                    devices::new_session_button(ui)
                         .on_click(cx.listener(move |this, _, w, cx| this.open(target.clone(), None, w, cx)))
                         .into_any_element()
                 }
-                FloatingAction::Sessions(targets) => ui.session_launcher(targets.clone(),
+                FloatingAction::Sessions(targets) => directory::session_launcher(ui, targets.clone(),
                     cx.listener(|this, id: &String, w, cx| this.open(id.clone(), None, w, cx)))?,
-                FloatingAction::LatestLog => ui.go_to_latest_button().on_click(cx.listener(|this, _, _, cx| {
-                    this.network_page.apply(paxri_ui::network::NetworkAction::Latest);
+                FloatingAction::LatestLog => network::go_to_latest_button(ui).on_click(cx.listener(|this, _, _, cx| {
+                    this.network_page.apply(network::NetworkAction::Latest);
                     cx.notify();
                 })).into_any_element(),
                 FloatingAction::AddForward => ui.floating_action("add-forward", Icon::Plus, "Add forwarding rule")

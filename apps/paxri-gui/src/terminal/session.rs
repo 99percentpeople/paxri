@@ -6,7 +6,7 @@ use paxri_control::terminal::{
 use tokio::{runtime::Handle, task::JoinHandle};
 
 pub use pty::Output;
-use paxri_ui::terminal::lifecycle::StreamEnd;
+use paxri_pages::sessions::lifecycle::StreamEnd;
 use wire::managed::{ForwardingFeatures, Key, Request};
 
 pub enum SessionEvent {
@@ -238,10 +238,10 @@ mod tests {
             };
             respond::<()>(&mut stream, Err(error)).await?;
             let SessionEvent::Ended(end) = events.recv().await? else { panic!("expected attach failure") };
-            let mut state = paxri_ui::terminal::lifecycle::SessionState::Reconnecting;
+            let mut state = paxri_pages::sessions::lifecycle::SessionState::Reconnecting;
             state.on_stream_end(end, true);
             if rejected {
-                assert_eq!(state, paxri_ui::terminal::lifecycle::SessionState::Ended(reason.into()));
+                assert_eq!(state, paxri_pages::sessions::lifecycle::SessionState::Ended(reason.into()));
             } else {
                 assert!(state.is_reconnecting());
             }

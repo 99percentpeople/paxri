@@ -1,0 +1,17 @@
+[package]
+name = "paxri-pages"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui.workspace = true
+lyon_path = { version = "1", default-features = false }
+paxri-config = { path = "../paxri-config" }
+paxri-control = { path = "../paxri-control" }
+paxri-core = { path = "../paxri-core" }
+paxri-ui = { path = "../paxri-ui" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+url = "2"

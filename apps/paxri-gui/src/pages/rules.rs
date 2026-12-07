@@ -6,14 +6,14 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use paxri_control::{Command, Direction, Forward, ForwardProtocol, PeerForward, Status};
-use paxri_ui::components::{
-    Icon, ListState,
+use paxri_pages::{
     directory::count_summary,
     forwarding::{
-        NARROW_WIDTH, device_select, direction_help, direction_select, endpoint_labels,
+        self, NARROW_WIDTH, device_select, direction_help, direction_select, endpoint_labels,
         parse_endpoints, protocol_select,
     },
 };
+use paxri_ui::components::{Icon, ListState};
 
 struct RuleForm {
     dashboard: Entity<Dashboard>,
@@ -371,26 +371,25 @@ impl Dashboard {
             .clone();
         let rows: Vec<_> = rows
             .into_iter()
-            .enumerate()
-            .map(|(index, (owner, id, rule))| {
+            .map(|(owner, id, rule)| {
                 let owner = owner.map(String::as_str);
                 let display_name = s.peer_display_name(&rule.peer);
                 let platform = s.peer_platform(&rule.peer);
                 let title = rule.display_name(id);
                 let actions = self.port_actions(id, &title, owner, rule, display_name, cx);
-                ui.forwarding_row(
+                forwarding::row(
+                    ui,
                     format!("{owner:?}/{id}"),
                     &title,
                     rule,
                     display_name,
                     platform,
                     narrow,
-                    index > 0,
                     &mono,
                     actions,
                 )
             })
             .collect();
-        page.child(table.child(ui.forwarding_table(narrow, rows)))
+        page.child(table.child(forwarding::table(ui, narrow, rows)))
     }
 }

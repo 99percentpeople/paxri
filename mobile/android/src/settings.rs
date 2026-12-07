@@ -1,10 +1,13 @@
 use super::*;
 use paxri_config::{NativeChange, file, gui::GuiChange, startup::GatewayChange};
-use paxri_ui::components::{ButtonVariant, Icon, actions};
-use paxri_ui::settings::controls::{mobile_category_row, theme_cards};
+use paxri_pages::settings::{
+    SettingsGroup, SettingsLayout, SettingsPage, SettingsSection, catalog,
+    controls::{mobile_category_row, setting_field, setting_toggle, theme_cards},
+    network_restart_hint, shortcuts,
+};
 use paxri_ui::{
-    settings::{SettingsGroup, SettingsLayout, SettingsPage, SettingsSection, catalog, network_restart_hint},
-    theme::{self, Appearance, SPACE_2, SPACE_3},
+    components::{ButtonVariant, Icon, actions},
+    theme::{self, Appearance, CONTROL_RADIUS, SPACE_2, SPACE_3},
 };
 use std::path::{Path, PathBuf};
 
@@ -18,7 +21,7 @@ impl Mobile {
         div()
             .flex_1()
             .min_w_0()
-            .max_w(paxri_ui::settings::MAX_WIDTH)
+            .max_w(paxri_pages::settings::MAX_WIDTH)
             .flex()
             .flex_col()
             .gap_2()
@@ -213,7 +216,8 @@ impl Mobile {
         let bg_enabled = self.gateway_policy.background_service;
         group.setting(
             catalog::BACKGROUND_SERVICE,
-            ui.setting_toggle(
+            setting_toggle(
+                ui,
                 "gateway-background-service",
                 bg_enabled,
                 true,
@@ -226,7 +230,8 @@ impl Mobile {
         let keep_alive = self.gateway_policy.screen_off_keep_alive;
         group.setting(
             catalog::SCREEN_OFF_KEEP_ALIVE,
-            ui.setting_toggle(
+            setting_toggle(
+                ui,
                 "gateway-screen-off-keep-alive",
                 keep_alive,
                 bg_enabled,
@@ -328,7 +333,7 @@ impl Mobile {
                     .flex_col()
                     .gap(SPACE_2)
                     .p(SPACE_3)
-                    .rounded(SPACE_2)
+                    .rounded(CONTROL_RADIUS)
                     .bg(rgb(ui.colors.card))
                     .children(lines.into_iter().map(|line| ui.muted(line)))
                     .into_any_element(),
@@ -383,7 +388,7 @@ impl Mobile {
                         SharedString::from(catalog::SHORTCUTS.title),
                     ),
                     Self::settings_column().child(
-                        paxri_ui::settings::shortcuts::group(ui, cx, change).render_rows(ui),
+                        shortcuts::group(ui, cx, change).render_rows(ui),
                     ),
                     active,
                 )
@@ -391,7 +396,7 @@ impl Mobile {
         }
         let mut groups = Vec::new();
         if selected == Some(catalog::DEVICE) {
-            groups.push(SettingsGroup::device(paxri_ui::settings::controls::setting_field(
+            groups.push(SettingsGroup::device(setting_field(
                 self.name_input.clone(),
             )));
         } else if selected == Some(catalog::GATEWAY) {
@@ -425,7 +430,7 @@ impl Mobile {
                 (catalog::TURN_ENABLED, self.saved_native.turn.enabled, NativeChange::TurnEnabled),
             ] {
                 let view = cx.entity().downgrade();
-                network.setting(spec, ui.setting_toggle(spec.key, value, true, move |on, _, cx| {
+                network.setting(spec, setting_toggle(ui, spec.key, value, true, move |on, _, cx| {
                     let _ = view.update(cx, |v, cx| v.change_native(change(*on), cx));
                 }));
             }
@@ -438,39 +443,35 @@ impl Mobile {
             let change = move |change, _: &mut Window, cx: &mut App| {
                 let _ = view.update(cx, |view, cx| view.change_gui(change, cx));
             };
-            groups.push(paxri_ui::settings::shortcuts::features_group(ui, cx, change));
+            groups.push(shortcuts::features_group(ui, cx, change));
         }
         let mut body = Self::settings_column().gap_3();
         if selected.is_none() {
             let categories = [catalog::DEVICE, catalog::GATEWAY, catalog::NETWORK,
                 catalog::INTERFACE, catalog::TERMINAL_CONTROLS]
                 .into_iter()
-                .enumerate()
-                .map(|(index, section)| {
+                .map(|section| {
                     mobile_category_row(
                         ui,
                         section,
-                        index > 0,
                         cx.listener(move |this, _, _, cx| {
                             this.navigate(Page::SettingsCategory(section), cx);
                             cx.notify();
                         }),
                     )
                 });
-            body = body.child(ui.grouped_card().children(categories));
+            body = body.child(ui.card_list(categories));
         } else if let Some(section) = selected {
             let settings = SettingsPage { section, groups }.render(ui, SettingsLayout::Mobile);
             if section == catalog::TERMINAL_CONTROLS {
                 let keys = mobile_category_row(
                     ui,
                     keybar::SECTION,
-                    false,
                     cx.listener(|v, _, _, cx| v.open_keybar(cx)),
                 );
                 let shortcuts = mobile_category_row(
                     ui,
                     catalog::SHORTCUTS,
-                    true,
                     cx.listener(|v, _, _, cx| {
                         v.navigate(Page::SettingsCategory(catalog::SHORTCUTS), cx);
                         cx.notify();
@@ -478,7 +479,7 @@ impl Mobile {
                 );
                 body = body
                     .child(settings)
-                    .child(ui.grouped_card().child(keys).child(shortcuts));
+                    .child(ui.card_list([keys, shortcuts]));
             } else {
                 body = body.child(settings);
             }

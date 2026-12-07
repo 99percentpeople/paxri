@@ -2,13 +2,13 @@ use super::{
     NetworkOverview, NodeFilter, NodeUsageFilter, directory_state, matches_query,
     page::NodeFilters, routes,
 };
-use crate::{
-    components::{Button, Icon, ListState, Ui},
-    connections::{
-        latency_label,
-        route::{Route, copy_address},
-    },
-    theme::{CONTROL_RADIUS, PANEL_RADIUS, TextRole, TypographyExt},
+use crate::connections::{
+    latency_label,
+    route::{Route, copy_address},
+};
+use paxri_ui::{
+    components::{Button, Icon, ListState, Ui, card_row_corners},
+    theme::{BADGE_RADIUS, CONTROL_RADIUS, TextRole, TypographyExt},
 };
 use gpui::{prelude::*, *};
 use paxri_core::connection::{EgressRoute, PathKind, unix_time_ms};
@@ -205,7 +205,7 @@ fn node_entry(
             .flex()
             .items_center()
             .gap(px(5.))
-            .rounded(px(5.))
+            .rounded(BADGE_RADIUS)
             .bg(rgb(ui.colors.accent.background))
             .px(px(6.))
             .py(px(1.))
@@ -443,20 +443,10 @@ struct InventoryEntry {
 
 impl RenderOnce for InventoryEntry {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let colors = Ui::new(window, cx).colors;
+        let ui = Ui::new(window, cx);
+        let colors = ui.colors;
         let pad_x = px(if self.compact { 12. } else { 14. });
-        let card = div()
-            .id(self.id.clone())
-            .w_full()
-            .min_w_0()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .rounded(PANEL_RADIUS)
-            .border_1()
-            .border_color(rgb(colors.border))
-            .bg(rgb(colors.card))
-            .overflow_hidden();
+        let card = ui.grouped_card().id(self.id.clone());
         let header = div()
             .w_full()
             .min_w_0()
@@ -471,7 +461,7 @@ impl RenderOnce for InventoryEntry {
         }
         let expanded = window.use_keyed_state(self.id, cx, |_, _| false);
         let open = *expanded.read(cx);
-        let toggle = header
+        let toggle = card_row_corners(header, true, !open)
             .id("toggle-node")
             .role(Role::Button)
             .aria_expanded(open)
@@ -500,7 +490,7 @@ impl RenderOnce for InventoryEntry {
                 })
             });
         card.child(toggle).when(open, |card| {
-            card.child(
+            card.child(ui.separator()).child(
                 div()
                     .w_full()
                     .min_w_0()
@@ -509,8 +499,6 @@ impl RenderOnce for InventoryEntry {
                     .gap_3()
                     .px(pad_x)
                     .py(px(12.))
-                    .border_t_1()
-                    .border_color(rgb(colors.border))
                     .children(self.details),
             )
         })

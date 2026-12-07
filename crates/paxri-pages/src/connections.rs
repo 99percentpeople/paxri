@@ -1,13 +1,13 @@
 //! Route summaries and recent traffic and latency samples for device details.
 pub(crate) mod route;
-use crate::components::{ButtonVariant, Ui, single_line, tooltip};
-use crate::theme::{CONTROL_RADIUS, PANEL_RADIUS, TextRole, TypographyExt};
 use gpui::{prelude::*, *};
 use lyon_path::LineJoin;
 use paxri_core::{
     connection::{ConnectionTraffic, PathKind, PeerConnection, format_bytes},
     network_log::ConnectionKey,
 };
+use paxri_ui::components::{ButtonVariant, Ui, single_line, tooltip};
+use paxri_ui::theme::{CONTROL_RADIUS, PANEL_RADIUS, TextRole, TypographyExt};
 use std::{
     collections::{HashMap, VecDeque},
     rc::Rc,

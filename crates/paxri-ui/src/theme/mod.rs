@@ -22,8 +22,19 @@ pub const BUTTON_HEIGHT: Pixels = px(if cfg!(target_os = "android") {
 } else {
     32.
 });
-pub const CONTROL_RADIUS: Pixels = px(8.);
-pub const PANEL_RADIUS: Pixels = px(12.);
+
+/// Base corner radius token in logical pixels; all UI radii derive from this scale.
+pub const RADIUS: f32 = 8.;
+pub const RADIUS_SM: Pixels = px(RADIUS * 0.5);
+pub const RADIUS_MD: Pixels = px(RADIUS);
+pub const RADIUS_LG: Pixels = px(RADIUS * 1.5);
+pub const RADIUS_XL: Pixels = px(RADIUS * 2.);
+
+pub const BADGE_RADIUS: Pixels = RADIUS_SM;
+pub const CONTROL_RADIUS: Pixels = RADIUS_MD;
+pub const PANEL_RADIUS: Pixels = RADIUS_LG;
+/// Inner corner radius for flush rows inside a `1px`-bordered `PANEL_RADIUS` card.
+pub const CARD_INNER_RADIUS: Pixels = px(RADIUS * 1.5 - 1.);
 
 #[derive(Default)]
 pub struct Preferences(GuiSettings);
@@ -119,5 +130,16 @@ mod tests {
             assert!(ptr::eq(resolve(Appearance::Dark, system), &palette::DARK));
             assert!(ptr::eq(resolve(Appearance::Light, system), &palette::LIGHT));
         }
+    }
+
+    #[test]
+    fn radius_scale_and_card_inner_radius_derive_from_base_token() {
+        assert!(RADIUS_SM < RADIUS_MD);
+        assert!(RADIUS_MD < RADIUS_LG);
+        assert!(RADIUS_LG < RADIUS_XL);
+        assert_eq!(BADGE_RADIUS, RADIUS_SM);
+        assert_eq!(CONTROL_RADIUS, RADIUS_MD);
+        assert_eq!(PANEL_RADIUS, RADIUS_LG);
+        assert_eq!(CARD_INNER_RADIUS, PANEL_RADIUS - px(1.));
     }
 }

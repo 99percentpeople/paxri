@@ -3,7 +3,7 @@ use paxri_ui::terminal::cursor;
 use paxri_ui::terminal::display;
 use paxri_ui::terminal::emulator;
 use paxri_ui::terminal::keys;
-use paxri_ui::terminal::lifecycle::{
+use paxri_pages::sessions::lifecycle::{
     LifecycleEffect, LifecycleEvent, PeerConnectionState, PeerLifecycle, SessionAction,
     SessionState, StreamEnd,
 };
@@ -11,7 +11,7 @@ use paxri_ui::terminal::links::TerminalLink;
 mod mouse;
 mod session;
 mod touch;
-pub(crate) use paxri_ui::terminal::title::TabTitle;
+pub(crate) use paxri_pages::sessions::title::TabTitle;
 
 use crate::components::{ScrollMetrics, ScrollSource, Scrollbar, Ui};
 use crate::theme::{CONTROL_RADIUS, SPACE_2, TextRole, TypographyExt, Zoom};

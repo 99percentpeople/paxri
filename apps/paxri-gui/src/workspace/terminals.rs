@@ -1,10 +1,10 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use terminal::Terminal;
-use paxri_ui::{
-    components::directory::{SessionEntries, SessionListRequest, named_session_entries},
-    terminal::lifecycle::{PeerConnectionState, SessionAction},
-    terminal::title::next_session_number,
+use paxri_pages::{
+    directory::{SessionEntries, SessionListRequest, named_session_entries},
+    sessions::lifecycle::{PeerConnectionState, SessionAction},
+    sessions::title::next_session_number,
 };
 
 #[derive(Default)]

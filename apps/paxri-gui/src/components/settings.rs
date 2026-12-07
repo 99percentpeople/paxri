@@ -3,7 +3,7 @@ use super::{Input, input::EditingFinished};
 use gpui::{prelude::*, *};
 use std::collections::VecDeque;
 
-pub(crate) use paxri_ui::settings::controls::setting_field;
+pub(crate) use paxri_pages::settings::controls::setting_field;
 
 /// An editable preference that commits on Enter or blur and reconciles gateway replies.
 pub(crate) struct TextSetting {

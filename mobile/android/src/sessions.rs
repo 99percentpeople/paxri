@@ -1,12 +1,13 @@
 use super::*;
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use paxri_ui::components::directory::{
-    DeviceOption, DeviceSessions, SessionRow, named_session_entries,
+use paxri_pages::{
+    devices,
+    directory::{DeviceOption, DeviceSessions, SessionRow, named_session_entries},
+    sessions::title::next_session_number,
 };
 use paxri_ui::components::{DropdownContent, Icon};
-use paxri_ui::terminal::title::next_session_number;
 
-pub(super) use paxri_ui::terminal::lifecycle::{
+pub(super) use paxri_pages::sessions::lifecycle::{
     LifecycleEffect, LifecycleEvent, PeerConnectionState, PeerLifecycle, SessionAction,
     SessionState, SessionStatus, StreamEnd,
 };
@@ -556,7 +557,7 @@ impl Mobile {
         };
         let view = cx.weak_entity();
         match action {
-            SessionAction::End => menu.end_session(move |_, cx| {
+            SessionAction::End => devices::end_session_item(menu, move |_, cx| {
                 let _ = view.update(cx, |v, cx| v.end_listed_session(&peer, key, cx));
             }),
             SessionAction::Cancel => menu.item(
@@ -710,7 +711,7 @@ impl Mobile {
         let warning = directory.warning();
         let launcher = (!directory.targets.is_empty()).then(|| views::FloatingAction::Sessions(directory.targets));
         let mut rows = Vec::new();
-        for (index, SessionRow { peer, name, key, title, state, local }) in directory.rows.into_iter().enumerate() {
+        for SessionRow { peer, name, key, title, state, local } in directory.rows {
             let id = SharedString::from(format!(
                 "session-actions-{peer}-{}-{}",
                 key.number, key.nonce
@@ -719,13 +720,13 @@ impl Mobile {
             let content = self.session_menu(peer, key, title.clone(), action, local, cx);
             let actions = ui.actions_menu(id, format!("Actions for {title}").into(), content);
             let target = peer.to_owned();
-            rows.push(ui.session_row(
+            rows.push(devices::session_row(
+                ui,
                 peer,
                 name,
                 key,
                 title,
                 state,
-                index > 0,
                 Some(actions),
                 cx.listener(move |v, _, w, cx| {
                     if let Some(id) = local {
@@ -771,7 +772,7 @@ impl Mobile {
                     .pt_1()
                     .pb_4()
                     .when(has_action, |body| body.pb(paxri_ui::components::FLOATING_ACTION_CLEARANCE))
-                    .child(ui.grouped_card().children(rows));
+                    .child(ui.card_list(rows));
                 page.child(paxri_ui::components::ScrollArea::new("session-list", list_body))
             });
         (page.into_any_element(), launcher, subtitle)

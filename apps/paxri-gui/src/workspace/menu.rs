@@ -4,7 +4,10 @@ use crate::{
     theme::{TextRole, TypographyExt},
 };
 use paxri_control::DevicePlatform;
-use paxri_ui::terminal::lifecycle::SessionStatus;
+use paxri_pages::{
+    devices,
+    sessions::lifecycle::{SessionAction, SessionStatus},
+};
 use paxri_ui::components::{
     Dropdown, DropdownContent, DropdownState, DropdownTrigger,
 };
@@ -203,13 +206,11 @@ impl Workspace {
                 },
                 |row, action| {
                     let button = match action {
-                        paxri_ui::terminal::lifecycle::SessionAction::End => {
-                            ui.end_session_button()
-                        }
-                        paxri_ui::terminal::lifecycle::SessionAction::Cancel => {
+                        SessionAction::End => devices::end_session_button(ui),
+                        SessionAction::Cancel => {
                             ui.icon_button(Ghost, "cancel-session", Icon::Close, "Cancel session")
                         }
-                        paxri_ui::terminal::lifecycle::SessionAction::Close => {
+                        SessionAction::Close => {
                             ui.icon_button(Ghost, "close-session", Icon::Close, "Close session")
                         }
                     };

@@ -1,10 +1,11 @@
-use super::{
-    directory::{DeviceOption, ListFilters, contains_terms},
-    *,
-};
-use crate::theme::BUTTON_HEIGHT;
+use crate::directory::{DeviceOption, ListFilters, contains_terms};
+use gpui::{prelude::*, *};
 use paxri_config::DevicePlatform;
 use paxri_control::{Direction, ForwardProtocol, ForwardStatus};
+use paxri_ui::components::{
+    DropdownContent, FilterToolbar, Icon, Select, Ui, list_title, single_line, tooltip,
+};
+use paxri_ui::theme::{BADGE_RADIUS, BUTTON_HEIGHT, SPACE_2, SPACE_3, TextRole, TypographyExt};
 use std::net::SocketAddr;
 
 pub const NARROW_WIDTH: Pixels = px(700.);
@@ -314,7 +315,7 @@ fn state_indicator(ui: Ui, key: &str, state: ForwardRowState, error: Option<&str
         .flex()
         .items_center()
         .gap(px(5.))
-        .rounded(px(5.))
+        .rounded(BADGE_RADIUS)
         .bg(rgb(ui.colors.accent.background))
         .px(px(6.))
         .py(px(1.))
@@ -328,57 +329,54 @@ fn state_indicator(ui: Ui, key: &str, state: ForwardRowState, error: Option<&str
         )
 }
 
-impl Ui {
-    pub fn forwarding_table(self, narrow: bool, rows: Vec<Div>) -> Div {
-        self.grouped_card()
-            .when(!narrow, |card| card.child(self.forwarding_header()))
-            .children(rows)
+pub fn table(ui: Ui, narrow: bool, rows: Vec<Div>) -> Div {
+    if narrow {
+        ui.card_list(rows)
+    } else {
+        ui.card_list(std::iter::once(forwarding_header(ui)).chain(rows))
     }
+}
 
-    fn forwarding_header(self) -> Div {
-        let label = |text: &'static str| {
-            div()
-                .text_role(TextRole::Badge)
-                .text_color(rgb(self.colors.muted_foreground))
-                .child(text)
-        };
-        let header = columns()
-            .child(col_rule().child(label("Rule")))
-            .child(col_direction().child(label("Direction")))
-            .child(col_protocol().child(label("Protocol")))
-            .child(col_device().child(label("Device")))
-            .child(col_route().child(label("Route")))
-            .child(col_state().child(label("State")));
+fn forwarding_header(ui: Ui) -> Div {
+    let label = |text: &'static str| {
         div()
-            .w_full()
-            .min_w_0()
-            .px(px(14.))
-            .py(px(8.))
-            .bg(rgb(self.colors.accent.background))
-            .border_b_1()
-            .border_color(rgb(self.colors.border))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(SPACE_2)
-            .child(div().min_w_0().flex_1().child(header))
-            .child(div().w(BUTTON_HEIGHT).flex_none())
-    }
+            .text_role(TextRole::Badge)
+            .text_color(rgb(ui.colors.muted_foreground))
+            .child(text)
+    };
+    let header = columns()
+        .child(col_rule().child(label("Rule")))
+        .child(col_direction().child(label("Direction")))
+        .child(col_protocol().child(label("Protocol")))
+        .child(col_device().child(label("Device")))
+        .child(col_route().child(label("Route")))
+        .child(col_state().child(label("State")));
+    div()
+        .w_full()
+        .min_w_0()
+        .px(px(14.))
+        .py(px(8.))
+        .bg(rgb(ui.colors.accent.background))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .child(div().min_w_0().flex_1().child(header))
+        .child(div().w(BUTTON_HEIGHT).flex_none())
+}
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn forwarding_row(
-        self,
-        key: String,
-        name: &str,
-        f: &ForwardStatus,
-        display_name: &str,
-        platform: DevicePlatform,
-        narrow: bool,
-        divided: bool,
-        mono: &Font,
-        actions: impl IntoElement,
-    ) -> Div {
-        let ui = self;
+#[allow(clippy::too_many_arguments)]
+pub fn row(
+    ui: Ui,
+    key: String,
+    name: &str,
+    f: &ForwardStatus,
+    display_name: &str,
+    platform: DevicePlatform,
+    narrow: bool,
+    mono: &Font,
+    actions: impl IntoElement,
+) -> Div {
         let state = ForwardRowState::of(f);
         let paused = state == ForwardRowState::Paused;
         let error = (state == ForwardRowState::Error)
@@ -399,7 +397,7 @@ impl Ui {
                 .tooltip(tooltip(tip.into()))
                 .child(value)
         };
-        let title = super::list_item::list_title(name.to_owned())
+        let title = list_title(name.to_owned())
             .when(paused, |d| d.text_color(rgb(ui.colors.muted_foreground)))
             .id((ElementId::from("rule"), SharedString::from(key.clone())))
             .tooltip(tooltip(name.to_owned().into()));
@@ -503,9 +501,6 @@ impl Ui {
             .gap(if narrow { px(10.) } else { SPACE_2 })
             .px(px(if narrow { 12. } else { 14. }))
             .py(px(if narrow { 11. } else { 10. }))
-            .when(divided, |row| {
-                row.border_t_1().border_color(rgb(ui.colors.border))
-            })
             .hover(|s| s.bg(rgb(ui.colors.accent.background)))
             .when(narrow, |row| {
                 row.child(
@@ -513,9 +508,8 @@ impl Ui {
                         .when(paused, |icon| icon.opacity(0.55)),
                 )
             })
-            .child(content)
-            .child(div().flex_none().child(actions))
-    }
+        .child(content)
+        .child(div().flex_none().child(actions))
 }
 
 #[derive(IntoElement)]

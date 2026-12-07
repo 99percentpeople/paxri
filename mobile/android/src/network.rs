@@ -1,5 +1,5 @@
 use super::*;
-use paxri_ui::network::{NetworkAction, NetworkOverview, NetworkPeer};
+use paxri_pages::network::{NetworkAction, NetworkOverview, NetworkPeer};
 
 impl Mobile {
     pub(super) fn editing_hidden_network_search(&self) -> bool {

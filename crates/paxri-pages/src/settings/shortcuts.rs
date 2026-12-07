@@ -1,6 +1,6 @@
 //! Terminal shortcut and clipboard settings shared by both clients.
 use super::{SettingSpec, SettingsGroup, catalog};
-use crate::{
+use paxri_ui::{
     components::{ShortcutRecorder, Ui},
     theme,
 };

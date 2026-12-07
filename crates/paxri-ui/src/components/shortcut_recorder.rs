@@ -148,7 +148,7 @@ fn keycap(label: &str, ui: Ui) -> Div {
         .flex_none()
         .text_role(TextRole::Caption)
         .px_1()
-        .rounded_sm()
+        .rounded(crate::theme::RADIUS_SM)
         .border_1()
         .border_color(rgb(ui.colors.input_border))
         .bg(rgb(ui.colors.card))

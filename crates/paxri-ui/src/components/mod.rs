@@ -3,9 +3,7 @@ pub mod caret;
 mod controls;
 mod switch;
 pub use switch::Switch;
-pub mod directory;
 mod dropdown;
-pub use devices::DeviceCounts;
 mod filter_toolbar;
 pub use filter_toolbar::FilterToolbar;
 mod select;
@@ -27,17 +25,17 @@ mod scrollbar;
 pub use scrollbar::{ListScrollArea, ListScrollHandle, ScrollArea, ScrollMetrics, ScrollSource, Scrollbar};
 mod list_state;
 pub use list_state::ListState;
-pub mod forwarding;
 mod tooltip;
 mod toast;
 pub use toast::Toast;
 use crate::theme::{
-    self, CONTROL_RADIUS, Palette, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TextRole, TypographyExt,
+    self, CARD_INNER_RADIUS, CONTROL_RADIUS, PANEL_RADIUS, Palette, SPACE_1, SPACE_2, SPACE_3,
+    SPACE_4, TextRole, TypographyExt,
 };
 pub use button::{Button, ButtonVariant, FLOATING_ACTION_CLEARANCE, floating_corner};
 use gpui::{prelude::*, *};
 pub use icons::Icon;
-pub use list_item::ListItem;
+pub use list_item::{ListItem, list_title};
 pub use tooltip::{
     TOOLTIP_CURSOR_OFFSET, TOOLTIP_ELEMENT_OFFSET, TooltipAnchor, TooltipOptions, TooltipPlacement,
     tooltip, tooltip_at, tooltip_with,
@@ -183,6 +181,93 @@ impl Ui {
             .child(div().size(px(7.)).rounded_full().bg(rgb(dot)))
             .child(label)
     }
+
+    pub fn page_heading(
+        self,
+        icon: Icon,
+        title: impl Into<SharedString>,
+        subtitle: impl Into<SharedString>,
+    ) -> Div {
+        let title = single_line(div())
+            .text_role(TextRole::PageTitle)
+            .child(title.into());
+        let detail = single_line(self.muted(subtitle.into())).w_full();
+        div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(SPACE_3)
+            .child(self.icon_tile(icon, 48., 25.))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(title)
+                    .child(detail),
+            )
+    }
+
+    pub fn section_heading(self, label: &'static str, count: usize) -> Div {
+        div()
+            .w_full()
+            .min_w_0()
+            .px_1()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(self.caption(label).font_weight(FontWeight::SEMIBOLD))
+            .child(
+                div()
+                    .rounded_full()
+                    .bg(rgb(self.colors.accent.background))
+                    .text_color(rgb(self.colors.muted_foreground))
+                    .px(px(7.))
+                    .py(px(1.))
+                    .text_role(TextRole::Badge)
+                    .child(count.to_string()),
+            )
+    }
+
+    pub fn grouped_card(self) -> Div {
+        div()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .rounded(PANEL_RADIUS)
+            .border_1()
+            .border_color(rgb(self.colors.border))
+            .bg(rgb(self.colors.card))
+            .overflow_hidden()
+    }
+
+    /// Wrap flush rows in a rounded card with matching inner corner radii and dividers.
+    pub fn card_list<E: Styled + IntoElement>(self, rows: impl IntoIterator<Item = E>) -> Div {
+        let rows: Vec<E> = rows.into_iter().collect();
+        let last = rows.len().saturating_sub(1);
+        let mut card = self.grouped_card();
+        for (index, row) in rows.into_iter().enumerate() {
+            if index > 0 {
+                card = card.child(self.separator());
+            }
+            card = card.child(card_row_corners(row, index == 0, index == last));
+        }
+        card
+    }
+}
+
+/// Round flush row corners to stay inside a `1px`-bordered `PANEL_RADIUS` card.
+pub fn card_row_corners<E: Styled>(mut row: E, top: bool, bottom: bool) -> E {
+    if top {
+        row = row.rounded_t(CARD_INNER_RADIUS);
+    }
+    if bottom {
+        row = row.rounded_b(CARD_INNER_RADIUS);
+    }
+    row
 }
 
 pub fn heading(text: impl Into<SharedString>) -> Div {
@@ -223,5 +308,3 @@ pub fn byte_at_utf16(text: &str, offset: usize) -> usize {
     }
     text.len()
 }
-
-mod devices;

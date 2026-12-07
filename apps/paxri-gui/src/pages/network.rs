@@ -1,7 +1,7 @@
 use crate::{Dashboard, components::{Ui, dock::DockPanel}};
 use gpui::*;
 use paxri_control::Command;
-use paxri_ui::network::{NetworkAction, NetworkOverview, NetworkPeer};
+use paxri_pages::network::{NetworkAction, NetworkOverview, NetworkPeer, go_to_latest_button};
 
 impl Dashboard {
     pub(super) fn network_log_notice(&self, status: Option<&paxri_control::Status>) -> Option<&'static str> {
@@ -70,7 +70,7 @@ impl Dashboard {
             },
         );
         DockPanel::fill(content).with_action(self.network_page.show_latest_action(progress).then(|| {
-            ui.go_to_latest_button().on_click(cx.listener(|v, _, _, cx| {
+            go_to_latest_button(ui).on_click(cx.listener(|v, _, _, cx| {
                 v.network_page.apply(NetworkAction::Latest);
                 cx.notify();
             })).into_any_element()

@@ -10,7 +10,7 @@ pub use input::Input;
 #[expect(dead_code, reason = "Reusable multiline control for form pages")]
 pub type Textarea = input::TextInput<true>;
 pub use paxri_ui::components::{ScrollMetrics, ScrollSource, Scrollbar};
-pub(crate) use paxri_ui::settings::{SettingsGroup, SettingsSection, SettingsTable};
+pub(crate) use paxri_pages::settings::{SettingsGroup, SettingsSection, SettingsTable};
 pub(crate) use settings::{TextSetting, setting_field};
 pub(crate) use paxri_ui::components::Toast;
 

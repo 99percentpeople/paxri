@@ -277,7 +277,7 @@ impl<const MULTILINE: bool> TextInput<MULTILINE> {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .rounded(px(3.))
+            .rounded(crate::theme::RADIUS_SM)
             .hover(|button| button.bg(rgb(ui.colors.secondary.background)))
             .active(|button| button.bg(rgb(ui.colors.border)))
             .on_mouse_down(MouseButton::Left, |_, window, cx| {

@@ -9,9 +9,9 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use paxri_control::{Command, DevicePlatform, Status};
-use paxri_ui::{
-    components::DeviceCounts,
+use paxri_pages::{
     connections::{DeviceConnectionView, reconnect_toast},
+    devices::{self, DeviceCounts},
 };
 
 impl Dashboard {
@@ -37,7 +37,7 @@ impl Dashboard {
 
     pub(super) fn new_session(&self, peer: &str, ui: Ui) -> Button {
         let peer = SharedString::from(peer.to_owned());
-        ui.new_session_button()
+        devices::new_session_button(ui)
             .on_click(move |_, w, cx| {
                 if let Some(workspace) = w.root::<Workspace>().flatten() {
                     workspace.update(cx, |v, cx| v.new_terminal(peer.clone(), w, cx));
@@ -176,7 +176,8 @@ impl Dashboard {
         let unpair_view = cx.weak_entity();
         let selected = peer.to_owned();
         let expected = id.clone();
-        let menu = ui.device_actions(
+        let menu = devices::device_actions(
+            ui,
             SharedString::from(format!("device-actions-{id}")),
             name,
             move |w, cx| {
@@ -188,7 +189,8 @@ impl Dashboard {
                 let _ = unpair_view.update(cx, |v, cx| v.confirm_unpair(&selected, &expected, w, cx));
             },
         );
-        let header = ui.device_heading(
+        let header = devices::device_heading(
+            ui,
             None,
             name.to_owned().into(),
             status.peer_platform(peer),
@@ -237,7 +239,8 @@ impl Dashboard {
         overview()
             .py_2()
             .child(header)
-            .child(ui.device_detail_sections(
+            .child(devices::device_detail_sections(
+                ui,
                 connection,
                 counts,
                 show_forwards,

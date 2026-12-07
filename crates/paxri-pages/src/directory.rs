@@ -1,7 +1,12 @@
 //! Search and scope controls shared by the desktop and Android directories.
-use super::{input::Input, *};
-use crate::terminal::lifecycle::{SessionState, SessionStatus};
+use crate::devices;
+use crate::sessions::lifecycle::{SessionState, SessionStatus};
+use gpui::{prelude::*, *};
 use paxri_config::DevicePlatform;
+use paxri_ui::components::{
+    Button, Dropdown, DropdownContent, DropdownState, DropdownTrigger, FilterToolbar, Icon, Select,
+    Ui, input::Input,
+};
 use std::collections::BTreeMap;
 
 mod sessions;
@@ -35,7 +40,7 @@ fn session_entries<'a, K: Ord, V>(
 pub fn named_session_entries<'a, V>(
     name: SharedString,
     scope: &str,
-    titles: &crate::terminal::title::SessionTitles,
+    titles: &crate::sessions::title::SessionTitles,
     hosted: impl IntoIterator<Item = (paxri_control::terminal::managed::Key, bool)>,
     local: impl IntoIterator<Item = (paxri_control::terminal::managed::Key, SharedString, &'a SessionState, V)>,
 ) -> SessionEntries<V> {
@@ -75,7 +80,7 @@ impl<T: Default + 'static> ListFilters<T> {
     }
 }
 
-pub(super) fn contains_terms(query: &str, fields: String) -> bool {
+pub fn contains_terms(query: &str, fields: String) -> bool {
     let text = fields.to_lowercase();
     query.split_whitespace().all(|term| text.contains(term))
 }
@@ -195,18 +200,16 @@ impl SessionFilters {
     }
 }
 
-impl Ui {
-    pub fn session_launcher(
-        self,
-        options: Vec<DeviceOption>,
-        open: impl Fn(&String, &mut Window, &mut App) + 'static,
-    ) -> Option<AnyElement> {
-        (!options.is_empty()).then(|| {
-            SessionLauncher::new(self.new_session_button(), options, open)
-                .above_end()
-                .into_any_element()
-        })
-    }
+pub fn session_launcher(
+    ui: Ui,
+    options: Vec<DeviceOption>,
+    open: impl Fn(&String, &mut Window, &mut App) + 'static,
+) -> Option<AnyElement> {
+    (!options.is_empty()).then(|| {
+        SessionLauncher::new(devices::new_session_button(ui), options, open)
+            .above_end()
+            .into_any_element()
+    })
 }
 
 type OpenSession = std::rc::Rc<dyn Fn(&String, &mut Window, &mut App)>;
@@ -298,7 +301,7 @@ mod tests {
 
     #[test]
     fn gateway_listing_cannot_turn_a_reconnecting_view_open() {
-        use crate::terminal::lifecycle::{LifecycleEffect, LifecycleEvent, PeerConnectionState, PeerLifecycle};
+        use crate::sessions::lifecycle::{LifecycleEffect, LifecycleEvent, PeerConnectionState, PeerLifecycle};
         let status = |peer: &PeerLifecycle| {
             let rows = session_entries("pi".into(), [(1, false)], [(1, "shell".into(), peer.session_state(1).unwrap(), 42)]);
             assert_eq!(rows[&1].2, Some(42));

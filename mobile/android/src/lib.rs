@@ -25,17 +25,17 @@ use paxri_config::keybar::KeybarSettings;
 use paxri_config::shortcuts::{TerminalAction, TerminalControls};
 use paxri_terminal::managed::{Key as SessionKey, Request as TerminalRequest};
 use paxri_terminal::{Frame, Size as PtySize};
+use paxri_pages::{
+    directory::{DeviceFilters, SessionFilters, SessionListRequest},
+    forwarding::ForwardFilters,
+    sessions::title::TabTitle,
+};
 use paxri_ui::{
-    components::{
-        ActiveDropdown, DropdownState, Toast, Ui,
-        directory::{DeviceFilters, SessionFilters, SessionListRequest},
-        forwarding::ForwardFilters,
-    },
+    components::{ActiveDropdown, DropdownState, Toast, Ui},
     terminal::{
         cursor::Preedit,
         emulator::{Emulator, GridSize},
         keys,
-        title::TabTitle,
     },
     theme::{
         self,
@@ -127,7 +127,7 @@ enum Page {
         owner: Option<String>,
         scope: Option<String>,
     },
-    SettingsCategory(paxri_ui::settings::SettingsSection),
+    SettingsCategory(paxri_pages::settings::SettingsSection),
     Peer(String),
     Terminal(u64),
 }
@@ -175,7 +175,7 @@ struct Mobile {
     forwards: forwards::ForwardList,
     rule_form: forwards::RuleForm,
     sessions: BTreeMap<u64, Session>,
-    session_names: paxri_ui::terminal::title::SessionTitles,
+    session_names: paxri_pages::sessions::title::SessionTitles,
     ending_hosted: BTreeSet<(String, SessionKey)>,
     reconnecting: BTreeSet<String>,
     last_session_number: BTreeMap<String, usize>,
@@ -192,15 +192,15 @@ struct Mobile {
     keybar_motion: ControlMotion<u64>,
     floating_motion: ControlMotion<views::FloatingAction>,
     drawer: Drawer,
-    network_search: paxri_ui::network::NetworkSearch,
+    network_search: paxri_pages::network::NetworkSearch,
     network_drag: Option<navigation::NetworkDrag>,
     network_return_peer: Option<String>,
-    connection_history: paxri_ui::connections::ConnectionHistory,
-    network_page: paxri_ui::network::NetworkPage,
+    connection_history: paxri_pages::connections::ConnectionHistory,
+    network_page: paxri_pages::network::NetworkPage,
     modal: Option<Modal>,
     modal_motion: paxri_ui::components::OverlayMotion,
     name_input: Entity<paxri_ui::components::input::Input>,
-    node_editors: paxri_ui::settings::relays::NodeEditors,
+    node_editors: paxri_pages::settings::relays::NodeEditors,
     saved_native: paxri_config::Native,
     gateway_status: GatewayStatus,
     gateway_policy: GatewayPolicy,
@@ -209,7 +209,7 @@ struct Mobile {
     battery_unrestricted: bool,
     keybar: Arc<KeybarSettings>,
     key_editor: Option<keybar::Editor>,
-    terminal_settings: paxri_ui::settings::terminal::TerminalSettings,
+    terminal_settings: paxri_pages::settings::terminal::TerminalSettings,
     drawer_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     bottom_inset: f32,
@@ -391,8 +391,8 @@ impl Mobile {
     fn back_target(&self) -> Option<Page> {
         let target = match self.page {
             Page::Devices => return None,
-            Page::SettingsCategory(keybar::SECTION | paxri_ui::settings::catalog::SHORTCUTS) => {
-                Page::SettingsCategory(paxri_ui::settings::catalog::TERMINAL_CONTROLS)
+            Page::SettingsCategory(keybar::SECTION | paxri_pages::settings::catalog::SHORTCUTS) => {
+                Page::SettingsCategory(paxri_pages::settings::catalog::TERMINAL_CONTROLS)
             }
             Page::SettingsCategory(_) => Page::Settings,
             Page::ForwardEdit { ref scope, .. } => Page::Forwards(scope.clone()),
@@ -1221,7 +1221,7 @@ impl Mobile {
                         self.presence.paths.insert(id.clone(), paths.clone());
                         self.presence.states.insert(id.clone(), conn_state);
                         Toast::show(
-                            paxri_ui::connections::reconnect_toast(label, &paths),
+                            paxri_pages::connections::reconnect_toast(label, &paths),
                             self.window,
                             cx,
                         );
@@ -1274,7 +1274,7 @@ impl Mobile {
                     || matches!(
                         self.page,
                         Page::SettingsCategory(section)
-                            if !matches!(section, paxri_ui::settings::catalog::GATEWAY | paxri_ui::settings::catalog::NETWORK)
+                            if !matches!(section, paxri_pages::settings::catalog::GATEWAY | paxri_pages::settings::catalog::NETWORK)
                     )
                 {
                     return;
@@ -1417,7 +1417,7 @@ fn android_main(android: AndroidApp) {
                 let font = cx
                     .global::<theme::fonts::MonospaceFonts>()
                     .resolve(&theme::current(cx).terminal);
-                let terminal_settings = paxri_ui::settings::terminal::TerminalSettings::new(
+                let terminal_settings = paxri_pages::settings::terminal::TerminalSettings::new(
                     |view: &mut Mobile, change, cx| {
                         view.change_gui(change, cx);
                     },
@@ -1426,7 +1426,7 @@ fn android_main(android: AndroidApp) {
                 let names = DEVICE_NAME.borrow().clone();
                 let name_input = paxri_ui::components::input::Input::setting(&names.system, cx);
                 name_input.update(cx, |input, cx| input.set_text(&names.custom, cx));
-                let node_editors = paxri_ui::settings::relays::NodeEditors::new(cx);
+                let node_editors = paxri_pages::settings::relays::NodeEditors::new(cx);
                 node_editors.sync(initial_native.directory_urls.as_deref(), initial_native.configured_relays(),
                     initial_native.turn.urls.as_deref(), None, None, cx);
                 for editor in node_editors.all() {
@@ -1439,7 +1439,7 @@ fn android_main(android: AndroidApp) {
                 let device_filters = DeviceFilters::new("Search devices…", cx);
                 let forward_filters = ForwardFilters::for_forwards(cx);
                 let session_filters = SessionFilters::new("Search sessions…", cx);
-                let network_search = paxri_ui::network::NetworkSearch::new(|v: &mut Mobile| &mut v.network_page, cx);
+                let network_search = paxri_pages::network::NetworkSearch::new(|v: &mut Mobile| &mut v.network_page, cx);
                 let mut inputs = vec![
                     (network_search.nodes.clone(), KeyboardType::Default),
                     (network_search.logs.clone(), KeyboardType::Default),
@@ -1478,7 +1478,7 @@ fn android_main(android: AndroidApp) {
                     data_dir: disk,
                     battery_unrestricted: load_battery_unrestricted(&android),
                     terminal_zoom,
-                    session_names: paxri_ui::terminal::title::SessionTitles::open(
+                    session_names: paxri_pages::sessions::title::SessionTitles::open(
                         android
                             .internal_data_path()
                             .map(|dir| dir.join("session-titles.json")),

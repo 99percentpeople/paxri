@@ -5,9 +5,9 @@ use crate::{
         ButtonVariant::Secondary, Icon, Select, SettingsGroup, SettingsSection, SettingsTable,
         Ui, actions, setting_field,
     },
-    theme::{self, Appearance, SPACE_2, SPACE_3},
+    theme::{self, Appearance, CONTROL_RADIUS, SPACE_2, SPACE_3},
 };
-use paxri_ui::settings::{controls::theme_cards, shortcuts};
+use paxri_pages::settings::{controls::{setting_choice, theme_cards}, shortcuts};
 use gpui::{prelude::*, *};
 use paxri_config::gui::TabPlacement;
 use paxri_client::gateway::Action;
@@ -105,7 +105,7 @@ impl Dashboard {
                     .text_right(),
             )
         } else {
-            ui.setting_choice(
+            setting_choice(
                 "gateway-startup",
                 self.startup,
                 Startup::ALL,
@@ -119,7 +119,7 @@ impl Dashboard {
         #[cfg(unix)]
         if self.status.as_ref().is_none_or(|s| s.configured_ipc_transport.is_some()) {
             use paxri_config::startup::IpcTransport;
-            group.setting(catalog::IPC_TRANSPORT, ui.setting_choice(
+            group.setting(catalog::IPC_TRANSPORT, setting_choice(
                 "gateway-ipc-transport", self.ipc_transport, IpcTransport::ALL, IpcTransport::label,
                 cx.listener(|view, choice: &IpcTransport, _, cx| {
                     view.send(Command::SetGateway { change: GatewayChange::IpcTransport(*choice) }, cx)
@@ -128,7 +128,7 @@ impl Dashboard {
         }
         group.setting(
             catalog::SESSION_KEEP_ALIVE,
-            ui.setting_choice(
+            setting_choice(
                 "gateway-session-keep-alive",
                 self.session_keep_alive,
                 SessionKeepAlive::ALL,
@@ -200,7 +200,7 @@ impl Dashboard {
                     .flex_col()
                     .gap(SPACE_2)
                     .p(SPACE_3)
-                    .rounded(SPACE_2)
+                    .rounded(CONTROL_RADIUS)
                     .bg(rgb(ui.colors.card))
                     .children(lines.into_iter().map(|line| ui.muted(line)))
                     .into_any_element(),

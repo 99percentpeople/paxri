@@ -1,15 +1,18 @@
 use super::*;
 use paxri_control::{Direction, PeerForward, forwarding::Rules};
+use paxri_pages::{
+    directory,
+    forwarding::{
+        self, NARROW_WIDTH, RuleAction, RuleMenu, device_select, direction_select,
+        direction_summary, endpoint_labels, parse_endpoints,
+    },
+    settings::{SettingsGroup, SettingsSection, SettingsTable},
+};
 use paxri_ui::components::{
     ButtonVariant::Ghost,
     FLOATING_ACTION_CLEARANCE, Icon, ListState, ScrollArea,
-    forwarding::{
-        NARROW_WIDTH, RuleAction, RuleMenu, device_select, direction_select, direction_summary,
-        endpoint_labels, parse_endpoints,
-    },
     input::Input,
 };
-use paxri_ui::settings::{SettingsGroup, SettingsSection, SettingsTable};
 
 #[derive(Default)]
 struct Entry {
@@ -162,7 +165,7 @@ impl Mobile {
             return Some("Loading…".into());
         }
         let filtered = filters.has_selections() || !query.is_empty();
-        Some(paxri_ui::components::directory::count_summary(
+        Some(directory::count_summary(
             shown, total, filtered, "rule", "rules",
         ))
     }
@@ -241,15 +244,14 @@ impl Mobile {
                                 }
                             });
                         });
-                    let divided = !rows.is_empty();
-                    rows.push(ui.forwarding_row(
+                    rows.push(forwarding::row(
+                        ui,
                         format!("{id}/{key}"),
                         &title,
                         rule,
                         name,
                         *platform,
                         narrow,
-                        divided,
                         &mono,
                         menu,
                     ));
@@ -318,7 +320,7 @@ impl Mobile {
         for error in failures {
             content = content.child(ui.muted(error).px_1());
         }
-        content = content.child(ui.forwarding_table(narrow, rows));
+        content = content.child(forwarding::table(ui, narrow, rows));
         page.child(ScrollArea::new("forward-list", content))
     }
 }
@@ -585,7 +587,7 @@ impl Mobile {
             .and_then(|id| self.peers.get(id))
             .map_or("the peer", |p| p.name.as_str());
         fields.field("Direction", direction);
-        fields.field("Protocol", paxri_ui::components::forwarding::protocol_select(form.protocol,
+        fields.field("Protocol", forwarding::protocol_select(form.protocol,
             cx.listener(|this, protocol: &paxri_control::ForwardProtocol, _, cx| {
                 this.rule_form.protocol = *protocol;
                 cx.notify();

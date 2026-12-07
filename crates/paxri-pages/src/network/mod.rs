@@ -2,7 +2,10 @@
 mod inventory;
 mod page;
 mod routes;
-pub use page::{NetworkAction, NetworkPage, NetworkSearch, NetworkTab, NodeFilter, NodeUsageFilter};
+pub use page::{
+    NetworkAction, NetworkPage, NetworkSearch, NetworkTab, NodeFilter, NodeUsageFilter,
+    go_to_latest_button,
+};
 use paxri_config::{
     Url,
     nodes::{DirectoryStatus, SourceStatus},

@@ -1,8 +1,5 @@
-//! GPUI controls and terminal rendering shared by the desktop and Android clients.
+//! Reusable GPUI components, theme tokens, and terminal rendering shared across clients.
 pub mod components;
-pub mod connections;
-pub mod settings;
-pub mod network;
 pub mod terminal;
 pub mod theme;
 

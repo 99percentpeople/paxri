@@ -1,5 +1,5 @@
 use super::*;
-use paxri_ui::network::{NetworkPage, NetworkTab};
+use paxri_pages::{devices, network::{NetworkPage, NetworkTab}};
 use paxri_ui::components::{ButtonVariant::Ghost, Icon, heading};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -472,7 +472,7 @@ impl Page {
             | Page::Settings => 0,
             Page::Peer(_) | Page::ForwardEdit { scope: None, .. } => 1,
             Page::SettingsCategory(
-                keybar::SECTION | paxri_ui::settings::catalog::SHORTCUTS,
+                keybar::SECTION | paxri_pages::settings::catalog::SHORTCUTS,
             ) => 2,
             Page::SettingsCategory(_) => 1,
             Page::Sessions(Some(_)) | Page::Forwards(Some(_)) => 2,
@@ -996,7 +996,8 @@ impl Mobile {
             ))
             .child(div().flex_1())
             .child(ui.separator())
-            .child(div().px_3().py_2().child(ui.local_device_footer(
+            .child(div().px_3().py_2().child(devices::local_device_footer(
+                ui,
                 DEVICE_NAME.borrow().effective().into(),
                 Some(match &self.gateway_status {
                     GatewayStatus::Running { .. } => "Gateway running",

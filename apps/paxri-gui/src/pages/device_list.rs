@@ -6,10 +6,8 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use paxri_control::{DevicePlatform, Status};
-use paxri_ui::{
-    components::{ListState, ListView},
-    connections::presence_detail,
-};
+use paxri_pages::{connections::presence_detail, devices};
+use paxri_ui::components::{ListState, ListView};
 
 impl Dashboard {
     pub(super) fn paired_devices(&self, ui: Ui, status: &Status, cx: &Context<Self>) -> Div {
@@ -39,8 +37,8 @@ impl Dashboard {
             let peer = SharedString::from(name.clone());
             let selected =
                 matches!(&self.devices_pane, Some(DevicesPane::Peer(p)) if p == name);
-            let row = ui
-                .sidebar_device_row(
+            let row = devices::sidebar_device_row(
+                    ui,
                     SharedString::from(format!("device-{name}")),
                     platform,
                     SharedString::from(display_name.to_owned()),

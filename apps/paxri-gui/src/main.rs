@@ -14,7 +14,7 @@ use paxri_config::{
 };
 use paxri_control::{Command, Endpoint, GuiChange, Status};
 type DesktopGateway = std::sync::Arc<tokio::sync::Mutex<gateway::DesktopGateway>>;
-use paxri_ui::components::directory::{DeviceFilters, SessionFilters};
+use paxri_pages::directory::{DeviceFilters, SessionFilters};
 mod chrome;
 mod components;
 mod instance;
@@ -72,9 +72,9 @@ enum GatewayOffline {
 
 struct Dashboard {
     gateway: DesktopGateway,
-    connection_history: paxri_ui::connections::ConnectionHistory,
-    network_page: paxri_ui::network::NetworkPage,
-    network_search: paxri_ui::network::NetworkSearch,
+    connection_history: paxri_pages::connections::ConnectionHistory,
+    network_page: paxri_pages::network::NetworkPage,
+    network_search: paxri_pages::network::NetworkSearch,
     network_log_online: bool,
     network_watch: Option<(Endpoint, Task<()>)>,
     presence_watch: Option<(Endpoint, Task<()>)>,
@@ -82,14 +82,14 @@ struct Dashboard {
     listing_forwards: bool,
     reconnecting_peers: std::collections::BTreeSet<String>,
     terminal_sessions: BTreeMap<SharedString, workspace::PeerSessions>,
-    session_titles: paxri_ui::terminal::title::SessionTitles,
+    session_titles: paxri_pages::sessions::title::SessionTitles,
     home_scroll: ScrollHandle,
     devices_pane: Option<pages::DevicesPane>,
     forward_filters: pages::ForwardFilters,
     settings_editor: pages::SettingsEditor,
     name_field: TextSetting,
     relay_field: TextSetting,
-    node_editors: paxri_ui::settings::relays::NodeEditors,
+    node_editors: paxri_pages::settings::relays::NodeEditors,
     profile_native: Option<Native>,
     gateway_details: bool,
     pairing_input: Entity<Input>,
@@ -538,7 +538,7 @@ impl Dashboard {
         runtime: tokio::runtime::Handle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let node_editors = paxri_ui::settings::relays::NodeEditors::new(cx);
+        let node_editors = paxri_pages::settings::relays::NodeEditors::new(cx);
         for editor in node_editors.all() {
             cx.subscribe(editor, |view, _, change: &NativeChange, cx| {
                 view.send(Command::SetNative { change: change.clone() }, cx);
@@ -548,7 +548,7 @@ impl Dashboard {
             node_editors,
             connection_history: Default::default(),
             network_page: Default::default(),
-            network_search: paxri_ui::network::NetworkSearch::new(|v| &mut v.network_page, cx),
+            network_search: paxri_pages::network::NetworkSearch::new(|v| &mut v.network_page, cx),
             network_watch: None,
             network_log_online: false,
             presence_watch: None,
@@ -556,7 +556,7 @@ impl Dashboard {
             listing_forwards: false,
             reconnecting_peers: std::collections::BTreeSet::new(),
             terminal_sessions: BTreeMap::new(),
-            session_titles: paxri_ui::terminal::title::SessionTitles::open(
+            session_titles: paxri_pages::sessions::title::SessionTitles::open(
                 paxri_config::file::user_config().or_else(|| config_path.clone())
                     .map(|path| path.with_file_name("session-titles.json")),
             ),

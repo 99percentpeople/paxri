@@ -140,7 +140,7 @@ impl Button {
         self
     }
 
-    pub(super) fn icon_only(mut self) -> Self {
+    pub fn icon_only(mut self) -> Self {
         self.layout = ButtonLayout::Icon;
         self
     }
