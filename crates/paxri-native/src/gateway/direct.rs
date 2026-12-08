@@ -164,8 +164,13 @@ impl DirectUdp {
 
     pub(super) fn local_ip(&self, addr: &CustomAddr) -> Option<IpAddr> {
         let (token, _) = decode(addr)?;
-        self.sockets.lock().expect("direct UDP sockets").sockets.iter()
-            .find(|socket| socket.token == token).map(|socket| socket.local.ip())
+        self.sockets
+            .lock()
+            .expect("direct UDP sockets")
+            .sockets
+            .iter()
+            .find(|socket| socket.token == token)
+            .map(|socket| socket.local.ip())
     }
 
     #[cfg(target_os = "android")]
@@ -276,9 +281,9 @@ impl DirectUdp {
                         .iter()
                         .map(|p| p.remote_addr().clone())
                         .collect();
-                    let has_direct = open
-                        .iter()
-                        .any(|addr| super::paths::kind(addr) == paxri_core::connection::PathKind::Direct);
+                    let has_direct = open.iter().any(|addr| {
+                        super::paths::kind(addr) == paxri_core::connection::PathKind::Direct
+                    });
                     let open_bypass = open
                         .iter()
                         .filter(|addr| matches!(addr, TransportAddr::Custom(a) if a.id() == ID))
@@ -301,9 +306,8 @@ impl DirectUdp {
                         }
                     }
 
-                    let mut bypass_budget = MAX_BYPASS_PATHS
-                        .saturating_sub(open_bypass)
-                        .min(budget);
+                    let mut bypass_budget =
+                        MAX_BYPASS_PATHS.saturating_sub(open_bypass).min(budget);
                     for path in &next {
                         if bypass_budget == 0 {
                             break;
@@ -372,10 +376,8 @@ impl CustomSender for DirectUdp {
     }
 
     fn is_path_recoverable(&self, addr: &CustomAddr, local_addrs: &[IpAddr]) -> bool {
-        let Some(local_ip) = self.local_ip(addr) else {
-            return false;
-        };
-        super::turn::local_ip_recoverable(Some(local_ip), local_addrs)
+        self.local_ip(addr)
+            .is_some_and(|local_ip| super::turn::local_ip_recoverable(Some(local_ip), local_addrs))
     }
 }
 
@@ -560,16 +562,24 @@ mod tests {
             async { Ok::<_, anyhow::Error>(a.connect(remote.clone(), b"reselect").await?) },
             async { Ok::<_, anyhow::Error>(b.accept().await.context("server closed")?.await?) },
         )?;
-        assert!(a.probe_connection_path(&c1, TransportAddr::Custom(bypass_addr)).await);
+        assert!(
+            a.probe_connection_path(&c1, TransportAddr::Custom(bypass_addr))
+                .await
+        );
         timeout(Duration::from_secs(6), async {
-            while !s1.paths().iter().any(|p| p.remote_addr() == &TransportAddr::Ip(bypass_local)) {
+            while !s1
+                .paths()
+                .iter()
+                .any(|p| p.remote_addr() == &TransportAddr::Ip(bypass_local))
+            {
                 sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .context("server sees bypass path on first connection")?;
         // Withdraw the original system path on c1 so `s1` only keeps `bypass_local` selected.
-        a.withdraw_remote_path(b.id(), TransportAddr::Ip(peer)).await;
+        a.withdraw_remote_path(b.id(), TransportAddr::Ip(peer))
+            .await;
         timeout(Duration::from_secs(6), async {
             while !s1
                 .paths()
