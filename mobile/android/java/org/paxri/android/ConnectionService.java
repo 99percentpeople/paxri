@@ -70,6 +70,12 @@ public final class ConnectionService extends Service {
         if (context != null) BypassNetworks.monitor(context.getSystemService(ConnectivityManager.class), enabled);
     }
 
+    public static void setSecondaryNetworkDemand(boolean needed) {
+        Context context;
+        synchronized (LOCK) { context = appContext; }
+        if (context != null) BypassNetworks.setCellularDemand(context.getSystemService(ConnectivityManager.class), needed);
+    }
+
     public static String resolveOnNetwork(long handle, String host) { return BypassNetworks.resolve(handle, host); }
     public static String systemProxy(String url) { return BypassNetworks.proxy(url); }
 

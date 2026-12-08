@@ -17,9 +17,13 @@ import java.util.Map;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** Observe already available internet networks without changing the process default or bringing up a radio. */
+/**
+ * Observe available non-VPN internet networks without changing the process default.
+ * Optionally requests cellular on demand while an auxiliary multi-interface link is active.
+ */
 final class BypassNetworks extends ConnectivityManager.NetworkCallback {
     private static BypassNetworks active;
+    private static ConnectivityManager.NetworkCallback cellularDemand;
     private static native void systemRouteChanged();
     private final ConnectivityManager.NetworkCallback system = new ConnectivityManager.NetworkCallback() {
         private Network current;
@@ -61,6 +65,7 @@ final class BypassNetworks extends ConnectivityManager.NetworkCallback {
                     throw e;
                 }
             } else {
+                releaseCellularLocked(cm);
                 BypassNetworks previous = active;
                 active = null;
                 networksChanged("[]");
@@ -68,9 +73,57 @@ final class BypassNetworks extends ConnectivityManager.NetworkCallback {
                 finally { cm.unregisterNetworkCallback(previous.system); }
             }
         } catch (RuntimeException e) {
+            releaseCellularLocked(cm);
             active = null;
             networksChanged("[]");
             Log.w("paxri", "Observing available networks", e);
+        }
+    }
+
+    static synchronized void setCellularDemand(ConnectivityManager cm, boolean needed) {
+        if (cm == null) return;
+        if (!needed || active == null) {
+            releaseCellularLocked(cm);
+            return;
+        }
+        if (cellularDemand != null) return;
+        final BypassNetworks owner = active;
+        ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+            @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+                synchronized (BypassNetworks.class) {
+                    if (active != owner || cellularDemand != this) return;
+                    owner.links.put(network, properties);
+                    owner.publish();
+                }
+            }
+
+            @Override public void onLost(Network network) {
+                synchronized (BypassNetworks.class) {
+                    if (active == owner && cellularDemand == this && owner.links.remove(network) != null) {
+                        owner.publish();
+                    }
+                }
+            }
+        };
+        try {
+            cellularDemand = callback;
+            cm.requestNetwork(new NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build(), callback);
+        } catch (RuntimeException e) {
+            cellularDemand = null;
+            Log.w("paxri", "Requesting cellular network for auxiliary path", e);
+        }
+    }
+
+    private static void releaseCellularLocked(ConnectivityManager cm) {
+        ConnectivityManager.NetworkCallback previous = cellularDemand;
+        cellularDemand = null;
+        if (previous != null && cm != null) {
+            try { cm.unregisterNetworkCallback(previous); }
+            catch (RuntimeException ignored) {}
         }
     }
 

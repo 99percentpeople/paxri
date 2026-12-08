@@ -613,6 +613,7 @@ impl Gateway {
             udp_forwarding: true,
             dual_forwarding: true,
             adaptive_proxy_bypass: true,
+            allow_multi_interface: Some(native.allow_multi_interface),
             network_log: true,
             network_restart_required: native.transport_changed(&self.active_native),
             native: Some(native.clone()),
@@ -1181,8 +1182,8 @@ async fn serve_client(
                     Command::ExecPipe { invocation, .. } => {
                         terminal::open(session.clone(), None, invocation).await
                     }
-                    Command::OpenFiles { upload_size, download_source, .. } => {
-                        paxri_control::file_stream(&session, upload_size, download_source).await
+                    Command::OpenFiles { download, .. } => {
+                        paxri_control::file_stream(&session, download).await
                     }
                     _ => unreachable!(),
                 };

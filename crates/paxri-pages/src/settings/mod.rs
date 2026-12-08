@@ -418,6 +418,7 @@ mod tests {
     fn settings_search_indexes_toml_paths_and_rendered_descriptions() {
         let mut group = SettingsGroup::new(catalog::NETWORK);
         group.setting(catalog::PROXY_BYPASS, gpui::Empty);
+        group.setting(catalog::MULTI_INTERFACE, gpui::Empty);
         group.setting(
             SettingSpec::new("upnp", "Allow UPnP", "Discover a router.", ""),
             gpui::Empty,
@@ -426,6 +427,11 @@ mod tests {
         assert_eq!(group.len(), 1);
         group.filter(&["blink"]);
         assert_eq!(group.len(), 0);
+        let mut multi = SettingsGroup::new(catalog::NETWORK);
+        multi.setting(catalog::PROXY_BYPASS, gpui::Empty);
+        multi.setting(catalog::MULTI_INTERFACE, gpui::Empty);
+        multi.filter(&["multi", "cellular", "network.allow_multi_interface"]);
+        assert_eq!(multi.len(), 1);
         assert_eq!(
             SettingsTable::Root.path("device_name").as_deref(),
             Some("device_name")

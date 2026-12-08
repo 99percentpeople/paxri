@@ -71,7 +71,12 @@ pub(super) fn exchange(
     tokio::spawn(async move {
         tokio::select! {
             _ = connection.closed() => {}
-            _ = async { tokio::join!(publish(ep, &connection), receive(&connection, updates)) } => {}
+            _ = async {
+                tokio::join!(
+                    publish(ep.clone(), &connection),
+                    receive(ep, &connection, updates)
+                )
+            } => {}
         }
     });
 }
@@ -99,7 +104,11 @@ async fn publish(ep: Endpoint, connection: &Connection) -> Result<()> {
     }
 }
 
-async fn receive(connection: &Connection, updates: mpsc::Sender<EndpointTicket>) -> Result<()> {
+async fn receive(
+    ep: Endpoint,
+    connection: &Connection,
+    updates: mpsc::Sender<EndpointTicket>,
+) -> Result<()> {
     let mut rx = connection.accept_uni().await?;
     ensure!(
         rx.read_u8().await? == ADDRESS_VERSION,
@@ -114,6 +123,7 @@ async fn receive(connection: &Connection, updates: mpsc::Sender<EndpointTicket>)
         let mut bytes = vec![0; len];
         timeout(CONNECT_TIMEOUT, rx.read_exact(&mut bytes)).await??;
         let ticket = checked_ticket(&bytes, connection.remote_id())?;
+        ep.add_remote_hints(ticket.endpoint_addr().clone()).await;
         updates.send(ticket).await.context("Gateway stopped")?;
         sleep(Duration::from_secs(1)).await;
     }

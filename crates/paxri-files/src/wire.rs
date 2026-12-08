@@ -20,8 +20,6 @@ pub enum Message {
         path: String,
         options: Options,
     },
-    SourceSize { path: String },
-    Size { bytes: Option<u64> },
     Directory {
         name: String,
         attrs: Option<Attributes>,

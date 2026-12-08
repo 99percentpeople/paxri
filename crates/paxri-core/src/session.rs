@@ -1,7 +1,7 @@
 //! The authenticated, multiplexed connection exposed by a P2P backend.
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::{future::Future, pin::Pin};
+use std::future::Future;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL: &[u8] = b"paxri/session/1";
@@ -70,9 +70,9 @@ pub enum StreamRequest {
     Kind(StreamKind),
     /// High-priority liveness or device-info query using `StreamKind::Services` on the wire.
     ServiceProbe,
+    /// File transfer stream carrying its local direction for asymmetric-path routing.
     File {
         direction: FileDirection,
-        bytes: SizeHint,
     },
 }
 
@@ -82,13 +82,6 @@ pub trait StreamPriority {
 }
 
 impl StreamPriority for tokio::io::DuplexStream {}
-
-/// A backend can use the transfer size when available. A remote lookup stays lazy
-/// so a single-path backend can dispatch the request immediately.
-pub enum SizeHint {
-    Known(Option<u64>),
-    Lookup(Pin<Box<dyn Future<Output = Option<u64>> + Send>>),
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileDirection {

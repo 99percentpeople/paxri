@@ -92,6 +92,12 @@ pub const PROXY_BYPASS: SettingSpec = SettingSpec::new(
     "Compare the system route with available direct network paths and use the lower-latency route.",
     "physical lan proxy vpn bypass wifi ethernet cellular latency rtt",
 );
+pub const MULTI_INTERFACE: SettingSpec = SettingSpec::new(
+    "allow_multi_interface",
+    "Allow multiple network interfaces",
+    "Use additional network interfaces such as Wi-Fi and cellular or multiple NICs for high-bandwidth auxiliary connections when the primary path is bottlenecked.",
+    "multi nic multipath wifi cellular ethernet bandwidth offload auxiliary",
+);
 pub const RELAY: SettingSpec = SettingSpec::new(
     "relay_url",
     "Relay URL",

@@ -490,6 +490,7 @@ fn paired(
         info,
         Some(net),
         None,
+        false,
         policy,
         Default::default(),
     ));
@@ -692,11 +693,10 @@ async fn mixed_turn_path(local_logins: bool) -> Result<()> {
     let payload: Vec<_> = (0..1024 * 1024).map(|i| (i ^ (i >> 9)) as u8).collect();
     let mut received = vec![0; payload.len()];
     timeout(Duration::from_secs(12), async {
-        use paxri_core::session::{FileDirection, SizeHint, StreamRequest};
+        use paxri_core::session::{FileDirection, StreamRequest};
         let mut file = main
             .open(StreamRequest::File {
                 direction: FileDirection::Upload,
-                bytes: SizeHint::Known(Some(1 << 20)),
             })
             .await?;
         let incoming = rx_b.recv().await.context("incoming file stream")?;

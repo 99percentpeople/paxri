@@ -222,6 +222,7 @@ impl NativeTransport {
             capabilities.turn_issuer = info.capabilities.turn_issuer;
             capabilities.turn_local = info.capabilities.turn_local;
             capabilities.relay_rtts = info.capabilities.relay_rtts;
+            capabilities.bulk_paths = info.capabilities.bulk_paths;
             if info.capabilities == capabilities { return false; }
             info.capabilities = capabilities;
             true
@@ -359,15 +360,23 @@ pub async fn start(
             .and_then(|text| text.parse::<EndpointTicket>().ok())
             .filter(|ticket| ticket.endpoint_addr().id == key.public())
     };
-    let routes = egress::Routes::configured(config.native.allow_proxy_bypass).await;
-    let direct = routes.enabled().then(|| direct::DirectUdp::new(routes.clone()));
-    let relays = crate::relay::RelayPool::configured(&config.native, no_relay, routes.clone());
+    let bypass_routes = egress::Routes::configured(config.native.allow_proxy_bypass).await;
+    let direct_routes = if bypass_routes.enabled() {
+        bypass_routes.clone()
+    } else {
+        egress::Routes::configured(config.native.allow_multi_interface).await
+    };
+    let direct = direct_routes
+        .enabled()
+        .then(|| direct::DirectUdp::new(direct_routes.clone()));
+    let relays = crate::relay::RelayPool::configured(&config.native, no_relay, bypass_routes.clone());
     let directory = crate::directory::Directory::start(profile, config.native.directory_urls.as_deref(), !no_relay);
-    let turn = turn::Network::configured(&config.native.turn, no_relay, directory.subscribe(), routes.clone());
+    let turn = turn::Network::configured(&config.native.turn, no_relay, directory.subscribe(), bypass_routes.clone());
     capabilities.turn_paths = turn.is_some();
     capabilities.turn_local = turn.is_some();
     capabilities.turn_issuer = false;
     capabilities.relay_rtts = true;
+    capabilities.bulk_paths = config.native.allow_multi_interface;
     let policy = paths::Policy::default();
     let bind = |reuse_saved: bool| -> Result<_> {
         let discovery = crate::Discovery::PublishAndResolve;
@@ -378,6 +387,8 @@ pub async fn start(
         }
         if let Some(direct) = &direct {
             builder = builder.add_custom_transport(Arc::new(direct.clone()));
+        }
+        if bypass_routes.enabled() {
             // The roaming controller owns both physical LAN and default-router leases.
             builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
         }
@@ -413,7 +424,19 @@ pub async fn start(
     let relay_status = relays.map_or_else(|| watch::Sender::new(Vec::new()), |pool| pool.monitor_directory(endpoint.clone(), configured_relays.is_none().then(|| directory.subscribe())));
     let turn_probes = turn.as_ref().map(|network| network.monitor_probes(endpoint.clone())).unwrap_or_default();
     policy.monitor(endpoint.clone(), relay_status.subscribe(), turn_probes.subscribe());
-    let mapping = routes.enabled().then(|| LanMapping::start(endpoint.clone(), config.native.upnp, routes.clone(), direct.clone()));
+    let mapping = bypass_routes.enabled().then(|| {
+        LanMapping::start(
+            endpoint.clone(),
+            config.native.upnp,
+            bypass_routes.clone(),
+            direct.clone(),
+        )
+    });
+    if !bypass_routes.enabled()
+        && let Some(direct) = &direct
+    {
+        direct.watch_interfaces(endpoint.clone());
+    }
     let (config, settings) = watch::channel(config);
     let connections = Arc::new(connections::Connections::new(
         endpoint.clone(),
@@ -423,6 +446,7 @@ pub async fn start(
         DeviceInfo { platform: DevicePlatform::current(), capabilities, device_name: None },
         turn,
         direct,
+        bypass_routes.enabled(),
         policy,
         directory.journal.clone(),
     ));

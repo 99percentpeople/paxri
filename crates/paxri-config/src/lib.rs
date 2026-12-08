@@ -62,6 +62,9 @@ pub struct Native {
     pub allow_proxy_bypass: bool,
     /// IPC exposes this in a separate status field for older clients with a strict Native schema.
     #[serde(default, skip_serializing)]
+    pub allow_multi_interface: bool,
+    /// IPC exposes this in a separate status field for older clients with a strict Native schema.
+    #[serde(default, skip_serializing)]
     pub turn: turn::TurnSettings,
 }
 
@@ -73,6 +76,7 @@ impl Default for Native {
             relay_urls: None,
             directory_urls: None,
             allow_proxy_bypass: false,
+            allow_multi_interface: false,
             turn: Default::default(),
         }
     }
@@ -80,8 +84,11 @@ impl Default for Native {
 
 impl Native {
     pub fn transport_changed(&self, other: &Self) -> bool {
-        self.upnp != other.upnp || self.allow_proxy_bypass != other.allow_proxy_bypass ||
-            self.configured_relays() != other.configured_relays() || self.turn != other.turn
+        self.upnp != other.upnp
+            || self.allow_proxy_bypass != other.allow_proxy_bypass
+            || self.allow_multi_interface != other.allow_multi_interface
+            || self.configured_relays() != other.configured_relays()
+            || self.turn != other.turn
     }
 
     /// None follows iroh's defaults. An explicit empty list disables native relays.
@@ -96,6 +103,7 @@ pub enum NativeChange {
     Upnp(bool),
     #[serde(alias = "lan_port_mapping")]
     AllowProxyBypass(bool),
+    AllowMultiInterface(bool),
     /// None restores automatic public relay selection.
     RelayUrl(Option<String>),
     RelayUrls { expected: Option<Vec<Url>>, urls: Option<Vec<Url>> },
@@ -169,7 +177,7 @@ pub struct DeviceCapabilities {
     pub udp_forwarding: bool,
     /// Accepts rules and reverse listeners combining TCP and UDP on one port.
     pub dual_forwarding: bool,
-    /// Negotiates a measured auxiliary file path on an existing paired session.
+    /// Negotiates a passive, load-driven auxiliary connection for eligible data streams.
     pub bulk_paths: bool,
     /// Can negotiate a private TURN candidate on an admitted session.
     pub turn_paths: bool,

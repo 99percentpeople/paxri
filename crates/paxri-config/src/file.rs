@@ -522,6 +522,9 @@ pub fn set_native(path: &Path, change: crate::NativeChange, create: bool) -> Res
                 set_renamed_value(native, "allow_proxy_bypass", "lan_port_mapping", Some(enabled.into()));
                 return Ok(());
             }
+            NativeChange::AllowMultiInterface(enabled) => {
+                ("allow_multi_interface", Some(toml_edit::Value::from(enabled)))
+            }
             NativeChange::RelayUrl(url) => {
                 let validated = url
                     .as_deref()
@@ -725,6 +728,11 @@ mod network_tests {
         assert!(previous.allow_proxy_bypass);
         let updated = set_native(&path, NativeChange::AllowProxyBypass(false), false)?;
         assert!(!updated.allow_proxy_bypass && previous.transport_changed(&updated));
+        let multi = set_native(&path, NativeChange::AllowMultiInterface(true), false)?;
+        assert!(multi.allow_multi_interface && updated.transport_changed(&multi));
+        assert!(read_local(&path)?.native.allow_multi_interface);
+        let multi_off = set_native(&path, NativeChange::AllowMultiInterface(false), false)?;
+        assert!(!multi_off.allow_multi_interface);
         let saved = fs::read_to_string(&path)?;
         assert!(saved.contains("allow_proxy_bypass = false # routing") && !saved.contains("lan_port_mapping"));
         assert!(!read_local(&path)?.native.allow_proxy_bypass);

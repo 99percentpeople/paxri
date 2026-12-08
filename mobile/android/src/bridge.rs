@@ -63,6 +63,14 @@ pub(crate) fn monitor_bypass_networks(enabled: bool) {
     }) { log::warn!("Observing Android networks: {error}"); }
 }
 
+fn set_secondary_network_demand(needed: bool) {
+    let (Some(vm), Some(service)) = (GATEWAY_JVM.get(), CONNECTION_SERVICE_CLASS.get()) else { return };
+    if let Err(error) = vm.attach_current_thread(|env: &mut jni::Env| {
+        env.call_static_method(service, jni_str!("setSecondaryNetworkDemand"), jni_sig!("(Z)V"), &[needed.into()])?;
+        Ok::<_, jni::errors::Error>(())
+    }) { log::warn!("Updating Android secondary network demand: {error}"); }
+}
+
 fn network_lookup(handle: u64, host: &str) -> Vec<std::net::IpAddr> {
     let (Some(vm), Some(service)) = (GATEWAY_JVM.get(), CONNECTION_SERVICE_CLASS.get()) else { return Vec::new() };
     vm.attach_current_thread(|env: &mut jni::Env| {
@@ -108,6 +116,7 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_initGatewayBridge(
 ) {
     env.with_env(|env| {
         paxri_native::android_network::set_lookup(network_lookup);
+        paxri_native::android_network::set_secondary_interface_demand(set_secondary_network_demand);
         paxri_native::android_network::set_android_proxy_selector(system_proxy);
         let vm = env.get_java_vm()?;
         let _ = GATEWAY_JVM.set(vm);

@@ -94,10 +94,8 @@ pub enum Command {
     },
     OpenFiles {
         peer: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        upload_size: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        download_source: Option<String>,
+        #[serde(default)]
+        download: bool,
     },
     ManagedTerminal { peer: String, action: terminal::managed::Request },
     ForwardedTerminal {
@@ -287,6 +285,9 @@ pub struct Status {
     /// Absent on gateways that predate editable network settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<paxri_config::Native>,
+    /// Separate from native because earlier clients reject unknown fields inside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_multi_interface: Option<bool>,
     /// Separate from native because earlier clients reject unknown fields inside it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<TurnStatus>,
@@ -678,25 +679,18 @@ pub async fn connect_tcp(
     Ok(())
 }
 
-/// Open one logical file stream. The transport can request a download's size if needed.
+/// Open one logical file stream without blocking on path probing or remote size lookups.
 pub async fn file_stream<S: paxri_core::PeerSession>(
     session: &S,
-    upload_size: Option<u64>,
-    download_source: Option<String>,
+    download: bool,
 ) -> Result<S::Stream> {
-    use paxri_core::session::{FileDirection, SizeHint, StreamKind, StreamRequest};
-    let (direction, bytes) = match download_source {
-        Some(source) => {
-            let peer = session.clone();
-            let lookup = async move {
-                let stream = peer.open(StreamKind::Files).await.ok()?;
-                files::source_size(stream, &source).await.ok().flatten()
-            };
-            (FileDirection::Download, SizeHint::Lookup(Box::pin(lookup)))
-        }
-        None => (FileDirection::Upload, SizeHint::Known(upload_size)),
+    use paxri_core::session::{FileDirection, StreamRequest};
+    let direction = if download {
+        FileDirection::Download
+    } else {
+        FileDirection::Upload
     };
-    session.open(StreamRequest::File { direction, bytes }).await
+    session.open(StreamRequest::File { direction }).await
 }
 
 /// Open a binary file stream and run the same transfer for a CLI or desktop caller.
@@ -708,14 +702,10 @@ pub async fn copy_files(
     require_directory: bool,
     report: &mut files::Report<'_>,
 ) -> Result<()> {
-    let (upload_size, download_source) = match &copy {
-        files::Copy::Upload { source, .. } => (tokio::fs::symlink_metadata(source).await.ok()
-            .filter(|meta| meta.is_file()).map(|meta| meta.len()), None),
-        files::Copy::Download { source, .. } => (None, Some((*source).to_owned())),
-    };
+    let download = matches!(&copy, files::Copy::Download { .. });
     let (socket, ()) = begin(
         endpoint,
-        Command::OpenFiles { peer: peer.into(), upload_size, download_source },
+        Command::OpenFiles { peer: peer.into(), download },
         Duration::from_secs(50),
     )
     .await?;

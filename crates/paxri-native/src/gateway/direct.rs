@@ -168,6 +168,64 @@ impl DirectUdp {
             .find(|socket| socket.token == token).map(|socket| socket.local.ip())
     }
 
+    #[cfg(target_os = "android")]
+    pub(super) fn interface_count(&self) -> usize {
+        self.sockets
+            .lock()
+            .expect("direct UDP sockets")
+            .sockets
+            .iter()
+            .map(|s| s.interface.network.id)
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    pub(super) async fn refresh_routes(&self) {
+        self.routes.refresh().await;
+        self.refresh();
+    }
+
+    /// Build per-interface outbound custom addresses for every locally bound socket
+    /// matching `peer`'s address family.
+    pub(super) fn candidate_paths(&self, peer: SocketAddr) -> Vec<(IpAddr, TransportAddr)> {
+        if !valid_peer(peer) {
+            return Vec::new();
+        }
+        let state = self.sockets.lock().expect("direct UDP sockets");
+        state
+            .sockets
+            .iter()
+            .filter(|s| s.local.is_ipv4() == peer.is_ipv4())
+            .map(|s| (s.local.ip(), TransportAddr::Custom(s.path(peer))))
+            .collect()
+    }
+
+    /// Keep interface-bound sockets updated when `allow_multi_interface` runs without
+    /// `LanMapping` (i.e. when `allow_proxy_bypass` is disabled).
+    pub(super) fn watch_interfaces(&self, endpoint: Endpoint) {
+        let network = self.clone();
+        tokio::spawn(async move {
+            use iroh::Watcher;
+            let mut os_changes = endpoint.watch_network_interfaces();
+            #[cfg(target_os = "android")]
+            let mut android_changes = super::egress::android::changes();
+            loop {
+                #[cfg(target_os = "android")]
+                tokio::select! {
+                    _ = endpoint.closed() => return,
+                    event = os_changes.updated() => if event.is_err() { return; },
+                    res = android_changes.changed() => if res.is_err() { return; },
+                }
+                #[cfg(not(target_os = "android"))]
+                tokio::select! {
+                    _ = endpoint.closed() => return,
+                    event = os_changes.updated() => if event.is_err() { return; },
+                }
+                network.refresh_routes().await;
+            }
+        });
+    }
+
     pub(super) fn monitor_peer(&self, endpoint: Endpoint, conn: Connection) {
         const MAX_OPEN_PATHS: usize = 6;
         const MAX_BYPASS_PATHS: usize = 2;

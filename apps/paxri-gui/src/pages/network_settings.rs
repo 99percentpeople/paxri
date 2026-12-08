@@ -86,6 +86,34 @@ impl Dashboard {
             } else { spec };
             group.setting(spec, control);
         }
+        if let Some(enabled) = self
+            .status
+            .as_ref()
+            .map_or(Some(settings.allow_multi_interface), |s| {
+                s.allow_multi_interface
+            })
+        {
+            let view = cx.entity().downgrade();
+            group.setting(
+                catalog::MULTI_INTERFACE,
+                setting_toggle(
+                    ui,
+                    catalog::MULTI_INTERFACE.key,
+                    enabled,
+                    legacy.is_none(),
+                    move |on, _, cx| {
+                        let _ = view.update(cx, |v, cx| {
+                            v.send(
+                                Command::SetNative {
+                                    change: NativeChange::AllowMultiInterface(*on),
+                                },
+                                cx,
+                            );
+                        });
+                    },
+                ),
+            );
+        }
 
         let directories_supported = self.status.as_ref().is_none_or(|s| s.relays.as_ref().is_some_and(|r| r.directory.is_some()));
         if directories_supported {

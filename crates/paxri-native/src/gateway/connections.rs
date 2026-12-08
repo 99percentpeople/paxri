@@ -81,6 +81,7 @@ pub struct NativeStream {
     session: NativeSession,
     kind: StreamKind,
     bulk: Option<bulk::Lease>,
+    meter: Option<Arc<bulk::StreamMeter>>,
 }
 impl NativeStream {
     /// Wait for all transmitted bytes and the FIN before retiring a one-shot endpoint.
@@ -94,6 +95,9 @@ impl NativeStream {
 
 impl Drop for NativeStream {
     fn drop(&mut self) {
+        if let Some(meter) = &self.meter {
+            meter.close();
+        }
         if self.bulk.is_some() { return; }
         let mut streams = self.session.activity.lock().expect("session activity");
         if let Some(n) = streams.get_mut(&self.kind) {
@@ -110,7 +114,14 @@ impl AsyncRead for NativeStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.io).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll
+            && let Some(meter) = &self.meter
+        {
+            meter.record_rx(buf.filled().len().saturating_sub(before));
+        }
+        poll
     }
 }
 impl AsyncWrite for NativeStream {
@@ -119,7 +130,13 @@ impl AsyncWrite for NativeStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
+        let poll = Pin::new(&mut self.io).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll
+            && let Some(meter) = &self.meter
+        {
+            meter.record_tx(*n);
+        }
+        poll
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.io).poll_flush(cx)
@@ -135,23 +152,45 @@ impl AsyncWrite for NativeStream {
 impl paxri_core::session::StreamPriority for NativeStream {
     fn set_priority(&self, priority: i32) {
         let _ = self.io.writer().set_priority(priority);
+        if let Some(meter) = &self.meter {
+            meter.set_priority(priority);
+            if !is_low_latency_priority(priority) {
+                self.session.bulk.wake_monitor();
+            }
+        }
     }
 }
 
 const CONTROL_PRIORITY: i32 = 2;
 
-fn stream_priority(kind: StreamKind) -> i32 {
+/// Higher-priority streams stay on the low-latency primary path; normal and bulk data
+/// streams (`<= 0`) are eligible for transparent auxiliary routing.
+pub(super) fn is_low_latency_priority(priority: i32) -> bool {
+    priority > 0
+}
+
+pub(super) fn stream_priority(kind: StreamKind) -> i32 {
     match kind {
         StreamKind::ManagedTerminal
         | StreamKind::Terminal
+        | StreamKind::Command
         | StreamKind::ForwardRules
         | StreamKind::Listen => 1,
-        StreamKind::Files => -1,
         StreamKind::Services
         | StreamKind::ForwardedTcp
         | StreamKind::ForwardedUdp
-        | StreamKind::Command
         | StreamKind::Pipe => 0,
+        StreamKind::Files => -1,
+    }
+}
+
+/// Use established activity categories so older status clients can read the report.
+pub(super) fn status_stream_kind(kind: StreamKind) -> StreamKind {
+    match kind {
+        StreamKind::Pipe => StreamKind::Command,
+        StreamKind::ManagedTerminal => StreamKind::Terminal,
+        StreamKind::ForwardedUdp => StreamKind::Services,
+        other => other,
     }
 }
 
@@ -274,21 +313,19 @@ impl NativeSession {
         priority: i32,
     ) -> NativeStream {
         let _ = tx.set_priority(priority);
-        // Use established activity categories so older status clients can read the report.
-        let kind = match kind {
-            StreamKind::Pipe => StreamKind::Command,
-            StreamKind::ManagedTerminal => StreamKind::Terminal,
-            StreamKind::ForwardedUdp => StreamKind::Services,
-            other => other,
-        };
-        if bulk.is_none() {
+        let kind = status_stream_kind(kind);
+        let meter = if bulk.is_none() {
             *self.activity.lock().expect("session activity").entry(kind).or_default() += 1;
-        }
+            Some(self.bulk.register_primary_stream(priority))
+        } else {
+            None
+        };
         NativeStream {
             io: tokio::io::join(rx, tx),
             session: self.clone(),
             kind,
             bulk,
+            meter,
         }
     }
     pub fn status(&self) -> PeerConnection {
@@ -363,24 +400,26 @@ impl PeerSession for NativeSession {
         self.conn.remote_id().to_string()
     }
     async fn open(&self, request: impl Into<StreamRequest> + Send) -> Result<NativeStream> {
-        match request.into() {
-            StreamRequest::File { direction, bytes } => self.open_file(direction, bytes).await,
-            StreamRequest::ServiceProbe => {
-                self.open_on_with_priority(&self.conn, StreamKind::Services, None, CONTROL_PRIORITY)
-                    .await
-            }
-            StreamRequest::Kind(kind) => self.open_on(&self.conn, kind, None).await,
+        let (kind, priority, direction) = match request.into() {
+            StreamRequest::ServiceProbe => (StreamKind::Services, CONTROL_PRIORITY, None),
+            StreamRequest::File { direction } => (
+                StreamKind::Files,
+                stream_priority(StreamKind::Files),
+                Some(direction),
+            ),
+            StreamRequest::Kind(kind) => (kind, stream_priority(kind), None),
+        };
+        if !is_low_latency_priority(priority)
+            && let Some(stream) = self.try_open_auxiliary(kind, priority, direction).await
+        {
+            return Ok(stream);
         }
+        self.open_on_with_priority(&self.conn, kind, None, priority)
+            .await
     }
 }
 
 impl NativeSession {
-    async fn open_on(
-        &self, conn: &Connection, kind: StreamKind, bulk: Option<bulk::Lease>,
-    ) -> Result<NativeStream> {
-        self.open_on_with_priority(conn, kind, bulk, stream_priority(kind)).await
-    }
-
     async fn open_on_with_priority(
         &self, conn: &Connection, kind: StreamKind, bulk: Option<bulk::Lease>, priority: i32,
     ) -> Result<NativeStream> {
@@ -605,6 +644,7 @@ pub(super) struct Connections {
     bulk_budget: Arc<Semaphore>,
     turn: Option<super::turn::Network>,
     direct: Option<super::direct::DirectUdp>,
+    monitor_direct_bypass: bool,
     policy: super::paths::Policy,
 }
 impl Connections {
@@ -616,12 +656,14 @@ impl Connections {
         local_info: DeviceInfo,
         turn: Option<super::turn::Network>,
         direct: Option<super::direct::DirectUdp>,
+        monitor_direct_bypass: bool,
         policy: super::paths::Policy,
         journal: Journal,
     ) -> Self {
         Self {
             endpoint,
             direct,
+            monitor_direct_bypass,
             policy,
             turn,
             peer_addresses,
@@ -985,13 +1027,21 @@ impl Connections {
             turn: self.turn.clone().map(|net| super::turn::Session::new(net, self.endpoint.clone(), conn.clone(), self.policy.clone(), journal.clone())),
             conn,
             token,
-            bulk: Arc::new(bulk::Bulk::new(self.endpoint.clone(), self.incoming.clone(),
-                self.headers.clone(), self.bulk_budget.clone(), self.turn.clone())),
+            bulk: Arc::new(bulk::Bulk::new(
+                self.endpoint.clone(),
+                self.incoming.clone(),
+                self.headers.clone(),
+                self.bulk_budget.clone(),
+                self.turn.clone(),
+                self.direct.clone(),
+            )),
             connected_at_ms: since,
             activity: Default::default(),
             probe: Default::default(),
         };
-        if let Some(direct) = &self.direct {
+        if self.monitor_direct_bypass
+            && let Some(direct) = &self.direct
+        {
             direct.monitor_peer(self.endpoint.clone(), session.conn.clone());
         }
         let old = slot.state.send_replace(SlotState::Connected(session.clone()));
@@ -1011,6 +1061,7 @@ impl Connections {
             );
         }
         session.observe_routes(session.conn.clone(), journal, "Shared connection");
+        session.spawn_bulk_monitor();
         let incoming = self.incoming.clone();
         let headers = self.headers.clone();
         let changes = self.changes.clone();
@@ -1125,6 +1176,7 @@ mod tests {
                 },
                 None,
                 None,
+                false,
                 Default::default(),
                 Default::default(),
             )),
@@ -1372,16 +1424,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_hints_are_optional_and_a_stale_auxiliary_cannot_replace_the_session() -> Result<()> {
-        use paxri_core::session::{FileDirection, SizeHint};
+    async fn stale_auxiliary_cannot_replace_the_session() -> Result<()> {
+        use paxri_core::session::FileDirection;
         let a = endpoint().await?;
         let b = endpoint().await?;
         let (pa, _at_a, _grants_a) = pool(&a, &b);
         let (pb, mut at_b, _grants_b) = pool(&b, &a);
         pb.local_info.send_modify(|info| info.capabilities.bulk_paths = true);
         let ra = Router::builder(a.clone()).accept(PROTOCOL, pa.clone()).spawn();
-        let rb = Router::builder(b.clone()).accept(PROTOCOL, pb.clone())
-            .accept(BULK_PROTOCOL, pb).spawn();
+        let rb = Router::builder(b.clone())
+            .accept(PROTOCOL, pb.clone())
+            .accept(BULK_PROTOCOL, pb)
+            .spawn();
         timeout(Duration::from_secs(10), async {
             let session = pa.get(&a, b.addr()).await?;
             let extra = a.connect(b.addr(), BULK_PROTOCOL).await?;
@@ -1389,9 +1443,9 @@ mod tests {
             let mut stale = session.token;
             stale[0] ^= 1;
             tx.write_all(&stale).await?;
+            tx.write_u8(0).await?;
             extra.closed().await;
-            let bytes = SizeHint::Lookup(Box::pin(async { panic!("unneeded size lookup") }));
-            let mut file = session.open(StreamRequest::File { direction: FileDirection::Download, bytes }).await?;
+            let mut file = session.open(StreamRequest::File { direction: FileDirection::Download }).await?;
             file.write_u8(42).await?;
             let mut received = at_b.recv().await.context("file not dispatched")?;
             assert_eq!(received.kind, StreamKind::Files);
@@ -1644,6 +1698,183 @@ mod tests {
             }
             assert!(saw_services && saw_terminal);
             drop((probe, terminal, forward, file));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        ra.shutdown().await?;
+        rb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auxiliary_routes_data_streams_by_priority_and_role() -> Result<()> {
+        use bulk::TestDirectionRole as Role;
+        use paxri_core::session::FileDirection;
+        use std::net::{IpAddr, Ipv6Addr};
+
+        async fn bind_on(ip: IpAddr) -> Result<Endpoint> {
+            Ok(Endpoint::builder(presets::Minimal)
+                .clear_ip_transports()
+                .bind_addr((ip, 0))?
+                .relay_mode(RelayMode::Disabled)
+                .portmapper_config(PortmapperConfig::Disabled)
+                .bind()
+                .await?)
+        }
+
+        let alt_ip = match bind_on(IpAddr::V6(Ipv6Addr::LOCALHOST)).await {
+            Ok(ep) => {
+                ep.close().await;
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            }
+            Err(_) => IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        };
+
+        let a = bind_on(IpAddr::V4(Ipv4Addr::LOCALHOST)).await?;
+        let b = bind_on(IpAddr::V4(Ipv4Addr::LOCALHOST)).await?;
+        let (pa, _at_a, _) = pool(&a, &b);
+        let (pb, mut at_b, _) = pool(&b, &a);
+        let ra = Router::builder(a.clone()).accept(PROTOCOL, pa.clone()).spawn();
+        let rb = Router::builder(b.clone()).accept(PROTOCOL, pb.clone()).spawn();
+
+        // Separate endpoints on a distinct loopback IP simulate a validated alternate physical path.
+        let aux_a = bind_on(alt_ip).await?;
+        let aux_b = bind_on(alt_ip).await?;
+        aux_b.set_alpns(vec![BULK_PROTOCOL.to_vec()]);
+
+        async fn pair_aux(
+            aux_a: &Endpoint,
+            aux_b: &Endpoint,
+            sa: &NativeSession,
+            sb: &NativeSession,
+            up: Role,
+            down: Role,
+        ) -> Result<()> {
+            let (conn_a, incoming_b) = tokio::try_join!(
+                async { Ok::<_, anyhow::Error>(aux_a.connect(aux_b.addr(), BULK_PROTOCOL).await?) },
+                async { Ok::<_, anyhow::Error>(aux_b.accept().await.context("aux closed")?.await?) }
+            )?;
+            let addr_b = conn_a
+                .paths()
+                .iter()
+                .find(|p| p.is_selected())
+                .context("aux client selected path")?
+                .remote_addr()
+                .clone();
+            let addr_a = incoming_b
+                .paths()
+                .iter()
+                .find(|p| p.is_selected())
+                .context("aux server selected path")?
+                .remote_addr()
+                .clone();
+            sb.install_test_auxiliary(incoming_b, addr_a, down, up)?;
+            sa.install_test_auxiliary(conn_a, addr_b, up, down)?;
+            Ok(())
+        }
+
+        timeout(Duration::from_secs(12), async {
+            let sa = pa.get(&a, b.addr()).await?;
+            let sb = pb.get(&b, a.addr()).await?;
+
+            // 1. Faster bidirectional auxiliary link: data streams (priority <= 0) offload
+            //    transparently while high-priority streams (> 0) stay on primary.
+            pair_aux(&aux_a, &aux_b, &sa, &sb, Role::Faster, Role::Faster).await?;
+            for req in [
+                StreamRequest::ServiceProbe,
+                StreamRequest::Kind(StreamKind::ManagedTerminal),
+                StreamRequest::Kind(StreamKind::Command),
+                StreamRequest::Kind(StreamKind::ForwardRules),
+            ] {
+                let mut s = sa.open(req).await?;
+                assert!(s.bulk.is_none(), "high-priority stream must stay on primary");
+                s.write_u8(11).await?;
+                let mut inc = at_b.recv().await.context("missing primary stream")?;
+                assert!(inc.stream.bulk.is_none());
+                assert_eq!(inc.stream.read_u8().await?, 11);
+            }
+
+            let mut open_aux = Vec::new();
+            for (req, expected_kind) in [
+                (StreamRequest::Kind(StreamKind::Services), StreamKind::Services),
+                (StreamRequest::Kind(StreamKind::ForwardedTcp), StreamKind::ForwardedTcp),
+                (StreamRequest::Kind(StreamKind::ForwardedUdp), StreamKind::ForwardedUdp),
+                (StreamRequest::Kind(StreamKind::Pipe), StreamKind::Pipe),
+                (StreamRequest::File { direction: FileDirection::Upload }, StreamKind::Files),
+                (StreamRequest::File { direction: FileDirection::Download }, StreamKind::Files),
+            ] {
+                let mut s = sa.open(req).await?;
+                assert!(s.bulk.is_some(), "{expected_kind:?} must route to faster auxiliary");
+                s.write_u8(22).await?;
+                let mut inc = at_b.recv().await.context("missing auxiliary stream")?;
+                assert_eq!(inc.kind, expected_kind);
+                assert!(inc.stream.bulk.is_some());
+                assert_eq!(inc.stream.read_u8().await?, 22);
+                open_aux.push((s, inc));
+            }
+            let statuses = sa.connection_statuses();
+            assert_eq!(statuses.len(), 2);
+            assert_eq!(statuses[1].streams.get(&StreamKind::Files), Some(&2));
+            assert_eq!(statuses[1].streams.get(&StreamKind::Services), Some(&2)); // Services + ForwardedUdp
+            assert_eq!(statuses[1].streams.get(&StreamKind::ForwardedTcp), Some(&1));
+            assert_eq!(statuses[1].streams.get(&StreamKind::Command), Some(&1)); // Pipe status bucket
+            drop(open_aux);
+
+            // 2. Overflow auxiliary link: routes only while primary is actively pressured.
+            sa.connection_statuses();
+            // Close previous auxiliary link cleanly so we can install an Overflow link.
+            aux_a.close().await;
+            aux_b.close().await;
+            let aux_a2 = bind_on(alt_ip).await?;
+            let aux_b2 = bind_on(alt_ip).await?;
+            aux_b2.set_alpns(vec![BULK_PROTOCOL.to_vec()]);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            pair_aux(&aux_a2, &aux_b2, &sa, &sb, Role::Overflow, Role::Overflow).await?;
+
+            sa.set_test_primary_pressured(false);
+            let s = sa.open(StreamKind::Services).await?;
+            assert!(s.bulk.is_none(), "idle primary must not spill onto overflow link");
+            let _ = at_b.recv().await.context("missing primary forward")?;
+            drop(s);
+
+            sa.set_test_primary_pressured(true);
+            let s = sa.open(StreamKind::Services).await?;
+            assert!(s.bulk.is_some(), "pressured primary must spill onto overflow link");
+            let inc = at_b.recv().await.context("missing overflow forward")?;
+            assert!(inc.stream.bulk.is_some());
+            drop((s, inc));
+            let term = sa.open(StreamKind::ManagedTerminal).await?;
+            assert!(term.bulk.is_none(), "terminal stays on primary even under overflow pressure");
+            let _ = at_b.recv().await.context("missing terminal")?;
+            drop(term);
+
+            // 3. Asymmetric link (upload Faster, download None): only upload files offload;
+            //    downloads and direction-agnostic forwards stay safe on primary.
+            aux_a2.close().await;
+            aux_b2.close().await;
+            let aux_a3 = bind_on(alt_ip).await?;
+            let aux_b3 = bind_on(alt_ip).await?;
+            aux_b3.set_alpns(vec![BULK_PROTOCOL.to_vec()]);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            pair_aux(&aux_a3, &aux_b3, &sa, &sb, Role::Faster, Role::None).await?;
+
+            let up = sa.open(StreamRequest::File { direction: FileDirection::Upload }).await?;
+            assert!(up.bulk.is_some(), "upload file uses faster upload auxiliary");
+            let _ = at_b.recv().await.context("missing upload file")?;
+            drop(up);
+
+            let down = sa.open(StreamRequest::File { direction: FileDirection::Download }).await?;
+            assert!(down.bulk.is_none(), "download file stays on primary when download is unrated");
+            let _ = at_b.recv().await.context("missing download file")?;
+            drop(down);
+
+            let fwd = sa.open(StreamKind::ForwardedTcp).await?;
+            assert!(fwd.bulk.is_none(), "bidirectional forward stays on primary on asymmetric link");
+            let _ = at_b.recv().await.context("missing asymmetric forward")?;
+            drop(fwd);
+
+            aux_a3.close().await;
+            aux_b3.close().await;
             Ok::<_, anyhow::Error>(())
         })
         .await??;

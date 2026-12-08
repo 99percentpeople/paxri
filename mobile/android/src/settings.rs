@@ -427,6 +427,7 @@ impl Mobile {
             }
             for (spec, value, change) in [
                 (catalog::PROXY_BYPASS, self.saved_native.allow_proxy_bypass, NativeChange::AllowProxyBypass as fn(bool) -> NativeChange),
+                (catalog::MULTI_INTERFACE, self.saved_native.allow_multi_interface, NativeChange::AllowMultiInterface),
                 (catalog::TURN_ENABLED, self.saved_native.turn.enabled, NativeChange::TurnEnabled),
             ] {
                 let view = cx.entity().downgrade();

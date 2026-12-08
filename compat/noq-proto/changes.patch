@@ -489,7 +489,7 @@ index ceb9358..ea365b4 100644
 +    }
  }
 diff --git a/src/connection/mod.rs b/src/connection/mod.rs
-index 4dfc0ac..7ba9c63 100644
+index 4dfc0ac..f28c1c6 100644
 --- a/src/connection/mod.rs
 +++ b/src/connection/mod.rs
 @@ -93,7 +93,7 @@ pub(crate) mod spaces;
@@ -582,7 +582,45 @@ index 4dfc0ac..7ba9c63 100644
      fn build_transmit(&mut self, path_id: PathId, transmit: TransmitBuf<'_>) -> Transmit {
          debug_assert!(
              !transmit.is_empty(),
-@@ -1522,9 +1554,9 @@ impl Connection {
+@@ -1351,6 +1383,7 @@ impl Connection {
+         // Set only when the congestion window itself was full. This is the spec's
+         // `C.is_cwnd_limited`, which a pacing delay must not stand in for.
+         let mut cwnd_blocked = false;
++        let mut pacing_blocked = false;
+ 
+         let path = self.path_data(path_id);
+ 
+@@ -1401,7 +1434,10 @@ impl Connection {
+                             cwnd_blocked = true;
+                             send_blocked = true;
+                         }
+-                        PathBlocked::Pacing => send_blocked = true,
++                        PathBlocked::Pacing => {
++                            pacing_blocked = true;
++                            send_blocked = true;
++                        }
+                     }
+                 }
+                 PollPathSpaceStatus::WrotePacket {
+@@ -1447,6 +1483,17 @@ impl Connection {
+             path.congestion.on_cwnd_limited();
+         }
+ 
++        if last_packet_number.is_none() {
++            let stats = self.path_stats.get_mut(path_id);
++            if cwnd_blocked {
++                stats.cwnd_limited_events += 1;
++            } else if pacing_blocked {
++                stats.pacing_limited_events += 1;
++            } else if !send_blocked {
++                stats.app_limited_events += 1;
++            }
++        }
++
+         match last_packet_number {
+             Some(last_packet_number) => {
+                 // Note that when sending in multiple spaces the last packet number will be
+@@ -1522,9 +1569,9 @@ impl Connection {
                  } else if can_send.close && scheduling_info.may_send_close {
                      // This is the best path to send a CONNECTION_CLOSE on.
                      true
@@ -595,7 +633,7 @@ index 4dfc0ac..7ba9c63 100644
                      true
                  } else {
                      // Anything else we only send if we're the best path for SpaceKind::Data
-@@ -1560,8 +1592,14 @@ impl Connection {
+@@ -1560,8 +1607,14 @@ impl Connection {
              // if we will need to start a new datagram. If we are coalescing into an already
              // started datagram we do not need to check congestion control again.
              if transmit.datagram_remaining_mut() == 0 {
@@ -612,7 +650,7 @@ index 4dfc0ac..7ba9c63 100644
                  if path_blocked != PathBlocked::No {
                      // Previous iterations of this loop may have built packets already.
                      return match last_packet_number {
-@@ -1759,6 +1797,7 @@ impl Connection {
+@@ -1759,6 +1812,7 @@ impl Connection {
              debug_assert!(
                  !(builder.sent_frames().is_ack_only(&self.streams)
                      && !can_send.acks
@@ -620,7 +658,7 @@ index 4dfc0ac..7ba9c63 100644
                      && (can_send.other || can_send.space_specific)
                      && builder.buf.segment_size()
                          == self.path_data(path_id).current_mtu() as usize
-@@ -1959,6 +1998,7 @@ impl Connection {
+@@ -1959,6 +2013,7 @@ impl Connection {
          path_id: PathId,
          transmit: &TransmitBuf<'_>,
          can_send: &SendableFrames,
@@ -628,7 +666,7 @@ index 4dfc0ac..7ba9c63 100644
          now: Instant,
      ) -> PathBlocked {
          // Anti-amplification is only based on `total_sent`, which gets updated after
-@@ -1980,7 +2020,7 @@ impl Connection {
+@@ -1980,7 +2035,7 @@ impl Connection {
          let bytes_to_send = transmit.segment_size() as u64;
          let need_loss_probe = self.spaces[space_id].for_path(path_id).loss_probes > 0;
  
@@ -637,7 +675,7 @@ index 4dfc0ac..7ba9c63 100644
              let path = self.path_data(path_id);
              if path.in_flight.bytes + bytes_to_send > path.congestion.window() {
                  trace!(
-@@ -1995,7 +2035,17 @@ impl Connection {
+@@ -1995,7 +2050,17 @@ impl Connection {
          }
  
          // Pacing check.
@@ -656,7 +694,7 @@ index 4dfc0ac..7ba9c63 100644
              let resume_time = now + delay;
              self.timers.set(
                  Timer::PerPath(path_id, PathTimer::Pacing),
-@@ -2230,7 +2280,23 @@ impl Connection {
+@@ -2230,7 +2295,23 @@ impl Connection {
  
          // Check for 1RTT space.
          if space_id == SpaceId::Data {
@@ -681,7 +719,7 @@ index 4dfc0ac..7ba9c63 100644
              // Number of bytes available for frames if this is a 1-RTT packet. We're
              // guaranteed to be able to send an individual frame at least this large in the
              // next 1-RTT packet. This could be generalized to support every space, but it's
-@@ -2616,17 +2682,7 @@ impl Connection {
+@@ -2616,17 +2697,7 @@ impl Connection {
                              // The path was abandoned and 3*PTO has expired since.  Clean up all
                              // remaining state and install stateless reset token.
                              self.timers.stop_per_path(path_id, self.qlog.with_time(now));
@@ -700,15 +738,17 @@ index 4dfc0ac..7ba9c63 100644
                              self.discard_path(path_id, now);
                          }
                      }
-@@ -2703,6 +2759,7 @@ impl Connection {
+@@ -2703,7 +2774,9 @@ impl Connection {
          let path = self.paths.get(&path_id)?;
          let mut stats = self.path_stats.get(path_id).unwrap_or_default();
          stats.rtt = path.data.rtt.get();
 +        stats.min_rtt = path.data.rtt.windowed_min();
          stats.cwnd = path.data.congestion.window();
++        stats.bytes_in_flight = path.data.in_flight.bytes;
          stats.bandwidth_estimate = path.data.congestion.metrics().bandwidth_estimate;
          stats.current_mtu = path.data.mtud.current_mtu();
-@@ -3040,7 +3097,7 @@ impl Connection {
+         Some(stats)
+@@ -3040,7 +3113,7 @@ impl Connection {
                  // ACK_FREQUENCY frame
                  self.ack_frequency.on_acked(path, packet);
  
@@ -717,7 +757,7 @@ index 4dfc0ac..7ba9c63 100644
              }
          }
  
-@@ -3051,7 +3108,7 @@ impl Connection {
+@@ -3051,7 +3124,7 @@ impl Connection {
  
          path_data
              .congestion
@@ -726,7 +766,7 @@ index 4dfc0ac..7ba9c63 100644
  
          if new_largest_pn.is_some() && ack_eliciting_acked {
              let ack_delay = if space != SpaceId::Data {
-@@ -3071,7 +3128,7 @@ impl Connection {
+@@ -3071,7 +3144,7 @@ impl Connection {
              let next_pn = self.spaces[space].for_path(path).next_packet_number;
              let path_data = self.path_data_mut(path);
              // TODO(@divma): should be a method of path, should be contained in a single place
@@ -735,7 +775,7 @@ index 4dfc0ac..7ba9c63 100644
              if path_data.first_packet_after_rtt_sample.is_none() {
                  path_data.first_packet_after_rtt_sample = Some((space.kind(), next_pn));
              }
-@@ -3186,21 +3243,31 @@ impl Connection {
+@@ -3186,21 +3259,31 @@ impl Connection {
              Ok(false) => {}
              Ok(true) => {
                  self.path_stats.get_mut(path).congestion_events += 1;
@@ -776,7 +816,7 @@ index 4dfc0ac..7ba9c63 100644
          let path = self.path_data_mut(path_id);
          let app_limited = path.app_limited;
          path.remove_in_flight(&info);
-@@ -3209,8 +3276,15 @@ impl Connection {
+@@ -3209,8 +3292,15 @@ impl Connection {
              // generation of the path. Otherwise we might be feeding ACKs from the previous
              // 4-tuple into our congestion controller.
              let rtt = path.rtt;
@@ -794,7 +834,7 @@ index 4dfc0ac..7ba9c63 100644
          }
  
          // Update state for confirmed delivery of frames
-@@ -3520,7 +3594,8 @@ impl Connection {
+@@ -3520,7 +3610,8 @@ impl Connection {
                  let path = self.path_data_mut(path_id);
                  path.pending |= info.path_retransmits;
                  path.mtud.on_non_probe_lost(packet, info.size);
@@ -804,7 +844,7 @@ index 4dfc0ac..7ba9c63 100644
  
                  self.spaces[pn_space].for_path(path_id).lost_packets.insert(
                      packet,
-@@ -3549,14 +3624,17 @@ impl Connection {
+@@ -3549,14 +3640,17 @@ impl Connection {
  
              if lost_ack_eliciting {
                  self.path_stats.get_mut(path_id).congestion_events += 1;
@@ -830,7 +870,7 @@ index 4dfc0ac..7ba9c63 100644
              }
          }
  
-@@ -4636,7 +4714,7 @@ impl Connection {
+@@ -4636,7 +4730,7 @@ impl Connection {
  
                  let space = &mut self.spaces[SpaceId::Initial];
                  if let Some(info) = space.for_path(PathId::ZERO).take(0) {
@@ -839,7 +879,7 @@ index 4dfc0ac..7ba9c63 100644
                  };
  
                  self.discard_space(now, SpaceKind::Initial); // Make sure we clean up after
-@@ -5361,6 +5439,21 @@ impl Connection {
+@@ -5361,6 +5455,21 @@ impl Connection {
                          Ok(()) => {
                              trace!("peer abandoned path");
                          }
@@ -861,7 +901,7 @@ index 4dfc0ac..7ba9c63 100644
                          Err(ClosePathError::ClosedPath) => {
                              trace!("peer abandoned already closed path");
                          }
-@@ -6109,13 +6202,46 @@ impl Connection {
+@@ -6109,13 +6218,46 @@ impl Connection {
          let is_multipath_negotiated = self.is_multipath_negotiated();
          let space_has_keys = self.crypto_state.has_keys(space_id.encryption_level());
          let is_0rtt = space_id == SpaceId::Data && !space_has_keys;
@@ -912,7 +952,7 @@ index 4dfc0ac..7ba9c63 100644
  
          // HANDSHAKE_DONE
          if !is_0rtt
-@@ -6146,26 +6272,18 @@ impl Connection {
+@@ -6146,26 +6288,18 @@ impl Connection {
          }
  
          // ACK
@@ -951,7 +991,7 @@ index 4dfc0ac..7ba9c63 100644
          }
  
          // ACK_FREQUENCY
-@@ -6992,6 +7110,7 @@ impl Connection {
+@@ -6992,6 +7126,7 @@ impl Connection {
          // All `false` fields are set in PacketSpace::can_send.
          SendableFrames {
              acks: false,
@@ -1195,7 +1235,7 @@ index 9cf669b..3a51e5c 100644
          self.space_specific |= space_specific;
          self.other |= other;
 diff --git a/src/connection/stats.rs b/src/connection/stats.rs
-index cdb911f..af84403 100644
+index cdb911f..4cf5e1a 100644
 --- a/src/connection/stats.rs
 +++ b/src/connection/stats.rs
 @@ -217,6 +217,8 @@ impl core::fmt::Debug for FrameStats {
@@ -1207,7 +1247,26 @@ index cdb911f..af84403 100644
      /// Statistics about datagrams and bytes sent on this path.
      pub udp_tx: UdpStats,
      /// Statistics about datagrams and bytes received on this path.
-@@ -327,6 +329,7 @@ impl core::ops::Add<PathStats> for ConnectionStats {
+@@ -227,10 +229,18 @@ pub struct PathStats {
+     pub frame_rx: FrameStats,
+     /// Current congestion window of the connection.
+     pub cwnd: u64,
++    /// Current bytes in flight on this path.
++    pub bytes_in_flight: u64,
+     /// Congestion controller's estimate of sustainable path bandwidth, in bits per second.
+     ///
+     /// `None` when the congestion controller does not provide an estimate.
+     pub bandwidth_estimate: Option<u64>,
++    /// Number of transmit polls stopped by the congestion window on this path.
++    pub cwnd_limited_events: u64,
++    /// Number of transmit polls delayed by pacing on this path.
++    pub pacing_limited_events: u64,
++    /// Number of transmit polls that found no outgoing application data to send.
++    pub app_limited_events: u64,
+     /// Congestion events on the connection.
+     pub congestion_events: u64,
+     /// Spurious congestion events on the connection.
+@@ -327,12 +337,17 @@ impl core::ops::Add<PathStats> for ConnectionStats {
          // rtt, cwnd and current_mtu fields.
          let PathStats {
              rtt: _,
@@ -1215,7 +1274,17 @@ index cdb911f..af84403 100644
              udp_tx,
              udp_rx,
              frame_tx,
-@@ -365,6 +368,7 @@ impl core::ops::AddAssign<PathStats> for ConnectionStats {
+             frame_rx,
+             cwnd: _,
++            bytes_in_flight: _,
+             bandwidth_estimate: _,
++            cwnd_limited_events: _,
++            pacing_limited_events: _,
++            app_limited_events: _,
+             congestion_events: _,
+             spurious_congestion_events: _,
+             sent_packets,
+@@ -365,12 +380,17 @@ impl core::ops::AddAssign<PathStats> for ConnectionStats {
          // rtt, cwnd and current_mtu fields.
          let PathStats {
              rtt: _,
@@ -1223,8 +1292,18 @@ index cdb911f..af84403 100644
              udp_tx: path_udp_tx,
              udp_rx: path_udp_rx,
              frame_tx: path_frame_tx,
+             frame_rx: path_frame_rx,
+             cwnd: _,
++            bytes_in_flight: _,
+             bandwidth_estimate: _,
++            cwnd_limited_events: _,
++            pacing_limited_events: _,
++            app_limited_events: _,
+             congestion_events: _,
+             spurious_congestion_events: _,
+             sent_packets: path_sent_packets,
 diff --git a/src/tests/multipath.rs b/src/tests/multipath.rs
-index 1bb8c6a..82652b2 100644
+index 1bb8c6a..4b9df79 100644
 --- a/src/tests/multipath.rs
 +++ b/src/tests/multipath.rs
 @@ -626,6 +626,79 @@ fn open_path_ensure_after_abandon() -> TestResult {
@@ -1307,7 +1386,7 @@ index 1bb8c6a..82652b2 100644
  #[test]
  fn close_path() -> TestResult {
      let _guard = subscribe();
-@@ -2298,3 +2371,159 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
+@@ -2298,3 +2371,238 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
  
      Ok(())
  }
@@ -1464,6 +1543,85 @@ index 1bb8c6a..82652b2 100644
 +            "burst transfer stalled after idle: sent={sent}, received={received}, elapsed={elapsed:?}"
 +        );
 +    }
++
++    Ok(())
++}
++
++#[test]
++fn path_stats_report_send_limited_and_app_limited_counters() -> TestResult {
++    let _guard = subscribe();
++    let mut transport = TransportConfig::default();
++    transport.congestion_controller_factory(Arc::new(crate::congestion::Bbr3Config::default()));
++    let mut pair = ConnPair::builder()
++        .with_transport_cfg(transport)
++        .with_latency(Duration::from_millis(20))
++        .connect();
++
++    // A sustained burst fills cwnd/pacing and records send-limited polls and bytes in flight.
++    let stream = pair.conn_mut(Client).streams().open(Dir::Uni).unwrap();
++    let payload = vec![0x5a; 256 * 1024];
++    let mut sent = 0;
++    let mut received = 0;
++    let mut max_in_flight = 0;
++    let mut server_stream = None;
++    let before = pair.path_stats(Client, PathId::ZERO).unwrap();
++    while received < payload.len() {
++        while sent < payload.len() {
++            match pair.conn_mut(Client).send_stream(stream).write(&payload[sent..]) {
++                Ok(n) => sent += n,
++                Err(_) => break,
++            }
++        }
++        if sent == payload.len() {
++            let _ = pair.conn_mut(Client).send_stream(stream).finish();
++        }
++        pair.drive_client();
++        let mid = pair.path_stats(Client, PathId::ZERO).unwrap();
++        max_in_flight = max_in_flight.max(mid.bytes_in_flight);
++        pair.drive_server();
++        if server_stream.is_none() {
++            server_stream = pair.conn_mut(Server).streams().accept(Dir::Uni);
++        }
++        if let Some(s) = server_stream {
++            loop {
++                match pair.conn_mut(Server).recv_stream(s).read(true) {
++                    Ok(mut chunks) => match chunks.next(8192) {
++                        Ok(Some(chunk)) => received += chunk.bytes.len(),
++                        _ => {
++                            let _ = chunks.finalize();
++                            break;
++                        }
++                    },
++                    Err(_) => break,
++                }
++            }
++        }
++        pair.time += Duration::from_millis(1);
++    }
++    let after = pair.path_stats(Client, PathId::ZERO).unwrap();
++    let send_limited = (after.cwnd_limited_events - before.cwnd_limited_events)
++        + (after.pacing_limited_events - before.pacing_limited_events);
++    assert!(max_in_flight > 0, "expected bytes_in_flight during burst");
++    assert!(
++        send_limited > 0,
++        "expected cwnd or pacing limited events during 256 KiB burst, got cwnd={} pacing={}",
++        after.cwnd_limited_events - before.cwnd_limited_events,
++        after.pacing_limited_events - before.pacing_limited_events,
++    );
++
++    // Sparse tiny writes leave the sender application-limited.
++    let sparse = pair.conn_mut(Client).streams().open(Dir::Uni).unwrap();
++    let before_sparse = pair.path_stats(Client, PathId::ZERO).unwrap();
++    for _ in 0..4 {
++        pair.conn_mut(Client).send_stream(sparse).write(b"hi").unwrap();
++        pair.drive();
++        pair.time += Duration::from_millis(100);
++    }
++    let after_sparse = pair.path_stats(Client, PathId::ZERO).unwrap();
++    assert!(
++        after_sparse.app_limited_events > before_sparse.app_limited_events,
++        "expected app_limited_events to advance during sparse writes"
++    );
 +
 +    Ok(())
 +}

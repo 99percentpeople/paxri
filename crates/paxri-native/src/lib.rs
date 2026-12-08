@@ -65,7 +65,9 @@ pub async fn bind_probe_with_directory(
 /// Network callbacks supplied by the Android host.
 #[cfg(target_os = "android")]
 pub mod android_network {
-    pub use crate::gateway::egress::android::{set_lookup, system_changed, update};
+    pub use crate::gateway::egress::android::{
+        set_lookup, set_secondary_interface_demand, system_changed, update,
+    };
     pub use iroh_relay::client::set_android_proxy_selector;
 }
 

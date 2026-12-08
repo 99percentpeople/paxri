@@ -397,7 +397,9 @@ impl MobileGateway {
             self.inner.lock().unwrap().policy = GatewayPolicy::from(&profile.gateway);
             crate::DEVICE_NAME.send_modify(|names| names.custom = profile.device_name.clone().unwrap_or_default());
             let native = profile.native.clone();
-            crate::bridge::monitor_bypass_networks(native.allow_proxy_bypass);
+            crate::bridge::monitor_bypass_networks(
+                native.allow_proxy_bypass || native.allow_multi_interface,
+            );
             let client = Client::start(&dir, profile, sink.clone(), |paired, connected| {
                 GATEWAY.on_connections_changed(paired, connected);
             }).await?;
