@@ -144,6 +144,107 @@ impl Client {
         paxri_control::forwarding::query(self.transport.as_ref(), name, session, action).await
     }
 
+    pub async fn move_forward(
+        &self,
+        from_id: &str,
+        from_name: &str,
+        rule_id: &str,
+        was_enabled: bool,
+        was_local_listen: bool,
+        to_id: &str,
+        to_name: &str,
+        create: paxri_control::PeerForward,
+    ) -> Result<()> {
+        let _ = self.transport.online_session(from_id)?;
+        let to_session = self.transport.online_session(to_id)?;
+        if let Some(protocol) = create.requested_protocol() {
+            self.transport
+                .require_forward_protocol(&to_session, protocol)
+                .await?;
+        }
+        let before_ids: std::collections::BTreeSet<String> = if !was_enabled {
+            self.manage_forward(to_id, to_name, paxri_control::PeerForward::List)
+                .await?
+                .into_keys()
+                .collect()
+        } else {
+            Default::default()
+        };
+        let new_direction = match &create {
+            paxri_control::PeerForward::Create { direction, .. } => *direction,
+            _ => bail!("Expected forwarding rule creation"),
+        };
+        let paused_old = paxri_pages::forwarding::needs_pause_before_move(
+            was_enabled,
+            if was_local_listen {
+                paxri_control::Direction::Local
+            } else {
+                paxri_control::Direction::Remote
+            },
+            new_direction,
+        );
+        if paused_old {
+            self.manage_forward(
+                from_id,
+                from_name,
+                paxri_control::PeerForward::SetEnabled {
+                    id: rule_id.to_owned(),
+                    enabled: false,
+                },
+            )
+            .await?;
+        }
+        let created = match self.manage_forward(to_id, to_name, create).await {
+            Ok(rules) => rules,
+            Err(error) => {
+                if paused_old {
+                    let _ = self
+                        .manage_forward(
+                            from_id,
+                            from_name,
+                            paxri_control::PeerForward::SetEnabled {
+                                id: rule_id.to_owned(),
+                                enabled: true,
+                            },
+                        )
+                        .await;
+                }
+                return Err(error);
+            }
+        };
+        if !was_enabled
+            && let Some(new_id) = created
+                .keys()
+                .find(|candidate| !before_ids.contains(*candidate))
+                .cloned()
+        {
+            let _ = self
+                .manage_forward(
+                    to_id,
+                    to_name,
+                    paxri_control::PeerForward::SetEnabled {
+                        id: new_id,
+                        enabled: false,
+                    },
+                )
+                .await;
+        }
+        self.manage_forward(
+            from_id,
+            from_name,
+            paxri_control::PeerForward::Remove {
+                id: rule_id.to_owned(),
+            },
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "Created forwarding rule on {to_name}, but could not remove the previous rule on {from_name}"
+            )
+        })?;
+        Ok(())
+    }
+
     pub fn device_id(&self) -> &str {
         &self.device_id
     }

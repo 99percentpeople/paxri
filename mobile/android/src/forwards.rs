@@ -4,7 +4,7 @@ use paxri_pages::{
     directory,
     forwarding::{
         self, NARROW_WIDTH, RuleAction, RuleMenu, device_select, direction_select,
-        direction_summary, endpoint_labels, parse_endpoints,
+        direction_summary, endpoint_labels, parse_endpoints, protocol_for_save,
     },
     settings::{SettingsGroup, SettingsSection, SettingsTable},
 };
@@ -330,6 +330,9 @@ pub(super) struct RuleForm {
     original_protocol: paxri_control::ForwardProtocol,
     pub inputs: [Entity<Input>; 3],
     pub existing: Option<String>,
+    pub original_owner: Option<String>,
+    original_enabled: bool,
+    original_direction: Direction,
     direction: Direction,
     pub saving: bool,
 }
@@ -340,6 +343,9 @@ impl RuleForm {
             inputs: ["e.g. web (optional)", "8080 or IP:port", "3000 or host:port"]
                 .map(|placeholder| Input::setting(placeholder, cx)),
             existing: None,
+            original_owner: None,
+            original_enabled: true,
+            original_direction: Direction::Local,
             protocol: Default::default(),
             original_protocol: Default::default(),
             direction: Direction::Local,
@@ -347,14 +353,17 @@ impl RuleForm {
         }
     }
 
-    fn save_action(&self, cx: &App) -> Result<PeerForward, String> {
+    fn save_action(&self, moving: bool, cx: &App) -> Result<PeerForward, String> {
         let [name, listen, target] = &self.inputs;
         let (listen, target) = parse_endpoints(listen.read(cx).text(), target.read(cx).text())?;
         let direction = self.direction;
-        let protocol = (self.protocol != self.original_protocol).then_some(self.protocol);
+        let creating = self.existing.is_none() || moving;
+        let protocol = protocol_for_save(self.protocol, self.original_protocol, creating);
         let entered = name.read(cx).text().trim();
         let name = (!entered.is_empty()).then(|| entered.to_owned());
-        if let Some(id) = &self.existing {
+        if let Some(id) = &self.existing
+            && !moving
+        {
             Ok(PeerForward::Edit {
                 protocol,
                 id: id.clone(),
@@ -408,13 +417,17 @@ impl Mobile {
                 (owner, None, None)
             }
         };
-        self.rule_form.existing = id.map(str::to_owned);
-        self.rule_form.protocol = rule.map(|r| r.protocol).unwrap_or_default();
-        self.rule_form.original_protocol = self.rule_form.protocol;
-        self.rule_form.direction = rule
+        let direction = rule
             .map_or(self.forward_filters.scope.direction.unwrap_or_default(), |r| {
                 r.direction
             });
+        self.rule_form.existing = id.map(str::to_owned);
+        self.rule_form.original_owner = id.and(owner.clone());
+        self.rule_form.original_enabled = rule.is_none_or(paxri_control::ForwardStatus::enabled);
+        self.rule_form.original_direction = direction;
+        self.rule_form.protocol = rule.map(|r| r.protocol).unwrap_or_default();
+        self.rule_form.original_protocol = self.rule_form.protocol;
+        self.rule_form.direction = direction;
         let values = [
             rule.and_then(|r| r.name.as_deref()).unwrap_or(""),
             rule.map_or("", |r| &r.listen),
@@ -433,7 +446,7 @@ impl Mobile {
         cx.notify();
     }
 
-    fn change_forward(&mut self, action: PeerForward, cx: &mut Context<Self>) {
+    fn save_forward(&mut self, cx: &mut Context<Self>) {
         let Page::ForwardEdit {
             owner: Some(owner), ..
         } = &self.page
@@ -441,7 +454,88 @@ impl Mobile {
             return;
         };
         let owner = owner.clone();
-        self.send_forward(&owner, action, cx);
+        let moving = self.rule_form.existing.is_some()
+            && self.rule_form.original_owner.as_deref() != Some(owner.as_str());
+        let action = match self.rule_form.save_action(moving, cx) {
+            Ok(action) => action,
+            Err(error) => {
+                Toast::show(error, self.window, cx);
+                return;
+            }
+        };
+        if moving {
+            let (Some(from_id), Some(rule_id)) = (
+                self.rule_form.original_owner.clone(),
+                self.rule_form.existing.clone(),
+            ) else {
+                return;
+            };
+            self.move_forward(
+                &from_id,
+                &owner,
+                &rule_id,
+                self.rule_form.original_enabled,
+                self.rule_form.original_direction == Direction::Local,
+                action,
+                cx,
+            );
+        } else {
+            self.send_forward(&owner, action, cx);
+        }
+    }
+
+    fn move_forward(
+        &mut self,
+        from_id: &str,
+        to_id: &str,
+        rule_id: &str,
+        was_enabled: bool,
+        was_local_listen: bool,
+        create: PeerForward,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rule_form.saving {
+            return;
+        }
+        let (Some(client), Some(from_peer), Some(to_peer)) = (
+            self.client.as_ref(),
+            self.peers.get(from_id).filter(|_| self.presence.online(from_id)),
+            self.peers.get(to_id).filter(|_| self.presence.online(to_id)),
+        ) else {
+            Toast::show("Device offline", self.window, cx);
+            return;
+        };
+        let from_id = from_id.to_owned();
+        let to_id = to_id.to_owned();
+        let from_name = from_peer.name.clone();
+        let to_name = to_peer.name.clone();
+        let rule_id = rule_id.to_owned();
+        let client = client.clone();
+        self.rule_form.saving = true;
+        let updates = self.updates.clone();
+        self.rt.spawn(async move {
+            let result = client
+                .move_forward(
+                    &from_id,
+                    &from_name,
+                    &rule_id,
+                    was_enabled,
+                    was_local_listen,
+                    &to_id,
+                    &to_name,
+                    create,
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = updates
+                .send(Update::ForwardChanged {
+                    selected: to_id.clone(),
+                    invalidated: vec![from_id, to_id],
+                    result,
+                })
+                .await;
+        });
+        cx.notify();
     }
 
     pub(super) fn remove_forward(&mut self, owner: &str, id: String, cx: &mut Context<Self>) {
@@ -480,19 +574,31 @@ impl Mobile {
                 .await
                 .map(|_| ())
                 .map_err(|e| format!("{e:#}"));
-            let _ = updates.send(Update::ForwardChanged(owner, result)).await;
+            let _ = updates
+                .send(Update::ForwardChanged {
+                    selected: owner.clone(),
+                    invalidated: vec![owner],
+                    result,
+                })
+                .await;
         });
         cx.notify();
     }
 
     fn can_save_rule(&self, owner: Option<&str>) -> bool {
-        owner.is_some_and(|id| {
-            if self.rule_form.existing.is_some() {
-                self.client.is_some() && self.presence.online(id)
+        let Some(target) = owner else { return false };
+        if self.rule_form.existing.is_some() {
+            let Some(source) = self.rule_form.original_owner.as_deref() else {
+                return false;
+            };
+            if target == source {
+                self.client.is_some() && self.presence.online(source)
             } else {
-                self.can_add_rule(Some(id))
+                self.presence.online(source) && self.can_add_rule(Some(target))
             }
-        })
+        } else {
+            self.can_add_rule(Some(target))
+        }
     }
 
     pub(super) fn save_rule_button(
@@ -510,12 +616,7 @@ impl Mobile {
                 .tooltip(paxri_ui::components::tooltip("Save rule".into()))
                 .role(Role::Button)
                 .aria_label("Save rule")
-                .on_click(
-                    cx.listener(|this, _, _, cx| match this.rule_form.save_action(cx) {
-                        Ok(action) => this.change_forward(action, cx),
-                        Err(error) => Toast::show(error, this.window, cx),
-                    }),
-                )
+                .on_click(cx.listener(|this, _, _, cx| this.save_forward(cx)))
                 .into_any_element(),
         )
     }
@@ -534,7 +635,7 @@ impl Mobile {
             "Port forwarding",
             Icon::Forward,
         ));
-        if form.existing.is_some() || form.saving {
+        if form.saving {
             let device = owner.and_then(|id| self.peers.get(id));
             let value = div()
                 .flex()
@@ -551,10 +652,20 @@ impl Mobile {
                 });
             fields.add("", "Device", "", "", value);
         } else {
-            let options: Vec<_> = self
+            let mut options: Vec<_> = self
                 .rule_devices()
                 .map(|(id, peer)| (id.clone(), peer.name.clone(), peer.platform))
                 .collect();
+            if let Some(source) = form.original_owner.as_deref()
+                && !options.iter().any(|(id, _, _)| id == source)
+                && self.client.is_some()
+                && self.presence.online(source)
+                && let Some(peer) = self.peers.get(source)
+                && peer.supports_forward_rules()
+            {
+                options.push((source.to_owned(), peer.name.clone(), peer.platform));
+            }
+            options.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
             let placeholder = match owner.and_then(|id| self.peers.get(id)) {
                 Some(peer) => format!("{} (unavailable)", peer.name),
                 None => "Choose a paired device".to_owned(),
@@ -600,6 +711,20 @@ impl Mobile {
             .child(ui.caption(direction_summary(form.direction, peer_name)).px_1());
         if form.saving {
             page = page.child(ui.caption("Saving…").px_1());
+        } else if let Some(source) = form.original_owner.as_deref()
+            && !self.presence.online(source)
+        {
+            let message = if Some(source) != owner {
+                format!(
+                    "{} is offline.",
+                    self.peers
+                        .get(source)
+                        .map_or("Original device", |p| p.name.as_str())
+                )
+            } else {
+                "Device offline.".to_owned()
+            };
+            page = page.child(ui.caption(message).px_1());
         } else if owner.is_some_and(|id| !self.presence.online(id)) {
             page = page.child(ui.caption("Device offline.").px_1());
         } else if form.existing.is_none() && !self.can_add_rule(None) {

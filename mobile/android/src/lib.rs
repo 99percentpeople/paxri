@@ -106,7 +106,11 @@ enum Update {
         name: String,
         result: Result<(Vec<paxri_core::connection::PeerConnection>, PeerConnectionState), String>,
     },
-    ForwardChanged(String, Result<(), String>),
+    ForwardChanged {
+        selected: String,
+        invalidated: Vec<String>,
+        result: Result<(), String>,
+    },
     ForwardRules(
         String,
         u64,
@@ -817,11 +821,17 @@ impl Mobile {
                         if scope.as_ref().is_some_and(|id| !peers.contains_key(id)) {
                             *scope = None;
                         }
-                        let removed = owner.as_ref().is_some_and(|id| !peers.contains_key(id));
-                        if removed && self.rule_form.existing.is_none() {
-                            *owner = None;
+                        if owner.as_ref().is_some_and(|id| !peers.contains_key(id)) {
+                            *owner = self
+                                .rule_form
+                                .original_owner
+                                .clone()
+                                .filter(|id| peers.contains_key(id));
                         }
-                        removed && self.rule_form.existing.is_some()
+                        self.rule_form
+                            .original_owner
+                            .as_ref()
+                            .is_some_and(|id| !peers.contains_key(id))
                     }
                     Page::Terminal(id) => self
                         .sessions
@@ -1183,24 +1193,41 @@ impl Mobile {
                     return;
                 }
             }
-            Update::ForwardChanged(owner, result) => {
+            Update::ForwardChanged {
+                selected,
+                invalidated,
+                result,
+            } => {
                 self.rule_form.saving = false;
                 if let Page::ForwardEdit {
                     owner: Some(peer),
                     scope,
                 } = &self.page
-                    && peer == &owner
+                    && peer == &selected
                 {
                     match result {
-                        Ok(()) => self.navigate(Page::Forwards(scope.clone()), cx),
-                        Err(error) => Toast::show(error, self.window, cx),
+                        Ok(()) => {
+                            let scope = scope.clone();
+                            if scope.is_none() && self.forward_filters.scope.device.is_some() {
+                                self.forward_filters.scope.device = Some(selected);
+                            }
+                            self.navigate(Page::Forwards(scope), cx);
+                        }
+                        Err(error) => {
+                            Toast::show(error, self.window, cx);
+                            for id in &invalidated {
+                                self.forwards.invalidate(id);
+                            }
+                        }
                     }
                 } else {
                     if let Err(error) = result {
                         Toast::show(error, self.window, cx);
                     }
                     // A list opened while the save was pending may still contain its previous rules.
-                    self.forwards.invalidate(&owner);
+                    for id in &invalidated {
+                        self.forwards.invalidate(id);
+                    }
                     self.sync_forwards(true);
                 }
             }

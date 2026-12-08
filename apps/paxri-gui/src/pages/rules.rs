@@ -1,5 +1,5 @@
 use crate::{
-    Dashboard, Input,
+    Dashboard, Input, Operation,
     components::{
         ButtonVariant::Primary, Dialog, DialogContent, DialogMode, DialogSuccess, Ui, form_row,
     },
@@ -10,7 +10,7 @@ use paxri_pages::{
     directory::count_summary,
     forwarding::{
         self, NARROW_WIDTH, device_select, direction_help, direction_select, endpoint_labels,
-        parse_endpoints, protocol_select,
+        parse_endpoints, protocol_for_save, protocol_select,
     },
 };
 use paxri_ui::components::{Icon, ListState};
@@ -21,6 +21,8 @@ struct RuleForm {
     rule_id: Option<String>,
     name: Entity<Input>,
     original_peer: Option<String>,
+    original_enabled: bool,
+    original_direction: Direction,
     peer: String,
     listen: Entity<Input>,
     target: Entity<Input>,
@@ -90,6 +92,10 @@ impl Dashboard {
         };
         let initial_name = rule.and_then(|r| r.name.as_deref()).unwrap_or("");
         let protocol = rule.map(|r| r.protocol).unwrap_or_default();
+        let direction = rule
+            .map(|r| r.direction)
+            .or(self.forward_filters.scope.direction)
+            .unwrap_or_default();
         let form = RuleForm {
             protocol,
             original_protocol: protocol,
@@ -98,13 +104,12 @@ impl Dashboard {
             rule_id: id.map(str::to_owned),
             name: Input::new(initial_name, "e.g. web (optional)", cx),
             original_peer: rule.map(|r| r.peer.clone()),
+            original_enabled: rule.is_none_or(paxri_control::ForwardStatus::enabled),
+            original_direction: direction,
             peer: peer.clone(),
             listen: Input::new(rule.map_or("", |r| &r.listen), "8080", cx),
             target: Input::new(rule.map_or("", |r| &r.target), "3000 or host:port", cx),
-            direction: rule
-                .map(|r| r.direction)
-                .or(self.forward_filters.scope.direction)
-                .unwrap_or_default(),
+            direction,
         };
         let focus = form.listen.read(cx).focus_handle(cx);
         let model = cx.new(|cx| {
@@ -142,15 +147,31 @@ impl RuleForm {
         };
         let entered_name = self.name.read(cx).text().trim().to_owned();
         let name = (!entered_name.is_empty()).then_some(entered_name);
-        let protocol = (self.protocol != self.original_protocol).then_some(self.protocol);
+        let moving_remote = self.owner.as_deref().is_some_and(|owner| owner != self.peer);
+        let creating = self.rule_id.is_none() || moving_remote;
+        let protocol = protocol_for_save(self.protocol, self.original_protocol, creating);
         if let Some(protocol) = protocol
             && let Some(status) = &self.dashboard.read(cx).status
             && let Err(error) = status.check_forward_protocol(protocol)
         {
             return Dialog::show_error(window, error.to_string(), cx);
         }
-        let command = match &self.owner {
-            Some(owner) => Command::ManagePeerForward {
+        let operation = match &self.owner {
+            Some(owner) if moving_remote => Operation::MovePeerForward {
+                owner: owner.clone(),
+                id: self.rule_id.clone().unwrap_or_default(),
+                was_enabled: self.original_enabled,
+                was_local_listen: self.original_direction == Direction::Local,
+                rule: Forward {
+                    protocol,
+                    name,
+                    peer: self.peer.clone(),
+                    listen,
+                    target,
+                    direction: self.direction,
+                },
+            },
+            Some(owner) => Operation::Api(Command::ManagePeerForward {
                 owner: owner.clone(),
                 action: PeerForward::Edit {
                     protocol,
@@ -160,8 +181,8 @@ impl RuleForm {
                     target,
                     direction: self.direction,
                 },
-            },
-            None => Command::SaveForward {
+            }),
+            None => Operation::Api(Command::SaveForward {
                 id: self.rule_id.clone().unwrap_or_default(),
                 edit: self.rule_id.is_some(),
                 expected_peer: self.original_peer.clone(),
@@ -173,51 +194,43 @@ impl RuleForm {
                     target,
                     direction: self.direction,
                 },
-            },
+            }),
         };
         self.dashboard.update(cx, |d, cx| {
-            d.send_from_dialog(command, window, DialogSuccess::Close, cx)
+            d.operation_from_dialog(operation, window, DialogSuccess::Close, cx)
         });
     }
 
     fn render_form(&self, ui: Ui, cx: &Context<Self>) -> DialogContent {
         let dashboard = self.dashboard.read(cx);
-        let device = if let Some(owner) = &self.owner {
-            let name = dashboard
-                .status
-                .as_ref()
-                .map_or(owner.as_str(), |s| s.peer_display_name(owner));
-            ui.labeled("Device", name.to_owned())
-        } else {
-            let options: Vec<_> = dashboard
-                .status
-                .as_ref()
-                .map(|status| {
-                    status
-                        .peers
-                        .keys()
-                        .map(|name| {
-                            (
-                                name.clone(),
-                                status.peer_display_name(name).to_owned(),
-                                status.peer_platform(name),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let peers = device_select(
-                "rule-device",
-                self.peer.clone(),
-                "Choose a paired device",
-                &options,
-                cx.listener(|v, peer: &String, _, cx| {
-                    v.peer = peer.clone();
-                    cx.notify();
-                }),
-            );
-            ui.labeled("Device", peers)
-        };
+        let options: Vec<_> = dashboard
+            .status
+            .as_ref()
+            .map(|status| {
+                status
+                    .peers
+                    .keys()
+                    .map(|name| {
+                        (
+                            name.clone(),
+                            status.peer_display_name(name).to_owned(),
+                            status.peer_platform(name),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let peers = device_select(
+            "rule-device",
+            self.peer.clone(),
+            "Choose a paired device",
+            &options,
+            cx.listener(|v, peer: &String, _, cx| {
+                v.peer = peer.clone();
+                cx.notify();
+            }),
+        );
+        let device = ui.labeled("Device", peers);
         let modes = direction_select(
             "forwarding-mode",
             self.direction,
@@ -226,7 +239,7 @@ impl RuleForm {
                 cx.notify();
             }),
         );
-        let peer_target = self.owner.as_deref().unwrap_or(&self.peer);
+        let peer_target = self.peer.as_str();
         let peer_label = if peer_target.is_empty() {
             "the peer"
         } else {

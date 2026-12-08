@@ -47,6 +47,13 @@ type OnComplete = Box<dyn FnOnce(Result<(), String>, &mut App)>;
 
 enum Operation {
     Api(Command),
+    MovePeerForward {
+        owner: String,
+        id: String,
+        was_enabled: bool,
+        was_local_listen: bool,
+        rule: paxri_control::Forward,
+    },
     Open,
     Manage(GatewayAction),
 }
@@ -172,13 +179,23 @@ impl Dashboard {
         on_success: components::DialogSuccess,
         cx: &mut Context<Self>,
     ) {
+        self.operation_from_dialog(Operation::Api(command), window, on_success, cx);
+    }
+
+    fn operation_from_dialog(
+        &mut self,
+        command: Operation,
+        window: &Window,
+        on_success: components::DialogSuccess,
+        cx: &mut Context<Self>,
+    ) {
         if self.saving {
             return;
         }
         let dialog = window.window_handle();
         self.request(
             GatewayRequest {
-                command: Operation::Api(command),
+                command,
                 on_complete: Some(Box::new(move |result, cx| {
                     components::Dialog::complete(dialog, result, on_success, cx);
                 })),
@@ -218,9 +235,11 @@ impl Dashboard {
             on_complete,
         } = request;
         let saved_peer = match &command {
-            Operation::Api(Command::SaveForward { rule, .. }) => Some(rule.peer.clone()),
+            Operation::Api(Command::SaveForward { rule, .. })
+            | Operation::MovePeerForward { rule, .. } => Some(rule.peer.clone()),
             _ => None,
         };
+        let moved_peer = matches!(command, Operation::MovePeerForward { .. });
         let name_saved = matches!(command, Operation::Api(Command::SetDeviceName { .. }));
         let relay_saved = matches!(
             command,
@@ -286,6 +305,106 @@ impl Dashboard {
                     ).await?);
                 }
                 Operation::Api(command) => command,
+                Operation::MovePeerForward {
+                    owner,
+                    id,
+                    was_enabled,
+                    was_local_listen,
+                    rule,
+                } => {
+                    let before_ids = if !was_enabled {
+                        paxri_control::request(&path, Command::Status)
+                            .await?
+                            .forwards
+                            .into_keys()
+                            .collect::<std::collections::BTreeSet<_>>()
+                    } else {
+                        Default::default()
+                    };
+                    let paused_old = paxri_pages::forwarding::needs_pause_before_move(
+                        was_enabled,
+                        if was_local_listen {
+                            paxri_control::Direction::Local
+                        } else {
+                            paxri_control::Direction::Remote
+                        },
+                        rule.direction,
+                    );
+                    if paused_old {
+                        paxri_control::request(
+                            &path,
+                            Command::ManagePeerForward {
+                                owner: owner.clone(),
+                                action: paxri_control::PeerForward::SetEnabled {
+                                    id: id.clone(),
+                                    enabled: false,
+                                },
+                            },
+                        )
+                        .await?;
+                    }
+                    let peer = rule.peer.clone();
+                    let created = match paxri_control::request(
+                        &path,
+                        Command::SaveForward {
+                            id: String::new(),
+                            edit: false,
+                            expected_peer: None,
+                            rule,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(status) => status,
+                        Err(err) => {
+                            if paused_old {
+                                let _ = paxri_control::request(
+                                    &path,
+                                    Command::ManagePeerForward {
+                                        owner,
+                                        action: paxri_control::PeerForward::SetEnabled {
+                                            id,
+                                            enabled: true,
+                                        },
+                                    },
+                                )
+                                .await;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    if !was_enabled
+                        && let Some(new_id) = created
+                            .forwards
+                            .keys()
+                            .find(|candidate| !before_ids.contains(*candidate))
+                            .cloned()
+                    {
+                        let _ = paxri_control::request(
+                            &path,
+                            Command::SetForward {
+                                id: new_id,
+                                expected_peer: Some(peer),
+                                enabled: false,
+                            },
+                        )
+                        .await;
+                    }
+                    let final_status = paxri_control::request(
+                        &path,
+                        Command::ManagePeerForward {
+                            owner: owner.clone(),
+                            action: paxri_control::PeerForward::Remove { id },
+                        },
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Created forwarding rule locally, but could not remove the previous rule on {owner}"
+                        )
+                    })?;
+                    return state(Some(final_status));
+                }
                 Operation::Open => {
                     return state(gateway.lock().await.open(selected.as_deref(), selected_config).await?);
                 }
@@ -478,6 +597,16 @@ impl Dashboard {
                     Err(error) if changing && !opening => {
                         if on_complete.is_none() && !name_saved && !relay_saved && list_saved.is_none() {
                             components::notify_active(error, cx);
+                        }
+                        if moved_peer {
+                            if show_forwards {
+                                view.refresh_forward_directory(cx);
+                            }
+                            if view.pending.is_empty() {
+                                view.send(Command::Status, cx);
+                            } else {
+                                view.refresh_presence = true;
+                            }
                         }
                     }
                     Err(error) => {

@@ -213,6 +213,31 @@ pub fn parse_endpoints(listen: &str, target: &str) -> Result<(SocketAddr, String
     ))
 }
 
+/// Choose the optional protocol field for a forwarding create/edit request.
+/// Creating (including moving a rule to another device) omits TCP for backward compatibility
+/// while always sending non-TCP protocols; in-place edits only send a protocol when changed.
+pub fn protocol_for_save(
+    protocol: ForwardProtocol,
+    original: ForwardProtocol,
+    create: bool,
+) -> Option<ForwardProtocol> {
+    if create {
+        (!protocol.is_tcp()).then_some(protocol)
+    } else {
+        (protocol != original).then_some(protocol)
+    }
+}
+
+/// Moving an enabled rule that listens on the local device to another device would
+/// conflict with its own active listener unless the old rule is paused first.
+pub fn needs_pause_before_move(
+    was_enabled: bool,
+    old_direction: Direction,
+    new_direction: Direction,
+) -> bool {
+    was_enabled && old_direction == Direction::Local && new_direction == Direction::Local
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ForwardRowState {
     Listening,
@@ -567,7 +592,8 @@ impl RenderOnce for RuleMenu {
 mod tests {
     use super::{
         Direction, ForwardProtocol, ForwardRowState, ForwardStatus, compact_endpoint, compact_narrow_route,
-        direction_help, direction_summary, endpoint_labels, parse_endpoints,
+        direction_help, direction_summary, endpoint_labels, needs_pause_before_move, parse_endpoints,
+        protocol_for_save,
     };
 
     #[test]
@@ -648,5 +674,28 @@ mod tests {
         assert_eq!(listen.port(), 8080);
         assert_eq!(target, "127.0.0.1:3000");
         assert!(parse_endpoints("bad", "3000").is_err());
+    }
+
+    #[test]
+    fn move_helpers_preserve_non_tcp_protocol_and_detect_local_listener_conflicts() {
+        assert_eq!(protocol_for_save(ForwardProtocol::Tcp, ForwardProtocol::Tcp, true), None);
+        assert_eq!(
+            protocol_for_save(ForwardProtocol::Udp, ForwardProtocol::Udp, true),
+            Some(ForwardProtocol::Udp)
+        );
+        assert_eq!(
+            protocol_for_save(ForwardProtocol::Both, ForwardProtocol::Both, true),
+            Some(ForwardProtocol::Both)
+        );
+        assert_eq!(protocol_for_save(ForwardProtocol::Udp, ForwardProtocol::Udp, false), None);
+        assert_eq!(
+            protocol_for_save(ForwardProtocol::Tcp, ForwardProtocol::Udp, false),
+            Some(ForwardProtocol::Tcp)
+        );
+        assert!(needs_pause_before_move(true, Direction::Local, Direction::Local));
+        assert!(!needs_pause_before_move(false, Direction::Local, Direction::Local));
+        assert!(!needs_pause_before_move(true, Direction::Local, Direction::Remote));
+        assert!(!needs_pause_before_move(true, Direction::Remote, Direction::Local));
+        assert!(!needs_pause_before_move(true, Direction::Remote, Direction::Remote));
     }
 }
