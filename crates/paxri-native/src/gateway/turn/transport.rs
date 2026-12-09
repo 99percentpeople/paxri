@@ -10,7 +10,10 @@ use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     io,
     net::{IpAddr, SocketAddr, SocketAddrV4},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -25,10 +28,10 @@ const INBOUND_QUEUE: usize = 128;
 const MAX_OUTBOUND_SOJOURN: Duration = Duration::from_millis(100);
 const PROBE: &[u8; 6] = b"PTURN1";
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub(super) struct Candidate {
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(in crate::gateway) struct Candidate {
     nonce: [u8; 16],
-    pub(super) address: SocketAddrV4,
+    pub(in crate::gateway) address: SocketAddrV4,
 }
 
 impl Candidate {
@@ -80,11 +83,53 @@ struct Packet {
     data: Vec<u8>,
 }
 
+#[derive(Debug, Default)]
+struct DropCounters {
+    outbound_full: AtomicU64,
+    outbound_stale: AtomicU64,
+    inbound_full: AtomicU64,
+}
+
+impl DropCounters {
+    fn note_outbound_full(&self, carrier: &paxri_config::Url) {
+        let n = self.outbound_full.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n % 100 == 0 {
+            log::debug!(
+                target: "paxri_native::gateway::turn",
+                "TURN outbound queue full on {carrier}: {n} packets dropped"
+            );
+        }
+    }
+
+    fn note_outbound_stale(&self, carrier: &paxri_config::Url) {
+        let n = self.outbound_stale.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n % 100 == 0 {
+            log::debug!(
+                target: "paxri_native::gateway::turn",
+                "TURN outbound sojourn>{}ms on {carrier}: {n} stale packets dropped",
+                MAX_OUTBOUND_SOJOURN.as_millis()
+            );
+        }
+    }
+
+    fn note_inbound_full(&self, carrier: &paxri_config::Url) {
+        let n = self.inbound_full.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n % 100 == 0 {
+            log::debug!(
+                target: "paxri_native::gateway::turn",
+                "TURN inbound queue full on {carrier}: {n} packets dropped"
+            );
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Destination {
     peer: iroh::EndpointId,
     carrier: paxri_config::Url,
     local_ip: Option<IpAddr>,
+    local_if: Option<u64>,
+    drops: Arc<DropCounters>,
     packets: mpsc::Sender<(Instant, Vec<u8>)>,
 }
 
@@ -123,6 +168,7 @@ impl Network {
         )))
     }
 
+    #[cfg(test)]
     pub(in crate::gateway) fn active(&self, peer: iroh::EndpointId, addr: &CustomAddr) -> bool {
         self.routes
             .lock()
@@ -131,9 +177,47 @@ impl Network {
             .is_some_and(|d| d.peer == peer)
     }
 
-    pub(super) fn carrier(&self, peer: iroh::EndpointId, addr: &CustomAddr) -> Option<paxri_config::Url> {
-        self.routes.lock().expect("TURN routes").get(addr)
-            .filter(|route| route.peer == peer).map(|route| route.carrier.clone())
+    pub(in crate::gateway) fn can_allocate_auxiliary(&self) -> bool {
+        self.servers.can_allocate(|_| true)
+    }
+
+    pub(in crate::gateway) fn carrier(
+        &self,
+        peer: iroh::EndpointId,
+        addr: &CustomAddr,
+    ) -> Option<paxri_config::Url> {
+        self.routes
+            .lock()
+            .expect("TURN routes")
+            .get(addr)
+            .filter(|route| route.peer == peer)
+            .map(|route| route.carrier.clone())
+    }
+
+    pub(in crate::gateway) fn local_ip(
+        &self,
+        peer: iroh::EndpointId,
+        addr: &CustomAddr,
+    ) -> Option<IpAddr> {
+        self.routes
+            .lock()
+            .expect("TURN routes")
+            .get(addr)
+            .filter(|route| route.peer == peer)
+            .and_then(|route| route.local_ip)
+    }
+
+    pub(in crate::gateway) fn local_interface(
+        &self,
+        peer: iroh::EndpointId,
+        addr: &CustomAddr,
+    ) -> Option<u64> {
+        self.routes
+            .lock()
+            .expect("TURN routes")
+            .get(addr)
+            .filter(|route| route.peer == peer)
+            .and_then(|route| route.local_if)
     }
 
     pub(super) fn register(
@@ -142,22 +226,28 @@ impl Network {
         candidate: Candidate,
         carrier: paxri_config::Url,
         local_ip: Option<IpAddr>,
+        local_if: Option<u64>,
     ) -> Result<Route> {
         let addr = candidate.custom();
         let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE);
+        let drops = Arc::new(DropCounters::default());
         let mut routes = self.routes.lock().expect("TURN routes");
         let Entry::Vacant(entry) = routes.entry(addr.clone()) else {
             anyhow::bail!("duplicate TURN candidate");
         };
         entry.insert(Destination {
             peer,
-            carrier,
+            carrier: carrier.clone(),
             local_ip: local_ip.map(|ip| ip.to_canonical()),
+            local_if,
+            drops: drops.clone(),
             packets: tx,
         });
         Ok(Route {
             network: self.clone(),
             remote: addr,
+            carrier,
+            drops,
             rx,
         })
     }
@@ -166,6 +256,8 @@ impl Network {
 pub(super) struct Route {
     network: Network,
     remote: CustomAddr,
+    carrier: paxri_config::Url,
+    drops: Arc<DropCounters>,
     rx: mpsc::Receiver<(Instant, Vec<u8>)>,
 }
 
@@ -228,6 +320,7 @@ impl Route {
             while let Some((queued_at, data)) = self.rx.recv().await {
                 // Drop stale backlog ahead of fresher packets so QUIC sees congestion promptly.
                 if should_drop_stale(queued_at, Instant::now(), !self.rx.is_empty()) {
+                    self.drops.note_outbound_stale(&self.carrier);
                     continue;
                 }
                 allocation.socket.send_to(&data, addr).await?;
@@ -270,7 +363,10 @@ impl Route {
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         anyhow::bail!("TURN endpoint closed")
                     }
-                    _ => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        self.drops.note_inbound_full(&self.carrier);
+                    }
+                    Ok(()) => {}
                 }
             }
         };
@@ -305,6 +401,7 @@ impl CustomSender for Network {
                 .chunks(tx.segment_size.unwrap_or(tx.contents.len()).max(1))
             {
                 if destination.packets.try_send((now, segment.to_vec())).is_err() {
+                    destination.drops.note_outbound_full(&destination.carrier);
                     break;
                 }
             }
@@ -452,7 +549,7 @@ mod tests {
         let candidate = Candidate::new("1.1.1.1:40404".parse().unwrap()).unwrap();
         let addr = candidate.custom();
         let route = network
-            .register(peer, candidate, url.clone(), Some(bound_ip))
+            .register(peer, candidate, url.clone(), Some(bound_ip), None)
             .unwrap();
         assert!(network.is_path_recoverable(&addr, &[bound_ip, loopback]));
         assert!(network.is_path_recoverable(&addr, &[mapped_v6]));
@@ -465,7 +562,7 @@ mod tests {
         let proxied = Candidate::new("1.1.1.1:40405".parse().unwrap()).unwrap();
         let proxied_addr = proxied.custom();
         let _proxied_route = network
-            .register(peer, proxied, url, Some(loopback))
+            .register(peer, proxied, url, Some(loopback), None)
             .unwrap();
         assert!(network.is_path_recoverable(&proxied_addr, &[other_ip]));
     }

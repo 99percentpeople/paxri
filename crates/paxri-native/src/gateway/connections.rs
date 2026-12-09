@@ -1,7 +1,8 @@
-//! One logical session per identity with an optional measured file path. The smaller endpoint
+//! One logical session per identity with an optional load-driven auxiliary data path. The smaller endpoint
 //! key serializes admission when both peers dial. Application streams open after selection.
 mod bulk;
 use crate::journal::{ConnectionLog, Journal};
+use super::telemetry::{ConnectionTelemetry, SNAPSHOT_MAX_AGE, StreamMeter};
 use paxri_core::network_log::{EventKind, Level};
 
 pub(super) use bulk::PROTOCOL as BULK_PROTOCOL;
@@ -42,6 +43,7 @@ pub struct NativeSession {
     bulk: Arc<bulk::Bulk>,
     turn: Option<Arc<super::turn::Session>>,
     direct: Option<super::direct::DirectUdp>,
+    aux_relay: Option<super::aux_relay::AuxRelay>,
     connected_at_ms: i64,
     activity: Arc<Mutex<BTreeMap<StreamKind, usize>>>,
     probe: Arc<Mutex<Option<watch::Receiver<Option<bool>>>>>,
@@ -81,7 +83,7 @@ pub struct NativeStream {
     session: NativeSession,
     kind: StreamKind,
     bulk: Option<bulk::Lease>,
-    meter: Option<Arc<bulk::StreamMeter>>,
+    meter: Option<Arc<StreamMeter>>,
 }
 impl NativeStream {
     /// Wait for all transmitted bytes and the FIN before retiring a one-shot endpoint.
@@ -131,6 +133,9 @@ impl AsyncWrite for NativeStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let poll = Pin::new(&mut self.io).poll_write(cx, buf);
+        if let Some(meter) = &self.meter {
+            meter.set_write_pending(poll.is_pending());
+        }
         if let Poll::Ready(Ok(n)) = &poll
             && let Some(meter) = &self.meter
         {
@@ -145,7 +150,13 @@ impl AsyncWrite for NativeStream {
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        let poll = Pin::new(&mut self.io).poll_shutdown(cx);
+        if poll.is_ready()
+            && let Some(meter) = &self.meter
+        {
+            meter.set_write_pending(false);
+        }
+        poll
     }
 }
 
@@ -154,7 +165,7 @@ impl paxri_core::session::StreamPriority for NativeStream {
         let _ = self.io.writer().set_priority(priority);
         if let Some(meter) = &self.meter {
             meter.set_priority(priority);
-            if !is_low_latency_priority(priority) {
+            if !is_low_latency_priority(priority) && self.bulk.is_none() {
                 self.session.bulk.wake_monitor();
             }
         }
@@ -204,7 +215,7 @@ fn incoming_stream_priority(kind: StreamKind) -> i32 {
 }
 
 impl NativeSession {
-    fn observe_routes(&self, conn: Connection, journal: ConnectionLog, label: &'static str) {
+    fn observe_routes(&self, conn: Connection, telemetry: Arc<ConnectionTelemetry>, journal: ConnectionLog, label: &'static str) {
         journal.write(EventKind::Connection, Level::Info, format!("{label} opened"));
         let session = self.clone();
         let selected = |conn: &Connection| conn.paths().iter().find(|p| p.is_selected())
@@ -240,7 +251,7 @@ impl NativeSession {
                     }
                 };
                 if previous.as_ref().is_some_and(|(id, _)| *id == path_id) { continue; }
-                let rtt = conn.paths().iter().find(|p| p.id() == path_id).map(|p| p.rtt().as_millis() as u64);
+                let rtt = telemetry.path_rtt(&conn, path_id).map(|rtt| rtt.as_millis() as u64);
                 let row = session.describe_address(&remote, &local, true, rtt.unwrap_or_default());
                 let route = match row.kind {
                     PathKind::Turn => row.turn_url.as_ref()
@@ -303,7 +314,7 @@ impl NativeSession {
             self.conn
                 .paths()
                 .iter()
-                .filter(|path| !matches!(path.remote_addr(), TransportAddr::Custom(a) if matches!(a.id(), super::turn::ID | super::direct::ID)))
+                .filter(|path| !matches!(path.remote_addr(), TransportAddr::Custom(a) if matches!(a.id(), super::turn::ID | super::direct::ID | super::aux_relay::ID)))
                 .map(|path| path.remote_addr().clone()),
         );
     }
@@ -316,9 +327,11 @@ impl NativeSession {
         let kind = status_stream_kind(kind);
         let meter = if bulk.is_none() {
             *self.activity.lock().expect("session activity").entry(kind).or_default() += 1;
-            Some(self.bulk.register_primary_stream(priority))
+            self.bulk
+                .is_enabled()
+                .then(|| self.bulk.register_primary_stream(priority))
         } else {
-            None
+            bulk.as_ref().map(|lease| lease.register_stream(priority))
         };
         NativeStream {
             io: tokio::io::join(rx, tx),
@@ -329,16 +342,12 @@ impl NativeSession {
         }
     }
     pub fn status(&self) -> PeerConnection {
-        self.physical_status(&self.conn, self.connected_at_ms, "Shared connection",
+        self.physical_status(&self.conn, &self.bulk.telemetry, self.connected_at_ms, "Shared connection",
             self.activity.lock().expect("session activity").clone())
     }
 
     pub fn connection_statuses(&self) -> Vec<PeerConnection> {
         std::iter::once(self.status()).chain(self.bulk.status(self)).collect()
-    }
-
-    fn describe_path(&self, path: iroh::endpoint::Path<'_>) -> ConnectionPath {
-        self.describe_address(path.remote_addr(), path.local_addr(), path.is_selected(), path.rtt().as_millis() as u64)
     }
 
     fn describe_address(&self, remote: &TransportAddr, local: &iroh::endpoint::LocalTransportAddr, selected: bool, rtt_ms: u64) -> ConnectionPath {
@@ -369,15 +378,26 @@ impl NativeSession {
                 row.turn_url = self.turn.as_ref().and_then(|turn| turn.carrier(a));
                 super::turn::address(a).map(|ip| ip.to_string()).unwrap_or_default()
             }
+            TransportAddr::Custom(a) if a.id() == super::aux_relay::ID => {
+                let peer = self.conn.remote_id();
+                row.local_ip = self.aux_relay.as_ref().and_then(|r| r.local_ip(peer, a));
+                self.aux_relay
+                    .as_ref()
+                    .and_then(|r| r.url(peer, a))
+                    .map(|url| url.to_string())
+                    .unwrap_or_default()
+            }
             _ => remote.to_string(),
         };
         row
     }
 
-    fn physical_status(&self, conn: &Connection, since: i64, protocol: &str, streams: BTreeMap<StreamKind, usize>) -> PeerConnection {
-        let path_candidates: Vec<_> = conn.paths().iter().map(|p| self.describe_path(p)).collect();
+    fn physical_status(&self, conn: &Connection, telemetry: &ConnectionTelemetry, since: i64, protocol: &str, streams: BTreeMap<StreamKind, usize>) -> PeerConnection {
+        let path_candidates: Vec<_> = telemetry.paths(conn, SNAPSHOT_MAX_AGE).iter()
+            .map(|p| self.describe_address(&p.remote, &p.local, p.selected, p.stats.rtt.as_millis() as u64))
+            .collect();
         let selected = path_candidates.iter().find(|p| p.selected);
-        let stats = conn.stats();
+        let (sent_bytes, received_bytes) = telemetry.wire_bytes(conn);
         PeerConnection {
             protocol: protocol.into(),
             connection_id: Some(conn.stable_id() as u64),
@@ -387,8 +407,8 @@ impl NativeSession {
             path_candidates,
             traffic: Some(ConnectionTraffic {
                 connected_at_ms: since,
-                sent_bytes: stats.udp_tx.bytes,
-                received_bytes: stats.udp_rx.bytes,
+                sent_bytes,
+                received_bytes,
             }),
             streams,
         }
@@ -644,10 +664,14 @@ pub(super) struct Connections {
     bulk_budget: Arc<Semaphore>,
     turn: Option<super::turn::Network>,
     direct: Option<super::direct::DirectUdp>,
+    aux_relay: Option<super::aux_relay::AuxRelay>,
+    multi_routes: super::egress::Routes,
     monitor_direct_bypass: bool,
+    relay_status: watch::Receiver<Vec<paxri_core::connection::RelayNodeStatus>>,
     policy: super::paths::Policy,
 }
 impl Connections {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         endpoint: Endpoint,
         config: watch::Receiver<Arc<Config>>,
@@ -656,14 +680,20 @@ impl Connections {
         local_info: DeviceInfo,
         turn: Option<super::turn::Network>,
         direct: Option<super::direct::DirectUdp>,
+        aux_relay: Option<super::aux_relay::AuxRelay>,
+        multi_routes: super::egress::Routes,
         monitor_direct_bypass: bool,
+        relay_status: watch::Receiver<Vec<paxri_core::connection::RelayNodeStatus>>,
         policy: super::paths::Policy,
         journal: Journal,
     ) -> Self {
         Self {
             endpoint,
             direct,
+            aux_relay,
+            multi_routes,
             monitor_direct_bypass,
+            relay_status,
             policy,
             turn,
             peer_addresses,
@@ -912,6 +942,8 @@ impl Connections {
         let peers = self.peer_info.clone();
         let current_info = local.clone();
         let policy = self.policy.clone();
+        let Some(session) = slot.live().filter(|s| s.id() == conn.stable_id()) else { return; };
+        let telemetry = session.bulk.telemetry.clone();
         policy.admitted(conn.stable_id());
         let endpoint = self.endpoint.clone();
         tokio::spawn(async move {
@@ -923,7 +955,9 @@ impl Connections {
                     && session.id() == conn.stable_id()
                 {
                     let local_caps = current_info.borrow().capabilities;
-                    session.bulk.set_supported(local_caps.bulk_paths && info.capabilities.bulk_paths);
+                    session
+                        .bulk
+                        .set_support(local_caps.bulk_paths && info.capabilities.bulk_paths);
                     let enabled = local_caps.relay_rtts && info.capabilities.relay_rtts;
                     share.send_if_modified(|old| {
                         let changed = *old != info.capabilities.relay_rtts;
@@ -987,7 +1021,7 @@ impl Connections {
                         || current_paths.len() > 1
                         || (*sharing.borrow() && current_info.borrow().capabilities.relay_rtts)
                     {
-                        policy.recheck(&endpoint, &conn, attempt).await;
+                        policy.recheck(&endpoint, &conn, &telemetry, attempt).await;
                         attempt = attempt.wrapping_add(1);
                     }
                 }
@@ -999,7 +1033,7 @@ impl Connections {
                 _ = receive => {}
             }
             policy.finished(conn.stable_id());
-            if conn.close_reason().is_none() { policy.recheck(&endpoint, &conn, 0).await; }
+            if conn.close_reason().is_none() { policy.recheck(&endpoint, &conn, &telemetry, 0).await; }
         });
     }
 
@@ -1021,20 +1055,31 @@ impl Connections {
         );
         let since = unix_time_ms();
         let journal = ConnectionLog::new(&self.journal, &conn, since);
+        let bulk_enabled = self.local_info.borrow().capabilities.bulk_paths;
+        let bulk = Arc::new(bulk::Bulk::new(
+            bulk_enabled,
+            self.endpoint.clone(),
+            self.incoming.clone(),
+            self.headers.clone(),
+            self.bulk_budget.clone(),
+            self.turn.clone(),
+            self.direct.clone(),
+            self.aux_relay.clone(),
+            self.multi_routes.clone(),
+            self.monitor_direct_bypass,
+            self.relay_status.clone(),
+        ));
         let session = NativeSession {
             journal: journal.clone(),
             direct: self.direct.clone(),
-            turn: self.turn.clone().map(|net| super::turn::Session::new(net, self.endpoint.clone(), conn.clone(), self.policy.clone(), journal.clone())),
+            aux_relay: self.aux_relay.clone(),
+            turn: self.turn.clone().map(|net| super::turn::Session::new(
+                net, self.endpoint.clone(), conn.clone(), self.policy.clone(), journal.clone(),
+                bulk.telemetry.clone(),
+            )),
             conn,
             token,
-            bulk: Arc::new(bulk::Bulk::new(
-                self.endpoint.clone(),
-                self.incoming.clone(),
-                self.headers.clone(),
-                self.bulk_budget.clone(),
-                self.turn.clone(),
-                self.direct.clone(),
-            )),
+            bulk,
             connected_at_ms: since,
             activity: Default::default(),
             probe: Default::default(),
@@ -1060,8 +1105,10 @@ impl Connections {
                 self.endpoint.clone(), session.conn.clone(), self.peer_addresses.clone(),
             );
         }
-        session.observe_routes(session.conn.clone(), journal, "Shared connection");
-        session.spawn_bulk_monitor();
+        session.observe_routes(session.conn.clone(), session.bulk.telemetry.clone(), journal, "Shared connection");
+        if bulk_enabled {
+            session.spawn_bulk_monitor();
+        }
         let incoming = self.incoming.clone();
         let headers = self.headers.clone();
         let changes = self.changes.clone();
@@ -1084,9 +1131,9 @@ impl Connections {
                         tasks.spawn(async move {
                             let _permit = permit;
                             let Ok(Ok(tag)) = timeout(CONNECT_TIMEOUT, rx.read_u8()).await else { return };
-                            if tag == bulk::PROBE {
+                            if tag == bulk::DELEGATE {
                                 drop(_permit);
-                                session.serve_primary_probe(tx, rx).await;
+                                session.serve_bulk_delegate(tx, rx).await;
                             } else if tag == super::turn::TAG {
                                 drop(_permit);
                                 if let Some(turn) = &session.turn && let Err(err) = turn.accept(tx, rx).await {
@@ -1176,7 +1223,10 @@ mod tests {
                 },
                 None,
                 None,
+                None,
+                Default::default(),
                 false,
+                watch::channel(Vec::new()).1,
                 Default::default(),
                 Default::default(),
             )),
@@ -1442,8 +1492,13 @@ mod tests {
             let (mut tx, _rx) = extra.open_bi().await?;
             let mut stale = session.token;
             stale[0] ^= 1;
-            tx.write_all(&stale).await?;
-            tx.write_u8(0).await?;
+            // Keep the control frame valid so rejection specifically exercises the stale token.
+            let hello = serde_json::to_vec(&serde_json::json!({
+                "token": stale,
+                "local_alt_interfaces": 0,
+            }))?;
+            tx.write_u16(hello.len() as u16).await?;
+            tx.write_all(&hello).await?;
             extra.closed().await;
             let mut file = session.open(StreamRequest::File { direction: FileDirection::Download }).await?;
             file.write_u8(42).await?;
@@ -1706,96 +1761,200 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn auxiliary_routes_data_streams_by_priority_and_role() -> Result<()> {
-        use bulk::TestDirectionRole as Role;
-        use paxri_core::session::FileDirection;
+    async fn bulk_test_endpoint(ip: std::net::IpAddr) -> Result<Endpoint> {
+        Ok(Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((ip, 0))?
+            .relay_mode(RelayMode::Disabled)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .bind()
+            .await?)
+    }
+
+    async fn install_distinct_test_auxiliary(
+        sa: &NativeSession,
+        sb: &NativeSession,
+    ) -> Result<(Endpoint, Endpoint)> {
+        install_distinct_test_auxiliary_with_control(sa, sb, false).await
+    }
+
+    async fn install_distinct_test_auxiliary_with_control(
+        sa: &NativeSession,
+        sb: &NativeSession,
+        with_control: bool,
+    ) -> Result<(Endpoint, Endpoint)> {
         use std::net::{IpAddr, Ipv6Addr};
-
-        async fn bind_on(ip: IpAddr) -> Result<Endpoint> {
-            Ok(Endpoint::builder(presets::Minimal)
-                .clear_ip_transports()
-                .bind_addr((ip, 0))?
-                .relay_mode(RelayMode::Disabled)
-                .portmapper_config(PortmapperConfig::Disabled)
-                .bind()
-                .await?)
-        }
-
-        let alt_ip = match bind_on(IpAddr::V6(Ipv6Addr::LOCALHOST)).await {
+        let alt_ip = match bulk_test_endpoint(IpAddr::V6(Ipv6Addr::LOCALHOST)).await {
             Ok(ep) => {
                 ep.close().await;
                 IpAddr::V6(Ipv6Addr::LOCALHOST)
             }
             Err(_) => IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
         };
+        let a = bulk_test_endpoint(alt_ip).await?;
+        let b = bulk_test_endpoint(alt_ip).await?;
+        b.set_alpns(vec![BULK_PROTOCOL.to_vec()]);
+        let (outgoing, incoming) = tokio::try_join!(
+            async { Ok::<_, anyhow::Error>(a.connect(b.addr(), BULK_PROTOCOL).await?) },
+            async { Ok::<_, anyhow::Error>(b.accept().await.context("aux closed")?.await?) },
+        )?;
+        let address_a = incoming.paths().iter().find(|p| p.is_selected())
+            .context("auxiliary responder path")?.remote_addr().clone();
+        let address_b = outgoing.paths().iter().find(|p| p.is_selected())
+            .context("auxiliary initiator path")?.remote_addr().clone();
+        let (control_a, control_b) = if with_control {
+            // Make the bidi stream visible, then consume its handshake ACK before
+            // handing both halves to the production feedback reader and writer.
+            let (control_a, control_b) = tokio::try_join!(
+                async {
+                    let (mut tx, mut rx) = outgoing.open_bi().await?;
+                    let _ = tx.set_priority(CONTROL_PRIORITY);
+                    tx.write_u8(0).await?;
+                    anyhow::ensure!(rx.read_u8().await? == 1, "test control acknowledgement");
+                    Ok::<_, anyhow::Error>((tx, rx))
+                },
+                async {
+                    let (mut tx, mut rx) = incoming.accept_bi().await?;
+                    let _ = tx.set_priority(CONTROL_PRIORITY);
+                    anyhow::ensure!(rx.read_u8().await? == 0, "test control request");
+                    tx.write_u8(1).await?;
+                    Ok::<_, anyhow::Error>((tx, rx))
+                },
+            )?;
+            (Some(control_a), Some(control_b))
+        } else {
+            (None, None)
+        };
+        sb.install_test_auxiliary_with_control(incoming, address_a, control_b)?;
+        sa.install_test_auxiliary_with_control(outgoing, address_b, control_a)?;
+        Ok((a, b))
+    }
 
-        let a = bind_on(IpAddr::V4(Ipv4Addr::LOCALHOST)).await?;
-        let b = bind_on(IpAddr::V4(Ipv4Addr::LOCALHOST)).await?;
+    #[tokio::test]
+    async fn auxiliary_download_uses_fresh_peer_tx_pressure_and_clears_with_report() -> Result<()> {
+        use paxri_core::session::FileDirection;
+        use std::net::IpAddr;
+        let a = bulk_test_endpoint(IpAddr::V4(Ipv4Addr::LOCALHOST)).await?;
+        let b = bulk_test_endpoint(IpAddr::V4(Ipv4Addr::LOCALHOST)).await?;
+        // The primary monitor is disabled here so only the explicit local sender
+        // observation changes; feedback and both data paths still use real QUIC.
         let (pa, _at_a, _) = pool(&a, &b);
         let (pb, mut at_b, _) = pool(&b, &a);
         let ra = Router::builder(a.clone()).accept(PROTOCOL, pa.clone()).spawn();
         let rb = Router::builder(b.clone()).accept(PROTOCOL, pb.clone()).spawn();
 
-        // Separate endpoints on a distinct loopback IP simulate a validated alternate physical path.
-        let aux_a = bind_on(alt_ip).await?;
-        let aux_b = bind_on(alt_ip).await?;
-        aux_b.set_alpns(vec![BULK_PROTOCOL.to_vec()]);
+        timeout(Duration::from_secs(12), async {
+            let sa = pa.get(&a, b.addr()).await?;
+            let sb = pb.get(&b, a.addr()).await?;
+            sa.set_test_primary_pressure(false, false);
+            sb.set_test_primary_pressure(true, false);
+            let (aux_a, aux_b) =
+                install_distinct_test_auxiliary_with_control(&sa, &sb, true).await?;
 
-        async fn pair_aux(
-            aux_a: &Endpoint,
-            aux_b: &Endpoint,
-            sa: &NativeSession,
-            sb: &NativeSession,
-            up: Role,
-            down: Role,
-        ) -> Result<()> {
-            let (conn_a, incoming_b) = tokio::try_join!(
-                async { Ok::<_, anyhow::Error>(aux_a.connect(aux_b.addr(), BULK_PROTOCOL).await?) },
-                async { Ok::<_, anyhow::Error>(aux_b.accept().await.context("aux closed")?.await?) }
-            )?;
-            let addr_b = conn_a
-                .paths()
-                .iter()
-                .find(|p| p.is_selected())
-                .context("aux client selected path")?
-                .remote_addr()
-                .clone();
-            let addr_a = incoming_b
-                .paths()
-                .iter()
-                .find(|p| p.is_selected())
-                .context("aux server selected path")?
-                .remote_addr()
-                .clone();
-            sb.install_test_auxiliary(incoming_b, addr_a, down, up)?;
-            sa.install_test_auxiliary(conn_a, addr_b, up, down)?;
-            Ok(())
-        }
+            timeout(Duration::from_secs(3), async {
+                while sa.test_peer_primary_pressure() != (false, true) {
+                    tokio::task::yield_now().await;
+                }
+            }).await.context("peer TX pressure did not reach the download receiver")?;
+
+            let mut download = sa.open(StreamRequest::File {
+                direction: FileDirection::Download,
+            }).await?;
+            assert!(download.bulk.is_some(), "peer TX pressure must permit an auxiliary download");
+            let mut sender = at_b.recv().await.context("missing auxiliary download request")?;
+            assert!(sender.stream.bulk.is_some());
+            let expected = b"download-via-peer-tx";
+            sender.stream.write_all(expected).await?;
+            let mut payload = vec![0; expected.len()];
+            download.read_exact(&mut payload).await?;
+            assert_eq!(&payload, expected);
+
+            sb.set_test_primary_pressure(false, false);
+            // This bound is shorter than the two-second report expiry, so success
+            // requires the peer's explicit cleared report, not stale-state fallback.
+            timeout(Duration::from_millis(1500), async {
+                while sa.test_peer_primary_pressure() != (false, false) {
+                    tokio::task::yield_now().await;
+                }
+            }).await.context("cleared peer pressure did not reach the download receiver")?;
+            assert_eq!(
+                sb.test_peer_primary_pressure(), (false, false),
+                "receiver must report its own observations, without echoing peer TX pressure"
+            );
+
+            let mut recovered = sa.open(StreamRequest::File {
+                direction: FileDirection::Download,
+            }).await?;
+            assert!(recovered.bulk.is_none(), "new downloads return to the recovered primary");
+            let mut primary_sender = at_b.recv().await.context("missing primary download request")?;
+            assert!(primary_sender.stream.bulk.is_none());
+            let expected = b"download-via-primary";
+            primary_sender.stream.write_all(expected).await?;
+            let mut payload = vec![0; expected.len()];
+            recovered.read_exact(&mut payload).await?;
+            assert_eq!(&payload, expected);
+
+            // Recovered primary pressure changes only new stream placement.
+            sender.stream.write_all(b"still-open").await?;
+            let mut remaining = [0; 10];
+            download.read_exact(&mut remaining).await?;
+            assert_eq!(&remaining, b"still-open");
+            drop((download, sender, recovered, primary_sender));
+            aux_a.close().await;
+            aux_b.close().await;
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+        ra.shutdown().await?;
+        rb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auxiliary_routes_only_pressured_data_and_preserves_priorities() -> Result<()> {
+        use paxri_core::session::FileDirection;
+        use std::net::IpAddr;
+        let a = bulk_test_endpoint(IpAddr::V4(Ipv4Addr::LOCALHOST)).await?;
+        let b = bulk_test_endpoint(IpAddr::V4(Ipv4Addr::LOCALHOST)).await?;
+        // Explicit feedback in this routing test avoids a racing primary monitor.
+        let (pa, _at_a, _) = pool(&a, &b);
+        let (pb, mut at_b, _) = pool(&b, &a);
+        let ra = Router::builder(a.clone()).accept(PROTOCOL, pa.clone()).spawn();
+        let rb = Router::builder(b.clone()).accept(PROTOCOL, pb.clone()).spawn();
 
         timeout(Duration::from_secs(12), async {
             let sa = pa.get(&a, b.addr()).await?;
             let sb = pb.get(&b, a.addr()).await?;
+            let (aux_a, aux_b) = install_distinct_test_auxiliary(&sa, &sb).await?;
 
-            // 1. Faster bidirectional auxiliary link: data streams (priority <= 0) offload
-            //    transparently while high-priority streams (> 0) stay on primary.
-            pair_aux(&aux_a, &aux_b, &sa, &sb, Role::Faster, Role::Faster).await?;
-            for req in [
+            sa.set_test_primary_pressure(false, false);
+            for request in [
+                StreamRequest::File { direction: FileDirection::Upload },
+                StreamRequest::File { direction: FileDirection::Download },
+                StreamRequest::Kind(StreamKind::ForwardedTcp),
+            ] {
+                let stream = sa.open(request).await?;
+                assert!(stream.bulk.is_none(), "idle primary must keep ordinary data");
+                let received = at_b.recv().await.context("missing primary data")?;
+                assert!(received.stream.bulk.is_none());
+            }
+
+            sa.set_test_primary_pressure(true, true);
+            for request in [
                 StreamRequest::ServiceProbe,
                 StreamRequest::Kind(StreamKind::ManagedTerminal),
                 StreamRequest::Kind(StreamKind::Command),
                 StreamRequest::Kind(StreamKind::ForwardRules),
             ] {
-                let mut s = sa.open(req).await?;
-                assert!(s.bulk.is_none(), "high-priority stream must stay on primary");
-                s.write_u8(11).await?;
-                let mut inc = at_b.recv().await.context("missing primary stream")?;
-                assert!(inc.stream.bulk.is_none());
-                assert_eq!(inc.stream.read_u8().await?, 11);
+                let mut stream = sa.open(request).await?;
+                assert!(stream.bulk.is_none(), "high-priority traffic stays on primary under load");
+                stream.write_u8(11).await?;
+                let mut received = at_b.recv().await.context("missing primary control stream")?;
+                assert!(received.stream.bulk.is_none());
+                assert_eq!(received.stream.read_u8().await?, 11);
             }
 
-            let mut open_aux = Vec::new();
-            for (req, expected_kind) in [
+            let mut held = Vec::new();
+            for (request, kind) in [
                 (StreamRequest::Kind(StreamKind::Services), StreamKind::Services),
                 (StreamRequest::Kind(StreamKind::ForwardedTcp), StreamKind::ForwardedTcp),
                 (StreamRequest::Kind(StreamKind::ForwardedUdp), StreamKind::ForwardedUdp),
@@ -1803,83 +1962,478 @@ mod tests {
                 (StreamRequest::File { direction: FileDirection::Upload }, StreamKind::Files),
                 (StreamRequest::File { direction: FileDirection::Download }, StreamKind::Files),
             ] {
-                let mut s = sa.open(req).await?;
-                assert!(s.bulk.is_some(), "{expected_kind:?} must route to faster auxiliary");
-                s.write_u8(22).await?;
-                let mut inc = at_b.recv().await.context("missing auxiliary stream")?;
-                assert_eq!(inc.kind, expected_kind);
-                assert!(inc.stream.bulk.is_some());
-                assert_eq!(inc.stream.read_u8().await?, 22);
-                open_aux.push((s, inc));
+                sa.set_test_auxiliary_pressure(false, false);
+                // Incoming admission must not apply the receiver's outgoing-load gate.
+                sb.set_test_primary_pressure(false, false);
+                sb.set_test_auxiliary_pressure(true, true);
+                let mut stream = sa.open(request).await?;
+                assert!(stream.bulk.is_some(), "{kind:?} uses available auxiliary capacity");
+                stream.write_u8(22).await?;
+                let mut received = at_b.recv().await.context("missing auxiliary data")?;
+                assert_eq!(received.kind, kind);
+                assert!(received.stream.bulk.is_some());
+                assert_eq!(received.stream.read_u8().await?, 22);
+                held.push((stream, received));
             }
             let statuses = sa.connection_statuses();
             assert_eq!(statuses.len(), 2);
+            assert_eq!(statuses[1].protocol, "Auxiliary data connection");
             assert_eq!(statuses[1].streams.get(&StreamKind::Files), Some(&2));
-            assert_eq!(statuses[1].streams.get(&StreamKind::Services), Some(&2)); // Services + ForwardedUdp
+            assert_eq!(statuses[1].streams.get(&StreamKind::Services), Some(&2));
             assert_eq!(statuses[1].streams.get(&StreamKind::ForwardedTcp), Some(&1));
-            assert_eq!(statuses[1].streams.get(&StreamKind::Command), Some(&1)); // Pipe status bucket
-            drop(open_aux);
+            assert_eq!(statuses[1].streams.get(&StreamKind::Command), Some(&1));
+            drop(held);
 
-            // 2. Overflow auxiliary link: routes only while primary is actively pressured.
-            sa.connection_statuses();
-            // Close previous auxiliary link cleanly so we can install an Overflow link.
+            sa.set_test_primary_pressure(false, false);
+            let stream = sa.open(StreamKind::ForwardedTcp).await?;
+            assert!(stream.bulk.is_none(), "offloading stops once primary pressure clears");
+            let received = at_b.recv().await.context("missing recovered-primary stream")?;
+            drop((stream, received));
             aux_a.close().await;
             aux_b.close().await;
-            let aux_a2 = bind_on(alt_ip).await?;
-            let aux_b2 = bind_on(alt_ip).await?;
-            aux_b2.set_alpns(vec![BULK_PROTOCOL.to_vec()]);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            pair_aux(&aux_a2, &aux_b2, &sa, &sb, Role::Overflow, Role::Overflow).await?;
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+        ra.shutdown().await?;
+        rb.shutdown().await?;
+        Ok(())
+    }
 
-            sa.set_test_primary_pressured(false);
-            let s = sa.open(StreamKind::Services).await?;
-            assert!(s.bulk.is_none(), "idle primary must not spill onto overflow link");
-            let _ = at_b.recv().await.context("missing primary forward")?;
-            drop(s);
+    #[allow(clippy::too_many_arguments)]
+    fn pool_with_bulk(
+        local: &Endpoint,
+        remote: &Endpoint,
+        bulk_enabled: bool,
+        aux_relay: Option<crate::gateway::aux_relay::AuxRelay>,
+        multi_routes: crate::gateway::egress::Routes,
+        allow_primary_bypass: bool,
+        relay_status: watch::Receiver<Vec<paxri_core::connection::RelayNodeStatus>>,
+    ) -> (
+        Arc<Connections>,
+        mpsc::Receiver<IncomingStream<NativeSession>>,
+        watch::Sender<Arc<Config>>,
+    ) {
+        let config = paxri_config::parse(&format!(
+            "version=1\n[peers.peer]\nendpoint_id=\"{}\"",
+            remote.id()
+        ))
+        .unwrap();
+        let (grants, config) = watch::channel(Arc::new(config));
+        let (tx, rx) = mpsc::channel(8);
+        let mut capabilities = paxri_config::DeviceCapabilities::default();
+        capabilities.bulk_paths = bulk_enabled;
+        (
+            Arc::new(Connections::new(
+                local.clone(),
+                config,
+                tx,
+                mpsc::channel(8).0,
+                DeviceInfo {
+                    platform: paxri_config::DevicePlatform::Linux,
+                    capabilities,
+                    device_name: None,
+                },
+                None,
+                None,
+                aux_relay,
+                multi_routes,
+                allow_primary_bypass,
+                relay_status,
+                Default::default(),
+                Default::default(),
+            )),
+            rx,
+            grants,
+        )
+    }
 
-            sa.set_test_primary_pressured(true);
-            let s = sa.open(StreamKind::Services).await?;
-            assert!(s.bulk.is_some(), "pressured primary must spill onto overflow link");
-            let inc = at_b.recv().await.context("missing overflow forward")?;
-            assert!(inc.stream.bulk.is_some());
+    #[tokio::test]
+    async fn auxiliary_directional_pressure_and_feedback_route_real_streams() -> Result<()> {
+        use paxri_core::session::FileDirection;
+        use std::net::IpAddr;
+        let a = bulk_test_endpoint(IpAddr::V4(Ipv4Addr::LOCALHOST)).await?;
+        let b = bulk_test_endpoint(IpAddr::V4(Ipv4Addr::LOCALHOST)).await?;
+        let (pa, _at_a, _) = pool(&a, &b);
+        let (pb, mut at_b, _) = pool(&b, &a);
+        let ra = Router::builder(a.clone()).accept(PROTOCOL, pa.clone()).spawn();
+        let rb = Router::builder(b.clone()).accept(PROTOCOL, pb.clone()).spawn();
+
+        timeout(Duration::from_secs(12), async {
+            let sa = pa.get(&a, b.addr()).await?;
+            let sb = pb.get(&b, a.addr()).await?;
+            let (aux_a, aux_b) = install_distinct_test_auxiliary(&sa, &sb).await?;
+
+            for (tx, rx, upload, download, forward) in [
+                (false, false, false, false, false),
+                (true, false, true, false, true),
+                (false, true, false, true, true),
+                (true, true, true, true, true),
+            ] {
+                sa.set_test_primary_pressure(tx, rx);
+                for (request, expected_aux) in [
+                    (StreamRequest::File { direction: FileDirection::Upload }, upload),
+                    (StreamRequest::File { direction: FileDirection::Download }, download),
+                    (StreamRequest::Kind(StreamKind::ForwardedTcp), forward),
+                ] {
+                    sa.set_test_auxiliary_pressure(false, false);
+                    let stream = sa.open(request).await?;
+                    assert_eq!(stream.bulk.is_some(), expected_aux, "primary tx={tx}, rx={rx}");
+                    let received = at_b.recv().await.context("missing directional stream")?;
+                    assert_eq!(received.stream.bulk.is_some(), expected_aux);
+                    drop((stream, received));
+                }
+            }
+
+            // Real traffic is already using the auxiliary when fresh TX pressure arrives.
+            sa.set_test_primary_pressure(true, true);
+            sa.set_test_auxiliary_pressure(false, false);
+            let running = sa.open(StreamRequest::File { direction: FileDirection::Upload }).await?;
+            assert!(running.bulk.is_some());
+            let running_peer = at_b.recv().await.context("missing initial auxiliary stream")?;
+            for (request, expected_aux) in [
+                (StreamRequest::File { direction: FileDirection::Upload }, false),
+                (StreamRequest::File { direction: FileDirection::Download }, true),
+                (StreamRequest::Kind(StreamKind::ForwardedTcp), false),
+            ] {
+                sa.set_test_auxiliary_pressure(true, false);
+                let stream = sa.open(request).await?;
+                assert_eq!(stream.bulk.is_some(), expected_aux, "auxiliary TX pressure gate");
+                let received = at_b.recv().await.context("missing capacity-gated stream")?;
+                assert_eq!(received.stream.bulk.is_some(), expected_aux);
+                drop((stream, received));
+            }
+            drop((running, running_peer));
+            aux_a.close().await;
+            aux_b.close().await;
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+        ra.shutdown().await?;
+        rb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auxiliary_disabled_attaches_no_meters_and_rejects_bulk_and_delegate() -> Result<()> {
+        use bulk::{TestDelegateReject, TestTriggerDirection};
+
+        let a = endpoint().await?;
+        let b = endpoint().await?;
+        let (pa, _at_a, _) = pool_with_bulk(
+            &a,
+            &b,
+            false,
+            None,
+            Default::default(),
+            false,
+            watch::channel(Vec::new()).1,
+        );
+        let (pb, mut at_b, _) = pool_with_bulk(
+            &b,
+            &a,
+            false,
+            None,
+            Default::default(),
+            false,
+            watch::channel(Vec::new()).1,
+        );
+        // Mirror gateway.rs: when allow_multi_interface is false, auxiliary ALPN is not registered.
+        let ra = Router::builder(a.clone()).accept(PROTOCOL, pa.clone()).spawn();
+        let rb = Router::builder(b.clone()).accept(PROTOCOL, pb.clone()).spawn();
+
+        timeout(Duration::from_secs(10), async {
+            let sa = pa.get(&a, b.addr()).await?;
+            // Primary streams must have zero meter overhead when multi-interface is disabled.
+            let mut s = sa.open(StreamKind::Files).await?;
+            assert!(s.meter.is_none(), "disabled bulk must not attach StreamMeter");
+            s.write_u8(42).await?;
+            let mut inc = at_b.recv().await.context("missing incoming file stream")?;
+            assert!(inc.stream.meter.is_none(), "disabled bulk must not meter accepted streams");
+            assert_eq!(inc.stream.read_u8().await?, 42);
             drop((s, inc));
-            let term = sa.open(StreamKind::ManagedTerminal).await?;
-            assert!(term.bulk.is_none(), "terminal stays on primary even under overflow pressure");
-            let _ = at_b.recv().await.context("missing terminal")?;
-            drop(term);
 
-            // 3. Asymmetric link (upload Faster, download None): only upload files offload;
-            //    downloads and direction-agnostic forwards stay safe on primary.
-            aux_a2.close().await;
-            aux_b2.close().await;
-            let aux_a3 = bind_on(alt_ip).await?;
-            let aux_b3 = bind_on(alt_ip).await?;
-            aux_b3.set_alpns(vec![BULK_PROTOCOL.to_vec()]);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            pair_aux(&aux_a3, &aux_b3, &sa, &sb, Role::Faster, Role::None).await?;
+            // 0xf2 delegation cleanly returns Disabled in 1 RTT.
+            let reply = sa
+                .send_test_delegate(TestTriggerDirection::Tx, 512 * 1024)
+                .await?;
+            assert!(!reply.accepted);
+            assert_eq!(reply.reason, Some(TestDelegateReject::Disabled));
 
-            let up = sa.open(StreamRequest::File { direction: FileDirection::Upload }).await?;
-            assert!(up.bulk.is_some(), "upload file uses faster upload auxiliary");
-            let _ = at_b.recv().await.context("missing upload file")?;
-            drop(up);
+            // Unregistered bulk ALPN is rejected at the transport boundary.
+            assert!(a.connect(b.addr(), BULK_PROTOCOL).await.is_err());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
 
-            let down = sa.open(StreamRequest::File { direction: FileDirection::Download }).await?;
-            assert!(down.bulk.is_none(), "download file stays on primary when download is unrated");
-            let _ = at_b.recv().await.context("missing download file")?;
-            drop(down);
+        ra.shutdown().await?;
+        rb.shutdown().await?;
+        Ok(())
+    }
 
-            let fwd = sa.open(StreamKind::ForwardedTcp).await?;
-            assert!(fwd.bulk.is_none(), "bidirectional forward stays on primary on asymmetric link");
-            let _ = at_b.recv().await.context("missing asymmetric forward")?;
-            drop(fwd);
+    #[tokio::test]
+    async fn single_nic_delegation_declines_without_extra_connection_and_multihomed_accepts()
+    -> Result<()> {
+        use bulk::{TestDelegateReject, TestTriggerDirection};
+        use crate::gateway::egress::{Network, NetworkTransport, Routes};
 
-            aux_a3.close().await;
-            aux_b3.close().await;
+        let one_nic = |ip: &str| {
+            Routes::with_networks(vec![Network {
+                id: 1,
+                addresses: vec![ip.parse().unwrap()],
+                dns: vec![],
+                transport: NetworkTransport::Ethernet,
+                default: true,
+            }])
+        };
+        let two_nics = Routes::with_networks(vec![
+            Network {
+                id: 1,
+                addresses: vec!["192.0.2.10".parse().unwrap()],
+                dns: vec![],
+                transport: NetworkTransport::Wifi,
+                default: true,
+            },
+            Network {
+                id: 2,
+                addresses: vec!["198.51.100.20".parse().unwrap()],
+                dns: vec![],
+                transport: NetworkTransport::Cellular,
+                default: false,
+            },
+        ]);
+
+        // Case 1: 1-NIC <-> 1-NIC declines delegation in 1 RTT with zero auxiliary connections.
+        let a = endpoint().await?;
+        let b = endpoint().await?;
+        let (pa, _at_a, _) = pool_with_bulk(
+            &a,
+            &b,
+            true,
+            None,
+            one_nic("192.0.2.1"),
+            false,
+            watch::channel(Vec::new()).1,
+        );
+        let (pb, _at_b, _) = pool_with_bulk(
+            &b,
+            &a,
+            true,
+            None,
+            one_nic("192.0.2.2"),
+            false,
+            watch::channel(Vec::new()).1,
+        );
+        let ra = Router::builder(a.clone())
+            .accept(PROTOCOL, pa.clone())
+            .accept(BULK_PROTOCOL, pa.clone())
+            .spawn();
+        let rb = Router::builder(b.clone())
+            .accept(PROTOCOL, pb.clone())
+            .accept(BULK_PROTOCOL, pb.clone())
+            .spawn();
+
+        timeout(Duration::from_secs(10), async {
+            let sa = pa.get(&a, b.addr()).await?;
+            let reply = sa
+                .send_test_delegate(TestTriggerDirection::Rx, 400 * 1024)
+                .await?;
+            assert!(!reply.accepted);
+            assert_eq!(reply.reason, Some(TestDelegateReject::NoSecondaryInterface));
+            assert_eq!(sa.connection_statuses().len(), 1);
             Ok::<_, anyhow::Error>(())
         })
         .await??;
         ra.shutdown().await?;
         rb.shutdown().await?;
+
+        // Case 2: 1-NIC -> 2-NIC accepts delegation immediately.
+        let c = endpoint().await?;
+        let d = endpoint().await?;
+        let (pc, _at_c, _) = pool_with_bulk(
+            &c,
+            &d,
+            true,
+            None,
+            one_nic("192.0.2.3"),
+            false,
+            watch::channel(Vec::new()).1,
+        );
+        let (pd, _at_d, _) = pool_with_bulk(
+            &d,
+            &c,
+            true,
+            None,
+            two_nics,
+            false,
+            watch::channel(Vec::new()).1,
+        );
+        let rc = Router::builder(c.clone())
+            .accept(PROTOCOL, pc.clone())
+            .accept(BULK_PROTOCOL, pc.clone())
+            .spawn();
+        let rd = Router::builder(d.clone())
+            .accept(PROTOCOL, pd.clone())
+            .accept(BULK_PROTOCOL, pd.clone())
+            .spawn();
+
+        timeout(Duration::from_secs(10), async {
+            let sc = pc.get(&c, d.addr()).await?;
+            let reply = sc
+                .send_test_delegate(TestTriggerDirection::Rx, 400 * 1024)
+                .await?;
+            assert!(reply.accepted, "multihomed peer must accept delegation: {reply:?}");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        rc.shutdown().await?;
+        rd.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn auxiliary_negotiates_aux_relay_without_synthetic_bulk_traffic() -> Result<()> {
+        use bulk::TestTriggerDirection;
+        use crate::gateway::aux_relay::AuxRelay;
+        use crate::gateway::egress::{Network, NetworkTransport, Routes};
+        use iroh::RelayUrl;
+        use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+        use paxri_core::connection::RelayNodeStatus;
+
+        let lo_if: u64 = std::fs::read_to_string("/sys/class/net/lo/ifindex")?
+            .trim()
+            .parse()?;
+
+        let mut cfg = ServerConfig::default();
+        cfg.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+        let server = Server::spawn(cfg).await?;
+        let relay_url: RelayUrl = format!("http://{}", server.http_addr().unwrap()).parse()?;
+        let relay_status_row = vec![RelayNodeStatus {
+            url: relay_url.clone().into(),
+            connected: true,
+            checked_at_ms: Some(unix_time_ms()),
+            rtt_ms: Some(1),
+            routes: None,
+        }];
+
+        // Full paxri/bulk/1 AuxRelay negotiation between a 1-NIC peer (a) and a 2-NIC peer (b)
+        // over the same relay URL, with b binding AuxRelay to its secondary NIC (lo).
+        let aux_a = AuxRelay::new();
+        let aux_b = AuxRelay::new();
+        let a = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .relay_mode(RelayMode::custom([relay_url.clone()]))
+            .portmapper_config(PortmapperConfig::Disabled)
+            .add_custom_transport(Arc::new(aux_a.clone()))
+            .bind()
+            .await?;
+        let b = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .relay_mode(RelayMode::custom([relay_url.clone()]))
+            .portmapper_config(PortmapperConfig::Disabled)
+            .add_custom_transport(Arc::new(aux_b.clone()))
+            .bind()
+            .await?;
+        timeout(Duration::from_secs(8), async { tokio::join!(a.online(), b.online()) }).await?;
+
+        let routes_a = Routes::with_networks(vec![Network {
+            id: 9001,
+            addresses: vec!["192.0.2.1".parse().unwrap()],
+            dns: vec![],
+            transport: NetworkTransport::Ethernet,
+            default: true,
+        }]);
+        let routes_b = Routes::with_networks(vec![
+            Network {
+                id: 9002,
+                addresses: vec!["192.0.2.2".parse().unwrap()],
+                dns: vec![],
+                transport: NetworkTransport::Wifi,
+                default: true,
+            },
+            Network {
+                id: lo_if,
+                addresses: vec!["127.0.0.1".parse().unwrap()],
+                dns: vec![],
+                transport: NetworkTransport::Cellular,
+                default: false,
+            },
+        ]);
+
+        let (pa, mut at_a, _) = pool_with_bulk(
+            &a,
+            &b,
+            true,
+            Some(aux_a),
+            routes_a,
+            false,
+            watch::channel(relay_status_row.clone()).1,
+        );
+        let (pb, _at_b, _) = pool_with_bulk(
+            &b,
+            &a,
+            true,
+            Some(aux_b),
+            routes_b,
+            false,
+            watch::channel(relay_status_row).1,
+        );
+        let ra = Router::builder(a.clone())
+            .accept(PROTOCOL, pa.clone())
+            .accept(BULK_PROTOCOL, pa.clone())
+            .spawn();
+        let rb = Router::builder(b.clone())
+            .accept(PROTOCOL, pb.clone())
+            .accept(BULK_PROTOCOL, pb.clone())
+            .spawn();
+
+        timeout(Duration::from_secs(20), async {
+            let sa = pa.get(&a, b.addr()).await?;
+            let sb = pb.get(&b, a.addr()).await?;
+
+            // The observed primary load triggers setup; setup itself must send only control
+            // frames, including when no reverse-direction throughput was observed.
+            sb.trigger_test_bulk_prepare(
+                TestTriggerDirection::Tx,
+                Some(256 * 1024),
+                None,
+            )
+            .await?;
+
+            let statuses_b = sb.connection_statuses();
+            assert_eq!(statuses_b.len(), 2, "multihomed peer must install AuxRelay link");
+            assert_eq!(statuses_b[1].path, PathKind::Relay);
+            let statuses_a = sa.connection_statuses();
+            assert_eq!(statuses_a.len(), 2, "1-NIC responder must install AuxRelay link");
+            assert_eq!(statuses_b[1].protocol, "Auxiliary data connection");
+            for status in statuses_a.iter().chain(&statuses_b) {
+                let traffic = status.traffic.expect("QUIC traffic counters");
+                assert!(
+                    traffic.sent_bytes + traffic.received_bytes < 64 * 1024,
+                    "setup must not generate throughput-test payloads: {:?}",
+                    traffic
+                );
+                assert!(status.streams.is_empty(), "setup creates no business streams");
+            }
+
+            // End-to-end file stream now routes over the AuxRelay connection.
+            sb.set_test_primary_pressure(true, true);
+            let mut s = sb
+                .open(StreamRequest::File {
+                    direction: paxri_core::session::FileDirection::Upload,
+                })
+                .await?;
+            assert!(s.bulk.is_some(), "file upload must ride the negotiated AuxRelay link");
+            s.write_all(b"aux-relay-ok").await?;
+            let mut inc = at_a.recv().await.context("missing AuxRelay stream")?;
+            assert!(inc.stream.bulk.is_some());
+            let mut buf = [0u8; 12];
+            inc.stream.read_exact(&mut buf).await?;
+            assert_eq!(&buf, b"aux-relay-ok");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        ra.shutdown().await?;
+        rb.shutdown().await?;
+        server.shutdown().await?;
         Ok(())
     }
 }

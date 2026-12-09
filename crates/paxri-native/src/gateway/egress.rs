@@ -17,22 +17,78 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum NetworkTransport {
+    Wifi,
+    Cellular,
+    Ethernet,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
 /// An OS network identity. A link or DNS change invalidates its previous measurements.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
 pub(crate) struct Network {
     pub id: u64,
     pub addresses: Vec<IpAddr>,
     pub dns: Vec<IpAddr>,
+    #[serde(default)]
+    pub transport: NetworkTransport,
+    #[serde(default)]
+    pub default: bool,
+}
+
+impl Network {
+    fn same_binding(&self, other: &Self) -> bool {
+        self.id == other.id && self.addresses == other.addresses && self.dns == other.dns
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct PhysicalInterface {
     pub network: Network,
+    binding: Arc<PhysicalBinding>,
+}
+
+/// Socket binding and DNS stay valid when only a network's default role or label changes.
+#[derive(Debug)]
+struct PhysicalBinding {
+    id: u64,
     resolver: DnsResolver,
 }
 
 impl PhysicalInterface {
-    fn new(network: Network) -> Self {
+    fn new(network: Network, previous: Option<&Self>) -> Self {
+        let binding = previous
+            .filter(|previous| previous.network.same_binding(&network))
+            .map(|previous| previous.binding.clone())
+            .unwrap_or_else(|| Arc::new(PhysicalBinding::new(&network)));
+        Self { network, binding }
+    }
+
+    pub(super) fn shares_binding(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.binding, &other.binding)
+    }
+
+    fn dial_interface(&self) -> Arc<dyn DialInterface> {
+        self.binding.clone()
+    }
+}
+
+impl DialInterface for PhysicalInterface {
+    fn resolver(&self) -> &DnsResolver {
+        self.binding.resolver()
+    }
+
+    fn bind(&self, socket: &socket2::Socket, destination: SocketAddr) -> io::Result<()> {
+        self.binding.bind(socket, destination)
+    }
+}
+
+impl PhysicalBinding {
+    fn new(network: &Network) -> Self {
         #[cfg(target_os = "android")]
         let resolver = android::resolver(network.id);
         #[cfg(not(target_os = "android"))]
@@ -44,11 +100,11 @@ impl PhysicalInterface {
                 .add_nameserver_configs(network.dns.iter().copied().map(NameserverConfig::udp))
                 .build()
         };
-        Self { network, resolver }
+        Self { id: network.id, resolver }
     }
 }
 
-impl DialInterface for PhysicalInterface {
+impl DialInterface for PhysicalBinding {
     fn resolver(&self) -> &DnsResolver {
         &self.resolver
     }
@@ -57,11 +113,11 @@ impl DialInterface for PhysicalInterface {
         #[cfg(target_os = "android")]
         {
             let _ = destination;
-            android::bind(socket, self.network.id)
+            android::bind(socket, self.id)
         }
         #[cfg(not(target_os = "android"))]
         {
-            let index = u32::try_from(self.network.id)
+            let index = u32::try_from(self.id)
                 .ok()
                 .and_then(NonZeroU32::new)
                 .ok_or(io::ErrorKind::InvalidInput)?;
@@ -144,10 +200,21 @@ fn networks() -> Vec<Network> {
             {
                 dns.extend(router.ipv4.into_iter().map(IpAddr::V4));
             }
+            let transport = match i.if_type {
+                InterfaceType::Wireless80211 => NetworkTransport::Wifi,
+                InterfaceType::Wwan
+                | InterfaceType::Wwanpp
+                | InterfaceType::Wwanpp2
+                | InterfaceType::GenericModem => NetworkTransport::Cellular,
+                InterfaceType::Ethernet => NetworkTransport::Ethernet,
+                _ => NetworkTransport::Other,
+            };
             Network {
                 id: u64::from(i.index),
                 addresses,
                 dns,
+                transport,
+                default: i.default,
             }
         })
         .filter(|n| !n.addresses.is_empty())
@@ -263,6 +330,7 @@ struct State {
     candidates: Vec<Physical>,
     without_http_proxy: Binding,
     nodes: BTreeMap<Url, Node>,
+    interface_watches: BTreeMap<u64, watch::Sender<Binding>>,
     generation: watch::Sender<u64>,
 }
 
@@ -297,7 +365,7 @@ impl Routes {
         self.replace(networks)
     }
 
-    fn replace(&self, mut networks: Vec<Network>) -> bool {
+    pub(super) fn replace(&self, mut networks: Vec<Network>) -> bool {
         let Some(state) = &self.0 else { return false };
         networks.sort_unstable();
         networks.dedup_by_key(|n| n.id);
@@ -314,13 +382,14 @@ impl Routes {
         }
         let candidates = networks
             .into_iter()
-            .map(|n| {
-                state
-                    .candidates
-                    .iter()
-                    .find(|r| r.network == n)
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(PhysicalInterface::new(n)))
+            .map(|network| {
+                let previous = state.candidates.iter().find(|r| r.network.id == network.id);
+                if let Some(previous) = previous
+                    && previous.network == network
+                {
+                    return previous.clone();
+                }
+                Arc::new(PhysicalInterface::new(network, previous.map(AsRef::as_ref)))
             })
             .collect::<Vec<_>>();
         let unbound = state.without_http_proxy.clone();
@@ -331,7 +400,7 @@ impl Routes {
                     && selected.as_ref().is_some_and(|r| {
                         !candidates
                             .iter()
-                            .any(|c| Arc::ptr_eq(&(c.clone() as Arc<dyn DialInterface>), r))
+                            .any(|c| Arc::ptr_eq(&c.dial_interface(), r))
                     })
                 {
                     *selected = None;
@@ -341,6 +410,24 @@ impl Routes {
                 }
             });
         }
+        state.interface_watches.retain(|id, tx| {
+            if tx.receiver_count() == 0 {
+                return false;
+            }
+            let next = candidates
+                .iter()
+                .find(|c| c.network.id == *id)
+                .map(|c| c.dial_interface());
+            tx.send_if_modified(|current| {
+                if route_matches(current, &next) {
+                    false
+                } else {
+                    *current = next;
+                    true
+                }
+            });
+            true
+        });
         state.candidates = candidates;
         state.generation.send_modify(|n| *n = n.wrapping_add(1));
         true
@@ -382,6 +469,117 @@ impl Routes {
             .as_ref()
             .map(|s| s.lock().expect("egress routes").candidates.clone())
             .unwrap_or_default()
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn interface_count(&self) -> usize {
+        self.0
+            .as_ref()
+            .map(|s| s.lock().expect("egress routes").candidates.len())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn default_interface_id(&self) -> Option<u64> {
+        self.0.as_ref().and_then(|s| {
+            s.lock()
+                .expect("egress routes")
+                .candidates
+                .iter()
+                .find(|c| c.network.default)
+                .map(|c| c.network.id)
+        })
+    }
+
+    pub(crate) fn selected_interface_id(&self, url: &Url) -> Option<u64> {
+        let state = self.0.as_ref()?.lock().expect("egress routes");
+        let selected = state.nodes.get(url)?.binding.borrow().clone()?;
+        state
+            .candidates
+            .iter()
+            .find(|c| Arc::ptr_eq(&c.dial_interface(), &selected))
+            .map(|c| c.network.id)
+    }
+
+    pub(crate) fn interface_for_ip(&self, ip: IpAddr) -> Option<u64> {
+        let ip = ip.to_canonical();
+        self.0.as_ref().and_then(|s| {
+            s.lock()
+                .expect("egress routes")
+                .candidates
+                .iter()
+                .find(|c| c.network.addresses.iter().any(|a| a.to_canonical() == ip))
+                .map(|c| c.network.id)
+        })
+    }
+
+    /// Physical interfaces eligible for auxiliary paths without bypassing VPN/proxy on a single NIC.
+    ///
+    /// When `allow_primary_bypass` is false, requires at least two physical interfaces and never
+    /// selects the primary/default physical interface on its own.
+    pub(crate) fn secondary_candidates(
+        &self,
+        primary_if: Option<u64>,
+        allow_primary_bypass: bool,
+    ) -> Vec<Physical> {
+        let candidates = self.candidates();
+        if !allow_primary_bypass && candidates.len() < 2 {
+            return Vec::new();
+        }
+        let default_if = candidates
+            .iter()
+            .find(|c| c.network.default)
+            .map(|c| c.network.id);
+        // A VPN may hide the default physical interface. Unknown does not make every
+        // physical network a secondary route that is allowed to bypass that VPN.
+        if !allow_primary_bypass && primary_if.is_none() && default_if.is_none() {
+            return Vec::new();
+        }
+        candidates
+            .into_iter()
+            .filter(|c| {
+                if let Some(pid) = primary_if
+                    && c.network.id == pid
+                {
+                    return false;
+                }
+                if !allow_primary_bypass && primary_if.is_none() && default_if == Some(c.network.id)
+                {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    }
+
+    /// Return a live `InterfaceWatch` pinned to one physical interface. Address or DNS changes
+    /// replace its binding; removal changes it to `None`. Default-role or label changes stay silent.
+    pub(crate) fn watch_interface(&self, id: u64) -> Option<InterfaceWatch> {
+        let state = self.0.as_ref()?;
+        let mut state = state.lock().expect("egress routes");
+        let iface = state
+            .candidates
+            .iter()
+            .find(|c| c.network.id == id)
+            .cloned()?;
+        let binding: Binding = Some(iface.dial_interface());
+        let rx = match state.interface_watches.entry(id) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let tx = entry.into_mut();
+                tx.send_if_modified(|current| {
+                    if route_matches(current, &binding) {
+                        false
+                    } else {
+                        *current = binding;
+                        true
+                    }
+                });
+                tx.subscribe()
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(watch::channel(binding).0).subscribe()
+            }
+        };
+        Some(InterfaceWatch::new(rx))
     }
 
     fn receiver(&self, url: &Url) -> InterfaceWatch {
@@ -427,7 +625,7 @@ impl Routes {
             routes.extend(
                 s.candidates
                     .iter()
-                    .map(|r| Some(r.clone() as Arc<dyn DialInterface>)),
+                    .map(|r| Some(r.dial_interface())),
             );
             if explicit_proxy {
                 let direct = s

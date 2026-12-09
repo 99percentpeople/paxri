@@ -99,6 +99,11 @@ pub extern "system" fn Java_org_paxri_android_BypassNetworks_systemRouteChanged(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_paxri_android_BypassNetworks_secondaryNetworkUnavailable(_env: EnvUnowned, _class: JClass) {
+    paxri_native::android_network::mark_secondary_unavailable();
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_paxri_android_BypassNetworks_networksChanged(
     mut env: EnvUnowned, _class: JClass, networks: JString,
 ) {

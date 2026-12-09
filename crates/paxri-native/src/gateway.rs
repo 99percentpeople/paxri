@@ -18,7 +18,9 @@ use crate::EndpointTicket;
 pub type PeerDeviceInfo = BTreeMap<String, DeviceInfo>;
 mod addresses;
 mod paths;
+mod telemetry;
 mod device_info;
+pub(crate) mod aux_relay;
 pub(crate) mod direct;
 mod connections;
 mod presence;
@@ -368,8 +370,9 @@ pub async fn start(
     };
     let direct = direct_routes
         .enabled()
-        .then(|| direct::DirectUdp::new(direct_routes.clone()));
+        .then(|| direct::DirectUdp::new(direct_routes.clone(), bypass_routes.enabled()));
     let relays = crate::relay::RelayPool::configured(&config.native, no_relay, bypass_routes.clone());
+    let aux_relay = aux_relay::AuxRelay::configured(&config.native, relays.as_ref());
     let directory = crate::directory::Directory::start(profile, config.native.directory_urls.as_deref(), !no_relay);
     let turn = turn::Network::configured(&config.native.turn, no_relay, directory.subscribe(), bypass_routes.clone());
     capabilities.turn_paths = turn.is_some();
@@ -387,6 +390,9 @@ pub async fn start(
         }
         if let Some(direct) = &direct {
             builder = builder.add_custom_transport(Arc::new(direct.clone()));
+        }
+        if let Some(aux) = &aux_relay {
+            builder = builder.add_custom_transport(Arc::new(aux.clone()));
         }
         if bypass_routes.enabled() {
             // The roaming controller owns both physical LAN and default-router leases.
@@ -437,6 +443,7 @@ pub async fn start(
     {
         direct.watch_interfaces(endpoint.clone());
     }
+    let allow_multi = config.native.allow_multi_interface;
     let (config, settings) = watch::channel(config);
     let connections = Arc::new(connections::Connections::new(
         endpoint.clone(),
@@ -446,15 +453,20 @@ pub async fn start(
         DeviceInfo { platform: DevicePlatform::current(), capabilities, device_name: None },
         turn,
         direct,
+        aux_relay,
+        direct_routes,
         bypass_routes.enabled(),
+        relay_status.subscribe(),
         policy,
         directory.journal.clone(),
     ));
-    let router = Router::builder(endpoint.clone())
+    let mut router_builder = Router::builder(endpoint.clone())
         .accept(pairing::PROTOCOL, pairing::PairingHandler::new(incoming))
-        .accept(PROTOCOL, connections.clone())
-        .accept(connections::BULK_PROTOCOL, connections.clone())
-        .spawn();
+        .accept(PROTOCOL, connections.clone());
+    if allow_multi {
+        router_builder = router_builder.accept(connections::BULK_PROTOCOL, connections.clone());
+    }
+    let router = router_builder.spawn();
     Ok((
         NativeTransport {
             presence_refresh: Default::default(),

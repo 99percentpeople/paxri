@@ -1,11 +1,11 @@
 //! Measurements used to rank validated paths on the admitted primary connection.
 mod stability;
-use stability::{Challenge, Sample};
-use super::{direct, turn};
+use stability::Challenge;
+use super::{aux_relay, direct, turn, telemetry::{ConnectionTelemetry, PathReading, RttSample as Sample, SNAPSHOT_MAX_AGE}};
 use iroh::{
     Endpoint, RelayUrl, TransportAddr,
     endpoint::{
-        Connection, PathList,
+        Connection,
         transports::{FourTuple, PathSelection, PathSelectionContext, PathSelector},
     },
 };
@@ -34,6 +34,7 @@ pub(super) fn kind(address: &TransportAddr) -> PathKind {
         TransportAddr::Relay(_) => PathKind::Relay,
         TransportAddr::Custom(a) if a.id() == direct::ID => PathKind::Direct,
         TransportAddr::Custom(a) if a.id() == turn::ID => PathKind::Turn,
+        TransportAddr::Custom(a) if a.id() == aux_relay::ID => PathKind::Relay,
         _ => PathKind::Other,
     }
 }
@@ -211,14 +212,14 @@ impl Policy {
         Some(local + other)
     }
 
-    pub(super) fn relay_candidates(&self, paths: &PathList<'_>) -> RelayCandidates {
+    pub(super) fn relay_candidates(&self, paths: &[PathReading]) -> RelayCandidates {
         let mut candidates = RelayCandidates::default();
         for path in paths.iter() {
             let score = Score::new(
-                kind(path.remote_addr()) == PathKind::Direct,
-                path.stats().min_rtt,
+                kind(&path.remote) == PathKind::Direct,
+                path.stats.min_rtt,
             );
-            if path.is_selected() {
+            if path.selected {
                 candidates.primary = Some(score);
             }
             if score.relay && candidates.best_relay.is_none_or(|old| score.rank() < old.rank()) {
@@ -228,9 +229,9 @@ impl Policy {
         candidates
     }
 
-    pub(super) async fn recheck(&self, endpoint: &Endpoint, conn: &Connection, attempt: usize) {
+    pub(super) async fn recheck(&self, endpoint: &Endpoint, conn: &Connection, telemetry: &ConnectionTelemetry, attempt: usize) {
         let now = unix_time_ms();
-        let paths = conn.paths();
+        let paths = telemetry.paths(conn, SNAPSHOT_MAX_AGE);
         let open = self.relay_candidates(&paths);
         let candidates = {
             let local = self.local.borrow();
@@ -246,7 +247,7 @@ impl Policy {
                     let sum = leg.fresh(now)? + peer?.get(key)?.fresh(now)?;
                     if paths
                         .iter()
-                        .any(|p| matches!(p.remote_addr(), TransportAddr::Relay(r) if relay_url_key(r) == relay_url_key(url)))
+                        .any(|p| matches!(&p.remote, TransportAddr::Relay(r) if relay_url_key(r) == relay_url_key(url)))
                     {
                         return None;
                     }
@@ -269,16 +270,16 @@ impl Policy {
             let mut extra_relays: Vec<_> = paths
                 .iter()
                 .filter_map(|p| {
-                    if p.is_selected() {
+                    if p.selected {
                         return None;
                     }
-                    let TransportAddr::Relay(url) = p.remote_addr() else {
+                    let TransportAddr::Relay(url) = &p.remote else {
                         return None;
                     };
                     if homes.iter().any(|h| *h == relay_url_key(url)) {
                         return None;
                     }
-                    Some((p.stats().min_rtt, p.remote_addr().clone()))
+                    Some((p.stats.min_rtt, p.remote.clone()))
                 })
                 .collect();
             if extra_relays.len() > 1 {
@@ -291,16 +292,16 @@ impl Policy {
             let mut extra_direct: Vec<_> = paths
                 .iter()
                 .filter_map(|p| {
-                    if p.is_selected() {
+                    if p.selected {
                         return None;
                     }
                     if !matches!(
-                        p.remote_addr(),
+                        &p.remote,
                         TransportAddr::Custom(a) if a.id() == super::direct::ID
                     ) {
                         return None;
                     }
-                    Some((p.stats().min_rtt, p.remote_addr().clone()))
+                    Some((p.stats.min_rtt, p.remote.clone()))
                 })
                 .collect();
             if extra_direct.len() > 1 {
@@ -323,14 +324,11 @@ impl Policy {
                     .await;
             }
         }
-        let active: Vec<_> = paths
-            .iter()
-            .filter(|p| !closed.contains(p.remote_addr()))
-            .map(|p| {
-                let stats = p.stats();
-                let acks = stats.frame_rx.acks.saturating_add(stats.frame_rx.path_acks);
-                (p.remote_addr().clone(), acks, stats.rtt)
-            })
+        // Confirmations need a fresh ACK baseline after candidate setup.
+        let active: Vec<_> = telemetry.paths(conn, Duration::ZERO)
+            .into_iter()
+            .filter(|p| !closed.contains(&p.remote) && paths.iter().any(|old| old.id == p.id))
+            .map(|p| (p.remote, p.id, Sample::from_stats(&p.stats)))
             .collect();
         for (addr, _, _) in &active {
             endpoint.probe_connection_path(conn, addr.clone()).await;
@@ -345,7 +343,7 @@ impl Policy {
             }
             let wait = active
                 .iter()
-                .map(|(_, _, rtt)| *rtt)
+                .map(|(_, _, sample)| sample.rtt)
                 .max()
                 .unwrap_or(Duration::from_millis(50))
                 .saturating_mul(2)
@@ -357,11 +355,10 @@ impl Policy {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20).min(deadline - now)).await;
-                let current = conn.paths();
-                let ready = active.iter().all(|(addr, before, _)| {
-                    current.iter().find(|p| p.remote_addr() == addr).is_none_or(|p| {
-                        let stats = p.stats();
-                        stats.frame_rx.acks.saturating_add(stats.frame_rx.path_acks) > *before
+                let current = telemetry.paths(conn, Duration::ZERO);
+                let ready = active.iter().all(|(_, id, before)| {
+                    current.iter().find(|p| p.id == *id).is_none_or(|p| {
+                        Sample::from_stats(&p.stats).acks > before.acks
                     })
                 });
                 if ready {
@@ -369,7 +366,7 @@ impl Policy {
                 }
             }
             endpoint.select_paths(conn.remote_id()).await;
-        } else if !active.is_empty() && !paths.iter().any(|p| p.is_selected()) {
+        } else if !active.is_empty() && !paths.iter().any(|p| p.selected) {
             endpoint.select_paths(conn.remote_id()).await;
         }
     }
@@ -455,6 +452,9 @@ impl PathSelector for Policy {
             let Some(stats) = path.stats() else { continue };
             let tuple = path.network_path();
             let addr: TransportAddr = tuple.remote().into();
+            if matches!(&addr, TransportAddr::Custom(c) if c.id() == aux_relay::ID) {
+                continue;
+            }
             let score = Score::new(kind(&addr) == PathKind::Direct, stats.min_rtt);
             log::trace!(
                 "QUIC path {addr}: RTT {:?}, min RTT {:?}, effective {:?}",
@@ -462,10 +462,7 @@ impl PathSelector for Policy {
                 stats.min_rtt,
                 score.effective(),
             );
-            let sample = Sample {
-                acks: stats.frame_rx.acks.saturating_add(stats.frame_rx.path_acks),
-                rtt: stats.rtt,
-            };
+            let sample = Sample::from_stats(&stats);
             if ctx.current() == Some(tuple)
                 && current.as_ref().is_none_or(|(s, _, _)| score.rank() < s.rank())
             {

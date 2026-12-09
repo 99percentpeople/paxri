@@ -167,7 +167,15 @@ impl Allocation {
 }
 
 impl Servers {
-    pub async fn allocate(&self, mut paired_rtt: impl FnMut(&Url) -> Option<Duration>) -> Result<Allocation> {
+    pub async fn allocate(&self, paired_rtt: impl FnMut(&Url) -> Option<Duration>) -> Result<Allocation> {
+        self.allocate_with_interface(paired_rtt, None).await
+    }
+
+    pub async fn allocate_with_interface(
+        &self,
+        mut paired_rtt: impl FnMut(&Url) -> Option<Duration>,
+        interface_override: Option<InterfaceWatch>,
+    ) -> Result<Allocation> {
         let mut endpoints = self.endpoints();
         super::probes::rank(
             &mut endpoints,
@@ -180,7 +188,11 @@ impl Servers {
         #[cfg(test)]
         if !self.local.is_empty() {
             return self
-                .try_servers(endpoints.into_iter().enumerate().collect(), &self.local)
+                .try_servers(
+                    endpoints.into_iter().enumerate().collect(),
+                    &self.local,
+                    interface_override,
+                )
                 .await;
         }
         let mut by_directory: BTreeMap<Url, Vec<(usize, TurnEndpoint)>> = BTreeMap::new();
@@ -204,10 +216,13 @@ impl Servers {
         for (issuer, servers) in by_directory {
             let network = self.clone();
             let http = http.clone();
+            let interface_override = interface_override.clone();
             groups.spawn(async move {
                 let allowed = servers.iter().map(|(_, ep)| ep.url()).collect::<Vec<_>>();
                 let logins = credentials::fetch(&http, issuer, &allowed).await?;
-                network.try_servers(servers, &logins).await
+                network
+                    .try_servers(servers, &logins, interface_override)
+                    .await
             });
         }
         while let Some(result) = groups.join_next().await {
@@ -222,6 +237,7 @@ impl Servers {
         &self,
         endpoints: Vec<(usize, TurnEndpoint)>,
         logins: &BTreeMap<Url, Login>,
+        interface_override: Option<InterfaceWatch>,
     ) -> Result<Allocation> {
         let mut attempts = JoinSet::new();
         // Start the stagger after this issuer responds, even when fetching its logins was slow.
@@ -231,10 +247,13 @@ impl Servers {
                 continue;
             };
             let servers = self.clone();
+            let interface_override = interface_override.clone();
             let delay = Duration::from_millis(250 * priority as u64);
             attempts.spawn(async move {
                 sleep_until(start + delay.min(Duration::from_secs(2))).await;
-                let allocated = servers.allocate_one(&ep, login).await?;
+                let allocated = servers
+                    .allocate_one(&ep, login, interface_override)
+                    .await?;
                 log::debug!(
                     "TURN allocation ready over {:?} port {}",
                     ep.transport,
@@ -254,14 +273,38 @@ impl Servers {
         .await?
     }
 
-    async fn allocate_one(&self, ep: &TurnEndpoint, login: Login) -> Result<Allocation> {
-        let mut interface = self.routes.selected(&ep.url());
+    async fn allocate_one(
+        &self,
+        ep: &TurnEndpoint,
+        login: Login,
+        interface_override: Option<InterfaceWatch>,
+    ) -> Result<Allocation> {
+        let pinned = interface_override.is_some();
+        let mut interface = interface_override.unwrap_or_else(|| self.routes.selected(&ep.url()));
         #[cfg(test)]
-        if let Some(fixed) = &self.test_interface { interface = fixed.clone(); }
-        interface.current();
-        let mut client = self.open_client(ep, login.credentials, interface.clone()).await?;
-        let socket: Socket = Arc::new(client.client.allocate().await?);
-        client.relay = Some(socket.clone());
+        if !pinned && let Some(fixed) = &self.test_interface {
+            interface = fixed.clone();
+        }
+        let selected = interface.current();
+        let dial_interface = if pinned {
+            let selected = selected.context("secondary TURN interface is unavailable")?;
+            // The dial must use this binding even if the live watch becomes None before
+            // open_client reads it. Keep the live watch solely for cancellation/lifetime.
+            InterfaceWatch::new(watch::channel(Some(selected)).1)
+        } else {
+            interface.clone()
+        };
+        let allocate = async {
+            let mut client = self.open_client(ep, login.credentials, dial_interface).await?;
+            let socket: Socket = Arc::new(client.client.allocate().await?);
+            client.relay = Some(socket.clone());
+            Ok::<_, anyhow::Error>((client, socket))
+        };
+        let (client, socket) = tokio::select! {
+            biased;
+            _ = interface.changed() => anyhow::bail!("TURN interface changed during allocation"),
+            result = allocate => result?,
+        };
         Ok(Allocation {
             endpoint: ep.clone(),
             socket,

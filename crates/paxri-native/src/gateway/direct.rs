@@ -102,14 +102,16 @@ pub(crate) struct DirectUdp {
     sockets: Arc<Mutex<Sockets>>,
     ready: Arc<AtomicWaker>,
     routes: Routes,
+    allow_primary_bypass: bool,
     published: n0_watcher::Watchable<Vec<CustomAddr>>,
     changed: tokio::sync::watch::Sender<u64>,
 }
 
 impl DirectUdp {
-    pub(crate) fn new(routes: Routes) -> Self {
+    pub(crate) fn new(routes: Routes, allow_primary_bypass: bool) -> Self {
         let network = Self {
             routes,
+            allow_primary_bypass,
             sockets: Default::default(),
             ready: Default::default(),
             changed: Default::default(),
@@ -119,22 +121,40 @@ impl DirectUdp {
         network
     }
 
+    fn eligible_interfaces(&self) -> Vec<Arc<PhysicalInterface>> {
+        if self.allow_primary_bypass {
+            self.routes.candidates()
+        } else {
+            self.routes.secondary_candidates(None, false)
+        }
+    }
+
     pub(super) fn refresh(&self) {
         let mut state = self.sockets.lock().expect("direct UDP sockets");
-        let mut next = Vec::new();
-        for interface in self.routes.candidates() {
+        let interfaces = self.routes.candidates();
+        let eligible = self.eligible_interfaces();
+        // Existing streams may drain on an interface that has just become default.
+        // Keep their sockets while the binding is valid; only new candidates/binds
+        // must satisfy the current secondary-interface policy.
+        let mut next: Vec<_> = state
+            .sockets
+            .iter()
+            .filter(|socket| {
+                interfaces.iter().any(|interface| socket.interface.shares_binding(interface))
+            })
+            .cloned()
+            .collect();
+        for interface in eligible {
             for ip in &interface.network.addresses {
-                if let Some(socket) = state
-                    .sockets
+                if next
                     .iter()
-                    .find(|s| s.local.ip() == *ip && Arc::ptr_eq(&s.interface, &interface))
+                    .any(|s| s.local.ip() == *ip && s.interface.shares_binding(&interface))
                 {
-                    next.push(socket.clone());
-                } else {
-                    match Socket::bind(&interface, *ip) {
-                        Ok(socket) => next.push(Arc::new(socket)),
-                        Err(err) => log::debug!("Additional UDP path on {ip} unavailable: {err}"),
-                    }
+                    continue;
+                }
+                match Socket::bind(&interface, *ip) {
+                    Ok(socket) => next.push(Arc::new(socket)),
+                    Err(err) => log::debug!("Additional UDP path on {ip} unavailable: {err}"),
                 }
             }
         }
@@ -153,11 +173,13 @@ impl DirectUdp {
     }
 
     pub(super) fn addresses(&self) -> BTreeSet<SocketAddr> {
+        let eligible = self.eligible_interfaces();
         self.sockets
             .lock()
             .expect("direct UDP sockets")
             .sockets
             .iter()
+            .filter(|s| eligible.iter().any(|interface| s.interface.shares_binding(interface)))
             .map(|s| s.local)
             .collect()
     }
@@ -173,16 +195,15 @@ impl DirectUdp {
             .map(|socket| socket.local.ip())
     }
 
-    #[cfg(target_os = "android")]
-    pub(super) fn interface_count(&self) -> usize {
+    pub(super) fn interface_id(&self, addr: &CustomAddr) -> Option<u64> {
+        let (token, _) = decode(addr)?;
         self.sockets
             .lock()
             .expect("direct UDP sockets")
             .sockets
             .iter()
-            .map(|s| s.interface.network.id)
-            .collect::<BTreeSet<_>>()
-            .len()
+            .find(|socket| socket.token == token)
+            .map(|socket| socket.interface.network.id)
     }
 
     pub(super) async fn refresh_routes(&self) {
@@ -190,18 +211,26 @@ impl DirectUdp {
         self.refresh();
     }
 
-    /// Build per-interface outbound custom addresses for every locally bound socket
-    /// matching `peer`'s address family.
-    pub(super) fn candidate_paths(&self, peer: SocketAddr) -> Vec<(IpAddr, TransportAddr)> {
+    /// Build per-interface outbound custom addresses for currently eligible sockets
+    /// matching `peer`'s address family. Retained draining sockets are not candidates.
+    pub(super) fn candidate_paths(&self, peer: SocketAddr) -> Vec<(u64, IpAddr, TransportAddr)> {
         if !valid_peer(peer) {
             return Vec::new();
         }
+        let eligible = self.eligible_interfaces();
         let state = self.sockets.lock().expect("direct UDP sockets");
         state
             .sockets
             .iter()
             .filter(|s| s.local.is_ipv4() == peer.is_ipv4())
-            .map(|s| (s.local.ip(), TransportAddr::Custom(s.path(peer))))
+            .filter(|s| eligible.iter().any(|interface| s.interface.shares_binding(interface)))
+            .map(|s| {
+                (
+                    s.interface.network.id,
+                    s.local.ip(),
+                    TransportAddr::Custom(s.path(peer)),
+                )
+            })
             .collect()
     }
 
@@ -232,6 +261,9 @@ impl DirectUdp {
     }
 
     pub(super) fn monitor_peer(&self, endpoint: Endpoint, conn: Connection) {
+        if !self.allow_primary_bypass {
+            return;
+        }
         const MAX_OPEN_PATHS: usize = 6;
         const MAX_BYPASS_PATHS: usize = 2;
         let mut changes = self.changed.subscribe();
@@ -438,8 +470,10 @@ mod tests {
                 .parse()?,
             addresses: vec![local.ip()],
             dns: vec![],
+            transport: Default::default(),
+            default: true,
         }]);
-        let direct = DirectUdp::new(routes);
+        let direct = DirectUdp::new(routes, true);
         let builder = || {
             Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Disabled)
@@ -519,8 +553,10 @@ mod tests {
                 .parse()?,
             addresses: vec![local.ip()],
             dns: vec![],
+            transport: Default::default(),
+            default: true,
         }]);
-        let direct = DirectUdp::new(routes);
+        let direct = DirectUdp::new(routes, true);
         let builder = || {
             Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Disabled)
@@ -625,8 +661,10 @@ mod tests {
                 .parse()?,
             addresses: vec![local.ip()],
             dns: vec![],
+            transport: Default::default(),
+            default: true,
         }]);
-        let direct = DirectUdp::new(routes);
+        let direct = DirectUdp::new(routes, true);
         let peer: SocketAddr = "127.0.0.1:54321".parse()?;
         let active = direct
             .sockets
@@ -639,6 +677,107 @@ mod tests {
         let unknown = CustomAddr::from_parts(ID, &[0u8; 22]);
         assert!(direct.is_path_recoverable(&active, &[local.ip()]));
         assert!(!direct.is_path_recoverable(&unknown, &[local.ip()]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_udp_keeps_socket_across_interface_metadata_changes() -> Result<()> {
+        use super::super::egress::{Network, NetworkTransport};
+
+        let mut network = Network {
+            id: std::fs::read_to_string("/sys/class/net/lo/ifindex")?.trim().parse()?,
+            addresses: vec!["127.0.0.1".parse()?],
+            dns: vec![],
+            transport: NetworkTransport::Other,
+            default: false,
+        };
+        let routes = Routes::with_networks(vec![network.clone()]);
+        let direct = DirectUdp::new(routes.clone(), true);
+        let peer: SocketAddr = "198.51.100.1:50000".parse()?;
+        let original = direct.candidate_paths(peer);
+        assert_eq!(original.len(), 1, "loopback socket must bind");
+
+        network.default = true;
+        network.transport = NetworkTransport::Wifi;
+        routes.replace(vec![network]);
+        direct.refresh();
+        assert_eq!(direct.candidate_paths(peer), original);
+
+        routes.replace(vec![]);
+        direct.refresh();
+        assert!(direct.candidate_paths(peer).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_udp_drains_old_secondary_without_offering_it_as_new_candidate() -> Result<()> {
+        use super::super::egress::{Network, NetworkTransport};
+
+        let loopback_id = std::fs::read_to_string("/sys/class/net/lo/ifindex")?.trim().parse()?;
+        let mut networks = vec![
+            Network {
+                id: u64::from(u32::MAX),
+                addresses: vec!["192.0.2.7".parse()?],
+                dns: vec![],
+                transport: NetworkTransport::Wifi,
+                default: true,
+            },
+            Network {
+                id: loopback_id,
+                addresses: vec!["127.0.0.1".parse()?],
+                dns: vec![],
+                transport: NetworkTransport::Cellular,
+                default: false,
+            },
+        ];
+        let routes = Routes::with_networks(networks.clone());
+        let direct = DirectUdp::new(routes.clone(), false);
+        let peer: SocketAddr = "198.51.100.1:50000".parse()?;
+        let paths = direct.candidate_paths(peer);
+        assert_eq!(paths.len(), 1, "secondary loopback socket must bind");
+        let TransportAddr::Custom(active) = paths[0].2.clone() else {
+            anyhow::bail!("expected an interface-bound path");
+        };
+
+        networks[0].default = false;
+        networks[1].default = true;
+        routes.replace(networks.clone());
+        direct.refresh();
+        assert_eq!(direct.local_ip(&active), Some("127.0.0.1".parse()?));
+        assert!(direct.candidate_paths(peer).iter().all(|(id, _, _)| *id != loopback_id));
+        assert!(direct.addresses().is_empty(), "draining socket must not be advertised");
+        let fresh = DirectUdp::new(routes.clone(), false);
+        assert!(fresh.addresses().is_empty(), "default interface must not get a new bypass socket");
+
+        // Losing a known physical default (e.g. VPN activation) still permits drain,
+        // but cannot make the retained socket eligible for a new auxiliary path.
+        networks[1].default = false;
+        routes.replace(networks);
+        direct.refresh();
+        assert!(direct.local_ip(&active).is_some());
+        assert!(direct.candidate_paths(peer).is_empty());
+
+        routes.replace(vec![]);
+        direct.refresh();
+        assert!(direct.local_ip(&active).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_interface_without_proxy_bypass_binds_no_bypass_sockets() -> Result<()> {
+        let local: SocketAddr = "127.0.0.1:0".parse()?;
+        let routes = Routes::with_networks(vec![super::super::egress::Network {
+            id: std::fs::read_to_string("/sys/class/net/lo/ifindex")?
+                .trim()
+                .parse()?,
+            addresses: vec![local.ip()],
+            dns: vec![],
+            transport: super::super::egress::NetworkTransport::Wifi,
+            default: true,
+        }]);
+        let direct = DirectUdp::new(routes, false);
+        assert!(direct.addresses().is_empty());
+        assert!(direct.candidate_paths("198.51.100.1:50000".parse()?).is_empty());
         Ok(())
     }
 }

@@ -1,5 +1,5 @@
 //! Per-socket Android networking. The host owns a passive NetworkCallback.
-use super::Network;
+use super::{Network, NetworkTransport};
 use futures_util::future::BoxFuture;
 use iroh::dns::{BoxIter, DnsError, DnsResolver, Resolver, TxtRecordData};
 use std::{
@@ -7,11 +7,13 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::fd::AsRawFd,
     sync::{LazyLock, Mutex, OnceLock},
+    time::Duration,
 };
 use tokio::sync::watch;
 
 static NETWORKS: LazyLock<watch::Sender<Vec<Network>>> =
     LazyLock::new(|| watch::channel(Vec::new()).0);
+static UNAVAILABLE: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
 type Lookup = fn(u64, &str) -> Vec<IpAddr>;
 type SecondaryDemand = fn(bool);
 static LOOKUP: OnceLock<Lookup> = OnceLock::new();
@@ -48,14 +50,94 @@ impl Drop for SecondaryInterfaceLease {
 
 pub(crate) fn acquire_secondary_interface() -> SecondaryInterfaceLease {
     let mut count = DEMAND_COUNT.lock().unwrap_or_else(|e| e.into_inner());
-    let was_zero = *count == 0;
     *count += 1;
-    if was_zero
-        && let Some(demand) = SECONDARY_DEMAND.get()
-    {
+    // Call through idempotently so a prior onUnavailable() or monitor restart cannot wedge demand.
+    if let Some(demand) = SECONDARY_DEMAND.get() {
         demand(true);
     }
     SecondaryInterfaceLease { _private: () }
+}
+
+pub(crate) fn has_active_demand() -> bool {
+    *DEMAND_COUNT.lock().unwrap_or_else(|e| e.into_inner()) > 0
+}
+
+/// Notify Rust that ConnectivityManager reported the requested cellular network unavailable.
+pub fn mark_secondary_unavailable() {
+    UNAVAILABLE.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+}
+
+#[derive(Debug)]
+pub(crate) enum SecondaryPrepareOutcome {
+    /// At least two physical interfaces are now available; hold the optional lease for the link's lifetime.
+    Ready(Option<SecondaryInterfaceLease>),
+    /// No second interface can be requested (e.g. device is cellular-only or has no non-VPN networks).
+    NotApplicable,
+    /// Android ConnectivityManager explicitly reported cellular unavailable.
+    Unavailable,
+    /// Timed out waiting for a second physical interface to come up.
+    TimedOut,
+}
+
+/// Whether requesting on-demand Android cellular makes sense given currently observed networks.
+pub(crate) fn can_request_cellular() -> bool {
+    let nets = NETWORKS.borrow();
+    if nets.len() >= 2 {
+        return true;
+    }
+    if nets.is_empty() {
+        return false;
+    }
+    // Never request cellular when the lone active interface is already cellular (no Wi-Fi).
+    nets[0].transport != NetworkTransport::Cellular
+}
+
+/// Ensure a second physical interface is ready on Android, requesting cellular only on demand
+/// when Wi-Fi/Ethernet is active and cellular is asleep, and aborting promptly on unavailability.
+pub(crate) async fn prepare_secondary_interface(limit: Duration) -> SecondaryPrepareOutcome {
+    let (network_count, has_cellular) = {
+        let nets = NETWORKS.borrow();
+        (
+            nets.len(),
+            nets.iter()
+                .any(|n| n.transport == NetworkTransport::Cellular),
+        )
+    };
+    // Acquiring demand calls the host synchronously; network callbacks must remain free
+    // to update NETWORKS while holding the host's network monitor lock.
+    if network_count >= 2 {
+        return SecondaryPrepareOutcome::Ready(has_cellular.then(acquire_secondary_interface));
+    }
+    if network_count == 0 || has_cellular {
+        return SecondaryPrepareOutcome::NotApplicable;
+    }
+    let mut changes = NETWORKS.subscribe();
+    let mut unavailable = UNAVAILABLE.subscribe();
+    unavailable.borrow_and_update();
+    let lease = acquire_secondary_interface();
+    let ready = tokio::select! {
+        res = changes.wait_for(|nets| nets.len() >= 2) => {
+            if res.is_ok() {
+                SecondaryPrepareOutcome::Ready(Some(lease))
+            } else {
+                drop(lease);
+                SecondaryPrepareOutcome::Unavailable
+            }
+        }
+        res = unavailable.changed() => {
+            drop(lease);
+            if res.is_ok() {
+                SecondaryPrepareOutcome::Unavailable
+            } else {
+                SecondaryPrepareOutcome::TimedOut
+            }
+        }
+        _ = tokio::time::sleep(limit) => {
+            drop(lease);
+            SecondaryPrepareOutcome::TimedOut
+        }
+    };
+    ready
 }
 
 /// Update the non-VPN internet networks reported by ConnectivityManager.

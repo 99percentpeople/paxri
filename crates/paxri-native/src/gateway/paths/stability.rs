@@ -1,22 +1,10 @@
 //! Confirm a healthy path change using fresh observations of both paths.
-use super::{FourTuple, Score};
+use super::{FourTuple, Sample, Score};
 use std::time::{Duration, Instant};
 
 const CONFIRMATIONS: u8 = 3;
 const MIN_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_INTERVAL: Duration = Duration::from_secs(30);
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Sample {
-    pub acks: u64,
-    pub rtt: Duration,
-}
-
-impl Sample {
-    fn fresh(self, old: Self) -> bool {
-        self.acks > old.acks || self.rtt != old.rtt
-    }
-}
 
 #[derive(Debug)]
 pub(super) struct Challenge {
@@ -123,13 +111,29 @@ mod tests {
         let start = Instant::now();
         let mut pending = None;
         let ms = Duration::from_millis;
-        let score = |cost| Score { cost: ms(cost), relay: true };
+        let score = |cost| Score {
+            cost: ms(cost),
+            relay: true,
+        };
         for i in 0..8 {
             // Active path SRTT spikes to 900 ms under load while its windowed min RTT stays 80 ms.
-            let active = Sample { acks: i, rtt: ms(900) };
-            let backup = Sample { acks: i, rtt: ms(180) };
-            assert!(!Challenge::confirm(&mut pending, start + Duration::from_secs(i),
-                &route(1), &route(2), [active, backup], score(80), score(180)));
+            let active = Sample {
+                acks: i,
+                rtt: ms(900),
+            };
+            let backup = Sample {
+                acks: i,
+                rtt: ms(180),
+            };
+            assert!(!Challenge::confirm(
+                &mut pending,
+                start + Duration::from_secs(i),
+                &route(1),
+                &route(2),
+                [active, backup],
+                score(80),
+                score(180)
+            ));
         }
     }
 }

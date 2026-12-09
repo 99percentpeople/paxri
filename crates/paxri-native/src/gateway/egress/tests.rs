@@ -1,12 +1,141 @@
 use super::*;
 
 #[tokio::test]
+async fn default_role_change_preserves_pinned_physical_carrier() {
+    use futures_util::FutureExt;
+
+    let mut networks = vec![
+        Network {
+            id: 7,
+            addresses: vec!["192.0.2.7".parse().unwrap()],
+            dns: vec![],
+            transport: NetworkTransport::Wifi,
+            default: true,
+        },
+        Network {
+            id: 8,
+            addresses: vec!["192.0.2.8".parse().unwrap()],
+            dns: vec![],
+            transport: NetworkTransport::Cellular,
+            default: false,
+        },
+    ];
+    let routes = Routes::with_networks(networks.clone());
+    let mut cellular = routes.watch_interface(8).expect("cellular interface");
+    let cellular_binding = cellular.current().expect("cellular binding");
+    let relay: Url = "https://relay.test".parse().unwrap();
+    routes
+        .measure(&relay, |mut route| {
+            let fastest = route
+                .current()
+                .is_some_and(|binding| Arc::ptr_eq(&binding, &cellular_binding));
+            std::future::ready(Some(Duration::from_millis(if fastest { 1 } else { 100 })))
+        })
+        .await;
+    let mut selected = routes.selected(&relay);
+    assert!(selected.current().is_some());
+    assert_eq!(routes.selected_interface_id(&relay), Some(8));
+
+    // Default-role changes must update discovery without invalidating an already
+    // bound socket. This lets existing auxiliary streams drain after convergence.
+    networks[0].default = false;
+    networks[1].default = true;
+    assert!(routes.replace(networks.clone()));
+    assert_eq!(routes.default_interface_id(), Some(8));
+    assert_eq!(routes.selected_interface_id(&relay), Some(8));
+    assert!(
+        cellular.changed().now_or_never().is_none(),
+        "default-role metadata alone must not terminate a live pinned auxiliary carrier"
+    );
+    assert!(selected.changed().now_or_never().is_none());
+
+    // Transport labels can also be refined without changing socket binding.
+    networks[1].transport = NetworkTransport::Other;
+    assert!(routes.replace(networks));
+    assert!(cellular.changed().now_or_never().is_none());
+    assert!(selected.changed().now_or_never().is_none());
+    let current = routes.candidates().into_iter().find(|n| n.network.id == 8).unwrap();
+    assert!(current.network.default);
+    assert_eq!(current.network.transport, NetworkTransport::Other);
+}
+
+#[tokio::test]
+async fn pinned_physical_carrier_observes_address_dns_and_removal_changes() {
+    use futures_util::FutureExt;
+
+    let mut network = Network {
+        id: 8,
+        addresses: vec!["192.0.2.8".parse().unwrap()],
+        dns: vec![],
+        transport: NetworkTransport::Cellular,
+        default: false,
+    };
+    let routes = Routes::with_networks(vec![network.clone()]);
+    let mut pinned = routes.watch_interface(8).expect("cellular interface");
+    assert!(pinned.current().is_some());
+
+    network.addresses = vec!["192.0.2.9".parse().unwrap()];
+    routes.replace(vec![network.clone()]);
+    assert!(pinned.changed().now_or_never().is_some());
+    assert!(pinned.current().is_some());
+
+    network.dns = vec!["192.0.2.53".parse().unwrap()];
+    routes.replace(vec![network]);
+    assert!(pinned.changed().now_or_never().is_some());
+    assert!(pinned.current().is_some());
+
+    routes.replace(vec![]);
+    assert!(pinned.changed().now_or_never().is_some());
+    assert!(pinned.current().is_none());
+}
+
+#[tokio::test]
+async fn secondary_candidates_require_a_known_primary_without_bypass() {
+    let mut networks = vec![
+        Network {
+            id: 7,
+            addresses: vec!["192.0.2.7".parse().unwrap()],
+            dns: vec![],
+            transport: NetworkTransport::Wifi,
+            default: false,
+        },
+        Network {
+            id: 8,
+            addresses: vec!["192.0.2.8".parse().unwrap()],
+            dns: vec![],
+            transport: NetworkTransport::Cellular,
+            default: false,
+        },
+    ];
+    let routes = Routes::with_networks(networks.clone());
+    let ids = |primary, bypass| {
+        routes
+            .secondary_candidates(primary, bypass)
+            .iter()
+            .map(|interface| interface.network.id)
+            .collect::<Vec<_>>()
+    };
+    // VPN as the system default leaves both physical interfaces unmarked. Neither is
+    // safe to assume secondary until the connection identifies its primary interface.
+    assert!(ids(None, false).is_empty());
+    assert_eq!(ids(Some(7), false), vec![8]);
+    assert_eq!(ids(None, true), vec![7, 8]);
+    assert_eq!(ids(Some(7), true), vec![8]);
+
+    networks[0].default = true;
+    routes.replace(networks);
+    assert_eq!(ids(None, false), vec![8]);
+}
+
+#[tokio::test]
 async fn compares_each_destination_and_reverts_to_a_faster_system_route() {
     let routes = Routes(Some(Default::default()));
     let network = Network {
         id: 7,
         addresses: vec!["192.0.2.7".parse().unwrap()],
         dns: vec![],
+        transport: Default::default(),
+        default: false,
     };
     routes.replace(vec![network.clone()]);
     let relay: Url = "https://relay.test".parse().unwrap();
@@ -55,6 +184,8 @@ async fn steady_state_egress_ignores_small_jitter_but_switches_on_clear_gain() {
         id: 9,
         addresses: vec!["192.0.2.9".parse().unwrap()],
         dns: vec![],
+        transport: Default::default(),
+        default: false,
     };
     routes.replace(vec![network]);
     let turn: Url = "turn:turn.test:443".parse().unwrap();
@@ -122,6 +253,8 @@ async fn tcp_proxy_and_bypass_switch_on_measured_round_trips() -> anyhow::Result
                 .parse()?,
             addresses: vec!["127.0.0.1".parse()?],
             dns: vec![],
+            transport: Default::default(),
+            default: false,
         }]);
         let tls = iroh_relay::tls::CaTlsConfig::system()
             .client_config(iroh_relay::tls::default_provider())?;

@@ -41,6 +41,27 @@ impl ConnectionLog {
         }, "{message}");
         self.write(EventKind::Turn, level, message);
     }
+
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        Self {
+            journal: watch::Sender::new(VecDeque::new()),
+            key: ConnectionKey {
+                peer: "test-peer".into(),
+                id: 0,
+                opened_ms: 0,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn messages(&self) -> Vec<String> {
+        self.journal
+            .borrow()
+            .iter()
+            .map(|e| e.message.clone())
+            .collect()
+    }
 }
 
 pub(crate) fn append(

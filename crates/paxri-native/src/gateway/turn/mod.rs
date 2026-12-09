@@ -5,7 +5,6 @@ mod probes;
 mod transport;
 
 use crate::journal::ConnectionLog;
-use paxri_core::network_log::Level;
 use anyhow::{Context, Result, ensure};
 use credentials::Credentials;
 use futures_util::{FutureExt, StreamExt};
@@ -14,6 +13,7 @@ use iroh::{
     endpoint::{Connection, PathProbe, RecvStream, SendStream},
 };
 use paxri_config::DeviceCapabilities;
+use paxri_core::network_log::Level;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     sync::{Arc, Mutex},
@@ -24,20 +24,23 @@ use tokio::{
     sync::{Semaphore, watch},
     time::{Instant, sleep, timeout},
 };
-use transport::Candidate;
+pub(in crate::gateway) use transport::Candidate;
 pub(super) use transport::{ID, Network, address, local_ip_recoverable};
 
 pub(super) const TAG: u8 = 0xf1;
 const RETRY: Duration = Duration::from_secs(60);
 const SETUP: Duration = Duration::from_secs(25);
 const PATH_PROBE_DELAYS: [Duration; 3] = [
-    Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
 ];
 
 #[derive(Debug)]
 pub(super) struct Session {
     journal: ConnectionLog,
     policy: super::paths::Policy,
+    telemetry: Arc<super::telemetry::ConnectionTelemetry>,
     pub(super) measurements_changed: tokio::sync::Notify,
     network: Network,
     endpoint: Endpoint,
@@ -52,11 +55,19 @@ impl Session {
         self.network.carrier(self.conn.remote_id(), addr)
     }
 
-    pub(super) fn new(network: Network, endpoint: Endpoint, conn: Connection, policy: super::paths::Policy, journal: ConnectionLog) -> Arc<Self> {
+    pub(super) fn new(
+        network: Network,
+        endpoint: Endpoint,
+        conn: Connection,
+        policy: super::paths::Policy,
+        journal: ConnectionLog,
+        telemetry: Arc<super::telemetry::ConnectionTelemetry>,
+    ) -> Arc<Self> {
         let this = Arc::new(Self {
             network,
             journal,
             policy,
+            telemetry,
             measurements_changed: Default::default(),
             endpoint,
             conn,
@@ -101,9 +112,12 @@ impl Session {
         loop {
             let caps = *remote.borrow_and_update();
             let id = self.conn.stable_id();
-            let open = self.policy.relay_candidates(&self.conn.paths());
-            let worthwhile = self.network.servers.can_allocate(|url|
-                open.wants_turn(|| self.policy.turn_estimate(id, url)));
+            let observations = self.telemetry.paths(&self.conn, super::telemetry::SNAPSHOT_MAX_AGE);
+            let open = self.policy.relay_candidates(&observations);
+            let worthwhile = self
+                .network
+                .servers
+                .can_allocate(|url| open.wants_turn(|| self.policy.turn_estimate(id, url)));
             if worthwhile && caps.is_some_and(|c| c.turn_paths && self.initiates(c)) {
                 let mut retry_at = Instant::now() + RETRY;
                 let attempt = async {
@@ -120,20 +134,29 @@ impl Session {
                         // the request. Its candidate proves that clock has started.
                         retry_at = Instant::now() + RETRY;
                         if let Err(err) = self.serve(prepared, tx, rx).await {
-                            self.journal.turn(Level::Warn, format!(
-                                "TURN route ended for {}: {err:#}",
-                                self.conn.remote_id().fmt_short()
-                            ));
+                            self.journal.turn(
+                                Level::Warn,
+                                format!(
+                                    "TURN route ended for {}: {err:#}",
+                                    self.conn.remote_id().fmt_short()
+                                ),
+                            );
                         }
                     }
-                    Ok(Err(err)) => self.journal.turn(Level::Warn, format!(
-                        "TURN setup failed for {}: {err:#}",
-                        self.conn.remote_id().fmt_short()
-                    )),
-                    Err(_) => self.journal.turn(Level::Warn, format!(
-                        "TURN setup timed out for {}",
-                        self.conn.remote_id().fmt_short()
-                    )),
+                    Ok(Err(err)) => self.journal.turn(
+                        Level::Warn,
+                        format!(
+                            "TURN setup failed for {}: {err:#}",
+                            self.conn.remote_id().fmt_short()
+                        ),
+                    ),
+                    Err(_) => self.journal.turn(
+                        Level::Warn,
+                        format!(
+                            "TURN setup timed out for {}",
+                            self.conn.remote_id().fmt_short()
+                        ),
+                    ),
                 }
                 tokio::time::sleep_until(retry_at).await;
             } else {
@@ -179,7 +202,11 @@ impl Session {
     }
 
     async fn prepare(&self, tx: &mut SendStream, rx: &mut RecvStream) -> Result<Prepared> {
-        let allocation = self.network.servers.allocate(|url| self.policy.turn_estimate(self.conn.stable_id(), url)).await?;
+        let allocation = self
+            .network
+            .servers
+            .allocate(|url| self.policy.turn_estimate(self.conn.stable_id(), url))
+            .await?;
         let local = Candidate::new(allocation.socket.local_addr()?)?;
         write(tx, &local).await?;
         let peer: Candidate = read(rx).await?;
@@ -190,13 +217,23 @@ impl Session {
             valid && peer.custom() != local.custom(),
             "invalid peer TURN candidate"
         );
-        transport::validate(&allocation, peer).await.with_context(|| format!(
-            "TURN allocation challenge via {} to {}", allocation.endpoint.url(), peer.address))?;
+        transport::validate(&allocation, peer)
+            .await
+            .with_context(|| {
+                format!(
+                    "TURN allocation challenge via {} to {}",
+                    allocation.endpoint.url(),
+                    peer.address
+                )
+            })?;
+        let local_ip = allocation.client.local.map(|addr| addr.ip());
+        let local_if = local_ip.and_then(|ip| self.network.servers.routes.interface_for_ip(ip));
         let route = self.network.register(
             self.conn.remote_id(),
             peer,
             allocation.endpoint.url(),
-            allocation.client.local.map(|addr| addr.ip()),
+            local_ip,
+            local_if,
         )?;
         Ok(Prepared {
             route,
@@ -255,9 +292,17 @@ impl Session {
                     retry_at = Instant::now() + *delay;
                 }
             }
-            match self.endpoint.probe_connection_path_detailed(&self.conn, target.clone()).await {
-                PathProbe::Retired => anyhow::bail!("TURN session retired: {:?}", self.conn.close_reason()),
-                PathProbe::WaitingForPeer => request = "awaiting path open by remote QUIC client".into(),
+            match self
+                .endpoint
+                .probe_connection_path_detailed(&self.conn, target.clone())
+                .await
+            {
+                PathProbe::Retired => {
+                    anyhow::bail!("TURN session retired: {:?}", self.conn.close_reason())
+                }
+                PathProbe::WaitingForPeer => {
+                    request = "awaiting path open by remote QUIC client".into()
+                }
                 PathProbe::Failed(reason) => {
                     request = "probe rejected".into();
                     last_result = reason;
@@ -271,7 +316,8 @@ impl Session {
                             Ok(_) => format!("QUIC path {id:?} validated"),
                             Err(e) => format!("QUIC path {id:?}: {e}"),
                         }
-                    }.boxed();
+                    }
+                    .boxed();
                 }
             }
         }
@@ -311,7 +357,13 @@ impl Session {
                 _ = sleep(remaining.saturating_sub((remaining / 10).min(Duration::from_secs(120)))) => "credential renewal",
                 _ = interface.changed() => "outbound interface changed",
             };
-            self.journal.turn(Level::Debug, format!("retiring TURN allocation for {}: {reason}", self.conn.remote_id().fmt_short()));
+            self.journal.turn(
+                Level::Debug,
+                format!(
+                    "retiring TURN allocation for {}: {reason}",
+                    self.conn.remote_id().fmt_short()
+                ),
+            );
             tx.finish()?;
             Ok(())
         };
@@ -331,6 +383,153 @@ struct Prepared {
     route: transport::Route,
     allocation: allocation::Allocation,
     peer: Candidate,
+}
+
+/// An allocated TURN socket awaiting peer candidate exchange for an auxiliary connection.
+pub(in crate::gateway) struct PendingAuxTurn {
+    allocation: allocation::Allocation,
+    local: Candidate,
+    local_if: Option<u64>,
+    bound_local_if: Option<u64>,
+}
+
+impl PendingAuxTurn {
+    pub(in crate::gateway) fn candidate(&self) -> Candidate {
+        self.local
+    }
+}
+
+/// Live interface-bound TURN carrier owned by an auxiliary link. Dropping stops forwarding,
+/// releases the allocation, and withdraws the private custom path.
+#[derive(Debug)]
+pub(in crate::gateway) struct AuxTurn {
+    pub(in crate::gateway) addr: iroh_base::CustomAddr,
+    pub(in crate::gateway) carrier: paxri_config::Url,
+    /// Actual local route, including an inferred system interface.
+    pub(in crate::gateway) local_if: Option<u64>,
+    /// Explicit secondary binding; absent on a peer using its ordinary system route.
+    pub(in crate::gateway) bound_local_if: Option<u64>,
+    task: tokio::task::JoinHandle<()>,
+    endpoint: Endpoint,
+    peer: iroh::EndpointId,
+}
+
+impl Drop for AuxTurn {
+    fn drop(&mut self) {
+        self.task.abort();
+        let endpoint = self.endpoint.clone();
+        let peer = self.peer;
+        let target = TransportAddr::Custom(self.addr.clone());
+        tokio::spawn(async move {
+            endpoint.withdraw_remote_path(peer, target).await;
+        });
+    }
+}
+
+impl Network {
+    /// Allocate a TURN socket bound to an optional physical interface (or default bypass/system
+    /// route when `interface_override` is `None`) for an auxiliary data connection.
+    pub(in crate::gateway) async fn allocate_auxiliary(
+        &self,
+        paired_rtt: impl FnMut(&paxri_config::Url) -> Option<Duration>,
+        interface_override: Option<iroh_relay::client::InterfaceWatch>,
+        bound_local_if: Option<u64>,
+    ) -> Result<PendingAuxTurn> {
+        ensure!(
+            interface_override.is_some() == bound_local_if.is_some(),
+            "auxiliary TURN interface binding and identity must be supplied together"
+        );
+        let allocation = self
+            .servers
+            .allocate_with_interface(paired_rtt, interface_override)
+            .await?;
+        let local = Candidate::new(allocation.socket.local_addr()?)?;
+        let local_if = bound_local_if.or_else(|| {
+            allocation
+                .client
+                .local
+                .and_then(|addr| self.servers.routes.interface_for_ip(addr.ip()))
+        });
+        Ok(PendingAuxTurn {
+            allocation,
+            local,
+            local_if,
+            bound_local_if,
+        })
+    }
+
+    /// Validate peer TURN reachability, register the private custom path, and run forwarding
+    /// bound to the lifetime of `aux_conn` and the returned [`AuxTurn`] guard.
+    pub(in crate::gateway) async fn activate_auxiliary(
+        &self,
+        pending: PendingAuxTurn,
+        peer_candidate: Candidate,
+        endpoint: Endpoint,
+        aux_conn: Connection,
+    ) -> Result<AuxTurn> {
+        let valid = peer_candidate.valid();
+        #[cfg(test)]
+        let valid = valid || (self.servers.fixture && peer_candidate.address.ip().is_loopback());
+        ensure!(
+            valid && peer_candidate.custom() != pending.local.custom(),
+            "invalid peer auxiliary TURN candidate"
+        );
+        let mut interface = pending.allocation.interface.clone();
+        tokio::select! {
+            biased;
+            _ = interface.changed() => {
+                anyhow::bail!("auxiliary TURN interface changed before activation");
+            }
+            result = transport::validate(&pending.allocation, peer_candidate) => result,
+        }
+        .with_context(|| {
+            format!(
+                "auxiliary TURN challenge via {} to {}",
+                pending.allocation.endpoint.url(),
+                peer_candidate.address
+            )
+        })?;
+        let peer_id = aux_conn.remote_id();
+        let carrier = pending.allocation.endpoint.url();
+        let local_ip = pending.allocation.client.local.map(|addr| addr.ip());
+        let local_if = pending.local_if;
+        let bound_local_if = pending.bound_local_if;
+        let mut route =
+            self.register(peer_id, peer_candidate, carrier.clone(), local_ip, local_if)?;
+        let addr = peer_candidate.custom();
+        let target = TransportAddr::Custom(addr.clone());
+        let allocation = pending.allocation;
+        let remaining = allocation.remaining();
+        let withdraw_ep = endpoint.clone();
+        let task = tokio::spawn(async move {
+            let reason = tokio::select! {
+                res = route.forward(&allocation, peer_candidate) => {
+                    if let Err(err) = res {
+                        log::debug!(target: "paxri_native::gateway::turn", "auxiliary TURN forward ended: {err:#}");
+                    }
+                    "forward ended"
+                }
+                _ = aux_conn.closed() => "auxiliary connection closed",
+                _ = sleep(remaining.saturating_sub((remaining / 10).min(Duration::from_secs(120)))) => "credential expiry",
+                _ = interface.changed() => "outbound interface changed",
+            };
+            drop(route);
+            drop(allocation);
+            if aux_conn.close_reason().is_none() && reason != "auxiliary connection closed" {
+                aux_conn.close(0u32.into(), b"auxiliary TURN carrier ended");
+            }
+            withdraw_ep.withdraw_remote_path(peer_id, target).await;
+        });
+        Ok(AuxTurn {
+            addr,
+            carrier,
+            local_if,
+            bound_local_if,
+            task,
+            endpoint,
+            peer: peer_id,
+        })
+    }
 }
 
 async fn write<T: Serialize>(tx: &mut SendStream, value: &T) -> Result<()> {
