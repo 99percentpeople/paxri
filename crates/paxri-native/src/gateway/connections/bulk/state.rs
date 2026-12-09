@@ -7,7 +7,7 @@ use anyhow::Result;
 use iroh::EndpointId;
 use paxri_core::network_log::{EventKind, Level};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::IpAddr,
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -110,7 +110,8 @@ pub(super) struct State {
     pub(super) inbound_cooldown_kind: Option<FailureKind>,
     pub(super) inbound_cooldown_topology: Topology,
     pub(super) retired_at: Option<Instant>,
-    pub(super) candidate_cursor: usize,
+    // Fair exploration per physical interface, independent of failure-cache expiry.
+    pub(super) direct_cursors: BTreeMap<u64, usize>,
 }
 
 impl Default for State {
@@ -126,7 +127,7 @@ impl Default for State {
             inbound_cooldown_kind: None,
             inbound_cooldown_topology: Default::default(),
             retired_at: None,
-            candidate_cursor: 0,
+            direct_cursors: BTreeMap::new(),
         }
     }
 }
@@ -190,6 +191,23 @@ impl Drop for PhaseGuard {
 }
 
 impl Bulk {
+    pub(super) fn next_direct_cursor(&self, interface_id: u64) -> usize {
+        let snapshot = self.multi_routes.topology().snapshot();
+        let mut state = self.state.lock().expect("bulk path");
+        // Bound cursor storage to the current interfaces; arbitration attempt IDs
+        // cannot provide independent progress when several interfaces alternate.
+        state.direct_cursors.retain(|id, _| {
+            snapshot.physical.iter().any(|interface| interface.network.id == *id)
+        });
+        if !snapshot.physical.iter().any(|interface| interface.network.id == interface_id) {
+            return 0;
+        }
+        let cursor = state.direct_cursors.entry(interface_id).or_default();
+        let start = *cursor;
+        *cursor = cursor.wrapping_add(1);
+        start
+    }
+
     #[cfg(test)]
     pub(super) fn is_accepting_inbound(&self) -> bool {
         matches!(
@@ -377,13 +395,30 @@ impl Bulk {
         }
     }
 
+    pub(super) fn on_peer_secondary_available(&self, journal: &ConnectionLog) {
+        let cleared = {
+            let mut state = self.state.lock().expect("bulk path");
+            if state.cooldown_kind.is_some_and(FailureKind::clears_on_topology_change) {
+                state.cooldown_until = None;
+                state.cooldown_kind = None;
+                state.consecutive_failures = 0;
+                state.cooldown_topology.clear();
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.log_event(journal, EventKind::Connection, Level::Debug,
+                "Auxiliary: peer has a new usable network; cleared candidate cooldown".into());
+        }
+    }
+
     /// Binding properties only: default-role changes and interface removals cannot
     /// make a failed candidate useful. In particular, releasing our own cellular
     /// request must not clear the cooldown it just established.
     fn topology(&self) -> Topology {
-        self.multi_routes
-            .candidates()
-            .into_iter()
+        self.multi_routes.topology().snapshot().physical.iter()
             .map(|interface| {
                 let network = &interface.network;
                 (network.id, network.addresses.clone(), network.dns.clone())
@@ -430,13 +465,4 @@ impl Bulk {
         }
     }
 
-    pub(super) fn next_cursor(&self, len: usize) -> usize {
-        if len == 0 {
-            return 0;
-        }
-        let mut state = self.state.lock().expect("bulk path");
-        let start = state.candidate_cursor % len;
-        state.candidate_cursor = start + 1;
-        start
-    }
 }

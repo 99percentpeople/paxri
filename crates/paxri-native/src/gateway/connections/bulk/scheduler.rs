@@ -26,39 +26,25 @@ impl NativeSession {
         }
         let session = self.clone();
         tokio::spawn(async move {
-            let mut support_rx = session.bulk.supported.subscribe();
-            let mut route_changes = session.bulk.multi_routes.changes();
-            #[cfg(target_os = "android")]
-            let mut android_changes = crate::gateway::egress::android::changes();
+            let mut topology = session.bulk.multi_routes.topology().subscribe();
 
+            let mut peer_network = session.bulk.telemetry.peer_network.subscribe();
             loop {
-                // Sleep completely with zero 500 ms polling until the peer also supports bulk paths.
-                if !*support_rx.borrow_and_update() {
-                    tokio::select! {
-                        _ = session.conn.closed() => return,
-                        _ = session.bulk.incoming.closed() => return,
-                        res = support_rx.wait_for(|s| *s) => if res.is_err() { return; },
-                    }
-                }
-
+                // No load sampling and no delegation if both sides report a single network.
+                // Watch notifications resume sampling when an additional network appears.
+                let allowed = session.bulk.can_monitor();
                 tokio::select! {
                     _ = session.conn.closed() => return,
                     _ = session.bulk.incoming.closed() => return,
-                    _ = crate::gateway::egress::Routes::changed(&mut route_changes) => {
+                    res = peer_network.changed() => { if res.is_err() { return; } continue; },
+                    result = topology.major_changed() => {
+                        if result.is_err() { return; }
                         session.bulk.on_topology_changed(&session.journal);
                         continue;
                     }
-                    _ = async {
-                        #[cfg(target_os = "android")]
-                        { let _ = android_changes.changed().await; }
-                        #[cfg(not(target_os = "android"))]
-                        { std::future::pending::<()>().await; }
-                    } => {
-                        session.bulk.on_topology_changed(&session.journal);
-                        continue;
-                    }
-                    _ = session.bulk.telemetry.traffic.wait_for_eligible() => {}
+                    _ = session.bulk.telemetry.traffic.wait_for_eligible(), if allowed => {}
                 }
+                if !session.bulk.can_monitor() { continue; }
 
                 let mut sampler = Sampler::new(&session.bulk.telemetry, &session.conn);
                 let mut pressure = PressureTracker::default();
@@ -72,28 +58,27 @@ impl NativeSession {
                     tokio::select! {
                         _ = session.conn.closed() => return,
                         _ = session.bulk.incoming.closed() => return,
-                        res = support_rx.changed() => {
+                        res = peer_network.changed() => {
                             if res.is_err() { return; }
-                            if !*support_rx.borrow_and_update() {
+                            if !session.bulk.can_monitor() {
                                 session.bulk.set_pressure(false, false);
                                 break;
                             }
                             continue;
                         }
-                        _ = crate::gateway::egress::Routes::changed(&mut route_changes) => {
+                        result = topology.major_changed() => {
+                            if result.is_err() { return; }
                             session.bulk.on_topology_changed(&session.journal);
-                            continue;
-                        }
-                        _ = async {
-                            #[cfg(target_os = "android")]
-                            { let _ = android_changes.changed().await; }
-                            #[cfg(not(target_os = "android"))]
-                            { std::future::pending::<()>().await; }
-                        } => {
-                            session.bulk.on_topology_changed(&session.journal);
-                            continue;
+                            session.bulk.set_pressure(false, false);
+                            break;
                         }
                         _ = interval.tick() => {}
+                    }
+                    // A live link can retire after the last topology event. Do not
+                    // keep polling busy primary streams on a now single-NIC pair.
+                    if !session.bulk.can_monitor() {
+                        session.bulk.set_pressure(false, false);
+                        break;
                     }
                     let window = sampler.sample(&session.bulk.telemetry, &session.conn);
                     let streams = window.streams;
@@ -151,7 +136,9 @@ impl NativeSession {
             // Only a peer with an eligible second physical interface initiates setup.
             // Different IP aliases on a single NIC are not independent capacity.
             if alt_ifs.is_empty() && !can_wake {
-                session.request_delegated_prepare(trigger).await;
+                if session.bulk.peer_can_prepare() {
+                    session.request_delegated_prepare(trigger).await;
+                }
                 return;
             }
 

@@ -1,4 +1,7 @@
-//! Shared passive connection telemetry. No policy decisions or network probes live here.
+//! Shared passive connection and network topology telemetry.
+mod topology;
+pub(crate) use topology::{NetworkTelemetry, NetworkWatch, OsInterface};
+pub(super) use topology::TopologyReport;
 use iroh::{
     TransportAddr,
     endpoint::{Connection, LocalTransportAddr, Path, PathId, PathStats},
@@ -11,7 +14,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::Notify, time::Instant};
+use tokio::{sync::{Notify, watch}, time::Instant};
 
 pub(super) const MONITOR_INTERVAL: Duration = Duration::from_millis(500);
 /// Minimum per-stream throughput (or cumulative bytes) for a general `priority == 0` stream
@@ -256,12 +259,26 @@ impl PathReading {
     }
 }
 
+/// Atomic view of the peer's negotiated auxiliary support and topology hint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PeerNetwork {
+    pub(super) bulk_supported: bool,
+    pub(super) topology: Option<TopologyReport>,
+}
+
+impl PeerNetwork {
+    pub(super) fn secondary_possible(self) -> bool {
+        self.topology.is_none_or(|r| r.secondary_possible)
+    }
+}
+
 /// One instance per physical QUIC connection. Counters are registered only when
 /// multi-interface scheduling is enabled. Reading RTT/status never starts a timer.
 #[derive(Debug, Default)]
 pub(super) struct ConnectionTelemetry {
     pub(super) traffic: TrafficTracker,
     paths: Mutex<BTreeMap<PathId, CachedPath>>,
+    pub(super) peer_network: watch::Sender<PeerNetwork>,
 }
 
 impl ConnectionTelemetry {

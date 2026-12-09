@@ -261,9 +261,20 @@ def check(mode, binaries, root, stack, snapshots):
             break
         time.sleep(.1)
     if mode == "simultaneous":
-        snapshots["host"] = json.loads(cli("host", "status", "client", "--json"))
-        host_paths = snapshots["host"]["connections"]
-        assert len(host_paths) == 2, host_paths
+        # The responder installs after sending its commit acknowledgement;
+        # the initiator installs after receiving it. A snapshot of the first
+        # installed side need not mean the other side is already installed.
+        commit_deadline = time.monotonic() + 3
+        while True:
+            loads_running()
+            snapshots["host"] = json.loads(cli("host", "status", "client", "--json"))
+            host_paths = snapshots["host"]["connections"]
+            current = paths()
+            assert len(current) == 2 and current[1]["connection_id"] == aux_id, current
+            if len(host_paths) == 2:
+                break
+            assert len(host_paths) == 1 and time.monotonic() < commit_deadline, host_paths
+            time.sleep(.05)
         assert host_paths[0].get("streams", {}).get("files") == 2, host_paths
         assert not host_paths[1].get("streams", {}).get("files"), host_paths
 

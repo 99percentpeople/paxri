@@ -1,18 +1,21 @@
 //! Sequential selection and validation of direct, TURN, and relay carriers.
 use super::super::{Connections, NativeSession};
 use super::{
-    CARRIER_SETUP_TIMEOUT, CARRIER_VALIDATE_TIMEOUT, DIRECT_PHASE_BUDGET, DIRECT_VALIDATE_TIMEOUT,
+    CARRIER_SETUP_TIMEOUT, CARRIER_VALIDATE_TIMEOUT, DIRECT_CANDIDATE_LIMIT, DIRECT_PHASE_BUDGET,
+    DIRECT_VALIDATE_TIMEOUT,
     StageError, TOTAL_SETUP_CAP,
     protocol::{PathProposal, PathResponse, ServerHello, read_frame, write_frame},
     routes::{AuxCarrier, PathIdentity, carrier_converged, distinct_paths},
     state::FailureKind,
 };
 use anyhow::{Context, Result};
+use crate::gateway::egress::{PhysicalInterface, Reachability, Routes};
 use futures_util::StreamExt;
 use iroh::{
     TransportAddr,
     endpoint::{Connection, PathId, RecvStream, SendStream},
 };
+use iroh_relay::client::InterfaceWatch;
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout};
 
@@ -28,6 +31,25 @@ fn carrier_failure(session: &NativeSession, message: String) {
         paxri_core::network_log::Level::Debug,
         format!("Auxiliary candidate: {message}"),
     );
+}
+
+/// Both handshake roles must capture the selected binding, not a reused interface ID.
+fn secondary_interface_watch(
+    routes: &Routes,
+    selected: Option<&PhysicalInterface>,
+) -> Result<Option<InterfaceWatch>> {
+    let Some(selected) = selected else {
+        return Ok(None);
+    };
+    let watch = routes
+        .watch_interface(selected.network.id)
+        .context("secondary interface is unavailable")?;
+    anyhow::ensure!(
+        routes.physical_for_watch(watch.clone())
+            .is_some_and(|current| current.shares_binding(selected)),
+        "secondary interface changed before carrier setup"
+    );
+    Ok(Some(watch))
 }
 
 /// Only local work done before sending an offer is safe to abandon and retry here.
@@ -127,53 +149,66 @@ impl NativeSession {
             .selected(conn)
             .context("missing auxiliary control path")?;
 
-        // Direct validation has not sent a proposal yet. A failed candidate or a complete
-        // rejection can fall back once the control connection is pinned to its initial path.
-        if !direct_candidates.is_empty() {
-            *attempted = true;
-            let start = self.bulk.next_cursor(direct_candidates.len());
+        let any_cross_nic = !alt_ifs.is_empty() || server_hello.responder_alt_interfaces > 0;
+        let chosen_alt = alt_ifs.first();
+        let alt_if_id = chosen_alt.map(|i| i.network.id);
+        let alt_watch = secondary_interface_watch(
+            &self.bulk.multi_routes,
+            chosen_alt.map(AsRef::as_ref),
+        )?;
+
+        // All direct and relay candidates in this attempt belong to the same
+        // secondary physical binding. Exact failed direct paths cool down for
+        // this peer only; no assumption is made about UDP on another network.
+        if let Some(interface) = chosen_alt {
+            let peer = conn.remote_id();
+            let candidates: Vec<_> = direct_candidates.iter().filter(|addr| {
+                interface.direct_reachability(peer, addr) != Reachability::Failed
+            }).collect();
+            let skipped = direct_candidates.len() - candidates.len();
+            if skipped > 0 {
+                carrier_failure(self, format!("skipped {skipped} recent direct failures (if={alt_if_id:?})"));
+            }
             let deadline = Instant::now() + DIRECT_PHASE_BUDGET;
-            for addr in direct_candidates
-                .iter()
-                .cycle()
-                .skip(start)
-                .take(direct_candidates.len().min(3))
-            {
+            for addr in candidates.into_iter().take(DIRECT_CANDIDATE_LIMIT) {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining < Duration::from_millis(200) {
                     break;
                 }
+                *attempted = true;
                 let valid = self
                     .validate_client_path(conn, addr, remaining.min(DIRECT_VALIDATE_TIMEOUT))
                     .await;
                 match valid {
-                    Ok((id, identity)) if distinct_paths(primary_id, &identity) => {
-                        match exchange_path(tx, rx, &PathProposal::Direct { path_id: id }).await? {
-                            PathResponse::Ready => {
-                                return Ok(Some((addr.clone(), identity, AuxCarrier::None)));
+                    Ok((id, identity)) if identity.local_if() == alt_if_id => {
+                        // Reachability is a network observation. A peer rejection or
+                        // incomplete control reply does not invalidate a validated path.
+                        interface.record_direct(peer, addr.clone(), Reachability::Reachable(None));
+                        if distinct_paths(primary_id, &identity) {
+                            match exchange_path(tx, rx, &PathProposal::Direct { path_id: id }).await? {
+                                PathResponse::Ready => {
+                                    return Ok(Some((addr.clone(), identity, AuxCarrier::None)));
+                                }
+                                PathResponse::Rejected { reason } => {
+                                    carrier_failure(self, format!("direct {addr} rejected: {reason}"));
+                                }
+                                _ => anyhow::bail!("unexpected direct candidate reply"),
                             }
-                            PathResponse::Rejected { reason } => {
-                                carrier_failure(self, format!("direct {addr} rejected: {reason}"));
-                            }
-                            _ => anyhow::bail!("unexpected direct candidate reply"),
+                        } else {
+                            carrier_failure(self, format!("direct {addr} matches primary"));
                         }
                     }
-                    Ok(_) => carrier_failure(self, format!("direct {addr} matches primary")),
-                    Err(err) => carrier_failure(self, format!("direct {addr}: {err:#}")),
+                    Ok(_) => carrier_failure(self, format!("direct {addr} does not use the selected secondary")),
+                    Err(err) => {
+                        if conn.close_reason().is_none() {
+                            interface.record_direct(peer, addr.clone(), Reachability::Failed);
+                        }
+                        carrier_failure(self, format!("direct {addr}: {err:#}"));
+                    }
                 }
                 self.restore_control_path(conn, &control_path).await?;
             }
         }
-
-        let any_cross_nic = !alt_ifs.is_empty() || server_hello.responder_alt_interfaces > 0;
-        let chosen_alt = alt_ifs.first();
-        let alt_if_id = chosen_alt.map(|i| i.network.id);
-        let alt_watch =
-            chosen_alt.and_then(|i| self.bulk.multi_routes.watch_interface(i.network.id));
-        anyhow::ensure!(
-            chosen_alt.is_none() || alt_watch.is_some(),
-            "secondary interface disappeared before carrier setup"
-        );
 
         // Local allocation failures and explicit offer rejections can try the next carrier.
         // Once activated, a carrier owns this connection: a later failure ends the attempt.
@@ -237,7 +272,7 @@ impl NativeSession {
         }
 
         if any_cross_nic && let Some(aux_relay) = &self.bulk.aux_relay {
-            let shared_relays = self.bulk.shared_relay_urls(&server_hello.relay_urls);
+            let shared_relays = self.bulk.shared_relay_urls(&server_hello.relay_urls, chosen_alt.map(AsRef::as_ref));
             let local_relays = self.bulk.relay_status.borrow().clone();
             let mut relay_attempts = 0;
             for url in shared_relays {
@@ -263,13 +298,19 @@ impl NativeSession {
                         iroh_relay::client::InterfaceWatch::default().with_system_proxy()
                     }
                 });
-                let Some(pending) = prepare_local_carrier(
+                let pending = prepare_local_carrier(
                     self,
                     &format!("relay {url} connection (if={alt_if_id:?})"),
                     aux_relay.connect(url.clone(), iface, alt_if_id),
-                )
-                .await
-                else {
+                ).await;
+                if let Some(interface) = chosen_alt {
+                    interface.record_node(url.clone(), if pending.is_some() {
+                        Reachability::Reachable(None)
+                    } else {
+                        Reachability::Failed
+                    });
+                }
+                let Some(pending) = pending else {
                     continue;
                 };
                 let offer = PathProposal::AuxRelayOffer {
@@ -392,11 +433,10 @@ impl Connections {
             .context("missing auxiliary control path")?;
         let chosen_alt = alt_ifs.first();
         let alt_if_id = chosen_alt.map(|i| i.network.id);
-        let alt_watch = chosen_alt.and_then(|i| pool.multi_routes.watch_interface(i.network.id));
-        anyhow::ensure!(
-            chosen_alt.is_none() || alt_watch.is_some(),
-            "secondary interface disappeared before accepting carrier"
-        );
+        let alt_watch = secondary_interface_watch(
+            &pool.multi_routes,
+            chosen_alt.map(AsRef::as_ref),
+        )?;
         let any_cross_nic = !alt_ifs.is_empty() || peer_alt_interfaces > 0;
 
         loop {
@@ -518,13 +558,19 @@ impl Connections {
                             iroh_relay::client::InterfaceWatch::default().with_system_proxy()
                         }
                     });
-                    let Some(pending) = prepare_local_carrier(
+                    let pending = prepare_local_carrier(
                         session,
                         &format!("inbound relay {} (if={alt_if_id:?})", peer_cand.url),
                         aux_relay.connect(peer_cand.url.clone(), iface, alt_if_id),
-                    )
-                    .await
-                    else {
+                    ).await;
+                    if let Some(interface) = chosen_alt {
+                        interface.record_node(peer_cand.url.clone(), if pending.is_some() {
+                            Reachability::Reachable(None)
+                        } else {
+                            Reachability::Failed
+                        });
+                    }
+                    let Some(pending) = pending else {
                         write_frame(
                             tx,
                             &PathResponse::Rejected {
@@ -608,6 +654,7 @@ impl Connections {
 mod tests {
     use super::*;
     use crate::gateway::connections::bulk::Bulk;
+    use crate::gateway::egress::{Network, NetworkTransport};
     use crate::journal::ConnectionLog;
     use iroh::{Endpoint, RelayMode, endpoint::presets};
     use std::net::Ipv4Addr;
@@ -615,6 +662,41 @@ mod tests {
         io::AsyncWriteExt,
         sync::{Semaphore, mpsc, watch},
     };
+
+    #[tokio::test]
+    async fn secondary_watch_rejects_replaced_bindings_but_preserves_role_changes() -> Result<()> {
+        let mut network = Network {
+            id: 7,
+            addresses: vec!["192.0.2.7".parse()?],
+            dns: Vec::new(),
+            transport: NetworkTransport::Wifi,
+            default: false,
+        };
+        let routes = Routes::with_networks(vec![network.clone()]);
+        let selected = routes.candidates()[0].clone();
+        assert!(secondary_interface_watch(&routes, None)?.is_none());
+        assert!(secondary_interface_watch(&routes, Some(&selected))?.is_some());
+
+        network.default = true;
+        routes.replace(vec![network.clone()]);
+        assert!(secondary_interface_watch(&routes, Some(&selected))?.is_some());
+
+        network.dns = vec!["192.0.2.53".parse()?];
+        routes.replace(vec![network.clone()]);
+        assert!(secondary_interface_watch(&routes, Some(&selected)).is_err());
+        let replaced = routes.candidates()[0].clone();
+        assert!(secondary_interface_watch(&routes, Some(&replaced))?.is_some());
+
+        network.addresses = vec!["192.0.2.8".parse()?];
+        routes.replace(vec![network]);
+        assert!(secondary_interface_watch(&routes, Some(&replaced)).is_err());
+        let current = routes.candidates()[0].clone();
+        assert!(secondary_interface_watch(&routes, Some(&current))?.is_some());
+
+        routes.replace(Vec::new());
+        assert!(secondary_interface_watch(&routes, Some(&current)).is_err());
+        Ok(())
+    }
 
     async fn session_pair() -> Result<(Endpoint, Endpoint, NativeSession, Connection)> {
         let bind = || {
@@ -634,6 +716,24 @@ mod tests {
         )?;
         let (incoming, _rx) = mpsc::channel(4);
         let (_relay_tx, relay_rx) = watch::channel(Vec::new());
+        // Use a synthetic physical registry for the validated loopback path.
+        // The fixture tests negotiation framing, not OS interface binding.
+        let routes = Routes::with_networks(vec![
+            Network {
+                id: 7,
+                addresses: vec![Ipv4Addr::LOCALHOST.into()],
+                dns: vec![],
+                transport: NetworkTransport::Ethernet,
+                default: false,
+            },
+            Network {
+                id: 8,
+                addresses: vec!["203.0.113.2".parse().unwrap()],
+                dns: vec![],
+                transport: NetworkTransport::Wifi,
+                default: true,
+            },
+        ]);
         let bulk = Arc::new(Bulk::new(
             true,
             a.clone(),
@@ -643,7 +743,7 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
+            routes,
             false,
             relay_rx,
         ));
@@ -672,10 +772,11 @@ mod tests {
         // determines whether another proposal is sent.
         let candidates = [path.clone(), path];
         let primary = PathIdentity::Direct {
-            local_if: None,
-            local_ip: None,
+            local_if: Some(8),
+            local_ip: Some("203.0.113.2".parse().unwrap()),
             remote: "203.0.113.1".parse().unwrap(),
         };
+        let secondary = session.bulk.secondary_interfaces(primary.local_if());
         let hello = ServerHello {
             accepted: true,
             reason: None,
@@ -689,7 +790,7 @@ mod tests {
                 tx,
                 rx,
                 &primary,
-                &[],
+                &secondary,
                 &candidates,
                 &hello,
                 None,
@@ -722,6 +823,13 @@ mod tests {
             error.to_string().contains("candidate reply timed out"),
             "{error}"
         );
+        let (path, _) = session.bulk.selected(&session.conn).unwrap();
+        let interface = session.bulk.secondary_interfaces(Some(8)).remove(0);
+        assert_eq!(
+            interface.direct_reachability(session.conn.remote_id(), &path),
+            Reachability::Reachable(None),
+            "a control timeout must not erase successful network validation"
+        );
         tx.finish()?;
         drop(rx);
         assert!(
@@ -737,6 +845,9 @@ mod tests {
     async fn complete_rejection_can_try_the_next_candidate() -> Result<()> {
         let (a, b, session, peer) = session_pair().await?;
         let (mut tx, mut rx) = session.conn.open_bi().await?;
+        let (path, _) = session.bulk.selected(&session.conn).unwrap();
+        let interface = session.bulk.secondary_interfaces(Some(8)).remove(0);
+        let peer_id = session.conn.remote_id();
         let responder = tokio::spawn(async move {
             let (mut tx, mut rx) = peer.accept_bi().await?;
             assert!(matches!(
@@ -754,6 +865,11 @@ mod tests {
                 read_frame::<PathProposal>(&mut rx).await?,
                 PathProposal::Direct { .. }
             ));
+            assert_eq!(
+                interface.direct_reachability(peer_id, &path),
+                Reachability::Reachable(None),
+                "a complete rejection must not poison the validated path"
+            );
             write_frame(&mut tx, &PathResponse::Ready).await?;
             tx.finish()?;
             let _ = tx.stopped().await;

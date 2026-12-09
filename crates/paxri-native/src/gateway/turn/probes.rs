@@ -1,10 +1,9 @@
 //! Local TURN carrier RTTs. A Binding request uses the selected socket without creating an allocation.
 use super::{Network, allocation::Servers, credentials::Credentials};
 use anyhow::Result;
-use crate::gateway::egress::Routes;
 use iroh_relay::client::InterfaceWatch;
 use futures_util::{StreamExt, stream};
-use iroh::{Endpoint, Watcher};
+use iroh::Endpoint;
 use paxri_config::nodes::TurnEndpoint;
 use paxri_core::connection::{TurnProbe, TurnProbes, unix_time_ms};
 use std::{collections::BTreeMap, time::Duration};
@@ -39,7 +38,7 @@ impl Network {
         tokio::spawn(async move {
             tokio::select! {
                 _ = endpoint.closed() => {},
-                _ = servers.monitor(&endpoint) => {},
+                _ = servers.monitor() => {},
             }
         });
         probes
@@ -47,11 +46,9 @@ impl Network {
 }
 
 impl Servers {
-    async fn monitor(&self, endpoint: &Endpoint) {
+    async fn monitor(&self) {
         let mut directory = self.directory.clone().filter(|_| self.urls.is_none());
-        let mut interfaces = self.routes.changes();
-        let mut networks = endpoint.watch_network_interfaces();
-        let mut last_network = networks.get();
+        let mut topology = self.routes.topology().subscribe();
         let mut reset = true;
         let mut deadlines = BTreeMap::new();
         loop {
@@ -114,21 +111,10 @@ impl Servers {
                     std::future::pending::<()>().await;
                 }
             };
-            let major_network_change = async {
-                loop {
-                    let state = networks.updated().await.ok()?;
-                    let major = state.is_major_change(&last_network);
-                    last_network = state;
-                    if major {
-                        return Some(());
-                    }
-                }
-            };
             // Cancel in-flight probes when their interface or candidate list is superseded.
             reset = tokio::select! {
                 _ = round => false,
-                _ = Routes::changed(&mut interfaces) => true,
-                update = major_network_change => { if update.is_none() { return; } true },
+                update = topology.major_changed() => { if update.is_err() { return; } true },
                 updated = async {
                     match &mut directory {
                         Some(d) => d.wait_for(|d| d.turn != selected).await.is_ok(),

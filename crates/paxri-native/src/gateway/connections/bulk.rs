@@ -19,7 +19,7 @@ mod state;
 mod tests;
 
 pub(super) use link::Lease;
-use crate::gateway::telemetry::{ConnectionTelemetry, StreamMeter};
+use crate::gateway::telemetry::{ConnectionTelemetry, PeerNetwork, StreamMeter, TopologyReport};
 use state::{FailureKind, State};
 
 use super::NativeSession;
@@ -61,6 +61,7 @@ const CONNECT_STAGE_TIMEOUT: Duration = Duration::from_secs(4);
 const HELLO_STAGE_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECT_VALIDATE_TIMEOUT: Duration = Duration::from_millis(1500);
 const DIRECT_PHASE_BUDGET: Duration = Duration::from_millis(3500);
+const DIRECT_CANDIDATE_LIMIT: usize = 3;
 const CARRIER_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CARRIER_VALIDATE_TIMEOUT: Duration = Duration::from_millis(2000);
 const DELEGATE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -119,7 +120,6 @@ pub(super) struct Bulk {
     multi_routes: crate::gateway::egress::Routes,
     allow_primary_bypass: bool,
     relay_status: watch::Receiver<Vec<RelayNodeStatus>>,
-    supported: watch::Sender<bool>,
     pressure_flags: AtomicU8,
     has_live_link: AtomicBool,
     pub(super) telemetry: Arc<ConnectionTelemetry>,
@@ -153,7 +153,6 @@ impl Bulk {
             multi_routes,
             allow_primary_bypass,
             relay_status,
-            supported: watch::channel(false).0,
             pressure_flags: AtomicU8::new(0),
             has_live_link: AtomicBool::new(false),
             telemetry: Arc::default(),
@@ -165,20 +164,41 @@ impl Bulk {
         self.enabled
     }
 
-    pub(in crate::gateway::connections) fn set_support(&self, supported: bool) {
-        let supported = self.enabled && supported;
-        self.supported.send_if_modified(|old| {
-            if *old == supported {
-                false
-            } else {
-                *old = supported;
-                true
-            }
-        });
+    pub(in crate::gateway::connections) fn is_supported(&self) -> bool {
+        self.telemetry.peer_network.borrow().bulk_supported
     }
 
-    pub(in crate::gateway::connections) fn is_supported(&self) -> bool {
-        *self.supported.borrow()
+    /// Unknown reports retain compatibility with peers without topology telemetry.
+    pub(super) fn peer_can_prepare(&self) -> bool {
+        self.telemetry.peer_network.borrow().secondary_possible()
+    }
+
+    pub(super) fn can_monitor(&self) -> bool {
+        let peer = *self.telemetry.peer_network.borrow();
+        peer.bulk_supported
+            && (self.multi_routes.topology().snapshot().report().secondary_possible
+                || peer.secondary_possible()
+                || self.has_live_link.load(Ordering::Acquire))
+    }
+
+    pub(in crate::gateway::connections) fn update_peer_network(
+        &self, supported: bool, report: Option<TopologyReport>, journal: &ConnectionLog,
+    ) {
+        let next = PeerNetwork {
+            bulk_supported: self.enabled && supported,
+            topology: report,
+        };
+        let previous = *self.telemetry.peer_network.borrow();
+        if previous == next { return; }
+        // Only newly available bindings can accelerate a missing-candidate retry.
+        // A peer releasing its own cellular request is not such an event.
+        if next.bulk_supported
+            && report.is_some_and(|new| new.secondary_possible
+                && previous.topology.is_none_or(|old| !old.secondary_possible || old.binding_epoch != new.binding_epoch))
+        {
+            self.on_peer_secondary_available(journal);
+        }
+        self.telemetry.peer_network.send_replace(next);
     }
 
     pub(in crate::gateway::connections) fn register_primary_stream(

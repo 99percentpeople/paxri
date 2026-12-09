@@ -65,15 +65,15 @@ impl NativeSession {
         };
         let mut alt_ifs = self.bulk.secondary_interfaces(primary_id.local_if());
         rotate_secondary_interfaces(&mut alt_ifs, attempt_id);
-        let direct_candidates = self.bulk.direct_candidates(&self.conn).await;
-        if alt_ifs.is_empty() {
+        let Some(chosen_alt) = alt_ifs.first() else {
             let kind = prep_failure.unwrap_or(FailureKind::NoCandidates);
             return Err(StageError::new(
                 "candidates",
                 kind,
                 anyhow::anyhow!("no eligible secondary physical interface"),
             ));
-        }
+        };
+        let direct_candidates = self.bulk.direct_candidates(&self.conn, chosen_alt).await;
 
         let _budget = self
             .bulk
@@ -330,7 +330,7 @@ impl Connections {
                 .as_ref()
                 .is_some_and(|t| t.can_allocate_auxiliary());
             let relay_urls = if pool.aux_relay.is_some() {
-                pool.known_relay_urls()
+                pool.known_relay_urls(alt_ifs.first().map(AsRef::as_ref))
             } else {
                 Vec::new()
             };

@@ -11,7 +11,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::paths::{Observations, Report};
+use super::{paths::{Observations, Report}, telemetry::{NetworkWatch, TopologyReport}};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -20,6 +20,8 @@ struct Message {
     info: DeviceInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relay_rtts: Option<Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    topology: Option<TopologyReport>,
 }
 
 const MAX_INFO: usize = 4096;
@@ -44,11 +46,14 @@ pub(super) async fn publish(
     mut local: watch::Receiver<DeviceInfo>,
     mut samples: watch::Receiver<Observations>,
     mut sharing: watch::Receiver<bool>,
+    mut topology: NetworkWatch,
 ) -> Result<()> {
     loop {
         let info = local.borrow_and_update().clone();
         let enabled = *sharing.borrow_and_update() && info.capabilities.relay_rtts;
+        let topology_report = info.capabilities.bulk_paths.then(|| topology.snapshot().report());
         let message = Message {
+            topology: topology_report,
             info,
             relay_rtts: enabled.then(|| {
                 samples
@@ -65,13 +70,14 @@ pub(super) async fn publish(
             res = local.changed() => res?,
             res = sharing.changed() => res?,
             res = samples.changed(), if enabled => res?,
+            res = topology.report_changed(topology_report.unwrap_or_default()), if topology_report.is_some() => res?,
         }
     }
 }
 
 pub(super) async fn receive(
     mut rx: impl AsyncRead + Unpin,
-    mut update: impl FnMut(DeviceInfo, Option<Report>),
+    mut update: impl FnMut(DeviceInfo, Option<Report>, Option<TopologyReport>),
 ) -> Result<()> {
     loop {
         let len = rx.read_u16().await? as usize;
@@ -84,11 +90,12 @@ pub(super) async fn receive(
         let Message {
             mut info,
             relay_rtts,
+            topology,
         } = serde_json::from_slice(&buf)?;
         info.device_name = info
             .device_name
             .filter(|n| !n.trim().is_empty() && n.len() <= 256 && !n.chars().any(char::is_control));
-        update(info, relay_rtts);
+        update(info, relay_rtts, topology);
         sleep(Duration::from_millis(250)).await;
     }
 }

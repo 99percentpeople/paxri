@@ -1,5 +1,5 @@
 //! A TURN allocation always relays UDP datagrams. The client-to-server leg can use TLS.
-use crate::gateway::egress::Routes;
+use crate::gateway::egress::{Reachability, Routes};
 use super::credentials::{self, Credentials, Login};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -177,14 +177,21 @@ impl Servers {
         interface_override: Option<InterfaceWatch>,
     ) -> Result<Allocation> {
         let mut endpoints = self.endpoints();
-        super::probes::rank(
-            &mut endpoints,
-            &self.probes.borrow(),
-            paxri_core::connection::unix_time_ms(),
-        );
-        // Shared nodes with two fresh legs get the first attempts. Keep the local
-        // RTT ordering and staggered fallbacks when the peer has no observation.
-        endpoints.sort_by_cached_key(|ep| paired_rtt(&ep.url()).unwrap_or(Duration::MAX));
+        if let Some(watch) = &interface_override {
+            // Never rank a pinned auxiliary carrier by the system/default route's
+            // RTT. TCP, TLS and UDP to the same host are independent URLs.
+            if let Some(interface) = self.routes.physical_for_watch(watch.clone()) {
+                endpoints.sort_by_cached_key(|ep| interface.node_reachability(&ep.url()).rank());
+            }
+        } else {
+            super::probes::rank(
+                &mut endpoints,
+                &self.probes.borrow(),
+                paxri_core::connection::unix_time_ms(),
+            );
+            // Shared nodes with two fresh legs get the first attempts on primary.
+            endpoints.sort_by_cached_key(|ep| paired_rtt(&ep.url()).unwrap_or(Duration::MAX));
+        }
         #[cfg(test)]
         if !self.local.is_empty() {
             return self
@@ -294,6 +301,11 @@ impl Servers {
         if !pinned && let Some(fixed) = &self.test_interface {
             interface = fixed.clone();
         }
+        let physical = if pinned {
+            self.routes.physical_for_watch(interface.clone())
+        } else {
+            None
+        };
         let selected = interface.current();
         let dial_interface = if pinned {
             let selected = selected.context("secondary TURN interface is unavailable")?;
@@ -309,11 +321,19 @@ impl Servers {
             client.relay = Some(socket.clone());
             Ok::<_, anyhow::Error>((client, socket))
         };
-        let (client, socket) = tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = interface.changed() => anyhow::bail!("TURN interface changed during allocation"),
-            result = allocate => result?,
+            result = allocate => result,
         };
+        if let Some(physical) = physical {
+            physical.record_node(ep.url(), if result.is_ok() {
+                Reachability::Reachable(None)
+            } else {
+                Reachability::Failed
+            });
+        }
+        let (client, socket) = result?;
         Ok(Allocation {
             endpoint: ep.clone(),
             socket,

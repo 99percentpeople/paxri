@@ -206,11 +206,6 @@ impl DirectUdp {
             .map(|socket| socket.interface.network.id)
     }
 
-    pub(super) async fn refresh_routes(&self) {
-        self.routes.refresh().await;
-        self.refresh();
-    }
-
     /// Build per-interface outbound custom addresses for currently eligible sockets
     /// matching `peer`'s address family. Retained draining sockets are not candidates.
     pub(super) fn candidate_paths(&self, peer: SocketAddr) -> Vec<(u64, IpAddr, TransportAddr)> {
@@ -232,32 +227,6 @@ impl DirectUdp {
                 )
             })
             .collect()
-    }
-
-    /// Keep interface-bound sockets updated when `allow_multi_interface` runs without
-    /// `LanMapping` (i.e. when `allow_proxy_bypass` is disabled).
-    pub(super) fn watch_interfaces(&self, endpoint: Endpoint) {
-        let network = self.clone();
-        tokio::spawn(async move {
-            use iroh::Watcher;
-            let mut os_changes = endpoint.watch_network_interfaces();
-            #[cfg(target_os = "android")]
-            let mut android_changes = super::egress::android::changes();
-            loop {
-                #[cfg(target_os = "android")]
-                tokio::select! {
-                    _ = endpoint.closed() => return,
-                    event = os_changes.updated() => if event.is_err() { return; },
-                    res = android_changes.changed() => if res.is_err() { return; },
-                }
-                #[cfg(not(target_os = "android"))]
-                tokio::select! {
-                    _ = endpoint.closed() => return,
-                    event = os_changes.updated() => if event.is_err() { return; },
-                }
-                network.refresh_routes().await;
-            }
-        });
     }
 
     pub(super) fn monitor_peer(&self, endpoint: Endpoint, conn: Connection) {

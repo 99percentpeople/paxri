@@ -189,9 +189,7 @@ impl RelayPool {
                     changed
                 });
             };
-            let mut interfaces = ep.watch_network_interfaces();
-            let mut last_network = interfaces.get();
-            let mut egress = self.routes.changes();
+            let mut topology = self.routes.topology().subscribe();
             let mut reports = ep.net_report();
             let mut last_observations = None;
             let mut rank_now = self.selected.is_none();
@@ -220,7 +218,7 @@ impl RelayPool {
                     tokio::select! {
                         _ = ep.closed() => return,
                         _ = sleep_until(deadline) => break,
-                        _ = Routes::changed(&mut egress) => break,
+                        update = topology.major_changed() => { if update.is_err() { return; } break; },
                         update = async {
                             match &mut directory {
                                 Some(rx) => rx.changed().await.map(|()| rx.borrow_and_update().relays.clone()).ok(),
@@ -256,16 +254,6 @@ impl RelayPool {
                             });
                             break;
                         }
-                        update = interfaces.updated() => match update {
-                            Ok(state) => {
-                                let major = state.is_major_change(&last_network);
-                                last_network = state;
-                                if major {
-                                    deadline = deadline.min(Instant::now() + Duration::from_secs(1));
-                                }
-                            }
-                            Err(_) => return,
-                        },
                         update = reports.updated() => {
                             let Ok(report) = update else { return };
                             if let Some(report) = report {

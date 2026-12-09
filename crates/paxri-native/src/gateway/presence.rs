@@ -76,7 +76,7 @@ impl NativeTransport {
         let mut config = self.subscribe_config();
         let mut changes = self.subscribe_peer_changes();
         let mut address = self.endpoint.watch_addr();
-        let mut interfaces = self.endpoint.watch_network_interfaces();
+        let mut topology = self.connections.network_topology().subscribe();
         let mut relays = self
             .endpoint
             .home_relay_status()
@@ -150,7 +150,7 @@ impl NativeTransport {
                     }
                     false
                 }
-                event = interfaces.updated() => {
+                event = topology.network_changed() => {
                     if event.is_err() { return; }
                     true
                 }

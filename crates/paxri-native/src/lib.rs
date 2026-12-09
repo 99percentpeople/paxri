@@ -55,6 +55,7 @@ pub async fn bind_probe_with_directory(
     }
     if routes.enabled() { builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled); }
     let endpoint = builder.bind().await?;
+    routes.topology().start(endpoint.clone(), routes.clone(), None, config.allow_proxy_bypass).await;
     if routes.enabled() { gateway::LanMapping::start(endpoint.clone(), config.upnp, routes, None).until_endpoint_closes(); }
     if let Some(pool) = relays {
         pool.monitor_directory(endpoint.clone(), directory.filter(|_| config.configured_relays().is_none()));

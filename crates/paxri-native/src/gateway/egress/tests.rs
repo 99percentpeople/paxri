@@ -1,5 +1,93 @@
 use super::*;
 
+#[tokio::test]
+async fn independent_node_probes_do_not_enable_primary_bypass() {
+    let routes = Routes { state: Some(Arc::new(Mutex::new(State {
+        probe_only: true,
+        ..Default::default()
+    }))), ..Default::default() };
+    let networks = vec![
+        Network { id: 20, addresses: vec!["192.0.2.20".parse().unwrap()], dns: vec![], transport: NetworkTransport::Wifi, default: true },
+        Network { id: 19, addresses: vec!["192.0.2.19".parse().unwrap()], dns: vec![], transport: NetworkTransport::Ethernet, default: false },
+    ];
+    routes.replace(networks.clone());
+    let wifi = routes.candidates().into_iter().find(|r| r.network.id == 20).unwrap();
+    let ethernet = routes.candidates().into_iter().find(|r| r.network.id == 19).unwrap();
+    let udp: Url = "turn:turn.test:3478?transport=udp".parse().unwrap();
+    let tls: Url = "turns:turn.test:443?transport=tcp".parse().unwrap();
+    let probe = |url: &Url| {
+        let routes = routes.clone();
+        let url = url.clone();
+        let udp = udp.clone();
+        async move {
+            routes.measure(&url, |watch| {
+                let physical = routes.physical_for_watch(watch);
+                std::future::ready(match physical {
+                    None => Some(Duration::from_millis(40)),
+                    Some(r) if r.network.id == 19 && url == udp => None,
+                    Some(_) => Some(Duration::from_millis(10)),
+                })
+            }).await
+        }
+    };
+    assert_eq!(probe(&udp).await, Some(Duration::from_millis(40)));
+    assert_eq!(probe(&tls).await, Some(Duration::from_millis(40)));
+    assert_eq!(wifi.node_reachability(&udp), Reachability::Unknown);
+    assert_eq!(wifi.node_reachability(&tls), Reachability::Unknown);
+    #[cfg(not(target_os = "android"))]
+    {
+        assert_eq!(ethernet.node_reachability(&udp), Reachability::Failed);
+        assert_eq!(ethernet.node_reachability(&tls), Reachability::Reachable(Some(Duration::from_millis(10))));
+    }
+    #[cfg(target_os = "android")]
+    assert_eq!(ethernet.node_reachability(&tls), Reachability::Unknown);
+    // The faster secondary must not change the system-only primary selection.
+    assert!(routes.selected(&tls).current().is_none());
+    assert_eq!(routes.selected_interface_id(&tls), None);
+    wifi.record_node(udp.clone(), Reachability::Reachable(Some(Duration::from_millis(9))));
+    ethernet.record_node(tls.clone(), Reachability::Reachable(None));
+    ethernet.record_node(udp.clone(), Reachability::Failed);
+    let mut candidates = vec![udp.clone(), tls.clone()];
+    candidates.sort_by_cached_key(|url| ethernet.node_reachability(url).rank());
+    assert_eq!(candidates, vec![tls.clone(), udp.clone()]);
+    candidates.sort_by_cached_key(|url| wifi.node_reachability(url).rank());
+    assert_eq!(candidates, vec![udp.clone(), tls.clone()]);
+    // Changing the default role preserves binding-scoped evidence.
+    let mut next = networks;
+    next[0].default = false;
+    next[1].default = true;
+    routes.replace(next.clone());
+    let current = routes.candidates().into_iter().find(|r| r.network.id == 19).unwrap();
+    assert!(current.shares_binding(&ethernet));
+    assert_eq!(current.node_reachability(&udp), Reachability::Failed);
+    // Replacing the address or DNS invalidates the old binding and its observations.
+    next[1].dns = vec!["192.0.2.53".parse().unwrap()];
+    routes.replace(next);
+    let current = routes.candidates().into_iter().find(|r| r.network.id == 19).unwrap();
+    assert!(!current.shares_binding(&ethernet));
+    assert_eq!(current.node_reachability(&udp), Reachability::Unknown);
+    assert_eq!(current.node_reachability(&tls), Reachability::Unknown);
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_failure_is_scoped_to_binding_peer_and_exact_candidate() {
+    let network = |id| Network { id, addresses: vec!["192.0.2.1".parse().unwrap()], dns: vec![], transport: NetworkTransport::Ethernet, default: id == 1 };
+    let routes = Routes::with_networks(vec![network(1), network(2)]);
+    let first = routes.candidates()[0].clone();
+    let second = routes.candidates()[1].clone();
+    let peer = iroh::SecretKey::generate().public();
+    let other = iroh::SecretKey::generate().public();
+    let addr = TransportAddr::Ip("198.51.100.7:1234".parse().unwrap());
+    let changed = TransportAddr::Ip("198.51.100.7:1235".parse().unwrap());
+    first.record_direct(peer, addr.clone(), Reachability::Failed);
+    assert_eq!(first.direct_reachability(peer, &addr), Reachability::Failed);
+    assert_eq!(second.direct_reachability(peer, &addr), Reachability::Unknown);
+    assert_eq!(first.direct_reachability(other, &addr), Reachability::Unknown);
+    assert_eq!(first.direct_reachability(peer, &changed), Reachability::Unknown);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(first.direct_reachability(peer, &addr), Reachability::Unknown);
+}
+
 #[cfg(not(target_os = "android"))]
 mod bound_dns {
     use super::*;
@@ -227,7 +315,7 @@ async fn secondary_candidates_require_a_known_primary_without_bypass() {
 
 #[tokio::test]
 async fn compares_each_destination_and_reverts_to_a_faster_system_route() {
-    let routes = Routes(Some(Default::default()));
+    let routes = Routes { state: Some(Default::default()), ..Default::default() };
     let network = Network {
         id: 7,
         addresses: vec!["192.0.2.7".parse().unwrap()],
@@ -277,7 +365,7 @@ async fn compares_each_destination_and_reverts_to_a_faster_system_route() {
 
 #[tokio::test]
 async fn steady_state_egress_ignores_small_jitter_but_switches_on_clear_gain() {
-    let routes = Routes(Some(Default::default()));
+    let routes = Routes { state: Some(Default::default()), ..Default::default() };
     let network = Network {
         id: 9,
         addresses: vec!["192.0.2.9".parse().unwrap()],

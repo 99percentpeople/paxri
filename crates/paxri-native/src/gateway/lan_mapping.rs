@@ -2,7 +2,7 @@
 use super::{direct::DirectUdp, egress::Routes};
 use anyhow::{Result, ensure};
 use crab_nat::{InternetProtocol, PortMapping, PortMappingOptions, TimeoutConfig, natpmp};
-use iroh::{Endpoint, Watcher};
+use iroh::Endpoint;
 use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
@@ -51,9 +51,9 @@ fn outgoing_source(destination: SocketAddr) -> std::io::Result<IpAddr> {
     Ok(socket.local_addr()?.ip())
 }
 
-fn candidates() -> Routers {
+fn candidates(interfaces: &[super::telemetry::OsInterface]) -> Routers {
     let mut routers = Routers::new();
-    for interface in netdev::get_interfaces() {
+    for interface in interfaces {
         if !interface.is_up()
             || interface.is_loopback()
             || interface.is_point_to_point()
@@ -317,27 +317,25 @@ impl LanMapping {
         routes: Routes,
         direct: Option<DirectUdp>,
     ) {
-        let mut interfaces = ep.watch_network_interfaces();
+        let mut topology = routes.topology().subscribe();
+        let mut snapshot = topology.snapshot();
         let mut active: Option<MappingWorker> = None;
         let mut notified = true;
         let mut previous_network = None;
         let mut advertised = std::collections::BTreeSet::new();
-        #[cfg(target_os = "android")]
-        let mut android_networks = super::egress::android::changes();
         loop {
-            routes.refresh().await;
             if let Some(direct) = &direct {
-                direct.refresh();
                 let next = direct.addresses();
                 for addr in next.difference(&advertised) { ep.add_external_addr(*addr).await; }
                 for addr in advertised.difference(&next) { ep.remove_external_addr(addr).await; }
                 advertised = next;
             }
-            let routers = match tokio::task::spawn_blocking(candidates).await {
+            let interfaces = snapshot.os_interfaces.clone();
+            let routers = match tokio::task::spawn_blocking(move || candidates(&interfaces)).await {
                 Ok(routers) => routers,
                 Err(_) => break,
             };
-            let network = (routers.clone(), interfaces.get().default_route_interface);
+            let network = (routers.clone(), snapshot.default_route.clone());
             let changed = previous_network
                 .replace(network.clone())
                 .is_some_and(|old| old != network);
@@ -398,19 +396,17 @@ impl LanMapping {
                 biased;
                 _ = &mut stop => break,
                 _ = ep.closed() => break,
-                update = interfaces.updated() => { if update.is_err() { break; } routes.system_changed(); true },
-                _ = async {
-                    #[cfg(target_os = "android")]
-                    { let _ = android_networks.changed().await; }
-                    #[cfg(not(target_os = "android"))]
-                    std::future::pending::<()>().await;
-                } => { routes.system_changed(); true },
-                _ = sleep(Duration::from_secs(30)) => false,
+                update = topology.changed() => {
+                    let Ok(next) = update else { break; };
+                    let notified = next.network_epoch() != snapshot.network_epoch();
+                    snapshot = next;
+                    notified
+                },
             };
         }
         for addr in advertised { ep.remove_external_addr(&addr).await; }
         if let Some(old) = active {
-            let present = tokio::task::spawn_blocking(candidates)
+            let present = tokio::task::spawn_blocking(|| candidates(&netdev::get_interfaces()))
                 .await
                 .unwrap_or_default();
             let release = old_route_reachable(old.router, &present, false);

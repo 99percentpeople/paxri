@@ -1,6 +1,10 @@
 //! Measure the system route and available non-VPN routes independently for each destination.
 use futures_util::{StreamExt, stream};
-use iroh::dns::DnsResolver;
+use iroh::{EndpointId, TransportAddr, dns::DnsResolver};
+mod reachability;
+pub(crate) use reachability::Reachability;
+use reachability::Observations;
+use super::telemetry::{NetworkTelemetry, OsInterface};
 #[cfg(not(target_os = "android"))]
 use iroh::dns::{FallbackMode, NameserverConfig, SocketBinder};
 use iroh_relay::client::{DialInterface, InterfaceWatch, RelayInterfaces};
@@ -57,6 +61,8 @@ pub(crate) struct PhysicalInterface {
 struct PhysicalBinding {
     id: u64,
     resolver: DnsResolver,
+    nodes: Mutex<Observations<Url>>,
+    direct: Mutex<Observations<(EndpointId, TransportAddr)>>,
 }
 
 impl PhysicalInterface {
@@ -74,6 +80,29 @@ impl PhysicalInterface {
 
     fn dial_interface(&self) -> Arc<dyn DialInterface> {
         self.binding.clone()
+    }
+
+    pub(crate) fn node_reachability(&self, url: &Url) -> Reachability {
+        self.binding.nodes.lock().expect("interface node observations").get(&node_key(url))
+    }
+
+    pub(crate) fn record_node(&self, url: Url, result: Reachability) {
+        self.binding.nodes.lock().expect("interface node observations").record(node_key(&url), result);
+    }
+
+    pub(super) fn direct_reachability(&self, peer: EndpointId, addr: &TransportAddr) -> Reachability {
+        self.binding.direct.lock().expect("interface direct observations").get(&(peer, addr.clone()))
+    }
+
+    pub(super) fn record_direct(&self, peer: EndpointId, addr: TransportAddr, result: Reachability) {
+        self.binding.direct.lock().expect("interface direct observations").record((peer, addr), result);
+    }
+}
+
+fn node_key(url: &Url) -> Url {
+    match url.scheme() {
+        "http" | "https" => paxri_config::relay_url_key(url),
+        _ => url.clone(),
     }
 }
 
@@ -107,7 +136,7 @@ impl PhysicalBinding {
                     .build()
             }
         };
-        Self { id: network.id, resolver }
+        Self { id: network.id, resolver, nodes: Default::default(), direct: Default::default() }
     }
 }
 
@@ -150,10 +179,9 @@ fn bind_network(socket: &socket2::Socket, id: u64, destination: SocketAddr) -> i
 }
 
 #[cfg(not(target_os = "android"))]
-fn networks() -> Vec<Network> {
+pub(super) fn physical_networks(interfaces: &[OsInterface]) -> Vec<Network> {
     use netdev::interface::types::InterfaceType;
-    netdev::get_interfaces()
-        .into_iter()
+    interfaces.iter().cloned()
         .filter(|i| {
             if i.index == 0 || !i.is_up() || i.is_loopback() {
                 return false;
@@ -247,7 +275,7 @@ fn networks() -> Vec<Network> {
 #[cfg(target_os = "android")]
 pub(crate) mod android;
 #[cfg(target_os = "android")]
-use android::networks;
+pub(super) fn physical_networks(_: &[OsInterface]) -> Vec<Network> { android::networks() }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn bind_interface(
@@ -350,46 +378,60 @@ fn uses_http_proxy(url: &Url) -> bool {
 
 #[derive(Debug, Default)]
 struct State {
+    // Observe physical interfaces without selecting them for ordinary primary dials.
+    probe_only: bool,
     candidates: Vec<Physical>,
     without_http_proxy: Binding,
     nodes: BTreeMap<Url, Node>,
     interface_watches: BTreeMap<u64, watch::Sender<Binding>>,
-    generation: watch::Sender<u64>,
+    generation: u64,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Routes(Option<Arc<Mutex<State>>>);
+pub(crate) struct Routes {
+    state: Option<Arc<Mutex<State>>>,
+    topology: NetworkTelemetry,
+}
 
 impl Routes {
     #[cfg(test)]
     pub(super) fn with_networks(networks: Vec<Network>) -> Self {
-        let routes = Self(Some(Default::default()));
+        let routes = Self { state: Some(Default::default()), ..Default::default() };
         routes.replace(networks);
         routes
     }
 
     pub(crate) async fn configured(enabled: bool) -> Self {
-        let routes = Self(enabled.then(Default::default));
-        routes.refresh().await;
+        Self::configured_for_network(enabled, false).await
+    }
+
+    pub(crate) async fn configured_for_network(allow_bypass: bool, allow_multi: bool) -> Self {
+        let routes = Self {
+            state: (allow_bypass || allow_multi).then(|| Arc::new(Mutex::new(State {
+                probe_only: !allow_bypass,
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        routes.topology.initialize(&routes).await;
         routes
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.0.is_some()
+        self.state.is_some()
     }
 
-    pub(crate) async fn refresh(&self) -> bool {
-        if !self.enabled() {
-            return false;
-        }
-        let Ok(networks) = tokio::task::spawn_blocking(networks).await else {
-            return false;
-        };
-        self.replace(networks)
+    pub(crate) fn topology(&self) -> &NetworkTelemetry { &self.topology }
+
+    #[cfg(test)]
+    pub(super) fn replace(&self, networks: Vec<Network>) -> bool {
+        let changed = self.replace_bindings(networks);
+        if changed { self.topology.publish_test(self.candidates()); }
+        changed
     }
 
-    pub(super) fn replace(&self, mut networks: Vec<Network>) -> bool {
-        let Some(state) = &self.0 else { return false };
+    pub(super) fn replace_bindings(&self, mut networks: Vec<Network>) -> bool {
+        let Some(state) = &self.state else { return false };
         networks.sort_unstable();
         networks.dedup_by_key(|n| n.id);
         let mut state = state.lock().expect("egress routes");
@@ -417,8 +459,7 @@ impl Routes {
             .collect::<Vec<_>>();
         let unbound = state.without_http_proxy.clone();
         for node in state.nodes.values_mut() {
-            node.rtts = None;
-            node.binding.send_if_modified(|selected| {
+            let invalidated = node.binding.send_if_modified(|selected| {
                 if !route_matches(selected, &unbound)
                     && selected.as_ref().is_some_and(|r| {
                         !candidates
@@ -432,6 +473,10 @@ impl Routes {
                     false
                 }
             });
+            // An unrelated interface change must not reset a live route's switch margin.
+            if invalidated {
+                node.rtts = None;
+            }
         }
         state.interface_watches.retain(|id, tx| {
             if tx.receiver_count() == 0 {
@@ -452,43 +497,28 @@ impl Routes {
             true
         });
         state.candidates = candidates;
-        state.generation.send_modify(|n| *n = n.wrapping_add(1));
+        state.generation = state.generation.wrapping_add(1);
         true
     }
 
-    pub(super) fn system_changed(&self) {
-        if let Some(state) = &self.0 {
+    pub(super) fn invalidate_system_route(&self) {
+        if let Some(state) = &self.state {
             let mut state = state.lock().expect("egress routes");
             let unbound = state.without_http_proxy.clone();
             for node in state.nodes.values_mut() {
-                node.rtts = None;
                 if node.binding.borrow().is_none()
                     || route_matches(&node.binding.borrow(), &unbound)
                 {
+                    node.rtts = None;
                     node.binding.send_modify(|_| {});
                 }
             }
-            state.generation.send_modify(|n| *n = n.wrapping_add(1));
+            state.generation = state.generation.wrapping_add(1);
         }
-    }
-
-    pub(crate) fn changes(&self) -> Option<watch::Receiver<u64>> {
-        self.0
-            .as_ref()
-            .map(|s| s.lock().expect("egress routes").generation.subscribe())
-    }
-
-    pub(crate) async fn changed(watch: &mut Option<watch::Receiver<u64>>) {
-        if let Some(rx) = watch
-            && rx.changed().await.is_ok()
-        {
-            return;
-        }
-        std::future::pending().await
     }
 
     pub(crate) fn candidates(&self) -> Vec<Physical> {
-        self.0
+        self.state
             .as_ref()
             .map(|s| s.lock().expect("egress routes").candidates.clone())
             .unwrap_or_default()
@@ -496,14 +526,20 @@ impl Routes {
 
     #[cfg(target_os = "android")]
     pub(crate) fn interface_count(&self) -> usize {
-        self.0
+        self.state
             .as_ref()
             .map(|s| s.lock().expect("egress routes").candidates.len())
             .unwrap_or(0)
     }
 
+    /// Resolve an actual pinned binding, not merely a reusable numeric interface ID.
+    pub(crate) fn physical_for_watch(&self, mut watch: InterfaceWatch) -> Option<Physical> {
+        let binding = watch.current()?;
+        self.candidates().into_iter().find(|c| Arc::ptr_eq(&c.dial_interface(), &binding))
+    }
+
     pub(crate) fn default_interface_id(&self) -> Option<u64> {
-        self.0.as_ref().and_then(|s| {
+        self.state.as_ref().and_then(|s| {
             s.lock()
                 .expect("egress routes")
                 .candidates
@@ -514,7 +550,7 @@ impl Routes {
     }
 
     pub(crate) fn selected_interface_id(&self, url: &Url) -> Option<u64> {
-        let state = self.0.as_ref()?.lock().expect("egress routes");
+        let state = self.state.as_ref()?.lock().expect("egress routes");
         let selected = state.nodes.get(url)?.binding.borrow().clone()?;
         state
             .candidates
@@ -525,7 +561,7 @@ impl Routes {
 
     pub(crate) fn interface_for_ip(&self, ip: IpAddr) -> Option<u64> {
         let ip = ip.to_canonical();
-        self.0.as_ref().and_then(|s| {
+        self.state.as_ref().and_then(|s| {
             s.lock()
                 .expect("egress routes")
                 .candidates
@@ -577,7 +613,7 @@ impl Routes {
     /// Return a live `InterfaceWatch` pinned to one physical interface. Address or DNS changes
     /// replace its binding; removal changes it to `None`. Default-role or label changes stay silent.
     pub(crate) fn watch_interface(&self, id: u64) -> Option<InterfaceWatch> {
-        let state = self.0.as_ref()?;
+        let state = self.state.as_ref()?;
         let mut state = state.lock().expect("egress routes");
         let iface = state
             .candidates
@@ -606,7 +642,7 @@ impl Routes {
     }
 
     fn receiver(&self, url: &Url) -> InterfaceWatch {
-        let Some(state) = &self.0 else {
+        let Some(state) = &self.state else {
             return InterfaceWatch::default();
         };
         let mut state = state.lock().expect("egress routes");
@@ -619,7 +655,7 @@ impl Routes {
     }
 
     pub(crate) fn rtts(&self, url: &Url) -> Option<EgressRtts> {
-        self.0
+        self.state
             .as_ref()?
             .lock()
             .expect("egress routes")
@@ -638,25 +674,33 @@ impl Routes {
         F: FnMut(InterfaceWatch) -> Fut,
         Fut: Future<Output = Option<Duration>>,
     {
-        let Some(state) = &self.0 else {
+        let Some(state) = &self.state else {
             return probe(InterfaceWatch::default().with_system_proxy()).await;
         };
         let explicit_proxy = uses_http_proxy(url);
         let (generation, candidates) = {
             let mut s = state.lock().expect("egress routes");
             let mut routes: Vec<Binding> = vec![None];
-            routes.extend(
-                s.candidates
-                    .iter()
-                    .map(|r| Some(r.dial_interface())),
-            );
-            if explicit_proxy {
+            // Reuse the existing bounded node probe round. Multi-only Android
+            // still learns from on-demand carrier setup; never wake cellular
+            // just to collect auxiliary observations.
+            if !s.probe_only {
+                routes.extend(s.candidates.iter().map(|r| Some(r.dial_interface())));
+            } else if !cfg!(target_os = "android")
+                && s.candidates.len() >= 2
+                && s.candidates.iter().any(|r| r.network.default)
+            {
+                // Multi-only does not authorize bypassing the default NIC's
+                // proxy/VPN. Probe only independently identified secondaries.
+                routes.extend(s.candidates.iter().filter(|r| !r.network.default).map(|r| Some(r.dial_interface())));
+            }
+            if explicit_proxy && !s.probe_only {
                 let direct = s
                     .without_http_proxy
                     .get_or_insert_with(|| Arc::new(WithoutHttpProxy(DnsResolver::new())));
                 routes.push(Some(direct.clone()));
             }
-            (*s.generation.borrow(), routes)
+            (s.generation, routes)
         };
         let attempts = candidates
             .into_iter()
@@ -672,13 +716,24 @@ impl Routes {
             .collect::<Vec<_>>();
         let samples: Vec<_> = stream::iter(attempts).buffer_unordered(4).collect().await;
         let mut s = state.lock().expect("egress routes");
-        if generation != *s.generation.borrow() {
+        if generation != s.generation {
             return None;
         }
+        for (route, _, rtt) in &samples {
+            if let Some(binding) = route
+                && let Some(interface) = s.candidates.iter().find(|c| Arc::ptr_eq(&c.dial_interface(), binding))
+            {
+                let result = rtt.map_or(Reachability::Failed, |rtt| Reachability::Reachable(Some(rtt)));
+                interface.record_node(url.clone(), result);
+                log::debug!("Carrier probe if={} node={} result={result:?}", interface.network.id, url);
+            }
+        }
+        let probe_only = s.probe_only;
         let tx = s.nodes.entry(url.clone()).or_default();
         let current = tx.binding.borrow().clone();
         let mut measured: Vec<_> = samples
             .into_iter()
+            .filter(|(r, _, _)| !probe_only || r.is_none())
             .filter_map(|(r, i, t)| Some((r, i, t?)))
             .collect();
         measured.sort_by_key(|(_, i, t)| (*t, *i));

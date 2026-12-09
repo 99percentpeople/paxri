@@ -11,8 +11,15 @@ use std::{
 };
 use tokio::sync::watch;
 
-static NETWORKS: LazyLock<watch::Sender<Vec<Network>>> =
-    LazyLock::new(|| watch::channel(Vec::new()).0);
+/// Keep route changes separate from physical-network discovery, even when callbacks coalesce.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PlatformNetworks {
+    networks: Vec<Network>,
+    pub(crate) system_epoch: u64,
+}
+
+static NETWORKS: LazyLock<watch::Sender<PlatformNetworks>> =
+    LazyLock::new(|| watch::channel(PlatformNetworks::default()).0);
 static UNAVAILABLE: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
 type Lookup = fn(u64, &str) -> Vec<IpAddr>;
 type SecondaryDemand = fn(bool);
@@ -79,28 +86,20 @@ pub(crate) enum SecondaryPrepareOutcome {
     TimedOut,
 }
 
-/// Whether requesting on-demand Android cellular makes sense given currently observed networks.
-pub(crate) fn can_request_cellular() -> bool {
-    let nets = NETWORKS.borrow();
-    if nets.len() >= 2 {
-        return true;
-    }
-    if nets.is_empty() {
-        return false;
-    }
-    // Never request cellular when the lone active interface is already cellular (no Wi-Fi).
-    nets[0].transport != NetworkTransport::Cellular
-}
-
 /// Ensure a second physical interface is ready on Android, requesting cellular only on demand
 /// when Wi-Fi/Ethernet is active and cellular is asleep, and aborting promptly on unavailability.
-pub(crate) async fn prepare_secondary_interface(limit: Duration) -> SecondaryPrepareOutcome {
+pub(crate) async fn prepare_secondary_interface(
+    topology: &crate::gateway::telemetry::NetworkTelemetry,
+    limit: Duration,
+) -> SecondaryPrepareOutcome {
+    let mut changes = topology.subscribe();
     let (network_count, has_cellular) = {
-        let nets = NETWORKS.borrow();
+        let snapshot = changes.snapshot();
+        let nets = &snapshot.physical;
         (
             nets.len(),
             nets.iter()
-                .any(|n| n.transport == NetworkTransport::Cellular),
+                .any(|n| n.network.transport == NetworkTransport::Cellular),
         )
     };
     // Acquiring demand calls the host synchronously; network callbacks must remain free
@@ -111,12 +110,11 @@ pub(crate) async fn prepare_secondary_interface(limit: Duration) -> SecondaryPre
     if network_count == 0 || has_cellular {
         return SecondaryPrepareOutcome::NotApplicable;
     }
-    let mut changes = NETWORKS.subscribe();
     let mut unavailable = UNAVAILABLE.subscribe();
     unavailable.borrow_and_update();
     let lease = acquire_secondary_interface();
     let ready = tokio::select! {
-        res = changes.wait_for(|nets| nets.len() >= 2) => {
+        res = changes.wait_for_secondary() => {
             if res.is_ok() {
                 SecondaryPrepareOutcome::Ready(Some(lease))
             } else {
@@ -144,11 +142,11 @@ pub(crate) async fn prepare_secondary_interface(limit: Duration) -> SecondaryPre
 pub fn update(json: &str) {
     if let Ok(mut next) = serde_json::from_str::<Vec<Network>>(json) {
         next.sort_unstable();
-        NETWORKS.send_if_modified(|old| {
-            if *old == next {
+        NETWORKS.send_if_modified(|state| {
+            if state.networks == next {
                 return false;
             }
-            *old = next;
+            state.networks = next;
             true
         });
     }
@@ -156,14 +154,14 @@ pub fn update(json: &str) {
 
 /// The default VPN or proxy can change while all physical links stay up.
 pub fn system_changed() {
-    NETWORKS.send_modify(|_| {});
+    NETWORKS.send_modify(|state| state.system_epoch = state.system_epoch.wrapping_add(1));
 }
 
 pub(super) fn networks() -> Vec<Network> {
-    NETWORKS.borrow().clone()
+    NETWORKS.borrow().networks.clone()
 }
 
-pub(crate) fn changes() -> watch::Receiver<Vec<Network>> {
+pub(crate) fn changes() -> watch::Receiver<PlatformNetworks> {
     NETWORKS.subscribe()
 }
 

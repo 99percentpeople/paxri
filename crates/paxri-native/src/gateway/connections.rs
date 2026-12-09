@@ -709,6 +709,10 @@ impl Connections {
             bulk_budget: Arc::new(Semaphore::new(4)),
         }
     }
+    pub(super) fn network_topology(&self) -> &super::telemetry::NetworkTelemetry {
+        self.multi_routes.topology()
+    }
+
     fn paired_slot(&self, id: EndpointId) -> Result<Arc<Slot>> {
         let grants = self.config.borrow();
         anyhow::ensure!(grants.is_paired(&id.to_string()), "peer not paired");
@@ -946,18 +950,21 @@ impl Connections {
         let telemetry = session.bulk.telemetry.clone();
         policy.admitted(conn.stable_id());
         let endpoint = self.endpoint.clone();
+        let topology = self.network_topology().subscribe();
         tokio::spawn(async move {
             let (share, sharing) = watch::channel(false);
             let refresh = tokio::sync::Notify::new();
-            let receive = super::device_info::receive(rx, |info, report| {
+            let receive = super::device_info::receive(rx, |info, report, peer_topology| {
                 // Only the currently selected connection may update this identity.
                 if let Some(session) = slot.live()
                     && session.id() == conn.stable_id()
                 {
                     let local_caps = current_info.borrow().capabilities;
-                    session
-                        .bulk
-                        .set_support(local_caps.bulk_paths && info.capabilities.bulk_paths);
+                    session.bulk.update_peer_network(
+                        local_caps.bulk_paths && info.capabilities.bulk_paths,
+                        peer_topology,
+                        &session.journal,
+                    );
                     let enabled = local_caps.relay_rtts && info.capabilities.relay_rtts;
                     share.send_if_modified(|old| {
                         let changed = *old != info.capabilities.relay_rtts;
@@ -1029,7 +1036,7 @@ impl Connections {
             tokio::select! {
                 _ = conn.closed() => {}
                 _ = check => {}
-                _ = super::device_info::publish(tx, local, policy.subscribe(), sharing.clone()) => {}
+                _ = super::device_info::publish(tx, local, policy.subscribe(), sharing.clone(), topology) => {}
                 _ = receive => {}
             }
             policy.finished(conn.stable_id());
@@ -2212,12 +2219,13 @@ mod tests {
             false,
             watch::channel(Vec::new()).1,
         );
+        let b_routes = one_nic("192.0.2.2");
         let (pb, _at_b, _) = pool_with_bulk(
             &b,
             &a,
             true,
             None,
-            one_nic("192.0.2.2"),
+            b_routes.clone(),
             false,
             watch::channel(Vec::new()).1,
         );
@@ -2238,6 +2246,28 @@ mod tests {
             assert!(!reply.accepted);
             assert_eq!(reply.reason, Some(TestDelegateReject::NoSecondaryInterface));
             assert_eq!(sa.connection_statuses().len(), 1);
+            #[cfg(not(target_os = "android"))]
+            {
+                let mut peer_topology = sa.bulk.telemetry.peer_network.subscribe();
+                peer_topology.wait_for(|r| r.topology.is_some_and(|r| !r.secondary_possible)).await?;
+                assert!(!sa.bulk.can_monitor(), "both single-interface peers should sleep");
+                let first_id = sa.id();
+                let primary = b_routes.candidates()[0].network.clone();
+                b_routes.replace(vec![primary.clone(), Network {
+                    id: 2,
+                    addresses: vec!["198.51.100.2".parse().unwrap()],
+                    dns: vec![],
+                    transport: NetworkTransport::Ethernet,
+                    default: false,
+                }]);
+                peer_topology.wait_for(|r| r.topology.is_some_and(|r| r.secondary_possible)).await?;
+                assert!(sa.bulk.can_monitor(), "remote topology report wakes the load monitor");
+                assert_eq!(pa.live(b.id()).unwrap().id(), first_id);
+                b_routes.replace(vec![primary]);
+                peer_topology.wait_for(|r| r.topology.is_some_and(|r| !r.secondary_possible)).await?;
+                assert!(!sa.bulk.can_monitor());
+                assert_eq!(sa.connection_statuses().len(), 1);
+            }
             Ok::<_, anyhow::Error>(())
         })
         .await??;

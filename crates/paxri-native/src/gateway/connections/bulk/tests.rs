@@ -3,10 +3,11 @@ use super::link::{Link, Usage};
 use super::monitor::{TriggerDirection, TriggerSignal};
 use super::protocol::{DelegateReject, DelegateReply, DelegateRequest, read_frame, write_frame};
 use super::routes::{
-    AuxCarrier, PathIdentity, carrier_converged, distinct_paths, permits_secondary_prepare,
+    AuxCarrier, PathIdentity, carrier_converged, distinct_paths, order_direct_candidates,
+    permits_secondary_prepare,
 };
 use super::state::{FailureKind, InboundReject, Phase, PhaseGuard};
-use super::{Bulk, DELEGATE, IDLE, PROTOCOL, RETIRE_COOLDOWN};
+use super::{Bulk, DELEGATE, DIRECT_CANDIDATE_LIMIT, IDLE, PROTOCOL, RETIRE_COOLDOWN};
 use crate::journal::ConnectionLog;
 use anyhow::{Context, Result};
 use iroh::{Endpoint, TransportAddr, endpoint::Connection};
@@ -106,8 +107,8 @@ impl NativeSession {
         tx_goodput_bps: Option<u64>,
         rx_goodput_bps: Option<u64>,
     ) -> Result<()> {
-        let mut watch = self.bulk.supported.subscribe();
-        timeout(Duration::from_secs(5), watch.wait_for(|s| *s))
+        let mut watch = self.bulk.telemetry.peer_network.subscribe();
+        timeout(Duration::from_secs(5), watch.wait_for(|s| s.bulk_supported))
             .await
             .context("timed out waiting for bulk capability exchange")??;
         let (attempt_id, cancel_rx) = self
@@ -128,6 +129,231 @@ impl NativeSession {
         );
         Ok(())
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_candidate_retries_explore_after_failure_expiry() {
+    use crate::gateway::egress::{Network, NetworkTransport, Reachability, Routes};
+    let routes = Routes::with_networks(vec![Network {
+        id: 2,
+        addresses: vec!["192.0.2.2".parse().unwrap()],
+        dns: vec![],
+        transport: NetworkTransport::Ethernet,
+        default: false,
+    }]);
+    let interface = routes.candidates()[0].clone();
+    let peer = iroh::SecretKey::generate().public();
+    let candidates: Vec<_> = (1..=10)
+        .map(|port| TransportAddr::Ip((Ipv4Addr::new(198, 51, 100, 1), port).into()))
+        .collect();
+    let mut attempted = std::collections::BTreeSet::new();
+    // A long retry backoff (or intermittent traffic) expires every negative
+    // observation. Rebuilding the list must still explore beyond the first three.
+    for cursor in 0..candidates.len() {
+        let mut ordered = candidates.clone();
+        order_direct_candidates(&mut ordered, &interface, peer, cursor);
+        for addr in ordered.iter().take(DIRECT_CANDIDATE_LIMIT) {
+            attempted.insert(addr.clone());
+            interface.record_direct(peer, addr.clone(), Reachability::Failed);
+        }
+        tokio::time::advance(Duration::from_secs(61)).await;
+    }
+    assert_eq!(attempted.len(), candidates.len());
+
+    // Proven paths lead alternating retries; known failures always remain last.
+    let reachable = candidates[8].clone();
+    let failed = candidates[9].clone();
+    interface.record_direct(peer, reachable.clone(), Reachability::Reachable(None));
+    interface.record_direct(peer, failed.clone(), Reachability::Failed);
+    for cursor in 0..candidates.len() {
+        let mut ordered = candidates.clone();
+        order_direct_candidates(&mut ordered, &interface, peer, cursor);
+        let reachable_slot = cursor % 2;
+        assert_eq!(ordered.get(reachable_slot), Some(&reachable));
+        if reachable_slot == 1 {
+            assert_eq!(interface.direct_reachability(peer, &ordered[0]), Reachability::Unknown);
+        }
+        assert_eq!(ordered.last(), Some(&failed));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_candidate_rejections_still_allow_unknown_exploration() {
+    use crate::gateway::egress::{Network, NetworkTransport, Reachability, Routes};
+    let routes = Routes::with_networks(vec![Network {
+        id: 2,
+        addresses: vec!["192.0.2.2".parse().unwrap()],
+        dns: vec![],
+        transport: NetworkTransport::Ethernet,
+        default: false,
+    }]);
+    let interface = routes.candidates()[0].clone();
+    let peer = iroh::SecretKey::generate().public();
+    let candidates: Vec<_> = (1..=8)
+        .map(|port| TransportAddr::Ip((Ipv4Addr::new(198, 51, 100, 1), port).into()))
+        .collect();
+    for addr in candidates.iter().take(DIRECT_CANDIDATE_LIMIT) {
+        interface.record_direct(peer, addr.clone(), Reachability::Reachable(None));
+    }
+    let failed = candidates.last().unwrap();
+    interface.record_direct(peer, failed.clone(), Reachability::Failed);
+    let unknowns: std::collections::BTreeSet<_> = candidates[DIRECT_CANDIDATE_LIMIT..candidates.len() - 1]
+        .iter().cloned().collect();
+    let mut explored = std::collections::BTreeSet::new();
+    for cursor in 0..unknowns.len() {
+        let mut ordered = candidates.clone();
+        order_direct_candidates(&mut ordered, &interface, peer, cursor);
+        let attempts = &ordered[..DIRECT_CANDIDATE_LIMIT];
+        let explore_slot = if cursor % 2 == 0 { DIRECT_CANDIDATE_LIMIT - 1 } else { 0 };
+        assert!(attempts.iter().enumerate().all(|(slot, addr)| {
+            slot == explore_slot
+                || matches!(interface.direct_reachability(peer, addr), Reachability::Reachable(_))
+        }));
+        let alternative = &attempts[explore_slot];
+        assert_eq!(interface.direct_reachability(peer, alternative), Reachability::Unknown);
+        assert!(explored.insert(alternative.clone()));
+        assert_eq!(ordered.last(), Some(failed));
+
+        // Validation succeeds, but the peer rejects the path as redundant.
+        // Refreshing that valid network fact must not suppress other alternatives.
+        for addr in attempts {
+            interface.record_direct(peer, addr.clone(), Reachability::Reachable(None));
+        }
+    }
+    assert_eq!(explored, unknowns);
+    let mut ordered = candidates.clone();
+    order_direct_candidates(&mut ordered, &interface, peer, unknowns.len());
+    assert!(ordered[..DIRECT_CANDIDATE_LIMIT].iter().all(|addr| {
+        matches!(interface.direct_reachability(peer, addr), Reachability::Reachable(_))
+    }));
+    assert_eq!(ordered.last(), Some(failed), "failed paths never receive the exploration slot");
+
+    // A rejection plus path restoration can leave time for only the first slot.
+    // Expired negative observations keep both groups stable; odd and even group
+    // sizes must each be fully explored on their alternating retries.
+    for reachable_count in 1..=4 {
+        for unknown_count in [3, 4] {
+            let peer = iroh::SecretKey::generate().public();
+            let candidates: Vec<_> = (0..reachable_count + unknown_count)
+                .map(|i| TransportAddr::Ip((Ipv4Addr::new(198, 51, 100, 1), i as u16 + 1).into()))
+                .collect();
+            let reachable: std::collections::BTreeSet<_> = candidates[..reachable_count]
+                .iter().cloned().collect();
+            for addr in &reachable {
+                interface.record_direct(peer, addr.clone(), Reachability::Reachable(None));
+            }
+            let unknowns: std::collections::BTreeSet<_> = candidates[reachable_count..]
+                .iter().cloned().collect();
+            let mut retried = std::collections::BTreeSet::new();
+            let mut explored = std::collections::BTreeSet::new();
+            for cursor in 0..reachable_count.max(unknown_count) * 2 {
+                let mut ordered = candidates.clone();
+                order_direct_candidates(&mut ordered, &interface, peer, cursor);
+                let first = &ordered[0];
+                if cursor % 2 == 0 {
+                    assert!(matches!(
+                        interface.direct_reachability(peer, first),
+                        Reachability::Reachable(_),
+                    ));
+                    retried.insert(first.clone());
+                    interface.record_direct(peer, first.clone(), Reachability::Reachable(None));
+                } else {
+                    assert_eq!(interface.direct_reachability(peer, first), Reachability::Unknown);
+                    explored.insert(first.clone());
+                    interface.record_direct(peer, first.clone(), Reachability::Failed);
+                }
+                tokio::time::advance(Duration::from_secs(61)).await;
+            }
+            assert_eq!(
+                retried, reachable,
+                "first-slot retries must cover all {reachable_count} reachable paths",
+            );
+            assert_eq!(
+                explored, unknowns,
+                "first-slot exploration must cover {unknown_count} unknowns alongside {reachable_count} reachable paths",
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_candidate_cursors_progress_independently_and_drop_removed_interfaces() -> Result<()> {
+    use crate::gateway::egress::{Network, NetworkTransport, Routes};
+    let network = |id| Network {
+        id,
+        addresses: vec!["192.0.2.2".parse().unwrap()],
+        dns: vec![],
+        transport: NetworkTransport::Ethernet,
+        default: false,
+    };
+    let routes = Routes::with_networks(vec![network(2), network(3)]);
+    let ep = state_test_endpoint().await?;
+    let mut bulk = test_bulk(ep.clone()).await;
+    Arc::get_mut(&mut bulk).unwrap().multi_routes = routes.clone();
+    for expected in 0..4 {
+        assert_eq!(bulk.next_direct_cursor(2), expected);
+        assert_eq!(bulk.next_direct_cursor(3), expected);
+    }
+    routes.replace(vec![network(3)]);
+    assert_eq!(bulk.next_direct_cursor(3), 4);
+    assert_eq!(bulk.next_direct_cursor(2), 0);
+    assert_eq!(bulk.state.lock().unwrap().direct_cursors.len(), 1);
+    routes.replace(vec![network(2), network(3)]);
+    assert_eq!(bulk.next_direct_cursor(2), 0);
+    assert_eq!(bulk.next_direct_cursor(3), 5);
+    ep.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_shortlist_keeps_peer_fallbacks_without_bypassing_dial_authorization() -> Result<()> {
+    use crate::gateway::egress::{Network, NetworkTransport, Reachability, Routes};
+    use paxri_core::connection::RelayNodeStatus;
+    let urls: Vec<paxri_config::Url> = (0..9)
+        .map(|i| format!("https://relay-{i}.example/").parse().unwrap())
+        .collect();
+    let rows: Vec<_> = urls.iter().cloned().map(|url| RelayNodeStatus {
+        url,
+        connected: false,
+        checked_at_ms: None,
+        rtt_ms: None,
+        routes: None,
+    }).collect();
+    let ep = state_test_endpoint().await?;
+    let peer = iroh::SecretKey::generate().public();
+    let mut bulk = test_bulk(ep.clone()).await;
+    Arc::get_mut(&mut bulk).unwrap().relay_status = watch::channel(rows.clone()).1;
+    let first = urls[0].clone();
+    let fallback = urls[8].clone();
+    let unknown: paxri_config::Url = "https://not-in-directory.invalid/".parse()?;
+    assert!(!bulk.known_relay_urls(None).contains(&fallback));
+    let offered = vec![first.clone(), fallback.clone(), fallback.clone(), unknown.clone()];
+    assert_eq!(
+        bulk.shared_relay_urls(&offered, None),
+        vec![first.clone(), fallback.clone(), unknown.clone()],
+        "one shared node must not suppress the peer's remaining fallbacks",
+    );
+
+    let routes = Routes::with_networks(vec![Network {
+        id: 2,
+        addresses: vec!["192.0.2.2".parse()?],
+        dns: vec![],
+        transport: NetworkTransport::Ethernet,
+        default: false,
+    }]);
+    let interface = routes.candidates()[0].clone();
+    interface.record_node(first.clone(), Reachability::Failed);
+    interface.record_node(fallback.clone(), Reachability::Reachable(Some(Duration::from_millis(10))));
+    let ranked = bulk.shared_relay_urls(&offered, Some(&interface));
+    assert_eq!(ranked.first(), Some(&fallback));
+    assert_eq!(ranked.last(), Some(&first));
+
+    // The expanded list only supplies candidates: the unchanged dial guard still
+    // rejects a URL supplied solely by the control frame.
+    assert!(crate::gateway::aux_relay::allowed_url(&ep, peer, &rows, &fallback).await);
+    assert!(!crate::gateway::aux_relay::allowed_url(&ep, peer, &rows, &unknown).await);
+    ep.close().await;
+    Ok(())
 }
 
 #[test]

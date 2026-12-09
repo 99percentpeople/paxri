@@ -1,8 +1,10 @@
 //! Physical path identities and eligible alternate routes.
 #[cfg(target_os = "android")]
 use super::PREPARE_INTERFACE_TIMEOUT;
-use super::{Bulk, SecondaryLease, state::FailureKind};
+use super::{Bulk, DIRECT_CANDIDATE_LIMIT, SecondaryLease, state::FailureKind};
 use crate::journal::ConnectionLog;
+use crate::gateway::egress::{PhysicalInterface, Reachability};
+use std::time::Duration;
 use iroh::{
     EndpointId, TransportAddr,
     endpoint::{Connection, LocalTransportAddr},
@@ -16,6 +18,44 @@ use std::{
 };
 #[cfg(target_os = "android")]
 use tokio::time::Instant;
+
+/// Prefer known reachable paths while giving alternatives a bounded chance.
+/// This is candidate exploration, not a bandwidth or interface score.
+pub(super) fn order_direct_candidates(
+    candidates: &mut [TransportAddr],
+    interface: &PhysicalInterface,
+    peer: EndpointId,
+    cursor: usize,
+) {
+    let rank = |addr: &TransportAddr| interface.direct_reachability(peer, addr).rank();
+    candidates.sort_by_cached_key(&rank);
+    let mixed_candidates = candidates.first().is_some_and(|addr| {
+        matches!(interface.direct_reachability(peer, addr), Reachability::Reachable(_))
+    }) && candidates.iter().any(|addr| {
+        interface.direct_reachability(peer, addr) == Reachability::Unknown
+    });
+    for group in candidates.chunk_by_mut(|a, b| rank(a) == rank(b)) {
+        let group_cursor = if mixed_candidates
+            && interface.direct_reachability(peer, &group[0]) != Reachability::Failed
+        {
+            cursor / 2
+        } else {
+            cursor
+        };
+        let start = group_cursor % group.len();
+        group.rotate_left(start);
+    }
+    // A reachable path can be rejected as redundant and consume the entire
+    // phase budget. Alternate first-slot exploration with proven-path priority;
+    // both groups advance with that cadence so neither skips a subset.
+    let explore_slot = if cursor % 2 == 0 { DIRECT_CANDIDATE_LIMIT - 1 } else { 0 };
+    if let Some(unknown) = candidates.iter().position(|addr| {
+        interface.direct_reachability(peer, addr) == Reachability::Unknown
+    }) && unknown > explore_slot
+    {
+        candidates[explore_slot..=unknown].rotate_right(1);
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PathIdentity {
@@ -318,7 +358,8 @@ impl Bulk {
         &self,
         primary_if: Option<u64>,
     ) -> Vec<Arc<crate::gateway::egress::PhysicalInterface>> {
-        let candidates = self.multi_routes.candidates();
+        let snapshot = self.multi_routes.topology().snapshot();
+        let candidates = &snapshot.physical;
         let primary_if = primary_if.or_else(|| {
             candidates
                 .iter()
@@ -328,9 +369,9 @@ impl Bulk {
         if candidates.len() < 2 || !candidates.iter().any(|c| Some(c.network.id) == primary_if) {
             return Vec::new();
         }
-        candidates
-            .into_iter()
+        candidates.iter()
             .filter(|c| Some(c.network.id) != primary_if)
+            .cloned()
             .collect()
     }
 
@@ -340,7 +381,7 @@ impl Bulk {
         }
         #[cfg(target_os = "android")]
         {
-            crate::gateway::egress::android::can_request_cellular()
+            self.multi_routes.topology().snapshot().can_request_cellular()
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -348,15 +389,24 @@ impl Bulk {
         }
     }
 
-    pub(super) fn known_relay_urls(&self) -> Vec<paxri_config::Url> {
+    pub(super) fn known_relay_urls(&self, interface: Option<&PhysicalInterface>) -> Vec<paxri_config::Url> {
         let rows = self.relay_status.borrow();
-        let mut ranked: Vec<(u64, paxri_config::Url)> = rows
-            .iter()
-            .filter(|r| r.connected || r.rtt_ms.is_some())
-            .map(|r| (r.rtt_ms.unwrap_or(u64::MAX), r.url.clone()))
-            .collect();
-        ranked.sort_by_key(|(rtt, _)| *rtt);
-        let mut urls: Vec<paxri_config::Url> = ranked.into_iter().map(|(_, u)| u).collect();
+        // A relay that fails on the default network may be reachable on the
+        // selected secondary. Keep configured and directory nodes as fallbacks.
+        let mut urls: Vec<_> = rows.iter().map(|r| r.url.clone()).collect();
+        urls.sort_by_cached_key(|url| {
+            if let Some(interface) = interface {
+                interface.node_reachability(url).rank()
+            } else {
+                rows.iter().find(|r| &r.url == url).map_or(Reachability::Unknown, |r| {
+                    if r.connected || r.rtt_ms.is_some() {
+                        Reachability::Reachable(r.rtt_ms.map(Duration::from_millis))
+                    } else {
+                        Reachability::Unknown
+                    }
+                }).rank()
+            }
+        });
         let mut seen: BTreeSet<paxri_config::Url> =
             urls.iter().map(paxri_config::relay_url_key).collect();
         for home in self.endpoint.addr().relay_urls() {
@@ -372,34 +422,37 @@ impl Bulk {
     pub(super) fn shared_relay_urls(
         &self,
         peer_relays: &[paxri_config::Url],
+        interface: Option<&PhysicalInterface>,
     ) -> Vec<paxri_config::Url> {
         let peer_keys: BTreeSet<paxri_config::Url> = peer_relays
             .iter()
             .map(paxri_config::relay_url_key)
             .collect();
         let mut shared: Vec<paxri_config::Url> = self
-            .known_relay_urls()
+            .known_relay_urls(interface)
             .into_iter()
             .filter(|u| peer_keys.contains(&paxri_config::relay_url_key(u)))
             .collect();
-        if shared.is_empty() {
-            // Peer-advertised URLs are checked against endpoint knowledge before connecting.
-            // Keep eligible candidates beyond the first two; only actual attempts are capped.
-            let mut seen = BTreeSet::new();
-            for u in peer_relays {
-                if matches!(u.scheme(), "http" | "https")
-                    && seen.insert(paxri_config::relay_url_key(u))
-                {
-                    shared.push(u.clone());
-                }
+        // A nonempty intersection of the two shortlists must not hide a usable
+        // peer fallback outside our top eight. Dial-time allowed_url checks still
+        // require local directory/configuration or authenticated endpoint knowledge.
+        let mut seen: BTreeSet<_> = shared.iter().map(paxri_config::relay_url_key).collect();
+        for u in peer_relays {
+            if matches!(u.scheme(), "http" | "https")
+                && seen.insert(paxri_config::relay_url_key(u))
+            {
+                shared.push(u.clone());
             }
+        }
+        if let Some(interface) = interface {
+            shared.sort_by_cached_key(|url| interface.node_reachability(url).rank());
         }
         shared
     }
 
-    /// Only identified secondary physical interfaces provide auxiliary candidates.
+    /// Only the selected secondary physical interface provides candidates for this attempt.
     /// Multiple IP aliases on one NIC do not establish independent capacity.
-    pub(super) async fn direct_candidates(&self, primary: &Connection) -> Vec<TransportAddr> {
+    pub(super) async fn direct_candidates(&self, primary: &Connection, secondary: &PhysicalInterface) -> Vec<TransportAddr> {
         let Some((current_addr, current_id)) = self.selected(primary) else {
             return Vec::new();
         };
@@ -407,11 +460,12 @@ impl Bulk {
             return Vec::new();
         };
         let paths = primary.paths();
-        let secondary_ids: BTreeSet<u64> = self
-            .secondary_interfaces(current_id.local_if())
-            .iter()
-            .map(|interface| interface.network.id)
-            .collect();
+        // Recheck after the async remote-info lookup. The chosen interface may
+        // have disappeared or become the primary while obtaining candidates.
+        if !self.secondary_interfaces(current_id.local_if()).iter().any(|interface| interface.shares_binding(secondary)) {
+            return Vec::new();
+        }
+        let secondary_id = secondary.network.id;
         let loopback = matches!(
             current_id,
             PathIdentity::Direct { remote, .. } if remote.is_loopback()
@@ -452,9 +506,7 @@ impl Bulk {
                     if !distinct_paths(&current_id, &cand_id) {
                         continue;
                     }
-                    let cross_nic = cand_id
-                        .local_if()
-                        .is_some_and(|id| secondary_ids.contains(&id));
+                    let cross_nic = cand_id.local_if() == Some(secondary_id);
                     if !cross_nic {
                         continue;
                     }
@@ -476,7 +528,7 @@ impl Bulk {
             let primary_if = current_id.local_if();
             for peer_sock in peer_ips {
                 for (if_id, local_ip, custom_addr) in direct.candidate_paths(peer_sock) {
-                    if primary_if == Some(if_id) || !secondary_ids.contains(&if_id) {
+                    if primary_if == Some(if_id) || secondary_id != if_id {
                         continue;
                     }
                     let cand_id = PathIdentity::Direct {
@@ -501,7 +553,7 @@ impl Bulk {
             }
         }
 
-        // Priority: cross-NIC first, live validated paths next, matching scope/global before private cross-subnet.
+        // Seed exploration with live paths and matching scope/global addresses.
         addrs.sort_by_key(|(addr, cross_nic, cross_subnet_private)| {
             (
                 !*cross_nic,
@@ -510,7 +562,16 @@ impl Bulk {
                 addr.clone(),
             )
         });
-        addrs.into_iter().map(|(addr, _, _)| addr).collect()
+        let mut candidates: Vec<_> = addrs.into_iter().map(|(addr, _, _)| addr).collect();
+        if !candidates.is_empty() {
+            order_direct_candidates(
+                &mut candidates,
+                secondary,
+                primary.remote_id(),
+                self.next_direct_cursor(secondary_id),
+            );
+        }
+        candidates
     }
 
     #[cfg(target_os = "android")]
@@ -527,13 +588,8 @@ impl Bulk {
             return (None, None);
         }
         let start = Instant::now();
-        match prepare_secondary_interface(PREPARE_INTERFACE_TIMEOUT).await {
+        match prepare_secondary_interface(self.multi_routes.topology(), PREPARE_INTERFACE_TIMEOUT).await {
             SecondaryPrepareOutcome::Ready(lease) => {
-                if let Some(direct) = &self.direct {
-                    direct.refresh_routes().await;
-                } else {
-                    self.multi_routes.refresh().await;
-                }
                 let count = self.multi_routes.interface_count();
                 self.log_event(
                     journal,
