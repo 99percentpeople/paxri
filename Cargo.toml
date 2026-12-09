@@ -87,3 +87,5 @@ iroh = { path = "compat/.sources/iroh-4e1ca171154f0bfb" }
 iroh-relay = { path = "compat/.sources/iroh-relay-0594eb31bb9d8f58" }
 noq-proto = { path = "compat/.sources/noq-proto-d324a8f008d730dc" }
 turn = { path = "compat/.sources/turn-a5c9181d17305bf3" }
+n0-dns-resolver = { path = "compat/.sources/n0-dns-resolver-5d135050d0d32917" }
+iroh-dns = { path = "compat/.sources/iroh-dns-29951249f44387d0" }

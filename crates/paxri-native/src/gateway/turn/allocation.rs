@@ -225,12 +225,16 @@ impl Servers {
                     .await
             });
         }
+        let mut last_error = None;
         while let Some(result) = groups.join_next().await {
-            if let Ok(Ok(allocation)) = result {
-                return Ok(allocation);
+            match result {
+                Ok(Ok(allocation)) => return Ok(allocation),
+                Ok(Err(err)) => last_error = Some(err),
+                Err(err) => last_error = Some(err.into()),
             }
         }
-        Err(anyhow!("no directory provided a usable TURN allocation"))
+        Err(last_error.unwrap_or_else(|| anyhow!("no eligible TURN servers")))
+            .context("no directory provided a usable TURN allocation")
     }
 
     async fn try_servers(
@@ -253,7 +257,8 @@ impl Servers {
                 sleep_until(start + delay.min(Duration::from_secs(2))).await;
                 let allocated = servers
                     .allocate_one(&ep, login, interface_override)
-                    .await?;
+                    .await
+                    .with_context(|| format!("TURN allocation via {}", ep.url()))?;
                 log::debug!(
                     "TURN allocation ready over {:?} port {}",
                     ep.transport,
@@ -263,12 +268,16 @@ impl Servers {
             });
         }
         timeout(Duration::from_secs(10), async {
+            let mut last_error = None;
             while let Some(result) = attempts.join_next().await {
-                if let Ok(Ok(allocation)) = result {
-                    return Ok(allocation);
+                match result {
+                    Ok(Ok(allocation)) => return Ok(allocation),
+                    Ok(Err(err)) => last_error = Some(err),
+                    Err(err) => last_error = Some(err.into()),
                 }
             }
-            Err(anyhow!("TURN servers unavailable"))
+            Err(last_error.unwrap_or_else(|| anyhow!("no eligible TURN logins")))
+                .context("TURN servers unavailable")
         })
         .await?
     }

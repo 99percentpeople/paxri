@@ -1,8 +1,8 @@
 //! Sequential selection and validation of direct, TURN, and relay carriers.
 use super::super::{Connections, NativeSession};
 use super::{
-    BULK_LOG_TARGET, CARRIER_SETUP_TIMEOUT, CARRIER_VALIDATE_TIMEOUT, DIRECT_PHASE_BUDGET,
-    DIRECT_VALIDATE_TIMEOUT, StageError, TOTAL_SETUP_CAP,
+    CARRIER_SETUP_TIMEOUT, CARRIER_VALIDATE_TIMEOUT, DIRECT_PHASE_BUDGET, DIRECT_VALIDATE_TIMEOUT,
+    StageError, TOTAL_SETUP_CAP,
     protocol::{PathProposal, PathResponse, ServerHello, read_frame, write_frame},
     routes::{AuxCarrier, PathIdentity, carrier_converged, distinct_paths},
     state::FailureKind,
@@ -21,16 +21,29 @@ pub(super) type ChosenCarrier = (TransportAddr, PathIdentity, AuxCarrier);
 const CARRIER_REPLY_TIMEOUT: Duration =
     CARRIER_SETUP_TIMEOUT.saturating_add(CARRIER_VALIDATE_TIMEOUT);
 
+fn carrier_failure(session: &NativeSession, message: String) {
+    session.bulk.log_event(
+        &session.journal,
+        paxri_core::network_log::EventKind::Route,
+        paxri_core::network_log::Level::Debug,
+        format!("Auxiliary candidate: {message}"),
+    );
+}
+
 /// Only local work done before sending an offer is safe to abandon and retry here.
-async fn prepare_local_carrier<T>(stage: &str, work: impl Future<Output = Result<T>>) -> Option<T> {
+async fn prepare_local_carrier<T>(
+    session: &NativeSession,
+    stage: &str,
+    work: impl Future<Output = Result<T>>,
+) -> Option<T> {
     match timeout(CARRIER_SETUP_TIMEOUT, work).await {
         Ok(Ok(value)) => Some(value),
         Ok(Err(err)) => {
-            log::debug!(target: BULK_LOG_TARGET, "{stage}: {err:#}");
+            carrier_failure(session, format!("{stage}: {err:#}"));
             None
         }
         Err(_) => {
-            log::debug!(target: BULK_LOG_TARGET, "{stage} timed out");
+            carrier_failure(session, format!("{stage} timed out"));
             None
         }
     }
@@ -133,18 +146,20 @@ impl NativeSession {
                 let valid = self
                     .validate_client_path(conn, addr, remaining.min(DIRECT_VALIDATE_TIMEOUT))
                     .await;
-                if let Ok((id, identity)) = valid
-                    && distinct_paths(primary_id, &identity)
-                {
-                    match exchange_path(tx, rx, &PathProposal::Direct { path_id: id }).await? {
-                        PathResponse::Ready => {
-                            return Ok(Some((addr.clone(), identity, AuxCarrier::None)));
+                match valid {
+                    Ok((id, identity)) if distinct_paths(primary_id, &identity) => {
+                        match exchange_path(tx, rx, &PathProposal::Direct { path_id: id }).await? {
+                            PathResponse::Ready => {
+                                return Ok(Some((addr.clone(), identity, AuxCarrier::None)));
+                            }
+                            PathResponse::Rejected { reason } => {
+                                carrier_failure(self, format!("direct {addr} rejected: {reason}"));
+                            }
+                            _ => anyhow::bail!("unexpected direct candidate reply"),
                         }
-                        PathResponse::Rejected { reason } => {
-                            log::debug!(target: BULK_LOG_TARGET, "direct candidate rejected: {reason}");
-                        }
-                        _ => anyhow::bail!("unexpected direct candidate reply"),
                     }
+                    Ok(_) => carrier_failure(self, format!("direct {addr} matches primary")),
+                    Err(err) => carrier_failure(self, format!("direct {addr}: {err:#}")),
                 }
                 self.restore_control_path(conn, &control_path).await?;
             }
@@ -169,7 +184,8 @@ impl NativeSession {
         {
             *attempted = true;
             if let Some(pending) = prepare_local_carrier(
-                "auxiliary TURN allocation",
+                self,
+                &format!("TURN allocation (if={alt_if_id:?})"),
                 turn_net.allocate_auxiliary(|_| None, alt_watch.clone(), alt_if_id),
             )
             .await
@@ -213,7 +229,7 @@ impl NativeSession {
                         }
                     }
                     PathResponse::Rejected { reason } => {
-                        log::debug!(target: BULK_LOG_TARGET, "TURN offer rejected: {reason}");
+                        carrier_failure(self, format!("TURN offer rejected: {reason}"));
                     }
                     _ => anyhow::bail!("unexpected auxiliary TURN offer reply"),
                 }
@@ -248,8 +264,9 @@ impl NativeSession {
                     }
                 });
                 let Some(pending) = prepare_local_carrier(
-                    "auxiliary relay connection",
-                    aux_relay.connect(url, iface, alt_if_id),
+                    self,
+                    &format!("relay {url} connection (if={alt_if_id:?})"),
+                    aux_relay.connect(url.clone(), iface, alt_if_id),
                 )
                 .await
                 else {
@@ -294,7 +311,7 @@ impl NativeSession {
                         }
                     }
                     PathResponse::Rejected { reason } => {
-                        log::debug!(target: BULK_LOG_TARGET, "relay offer rejected: {reason}");
+                        carrier_failure(self, format!("relay {url} offer rejected: {reason}"));
                     }
                     _ => anyhow::bail!("unexpected auxiliary relay offer reply"),
                 }
@@ -421,7 +438,8 @@ impl Connections {
                     }
                     let turn_net = pool.turn.as_ref().expect("checked TURN availability");
                     let Some(pending) = prepare_local_carrier(
-                        "inbound auxiliary TURN allocation",
+                        session,
+                        &format!("inbound TURN allocation (if={alt_if_id:?})"),
                         turn_net.allocate_auxiliary(|_| None, alt_watch.clone(), alt_if_id),
                     )
                     .await
@@ -501,7 +519,8 @@ impl Connections {
                         }
                     });
                     let Some(pending) = prepare_local_carrier(
-                        "inbound auxiliary relay connection",
+                        session,
+                        &format!("inbound relay {} (if={alt_if_id:?})", peer_cand.url),
                         aux_relay.connect(peer_cand.url.clone(), iface, alt_if_id),
                     )
                     .await

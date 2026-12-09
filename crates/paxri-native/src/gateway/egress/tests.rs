@@ -1,5 +1,103 @@
 use super::*;
 
+#[cfg(not(target_os = "android"))]
+mod bound_dns {
+    use super::*;
+    use socket2::Type;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Debug, Default)]
+    struct RecordingBinder {
+        calls: Mutex<Vec<(Type, SocketAddr)>>,
+        reject: bool,
+    }
+
+    impl SocketBinder for RecordingBinder {
+        fn bind(&self, socket: &socket2::Socket, destination: SocketAddr) -> io::Result<()> {
+            self.calls.lock().unwrap().push((socket.r#type()?, destination));
+            if self.reject {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "test binding rejected"));
+            }
+            Ok(())
+        }
+    }
+
+    // Minimal fixture response: preserve the question and ID, omit the query's
+    // EDNS record, and optionally force TCP by returning a truncated answer.
+    fn answer(query: &[u8], truncated: bool) -> Vec<u8> {
+        let mut end = 12;
+        while query[end] != 0 {
+            end += usize::from(query[end]) + 1;
+        }
+        end += 5;
+        let mut response = query[..2].to_vec();
+        response.extend_from_slice(&[
+            if truncated { 0x83 } else { 0x81 }, 0x80,
+            0, 1, 0, if truncated { 0 } else { 1 }, 0, 0, 0, 0,
+        ]);
+        response.extend_from_slice(&query[12..end]);
+        if !truncated {
+            response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 42]);
+        }
+        response
+    }
+
+    #[tokio::test]
+    async fn dns_binding_covers_udp_tcp_fallback_and_reset() {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let udp = tokio::net::UdpSocket::bind(addr).await.unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let mut buf = [0; 4096];
+                let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
+                udp.send_to(&answer(&buf[..len], true), peer).await.unwrap();
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                let len = stream.read_u16().await.unwrap() as usize;
+                let mut query = vec![0; len];
+                stream.read_exact(&mut query).await.unwrap();
+                let response = answer(&query, false);
+                stream.write_u16(response.len() as u16).await.unwrap();
+                stream.write_all(&response).await.unwrap();
+            }
+        });
+        let binder = Arc::new(RecordingBinder::default());
+        let resolver = DnsResolver::builder()
+            .with_fallback_mode(FallbackMode::Never)
+            .add_nameserver_config(NameserverConfig::udp(addr.ip()).with_port(addr.port()))
+            .with_socket_binder(binder.clone())
+            .build();
+        for host in ["first.paxri.test.", "second.paxri.test."] {
+            let ips = resolver.lookup_ipv4(host, Duration::from_secs(3)).await.unwrap().collect::<Vec<_>>();
+            assert_eq!(ips, vec!["192.0.2.42".parse::<IpAddr>().unwrap()]);
+            resolver.reset();
+        }
+        tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
+        let calls = binder.calls.lock().unwrap();
+        assert!(calls.iter().all(|(_, destination)| *destination == addr));
+        assert!(calls.iter().filter(|(kind, _)| *kind == Type::DGRAM).count() >= 2);
+        assert!(calls.iter().filter(|(kind, _)| *kind == Type::STREAM).count() >= 2);
+    }
+
+    #[tokio::test]
+    async fn dns_binding_failure_never_sends_on_an_unbound_socket() {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let tcp = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let binder = Arc::new(RecordingBinder { reject: true, ..Default::default() });
+        let resolver = DnsResolver::builder()
+            .with_fallback_mode(FallbackMode::Never)
+            .add_nameserver_config(NameserverConfig::udp(addr.ip()).with_port(addr.port()))
+            .with_socket_binder(binder.clone())
+            .build();
+        assert!(resolver.lookup_ipv4("blocked.paxri.test.", Duration::from_secs(2)).await.is_err());
+        let mut buf = [0; 512];
+        assert!(tokio::time::timeout(Duration::from_millis(50), udp.recv_from(&mut buf)).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(50), tcp.accept()).await.is_err());
+        assert!(!binder.calls.lock().unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn default_role_change_preserves_pinned_physical_carrier() {
     use futures_util::FutureExt;

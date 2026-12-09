@@ -1,0 +1,46 @@
+Base: iroh-dns 1.4.1 7481d0792dde1035a2b06ec06ed3cf6d01fcb1a494e6931b489e32073382048d
+
+diff --git a/src/dns.rs b/src/dns.rs
+--- a/src/dns.rs
++++ b/src/dns.rs
+@@ -28,6 +28,8 @@
+ use url::Url;
+ 
+ use crate::{ParseError, endpoint_info::EndpointInfo};
++
++pub use n0_dns_resolver::SocketBinder;
+ 
+ /// Default DNS query timeout.
+ pub const DNS_TIMEOUT: Duration = Duration::from_secs(3);
+@@ -214,6 +216,7 @@
+ #[derive(Debug, Clone, Default)]
+ pub struct Builder {
+     use_system_defaults: bool,
++    socket_binder: Option<Arc<dyn SocketBinder>>,
+     nameservers: Vec<NameserverConfig>,
+     fallback_mode: FallbackMode,
+     fallback_nameservers: Vec<NameserverConfig>,
+@@ -400,6 +403,13 @@
+ }
+ 
+ impl Builder {
++    /// Bind every DNS UDP/TCP/DoT socket to the caller-selected interface.
++    /// Configured DoH servers fail closed when a binding is supplied.
++    pub fn with_socket_binder(mut self, binder: Arc<dyn SocketBinder>) -> Self {
++        self.socket_binder = Some(binder);
++        self
++    }
++
+     /// Makes the builder respect the host system's DNS configuration.
+     ///
+     /// The configuration is read in a platform-specific way. If that fails, or
+@@ -530,6 +540,9 @@
+         );
+         if self.use_system_defaults {
+             builder = builder.use_system_config();
++        }
++        if let Some(binder) = self.socket_binder {
++            builder = builder.socket_binder(binder);
+         }
+         // Unlike the resolver crate, the fallback tier is opt-out here: leaving
+         // the list empty means the default public resolvers rather than none.

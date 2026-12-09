@@ -1,0 +1,315 @@
+Base: n0-dns-resolver 0.1.0 535c99c9a786bee714155d2ee4fc2477405c2c43536e1bc6a51de09a0d1448f7
+
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -143,6 +143,9 @@
+ [dependencies.simple-dns]
+ version = "0.12"
+ 
++[dependencies.socket2]
++version = "0.6"
++
+ [dependencies.tokio]
+ version = "1"
+ features = [
+diff --git a/src/builder.rs b/src/builder.rs
+--- a/src/builder.rs
++++ b/src/builder.rs
+@@ -1,8 +1,17 @@
+ //! The [`Builder`] for a [`DnsResolver`], and the types it configures.
+ 
+-use std::{net::SocketAddr, time::Duration};
++use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
+ 
+ use crate::{DnsResolver, public_resolvers};
++
++/// Configures each DNS socket before it is connected or sends a query.
++///
++/// Implementations can constrain traffic to a physical network interface.
++/// Return an error rather than silently allowing an unbound socket.
++pub trait SocketBinder: fmt::Debug + Send + Sync + 'static {
++    /// Configure a newly created socket for the supplied DNS nameserver.
++    fn bind(&self, socket: &socket2::Socket, destination: SocketAddr) -> io::Result<()>;
++}
+ 
+ /// A builder for a [`DnsResolver`].
+ ///
+@@ -39,6 +48,8 @@
+ pub struct Builder {
+     /// Whether to read the host's DNS configuration into the primary tier.
+     pub(crate) use_system_config: bool,
++    /// Binding shared by UDP and connection-oriented transports.
++    pub(crate) socket_binder: Option<Arc<dyn SocketBinder>>,
+     /// Explicitly added primary-tier nameservers, ahead of any from the system.
+     pub(crate) nameservers: Vec<Nameserver>,
+     /// The fallback tier, empty unless the caller added to it.
+@@ -60,6 +71,14 @@
+ }
+ 
+ impl Builder {
++    /// Apply the binding to every UDP, TCP and DoT socket, including retries.
++    /// DoH does not support this hook and fails instead of using another route.
++    #[must_use]
++    pub fn socket_binder(mut self, binder: Arc<dyn SocketBinder>) -> Self {
++        self.socket_binder = Some(binder);
++        self
++    }
++
+     /// Reads the host system's DNS configuration into the primary tier.
+     ///
+     /// The system's nameservers join the primary tier, and the resolver honors
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -51,7 +51,9 @@
+ #[cfg(any(target_os = "android", doc))]
+ pub use self::system_config::install_android_jni_context;
+ pub use self::{
+-    builder::{Builder, DnsProtocol, FallbackMode, Nameserver, interleave_nameservers},
++    builder::{
++        Builder, DnsProtocol, FallbackMode, Nameserver, SocketBinder, interleave_nameservers,
++    },
+     error::{Error, ResponseCode},
+     records::{
+         CaaRecordData, HttpsRecordData, MxRecordData, Record, RecordKind, SrvRecordData,
+diff --git a/src/resolver/transport.rs b/src/resolver/transport.rs
+--- a/src/resolver/transport.rs
++++ b/src/resolver/transport.rs
+@@ -9,6 +9,7 @@
+ use tracing::debug;
+ 
+ use super::{pool::ConnPool, query};
++use crate::SocketBinder;
+ 
+ /// A network or transport-level failure while querying a single nameserver.
+ ///
+@@ -39,6 +40,10 @@
+         /// The rejected server name.
+         name: String,
+     },
++    /// A bound resolver cannot use an HTTPS client that bypasses its socket hook.
++    #[cfg(transport_https)]
++    #[error("DNS-over-HTTPS does not support the configured socket binding")]
++    UnsupportedSocketBinding {},
+     /// A DNS-over-HTTPS request failed at the HTTP layer.
+     #[cfg(transport_https)]
+     #[error("DNS-over-HTTPS request failed")]
+@@ -91,6 +96,7 @@
+ pub(super) async fn udp_query(
+     addr: SocketAddr,
+     query: &[u8],
++    binder: Option<&dyn SocketBinder>,
+ ) -> Result<(Vec<u8>, bool), TransportError> {
+     let unspecified: std::net::IpAddr = if addr.is_ipv6() {
+         std::net::Ipv6Addr::UNSPECIFIED.into()
+@@ -98,7 +104,20 @@
+         std::net::Ipv4Addr::UNSPECIFIED.into()
+     };
+     let bind_addr = SocketAddr::new(unspecified, 0);
+-    let socket = tokio::net::UdpSocket::bind(bind_addr).await?;
++    let socket = match binder {
++        Some(binder) => {
++            let socket = socket2::Socket::new(
++                socket2::Domain::for_address(addr),
++                socket2::Type::DGRAM,
++                Some(socket2::Protocol::UDP),
++            )?;
++            binder.bind(&socket, addr)?;
++            socket.bind(&bind_addr.into())?;
++            socket.set_nonblocking(true)?;
++            tokio::net::UdpSocket::from_std(socket.into())?
++        }
++        None => tokio::net::UdpSocket::bind(bind_addr).await?,
++    };
+     socket.send_to(query, addr).await?;
+ 
+     let mut buf = vec![0u8; UDP_RECV_BUFFER];
+@@ -153,6 +172,23 @@
+     Ok(buf)
+ }
+ 
++/// Dial TCP through the same binding used by DNS datagrams.
++async fn connect_tcp(
++    addr: SocketAddr,
++    binder: Option<&dyn SocketBinder>,
++) -> io::Result<tokio::net::TcpStream> {
++    let Some(binder) = binder else {
++        return tokio::net::TcpStream::connect(addr).await;
++    };
++    let socket = if addr.is_ipv4() {
++        tokio::net::TcpSocket::new_v4()?
++    } else {
++        tokio::net::TcpSocket::new_v6()?
++    };
++    binder.bind(&socket2::SockRef::from(&socket), addr)?;
++    socket.connect(addr).await
++}
++
+ /// Sends a DNS query over TCP, reusing a pooled connection when one is available.
+ ///
+ /// A pooled connection may have been closed by the server while idle, or hold
+@@ -163,6 +199,7 @@
+     pool: &ConnPool,
+     addr: SocketAddr,
+     query: &[u8],
++    binder: Option<&dyn SocketBinder>,
+ ) -> Result<Vec<u8>, TransportError> {
+     if let Some(mut stream) = pool.checkout_tcp(addr)
+         && let Ok(resp) = framed_query(&mut stream, query).await
+@@ -170,7 +207,7 @@
+         pool.checkin_tcp(addr, stream);
+         return Ok(resp);
+     }
+-    let mut stream = tokio::net::TcpStream::connect(addr).await?;
++    let mut stream = connect_tcp(addr, binder).await?;
+     let resp = framed_query(&mut stream, query).await?;
+     pool.checkin_tcp(addr, stream);
+     Ok(resp)
+@@ -193,6 +230,7 @@
+     query: &[u8],
+     tls_config: &Arc<rustls::ClientConfig>,
+     server_name: Option<&str>,
++    binder: Option<&dyn SocketBinder>,
+ ) -> Result<Vec<u8>, TransportError> {
+     let key = (addr, server_name.map(str::to_string));
+     if let Some(mut stream) = pool.checkout_tls(&key)
+@@ -203,7 +241,7 @@
+     }
+ 
+     let connector = tokio_rustls::TlsConnector::from(tls_config.clone());
+-    let tcp_stream = tokio::net::TcpStream::connect(addr).await?;
++    let tcp_stream = connect_tcp(addr, binder).await?;
+     // Use the explicit server name for SNI and validation if given, otherwise
+     // validate against the IP the connection was made to.
+     let sni = match server_name {
+@@ -402,7 +440,7 @@
+     async fn test_udp_query() {
+         let (addr, handle) = mock_udp_server(&[Ipv4Addr::new(93, 184, 216, 34)]).await;
+         let (_, query) = build_query();
+-        let (addrs, _) = parse_a_addrs(&udp_query(addr, &query).await.unwrap().0);
++        let (addrs, _) = parse_a_addrs(&udp_query(addr, &query, None).await.unwrap().0);
+         assert_eq!(addrs, [Ipv4Addr::new(93, 184, 216, 34)]);
+         handle.await.unwrap();
+     }
+@@ -412,7 +450,7 @@
+         let (addr, handle) = mock_tcp_server(&[Ipv4Addr::new(93, 184, 216, 34)]).await;
+         let (_, query) = build_query();
+         let pool = ConnPool::new();
+-        let (addrs, _) = parse_a_addrs(&tcp_query(&pool, addr, &query).await.unwrap());
++        let (addrs, _) = parse_a_addrs(&tcp_query(&pool, addr, &query, None).await.unwrap());
+         assert_eq!(addrs, [Ipv4Addr::new(93, 184, 216, 34)]);
+         handle.await.unwrap();
+     }
+@@ -426,7 +464,7 @@
+         ];
+         let (addr, handle) = mock_udp_server(&expected).await;
+         let (_, query) = build_query();
+-        let (addrs, ttl) = parse_a_addrs(&udp_query(addr, &query).await.unwrap().0);
++        let (addrs, ttl) = parse_a_addrs(&udp_query(addr, &query, None).await.unwrap().0);
+         assert_eq!(addrs, expected);
+         assert_eq!(ttl, 300);
+         handle.await.unwrap();
+@@ -438,7 +476,7 @@
+         let (addr, handle) = mock_tcp_server(&expected).await;
+         let (_, query) = build_query();
+         let pool = ConnPool::new();
+-        let (addrs, _) = parse_a_addrs(&tcp_query(&pool, addr, &query).await.unwrap());
++        let (addrs, _) = parse_a_addrs(&tcp_query(&pool, addr, &query, None).await.unwrap());
+         assert_eq!(addrs, expected);
+         handle.await.unwrap();
+     }
+@@ -477,7 +515,7 @@
+         });
+ 
+         let (_, query) = build_query();
+-        let (addrs, _) = parse_a_addrs(&udp_query(addr, &query).await.unwrap().0);
++        let (addrs, _) = parse_a_addrs(&udp_query(addr, &query, None).await.unwrap().0);
+         assert_eq!(addrs, [expected]);
+         handle.await.unwrap();
+     }
+@@ -563,11 +601,11 @@
+ 
+         let pool = ConnPool::new();
+         let (_, query) = build_query();
+-        let (addrs, _) = parse_a_addrs(&tcp_query(&pool, addr, &query).await.unwrap());
++        let (addrs, _) = parse_a_addrs(&tcp_query(&pool, addr, &query, None).await.unwrap());
+         assert_eq!(addrs, [expected]);
+ 
+         let (_, query) = build_query();
+-        let (addrs, _) = parse_a_addrs(&tcp_query(&pool, addr, &query).await.unwrap());
++        let (addrs, _) = parse_a_addrs(&tcp_query(&pool, addr, &query, None).await.unwrap());
+         assert_eq!(addrs, [expected]);
+         handle.await.unwrap();
+     }
+@@ -589,7 +627,7 @@
+             server.send_to(&reply, peer).await.unwrap();
+         });
+         let (_, query) = build_query();
+-        let (resp, maybe_truncated) = udp_query(addr, &query).await.unwrap();
++        let (resp, maybe_truncated) = udp_query(addr, &query, None).await.unwrap();
+         assert_eq!(resp.len(), UDP_RECV_BUFFER);
+         assert!(maybe_truncated);
+         handle.await.unwrap();
+diff --git a/src/resolver.rs b/src/resolver.rs
+--- a/src/resolver.rs
++++ b/src/resolver.rs
+@@ -601,7 +601,12 @@
+             DnsProtocol::Tcp => {
+                 Self::with_timeout(
+                     STREAM_TIMEOUT,
+-                    transport::tcp_query(&self.conn_pool, addr, query_bytes),
++                    transport::tcp_query(
++                        &self.conn_pool,
++                        addr,
++                        query_bytes,
++                        self.builder.socket_binder.as_deref(),
++                    ),
+                 )
+                 .await?
+             }
+@@ -619,12 +624,16 @@
+                         query_bytes,
+                         tls_config,
+                         ns.server_name.as_deref(),
++                        self.builder.socket_binder.as_deref(),
+                     ),
+                 )
+                 .await?
+             }
+             #[cfg(transport_https)]
+             DnsProtocol::Https => {
++                if self.builder.socket_binder.is_some() {
++                    return Err(e!(TransportError::UnsupportedSocketBinding).into());
++                }
+                 let client = self.get_or_init_https_client()?;
+                 Self::with_timeout(
+                     STREAM_TIMEOUT,
+@@ -685,8 +694,17 @@
+                 let nth = UDP_DATAGRAMS - sends_left;
+                 trace!(%addr, datagram = nth, ?interval, "sending UDP query");
+                 let sent = Instant::now();
+-                datagrams
+-                    .push(async move { (sent, transport::udp_query(addr, query_bytes).await) });
++                datagrams.push(async move {
++                    (
++                        sent,
++                        transport::udp_query(
++                            addr,
++                            query_bytes,
++                            self.builder.socket_binder.as_deref(),
++                        )
++                        .await,
++                    )
++                });
+                 sends_left -= 1;
+                 if sends_left > 0 {
+                     if UDP_DATAGRAMS - sends_left >= UDP_PACED_DATAGRAMS {
+@@ -749,6 +767,7 @@
+                         &self.conn_pool,
+                         addr,
+                         query_bytes,
++                        self.builder.socket_binder.as_deref(),
+                     ));
+                 },
+                 // Nothing left in flight and nothing left to start.

@@ -2,7 +2,7 @@
 use futures_util::{StreamExt, stream};
 use iroh::dns::DnsResolver;
 #[cfg(not(target_os = "android"))]
-use iroh::dns::{FallbackMode, NameserverConfig};
+use iroh::dns::{FallbackMode, NameserverConfig, SocketBinder};
 use iroh_relay::client::{DialInterface, InterfaceWatch, RelayInterfaces};
 use paxri_config::Url;
 use paxri_core::connection::{EgressRoute, EgressRtts};
@@ -92,13 +92,20 @@ impl PhysicalBinding {
         #[cfg(target_os = "android")]
         let resolver = android::resolver(network.id);
         #[cfg(not(target_os = "android"))]
-        let resolver = if network.dns.is_empty() {
-            DnsResolver::new()
-        } else {
-            DnsResolver::builder()
+        let resolver = {
+            // The nameservers and the sockets used to reach them must belong to
+            // the same interface as the carrier. A private DNS server on a
+            // secondary NIC is often unreachable through the default route.
+            let builder = DnsResolver::builder()
                 .with_fallback_mode(FallbackMode::Never)
-                .add_nameserver_configs(network.dns.iter().copied().map(NameserverConfig::udp))
-                .build()
+                .with_socket_binder(Arc::new(PhysicalDnsBinding(network.id)));
+            if network.dns.is_empty() {
+                builder.with_system_defaults().build()
+            } else {
+                builder
+                    .add_nameserver_configs(network.dns.iter().copied().map(NameserverConfig::udp))
+                    .build()
+            }
         };
         Self { id: network.id, resolver }
     }
@@ -117,13 +124,29 @@ impl DialInterface for PhysicalBinding {
         }
         #[cfg(not(target_os = "android"))]
         {
-            let index = u32::try_from(self.id)
-                .ok()
-                .and_then(NonZeroU32::new)
-                .ok_or(io::ErrorKind::InvalidInput)?;
-            bind_interface(socket, index, destination)
+            bind_network(socket, self.id, destination)
         }
     }
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Debug)]
+struct PhysicalDnsBinding(u64);
+
+#[cfg(not(target_os = "android"))]
+impl SocketBinder for PhysicalDnsBinding {
+    fn bind(&self, socket: &socket2::Socket, destination: SocketAddr) -> io::Result<()> {
+        bind_network(socket, self.0, destination)
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn bind_network(socket: &socket2::Socket, id: u64, destination: SocketAddr) -> io::Result<()> {
+    let index = u32::try_from(id)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    bind_interface(socket, index, destination)
 }
 
 #[cfg(not(target_os = "android"))]
