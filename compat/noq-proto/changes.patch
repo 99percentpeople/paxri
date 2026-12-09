@@ -1000,10 +1000,53 @@ index 4dfc0ac..f28c1c6 100644
              space_specific,
              other,
 diff --git a/src/connection/pacing.rs b/src/connection/pacing.rs
-index 99afa62..bcb4675 100644
 --- a/src/connection/pacing.rs
 +++ b/src/connection/pacing.rs
-@@ -189,7 +189,10 @@ impl Pacer {
+@@ -21,6 +21,10 @@
+     tokens: u64,
+     max_bytes_per_second: Option<u64>,
+     prev: Instant,
++    /// Deadline of the most recent explicit-rate pacing wait.
++    rate_wait: Option<Instant>,
++    /// Rate and MTU that own the existing credit and pending wait.
++    last_rate: Option<(u64, u16)>,
+ }
+ 
+ /// Inputs a window-derived [`Pacer::capacity`] was calculated from.
+@@ -49,6 +53,8 @@
+             tokens: capacity,
+             max_bytes_per_second,
+             prev: now,
++            rate_wait: None,
++            last_rate: None,
+         }
+     }
+ 
+@@ -98,6 +104,8 @@
+             return self.delay_at_rate(pacing_rate, bytes_to_send, mtu, now);
+         }
+ 
++        self.rate_wait = None;
++        self.last_rate = None;
+         let window = rate_limited_window(smoothed_rtt, window, self.max_bytes_per_second);
+         let inputs = WindowInputs { window, mtu };
+         if self.last_window_inputs != Some(inputs) {
+@@ -177,10 +185,12 @@
+         .max(1);
+ 
+         let capacity = rate_capacity(rate, mtu);
+-        if capacity != self.capacity {
++        // Discard credit from a previous rate/MTU, especially when the rate drops.
++        if self.last_rate != Some((rate, mtu)) || capacity != self.capacity {
+             self.capacity = capacity;
+-            // here we cap the number of bytes sent at once during a burst
+             self.tokens = self.capacity.min(self.tokens);
++            self.rate_wait = None;
++            self.last_rate = Some((rate, mtu));
+         }
+         // Invalidate the window path's cache: its inputs no longer describe `capacity`.
+         self.last_window_inputs = None;
+@@ -189,13 +199,32 @@
              warn!("received a timestamp early than a previous recorded time, ignoring");
              Default::default()
          });
@@ -1015,7 +1058,34 @@ index 99afa62..bcb4675 100644
  
          // Advance `prev` only once whole bytes have been earned, so elapsed time too short to
          // pay for a single byte is carried over rather than discarded. Without this, a slow
-@@ -206,10 +209,19 @@ impl Pacer {
+         // rate polled frequently would never accumulate anything.
++        // A timer can wake us late (notably on Windows). Preserve the credit
++        // earned after the requested pacing deadline, rather than repeatedly
++        // throwing it away at a full bucket and training BBR to a lower rate.
++        // Only a pending pacing wait earns catch-up credit, never arbitrary idle
++        // time. Bound the extra burst to one scheduler quantum and let existing
++        // catch-up credit drain without clipping it on subsequent packet polls.
++        let late = self
++            .rate_wait
++            .and_then(|deadline| now.checked_duration_since(deadline))
++            .unwrap_or_default()
++            .min(MAX_PACING_LATENESS);
++        let extra = u64::try_from(u128::from(rate) * late.as_nanos() / 1_000_000_000)
++            .unwrap_or(u64::MAX);
+         if new_tokens > 0 {
+-            self.tokens = self.tokens.saturating_add(new_tokens).min(self.capacity);
++            let limit = self.capacity.saturating_add(extra)
++                .min(MAX_BURST_SIZE * u64::from(mtu))
++                .max(self.tokens);
++            self.tokens = self.tokens.saturating_add(new_tokens).min(limit);
+             self.prev = now;
+         }
+ 
+@@ -203,13 +232,25 @@
+         // still released eventually, rather than waiting for a level the bucket never reaches.
+         let target = Ord::min(bytes_to_send, self.capacity);
+         if self.tokens >= target {
++            self.rate_wait = None;
              return None;
          }
  
@@ -1034,10 +1104,91 @@ index 99afa62..bcb4675 100644
 +        } else {
 +            (nanos % 1_000_000_000) as u32
 +        };
-+        Some(Duration::new(secs, subsec_nanos))
++        let delay = Duration::new(secs, subsec_nanos);
++        self.rate_wait = now.checked_add(delay);
++        Some(delay)
      }
  }
  
+@@ -277,6 +318,9 @@
+ 
+ /// Creating 256 packets took 1ms in a benchmark, so larger bursts don't make sense.
+ const MAX_BURST_SIZE: u64 = 256;
++
++/// Bound catch-up after a late pacing timer, rather than allowing an unlimited idle burst.
++const MAX_PACING_LATENESS: Duration = Duration::from_millis(20);
+ 
+ #[cfg(test)]
+ mod tests {
+@@ -371,6 +415,68 @@
+     }
+ 
+     #[test]
++    fn late_timer_keeps_pacing_rate_at_coarse_wakeup_intervals() {
++        let mtu = 1500;
++        let rtt = Duration::from_millis(180);
++        let start = Instant::now();
++        for rate in [30_000, 160_000, 1_250_000, 12_500_000] {
++            let metrics = paced_metrics(2_000_000, rate, 3000);
++            let mut pacer = Pacer::new(rtt, 2_000_000, mtu, None, start);
++            let tick = Duration::from_millis(16);
++            let end = start + Duration::from_secs(10);
++            let mut now = start;
++            let mut sent = 0u64;
++            while now < end {
++                let (delay, burst) = burst_until_blocked(&mut pacer, rtt, mtu, now, &metrics).unwrap();
++                sent += burst;
++                // A timer that wakes on a fixed 16 ms grid, never earlier than requested.
++                let requested = now.saturating_duration_since(start) + delay;
++                let ticks = requested.as_nanos().div_ceil(tick.as_nanos());
++                now = start + tick * u32::try_from(ticks).unwrap();
++            }
++            let expected = rate * 10;
++            assert!(sent >= expected * 95 / 100, "rate {rate}: {sent} / {expected}");
++            assert!(sent <= expected * 102 / 100 + 1500, "rate {rate}: {sent} / {expected}");
++        }
++    }
++
++    #[test]
++    fn catch_up_is_bounded_and_does_not_survive_a_rate_drop() {
++        let mtu = 1500;
++        let rtt = Duration::from_millis(180);
++        let start = Instant::now();
++        let rate = 60_000;
++        let metrics = paced_metrics(2_000_000, rate, 3000);
++        let mut pacer = Pacer::new(rtt, 2_000_000, mtu, None, start);
++        let (delay, _) = burst_until_blocked(&mut pacer, rtt, mtu, start, &metrics).unwrap();
++        let now = start + delay + Duration::from_secs(10);
++        assert_eq!(pacer.delay(rtt, u64::from(mtu), mtu, now, &metrics), None);
++        assert_eq!(pacer.capacity, u64::from(mtu));
++        assert_eq!(pacer.tokens, u64::from(mtu) + 1200);
++        // The base capacity is unchanged, but the old rate's extra credit must be discarded.
++        let slow = paced_metrics(2_000_000, rate / 2, 3000);
++        pacer.delay(rtt, u64::from(mtu), mtu, now, &slow);
++        assert_eq!(pacer.tokens, u64::from(mtu));
++        assert!(pacer.rate_wait.is_none());
++        // A full bucket after idle time cannot borrow catch-up credit without a pending wait.
++        pacer.delay(rtt, u64::from(mtu), mtu, now + Duration::from_secs(10), &slow);
++        assert_eq!(pacer.tokens, u64::from(mtu));
++    }
++
++    #[test]
++    fn late_timer_respects_the_maximum_datagram_burst() {
++        let mtu = 1500;
++        let rtt = Duration::from_millis(50);
++        let start = Instant::now();
++        let rate = 200_000_000;
++        let metrics = paced_metrics(2_000_000, rate, 3000);
++        let mut pacer = Pacer::new(rtt, 2_000_000, mtu, None, start);
++        let (delay, _) = burst_until_blocked(&mut pacer, rtt, mtu, start, &metrics).unwrap();
++        let (_, sent) = burst_until_blocked(&mut pacer, rtt, mtu, start + delay + Duration::from_millis(20), &metrics).unwrap();
++        assert!(sent <= MAX_BURST_SIZE * u64::from(mtu));
++    }
++
++    #[test]
+     fn blocks_greedy_sender_at_controller_pacing_rate() {
+         let mtu = 1500;
+         let rtt = Duration::from_millis(50);
 diff --git a/src/connection/packet_builder.rs b/src/connection/packet_builder.rs
 index 4a44327..c0e4aaf 100644
 --- a/src/connection/packet_builder.rs
