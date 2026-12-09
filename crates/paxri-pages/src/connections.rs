@@ -628,18 +628,16 @@ fn sparkline(samples: &VecDeque<Sample>, metric: Metric, ui: Ui) -> Option<impl 
     Some(
         canvas(
             |_, _, _| (),
-            move |bounds, _, window, cx| {
+            move |bounds, _, window, _| {
                 if !bounds.intersects(&window.content_mask().bounds) {
                     return;
                 }
+                // Existing connection updates drive both samples and the chart timeline.
                 let now = Instant::now();
                 let visible = chart_window(&points, now);
                 let segments = chart_segments(visible, points.len() == 1);
                 let values = segments.clone().flatten().map(|&(_, value)| value);
                 let Some(scale) = ChartScale::for_values(metric, values) else { return };
-                if !cx.reduce_motion() {
-                    window.request_animation_frame();
-                }
                 let inset = px(2.);
                 let color = rgb(ui.colors.muted_foreground);
                 let position = |(at, value): (Instant, u64)| {
