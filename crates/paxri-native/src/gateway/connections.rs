@@ -98,7 +98,11 @@ impl NativeStream {
 impl Drop for NativeStream {
     fn drop(&mut self) {
         if let Some(meter) = &self.meter {
-            meter.close();
+            let tracker = match &self.bulk {
+                Some(lease) => lease.traffic(),
+                None => &self.session.bulk.telemetry.traffic,
+            };
+            tracker.close(meter);
         }
         if self.bulk.is_some() { return; }
         let mut streams = self.session.activity.lock().expect("session activity");
@@ -331,7 +335,7 @@ impl NativeSession {
                 .is_enabled()
                 .then(|| self.bulk.register_primary_stream(priority))
         } else {
-            bulk.as_ref().map(|lease| lease.register_stream(priority))
+            bulk.as_ref().map(|lease| lease.traffic().register(priority))
         };
         NativeStream {
             io: tokio::io::join(rx, tx),

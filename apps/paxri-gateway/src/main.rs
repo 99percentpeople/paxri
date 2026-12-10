@@ -358,21 +358,19 @@ impl Gateway {
     }
 
     async fn change_settings(gateway: &Mutex<Self>, change: Command) -> Result<()> {
-        Self::change_settings_inner(gateway, change, false).await
-    }
-
-    pub(crate) async fn change_settings_for_peer(
-        gateway: &Mutex<Self>,
-        change: Command,
-    ) -> Result<()> {
-        Self::change_settings_inner(gateway, change, true).await
+        Self::change_settings_inner(gateway, change, None).await
     }
 
     async fn change_settings_inner(
         gateway: &Mutex<Self>,
-        mut change: Command,
-        enforce_per_peer_limit: bool,
+        change: Command,
+        creating_peer: Option<&str>,
     ) -> Result<()> {
+        let paused = matches!(change, Command::CreatePausedForward { .. });
+        let mut change = match change {
+            Command::CreatePausedForward { rule } => Command::create_forward(rule, false),
+            other => other,
+        };
         let _io = lock_config_io(gateway).await;
         let (path, base_text, next_text, config, replace, bind_plan) = {
             let g = gateway.lock().await;
@@ -396,14 +394,15 @@ impl Gateway {
             {
                 g.check_forward_peer(id, expected_peer.as_deref())?;
             }
-            if enforce_per_peer_limit
+            if let Some(endpoint_id) = creating_peer
                 && let Command::SaveForward {
                     edit: false,
                     rule: Forward { peer, .. },
                     ..
                 } = &change
-                && let Some(target_peer) = g.config.peers.get(peer)
             {
+                let target_peer = g.config.peers.get(peer).context("Peer is not paired")?;
+                anyhow::ensure!(target_peer.endpoint_id.eq_ignore_ascii_case(endpoint_id), "Peer is not paired");
                 let limit = g.config.gateway.limits.effective_max_forwards_per_peer();
                 let count =
                     forward_management::peer_forward_count(&g.config, &target_peer.endpoint_id);
@@ -434,7 +433,7 @@ impl Gateway {
                     "direct-only forwarding to {} requires a peer ticket",
                     rule.peer
                 );
-                replace = !edit
+                replace = (!edit && !paused)
                     || g.listeners.get(id).is_some_and(|old| {
                         if matches!(old, Listener::Failed(_)) {
                             return true;
@@ -1019,7 +1018,8 @@ async fn serve_client(
             };
             respond_status(&mut socket, result).await
         }
-        Command::SaveForward { .. }
+        Command::CreatePausedForward { .. }
+        | Command::SaveForward { .. }
         | Command::RemoveForward { .. }
         | Command::SetDeviceName { .. } => {
             let result = match Gateway::change_settings(&gateway, command).await {

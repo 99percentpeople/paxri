@@ -192,7 +192,7 @@ pub(super) fn same_private_subnet(a: IpAddr, b: IpAddr) -> bool {
 
 #[derive(Debug)]
 pub(super) enum AuxCarrier {
-    None,
+    Direct { secondary_if: Option<u64> },
     Turn(crate::gateway::turn::AuxTurn),
     Relay(crate::gateway::aux_relay::AuxRelayHandle),
 }
@@ -200,7 +200,7 @@ pub(super) enum AuxCarrier {
 impl AuxCarrier {
     pub(super) fn label(&self) -> &'static str {
         match self {
-            Self::None => "direct/existing",
+            Self::Direct { .. } => "direct/existing",
             Self::Turn(_) => "aux-turn",
             Self::Relay(_) => "aux-relay",
         }
@@ -208,7 +208,7 @@ impl AuxCarrier {
 
     pub(super) fn bound_local_if(&self) -> Option<u64> {
         match self {
-            Self::None => None,
+            Self::Direct { secondary_if } => *secondary_if,
             Self::Turn(turn) => turn.bound_local_if,
             Self::Relay(relay) => relay.local_if,
         }
@@ -216,7 +216,7 @@ impl AuxCarrier {
 
     pub(super) fn describe(&self) -> String {
         match self {
-            Self::None => "direct/existing".into(),
+            Self::Direct { .. } => "direct/existing".into(),
             Self::Turn(turn) => format!("aux-turn({}, if={:?})", turn.carrier, turn.local_if),
             Self::Relay(relay) => format!("aux-relay({}, if={:?})", relay.url, relay.local_if),
         }

@@ -7,7 +7,7 @@ use iroh::{
     endpoint::{Connection, LocalTransportAddr, Path, PathId, PathStats},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
@@ -28,7 +28,6 @@ pub(super) struct StreamMeter {
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
     write_pending: AtomicBool,
-    closed: AtomicBool,
 }
 
 impl StreamMeter {
@@ -38,7 +37,6 @@ impl StreamMeter {
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             write_pending: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
         }
     }
 
@@ -62,14 +60,11 @@ impl StreamMeter {
     pub(super) fn set_write_pending(&self, pending: bool) {
         self.write_pending.store(pending, Ordering::Relaxed);
     }
-
-    pub(super) fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-    }
 }
 
 #[derive(Debug)]
 struct TrackedStream {
+    closed: bool,
     meter: Arc<StreamMeter>,
     last_tx: u64,
     last_rx: u64,
@@ -86,26 +81,40 @@ pub(super) struct StreamWindow {
 }
 
 #[derive(Debug, Default)]
+struct TrackedStreams {
+    sampling: bool,
+    // Each entry owns its Arc, so its address is unique until removal.
+    entries: HashMap<usize, TrackedStream>,
+}
+
+#[derive(Debug, Default)]
 pub(super) struct TrafficTracker {
-    streams: Mutex<Vec<TrackedStream>>,
+    streams: Mutex<TrackedStreams>,
     wake: Notify,
 }
 
 impl TrafficTracker {
     pub(super) fn register(&self, priority: i32) -> Arc<StreamMeter> {
         let meter = Arc::new(StreamMeter::new(priority));
-        self.streams
-            .lock()
-            .expect("traffic tracker")
-            .push(TrackedStream {
-                meter: meter.clone(),
-                last_tx: 0,
-                last_rx: 0,
-            });
+        self.streams.lock().expect("traffic tracker").entries.insert(
+            Arc::as_ptr(&meter) as usize,
+            TrackedStream { meter: meter.clone(), last_tx: 0, last_rx: 0, closed: false },
+        );
         if priority <= 0 {
             self.wake.notify_one();
         }
         meter
+    }
+
+    pub(super) fn close(&self, meter: &Arc<StreamMeter>) {
+        let id = Arc::as_ptr(meter) as usize;
+        let mut streams = self.streams.lock().expect("traffic tracker");
+        if streams.sampling {
+            // Count the final bytes in the active window before releasing the entry.
+            streams.entries.get_mut(&id).expect("registered stream").closed = true;
+        } else {
+            streams.entries.remove(&id);
+        }
     }
 
     pub(super) fn wake(&self) {
@@ -123,21 +132,28 @@ impl TrafficTracker {
     }
 
     fn has_eligible_open(&self) -> bool {
+        self.streams.lock().expect("traffic tracker").entries.values()
+            .any(|entry| !entry.closed && entry.meter.priority.load(Ordering::Relaxed) <= 0)
+    }
+
+    pub(super) fn start_sampling(&self) {
         let mut streams = self.streams.lock().expect("traffic tracker");
-        streams.retain(|entry| !entry.meter.closed.load(Ordering::Relaxed));
-        streams
-            .iter()
-            .any(|entry| entry.meter.priority.load(Ordering::Relaxed) <= 0)
+        streams.sampling = true;
+        // Bytes from before the monitor woke do not belong to its first window.
+        for entry in streams.entries.values_mut() {
+            entry.last_tx = entry.meter.tx_bytes.load(Ordering::Relaxed);
+            entry.last_rx = entry.meter.rx_bytes.load(Ordering::Relaxed);
+        }
     }
 
     pub(super) fn sample(&self, elapsed: Duration) -> StreamWindow {
         let mut streams = self.streams.lock().expect("traffic tracker");
         let mut window = StreamWindow::default();
-        streams.retain_mut(|entry| {
+        streams.entries.retain(|_, entry| {
             let tx = entry.meter.tx_bytes.load(Ordering::Relaxed);
             let rx = entry.meter.rx_bytes.load(Ordering::Relaxed);
             let prio = entry.meter.priority.load(Ordering::Relaxed);
-            let closed = entry.meter.closed.load(Ordering::Relaxed);
+            let closed = entry.closed;
 
             let d_tx = tx.saturating_sub(entry.last_tx);
             let d_rx = rx.saturating_sub(entry.last_rx);
@@ -359,7 +375,8 @@ impl RttSample {
 
 /// Both main and auxiliary monitor loops use the same sampling cursor. The
 /// caller owns the timer, so inactive/disabled connections need no extra task.
-pub(super) struct Sampler {
+pub(super) struct Sampler<'a> {
+    telemetry: &'a ConnectionTelemetry,
     previous: Option<PathSnapshot>,
     last: Instant,
 }
@@ -371,24 +388,30 @@ pub(super) struct LoadWindow {
     pub(super) paths: Option<(PathSnapshot, PathSnapshot)>,
 }
 
-impl Sampler {
-    pub(super) fn new(telemetry: &ConnectionTelemetry, conn: &Connection) -> Self {
+impl Drop for Sampler<'_> {
+    fn drop(&mut self) {
+        let mut streams = self.telemetry.traffic.streams.lock().expect("traffic tracker");
+        streams.sampling = false;
+        streams.entries.retain(|_, entry| !entry.closed);
+    }
+}
+
+impl<'a> Sampler<'a> {
+    pub(super) fn new(telemetry: &'a ConnectionTelemetry, conn: &Connection) -> Self {
+        telemetry.traffic.start_sampling();
         Self {
+            telemetry,
             previous: telemetry.selected(conn),
             last: Instant::now(),
         }
     }
 
-    pub(super) fn sample(
-        &mut self,
-        telemetry: &ConnectionTelemetry,
-        conn: &Connection,
-    ) -> LoadWindow {
+    pub(super) fn sample(&mut self, conn: &Connection) -> LoadWindow {
         let at = Instant::now();
         let elapsed = at.saturating_duration_since(self.last);
         self.last = at;
-        let streams = telemetry.traffic.sample(elapsed);
-        let current = telemetry.selected(conn);
+        let streams = self.telemetry.traffic.sample(elapsed);
+        let current = self.telemetry.selected(conn);
         let paths = self
             .previous
             .zip(current)
@@ -499,6 +522,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closed_streams_are_retained_only_for_an_active_sample() -> Result<()> {
+        let (a, b, conn, _peer) = pair().await?;
+        let telemetry = ConnectionTelemetry::default();
+        let tracker = &telemetry.traffic;
+        for _ in 0..512 {
+            tracker.close(&tracker.register(0));
+        }
+        assert!(tracker.streams.lock().unwrap().entries.is_empty());
+        let open = tracker.register(-1);
+        open.record_tx(17);
+        let mut sampler = Sampler::new(&telemetry, &conn);
+        open.record_tx(23);
+        tracker.close(&open);
+        assert_eq!(sampler.sample(&conn).streams.bulk_tx, 23);
+        assert!(tracker.streams.lock().unwrap().entries.is_empty());
+        tracker.close(&tracker.register(0));
+        drop(sampler);
+        assert!(tracker.streams.lock().unwrap().entries.is_empty());
+        a.close().await;
+        b.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn diagnostics_do_not_consume_load_window_and_migration_resets_baseline() -> Result<()> {
         let (a, b, conn, _peer) = pair().await?;
         let telemetry = ConnectionTelemetry::default();
@@ -510,19 +557,19 @@ mod tests {
         let _ = telemetry.paths(&conn, SNAPSHOT_MAX_AGE);
         let _ = telemetry.wire_bytes(&conn);
         let _ = telemetry.paths(&conn, Duration::ZERO);
-        let first = sampler.sample(&telemetry, &conn);
+        let first = sampler.sample(&conn);
         assert!(first.paths.is_some());
         assert_eq!(first.streams.total_tx, 128 * 1024);
         assert_eq!(first.streams.total_rx, 32 * 1024);
-        let next = sampler.sample(&telemetry, &conn);
+        let next = sampler.sample(&conn);
         assert_eq!(next.streams.total_tx, 0);
         assert_eq!(next.streams.total_rx, 0);
 
         // Simulate a previous sample from another path. Counter deltas spanning
         // different paths are invalid, but the following window uses the new baseline.
         sampler.previous.as_mut().unwrap().path_id = PathId::MAX;
-        assert!(sampler.sample(&telemetry, &conn).paths.is_none());
-        assert!(sampler.sample(&telemetry, &conn).paths.is_some());
+        assert!(sampler.sample(&conn).paths.is_none());
+        assert!(sampler.sample(&conn).paths.is_some());
 
         a.close().await;
         b.close().await;

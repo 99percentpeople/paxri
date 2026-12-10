@@ -39,7 +39,7 @@ impl NativeSession {
             conn,
             address,
             identity,
-            AuxCarrier::None,
+            AuxCarrier::Direct { secondary_if: None },
             lease,
             control,
         )
@@ -586,6 +586,23 @@ fn carrier_convergence_detects_bound_interface_overlap_without_breaking_single_n
     assert!(!carrier_converged(&wifi_primary, &aux_cell, Some(20)));
     assert!(carrier_converged(&cell_primary, &aux_cell, Some(20)));
 
+    let direct = PathIdentity::Direct {
+        local_if: Some(20),
+        local_ip: None,
+        remote: "198.51.100.10".parse().unwrap(),
+    };
+    let carrier = AuxCarrier::Direct { secondary_if: Some(20) };
+    assert!(!carrier_converged(&wifi_primary, &direct, carrier.bound_local_if()));
+    assert!(carrier_converged(&cell_primary, &direct, carrier.bound_local_if()));
+    let migrated = PathIdentity::Direct {
+        local_if: Some(20),
+        local_ip: None,
+        remote: "198.51.100.11".parse().unwrap(),
+    };
+    assert!(carrier_converged(&migrated, &direct, carrier.bound_local_if()));
+    let responder = AuxCarrier::Direct { secondary_if: None };
+    assert!(!carrier_converged(&migrated, &direct, responder.bound_local_if()));
+
     // Single-NIC peer did not bind aux to a secondary NIC (`bound_local_if = None`):
     // stays distinct against its own primary because the remote peer provides the second NIC.
     let win_primary = PathIdentity::Relay {
@@ -1092,7 +1109,7 @@ async fn state_test_link() -> Result<(Endpoint, Endpoint, Arc<Link>, Connection)
             load: Default::default(),
             peer: Default::default(),
         }),
-        _carrier: AuxCarrier::None,
+        _carrier: AuxCarrier::Direct { secondary_if: None },
         _secondary_lease: secondary_lease,
     });
     Ok((local, peer, link, peer_conn))

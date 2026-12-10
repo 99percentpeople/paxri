@@ -583,7 +583,7 @@ mod tests {
         );
 
         forward.set_write_pending(true);
-        forward.close();
+        tracker.close(&forward);
         assert!(!tracker.sample(MONITOR_INTERVAL).tx_backpressured);
     }
 
@@ -730,6 +730,7 @@ mod tests {
     #[test]
     fn traffic_tracker_classifies_streams_by_priority_and_prunes_closed() {
         let tracker = TrafficTracker::default();
+        tracker.start_sampling();
         let term = tracker.register(1);
         let forward = tracker.register(0);
         let file = tracker.register(-1);
@@ -737,7 +738,7 @@ mod tests {
         term.record_tx(100_000);
         forward.record_tx(200_000); // 400 KiB/s in 500ms -> high-bw
         file.record_tx(300_000);
-        file.close();
+        tracker.close(&file);
 
         let window = tracker.sample(MONITOR_INTERVAL);
         assert_eq!(window.total_tx, 600_000);
@@ -745,7 +746,7 @@ mod tests {
         assert!(window.has_eligible_open); // forward is still open
 
         // After closing forward, no eligible streams remain open.
-        forward.close();
+        tracker.close(&forward);
         let next = tracker.sample(MONITOR_INTERVAL);
         assert_eq!(next.total_tx, 0);
         assert!(!next.has_eligible_open);

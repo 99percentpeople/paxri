@@ -173,6 +173,8 @@ pub struct DeviceCapabilities {
     pub forward_rules: Option<bool>,
     /// Accepts creation of gateway-owned rules scoped to the authenticated pairing.
     pub create_forward_rules: bool,
+    /// Can save a new rule without starting its listener.
+    pub create_paused_forwards: bool,
     /// Accepts UDP forwarding targets and reverse UDP listeners.
     pub udp_forwarding: bool,
     /// Accepts rules and reverse listeners combining TCP and UDP on one port.

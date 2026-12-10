@@ -80,7 +80,7 @@ impl NativeSession {
                         session.bulk.set_pressure(false, false);
                         break;
                     }
-                    let window = sampler.sample(&session.bulk.telemetry, &session.conn);
+                    let window = sampler.sample(&session.conn);
                     let streams = window.streams;
                     if let Some((prev, cur)) = window.paths {
                         let rx_base = directional.rx_baseline_for(cur.path_id);

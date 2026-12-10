@@ -312,15 +312,6 @@ impl Dashboard {
                     was_local_listen,
                     rule,
                 } => {
-                    let before_ids = if !was_enabled {
-                        paxri_control::request(&path, Command::Status)
-                            .await?
-                            .forwards
-                            .into_keys()
-                            .collect::<std::collections::BTreeSet<_>>()
-                    } else {
-                        Default::default()
-                    };
                     let paused_old = paxri_pages::forwarding::needs_pause_before_move(
                         was_enabled,
                         if was_local_listen {
@@ -343,52 +334,18 @@ impl Dashboard {
                         )
                         .await?;
                     }
-                    let peer = rule.peer.clone();
-                    let created = match paxri_control::request(
-                        &path,
-                        Command::SaveForward {
-                            id: String::new(),
-                            edit: false,
-                            expected_peer: None,
-                            rule,
-                        },
-                    )
-                    .await
-                    {
-                        Ok(status) => status,
-                        Err(err) => {
-                            if paused_old {
-                                let _ = paxri_control::request(
-                                    &path,
-                                    Command::ManagePeerForward {
-                                        owner,
-                                        action: paxri_control::PeerForward::SetEnabled {
-                                            id,
-                                            enabled: true,
-                                        },
-                                    },
-                                )
-                                .await;
-                            }
-                            return Err(err);
-                        }
-                    };
-                    if !was_enabled
-                        && let Some(new_id) = created
-                            .forwards
-                            .keys()
-                            .find(|candidate| !before_ids.contains(*candidate))
-                            .cloned()
-                    {
-                        let _ = paxri_control::request(
+                    let create = Command::create_forward(rule, !was_enabled);
+                    if let Err(error) = paxri_control::request(&path, create).await {
+                        if paused_old && let Err(restore) = paxri_control::request(
                             &path,
-                            Command::SetForward {
-                                id: new_id,
-                                expected_peer: Some(peer),
-                                enabled: false,
+                            Command::ManagePeerForward {
+                                owner,
+                                action: paxri_control::PeerForward::SetEnabled { id, enabled: true },
                             },
-                        )
-                        .await;
+                        ).await {
+                            return Err(error.context(format!("Could not resume the source rule: {restore:#}")));
+                        }
+                        return Err(error);
                     }
                     let final_status = paxri_control::request(
                         &path,

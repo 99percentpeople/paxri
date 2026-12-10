@@ -80,6 +80,7 @@ async fn apply(
     };
     match action {
         PeerForward::Create {
+            paused,
             protocol,
             name,
             listen,
@@ -87,22 +88,15 @@ async fn apply(
             direction,
         } => {
             let name = normalize_name(name)?;
-            Gateway::change_settings_for_peer(
-                gateway,
-                Command::SaveForward {
-                    id: String::new(),
-                    edit: false,
-                    expected_peer: None,
-                    rule: Forward {
-                        protocol,
-                        name,
-                        peer,
-                        listen,
-                        target,
-                        direction: direction.opposite(),
-                    },
-                },
-            )
+            let rule = Forward {
+                protocol,
+                name,
+                peer,
+                listen,
+                target,
+                direction: direction.opposite(),
+            };
+            Gateway::change_settings_inner(gateway, Command::create_forward(rule, paused), Some(id))
             .await?;
         }
         PeerForward::Edit {
@@ -210,6 +204,9 @@ pub(super) async fn change(
     let transport = gateway.lock().await.transport.clone();
     let session = transport.online_session(owner)?;
     if let Some(protocol) = action.requested_protocol() { transport.require_forward_protocol(&session, protocol).await?; }
+    if matches!(action, PeerForward::Create { paused: true, .. }) {
+        transport.require_paused_forward_creation(&session).await?;
+    }
     forwarding::query(transport.as_ref(), owner, session, action).await?;
     Ok(Gateway::status_snapshot(gateway).await)
 }

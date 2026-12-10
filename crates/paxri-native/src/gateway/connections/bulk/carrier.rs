@@ -187,7 +187,8 @@ impl NativeSession {
                         if distinct_paths(primary_id, &identity) {
                             match exchange_path(tx, rx, &PathProposal::Direct { path_id: id }).await? {
                                 PathResponse::Ready => {
-                                    return Ok(Some((addr.clone(), identity, AuxCarrier::None)));
+                                    let carrier = AuxCarrier::Direct { secondary_if: Some(interface.network.id) };
+                                    return Ok(Some((addr.clone(), identity, carrier)));
                                 }
                                 PathResponse::Rejected { reason } => {
                                     carrier_failure(self, format!("direct {addr} rejected: {reason}"));
@@ -451,7 +452,11 @@ impl Connections {
                     {
                         Ok((addr, identity)) if identity.is_direct() => {
                             write_frame(tx, &PathResponse::Ready).await?;
-                            return Ok((addr, identity, AuxCarrier::None));
+                            // A single-interface responder relies on the initiator's secondary.
+                            let secondary_if = identity.local_if().filter(|id| {
+                                alt_ifs.iter().any(|iface| iface.network.id == *id)
+                            });
+                            return Ok((addr, identity, AuxCarrier::Direct { secondary_if }));
                         }
                         result => {
                             session.restore_control_path(conn, &control_path).await?;
@@ -847,6 +852,7 @@ mod tests {
         let (mut tx, mut rx) = session.conn.open_bi().await?;
         let (path, _) = session.bulk.selected(&session.conn).unwrap();
         let interface = session.bulk.secondary_interfaces(Some(8)).remove(0);
+        let secondary_id = interface.network.id;
         let peer_id = session.conn.remote_id();
         let responder = tokio::spawn(async move {
             let (mut tx, mut rx) = peer.accept_bi().await?;
@@ -875,11 +881,12 @@ mod tests {
             let _ = tx.stopped().await;
             Ok::<_, anyhow::Error>(())
         });
-        timeout(
+        let (_, _, carrier) = timeout(
             Duration::from_secs(5),
             negotiate_test_direct(&session, &mut tx, &mut rx),
         )
         .await??;
+        assert_eq!(carrier.bound_local_if(), Some(secondary_id));
         responder.await??;
         a.close().await;
         b.close().await;

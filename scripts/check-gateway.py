@@ -1179,6 +1179,19 @@ def check_udp_forwards(root, call, rule_state, tcp_listeners, tcp_reverse):
     print("PASS: UDP forward/reverse, independent senders, empty and large datagrams, TCP/UDP coexistence, bilateral edits, retargeting, pause/resume, protocol changes and unpaired isolation")
 
 
+def local_request(root, node, command, **fields):
+    payload = json.dumps(dict(version=1, command=command, **fields)).encode()
+    with socket.socket(socket.AF_UNIX) as control:
+        control.settimeout(10)
+        control.connect(str(root / f"{node}.sock"))
+        control.sendall(struct.pack(">I", len(payload)) + payload)
+        with control.makefile("rb") as reader:
+            length, = struct.unpack(">I", reader.read(4))
+            result = json.loads(reader.read(length))["result"]
+            assert "Ok" in result, (command, result)
+            return result["Ok"]
+
+
 def check_dual_forwards(root, call, rule_state, tcp_target):
     # The target and the listener must each use the same numeric port for both transports.
     with socket.socket(type=socket.SOCK_DGRAM) as target, socket.socket(type=socket.SOCK_DGRAM) as client:
@@ -1186,16 +1199,6 @@ def check_dual_forwards(root, call, rule_state, tcp_target):
         target.settimeout(6)
         client.settimeout(6)
         args = ["--peer", "host", "--target", str(tcp_target)]
-
-        def local_request(node, command, **fields):
-            payload = json.dumps(dict(version=1, command=command, **fields)).encode()
-            with socket.socket(socket.AF_UNIX) as control:
-                control.settimeout(10)
-                control.connect(str(root / f"{node}.sock"))
-                control.sendall(struct.pack(">I", len(payload)) + payload)
-                with control.makefile("rb") as reader:
-                    length, = struct.unpack(">I", reader.read(4))
-                    return json.loads(reader.read(length))["result"]["Ok"]
 
         def udp_round_trip(endpoint):
             client.sendto(b"datagram", endpoint)
@@ -1244,7 +1247,7 @@ def check_dual_forwards(root, call, rule_state, tcp_target):
             listed = json.loads(call("host", "forward", "list", "--json"))["peers"]["rules"]["first"]
             assert listed[rule]["protocol"] == "both" and listed[rule]["bound"].endswith(f":{endpoint[1]}")
             if os.name != "nt":
-                visible = local_request("first", "status")["forwards"]
+                visible = local_request(root, "first", "status")["forwards"]
                 assert rule not in visible and "pull" in visible and "push" in visible
             call("host", "forward", "pause", rule, "--owner", "first")
             assert not rule_state("first", rule, lambda r: not r["enabled"])["bound"]
@@ -1257,7 +1260,7 @@ def check_dual_forwards(root, call, rule_state, tcp_target):
 
         if os.name != "nt":
             # Android also creates the rule on its paired gateway through this peer operation.
-            local_request("host", "manage_peer_forward", dual_forwarding=True, owner="first", action={
+            local_request(root, "host", "manage_peer_forward", dual_forwarding=True, owner="first", action={
                 "op": "create", "name": "managed dual", "protocol": "both", "direction": "remote",
                 "listen": "127.0.0.1:0", "target": f"127.0.0.1:{tcp_target}",
             })
@@ -1302,6 +1305,29 @@ def check_dual_forwards(root, call, rule_state, tcp_target):
     print("PASS: one dual rule for simultaneous TCP and UDP, ephemeral port, both directions, peer management, rollback and live protocol edits")
 
 
+def check_paused_forward_creation(root, call, rule_state, target):
+    for peer_request in (False, True):
+        for direction in ("local", "remote"):
+            with socket.socket() as occupied:
+                occupied.bind(("127.0.0.1", 0))
+                occupied.listen()
+                listen = f"127.0.0.1:{occupied.getsockname()[1]}"
+                rule = dict(name="moved paused", listen=listen, target=target, direction=direction)
+                if peer_request:
+                    local_request(root, "host", "manage_peer_forward", owner="first",
+                                  action=dict(op="create", paused=True, **rule))
+                else:
+                    local_request(root, "first", "create_paused_forward", rule=dict(peer="host", **rule))
+                rules = json.loads(call("first", "status", "--json"))["forwards"]
+                rule_id, = [key for key, value in rules.items() if value.get("name") == rule["name"]]
+                assert rules[rule_id]["enabled"] is False and not rules[rule_id]["bound"], rules[rule_id]
+                assert rules["pull"]["enabled"] and rules["push"]["enabled"]
+            call("first", "forward", "resume", rule_id)
+            rule_state("first", rule_id, lambda r: r["bound"] == listen and r["enabled"])
+            call("first", "forward", "remove", rule_id)
+    print("PASS: local and peer creation preserve a paused rule in both directions with its port occupied")
+
+
 def check_shared_forwards(root, call, start, rule_state, target_port):
     peers = ("first", "second", "unpaired")
     ids = {name: call(name, "identity", str(root / (name + ".key"))) for name in peers}
@@ -1337,6 +1363,8 @@ def check_shared_forwards(root, call, start, rule_state, target_port):
     assert greeting(listeners["unpaired"]) == b"", "Unpaired identity could reach a local target"
     check_udp_forwards(root, call, rule_state, listeners, reverse)
     check_dual_forwards(root, call, rule_state, target_port)
+    if os.name != "nt":
+        check_paused_forward_creation(root, call, rule_state, address)
     call("unpaired", "forward", "add", "push", "--remote", "--peer", "host", "--listen", "0", "--target", address)
     rule_state("unpaired", "push", lambda rule: not rule["bound"] and
                any(reason in (rule["error"] or "") for reason in ("DENIED", "peer not paired")))

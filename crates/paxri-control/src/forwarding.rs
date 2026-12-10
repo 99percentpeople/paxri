@@ -23,6 +23,8 @@ pub struct ForwardDirectory {
 pub enum PeerForward {
     List,
     Create {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        paused: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         protocol: Option<ForwardProtocol>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

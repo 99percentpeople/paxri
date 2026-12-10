@@ -374,6 +374,7 @@ impl RuleForm {
             })
         } else {
             Ok(PeerForward::Create {
+                paused: moving && !self.original_enabled,
                 protocol,
                 name,
                 listen,
@@ -474,7 +475,6 @@ impl Mobile {
                 &from_id,
                 &owner,
                 &rule_id,
-                self.rule_form.original_enabled,
                 self.rule_form.original_direction == Direction::Local,
                 action,
                 cx,
@@ -489,7 +489,6 @@ impl Mobile {
         from_id: &str,
         to_id: &str,
         rule_id: &str,
-        was_enabled: bool,
         was_local_listen: bool,
         create: PeerForward,
         cx: &mut Context<Self>,
@@ -519,7 +518,6 @@ impl Mobile {
                     &from_id,
                     &from_name,
                     &rule_id,
-                    was_enabled,
                     was_local_listen,
                     &to_id,
                     &to_name,

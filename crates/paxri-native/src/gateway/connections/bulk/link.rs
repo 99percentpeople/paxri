@@ -8,7 +8,7 @@ use super::{
     routes::{AuxCarrier, PathIdentity, carrier_converged},
     state::Phase,
 };
-use crate::gateway::telemetry::{ConnectionTelemetry, MONITOR_INTERVAL, Sampler, StreamMeter};
+use crate::gateway::telemetry::{ConnectionTelemetry, MONITOR_INTERVAL, Sampler, TrafficTracker};
 use crate::{
     CONNECT_TIMEOUT,
     gateway::connections::{
@@ -71,11 +71,8 @@ pub(in crate::gateway::connections) struct Lease {
 }
 
 impl Lease {
-    pub(in crate::gateway::connections) fn register_stream(
-        &self,
-        priority: i32,
-    ) -> Arc<StreamMeter> {
-        self.link.telemetry.traffic.register(priority)
+    pub(in crate::gateway::connections) fn traffic(&self) -> &TrafficTracker {
+        &self.link.telemetry.traffic
     }
 }
 
@@ -377,7 +374,7 @@ impl NativeSession {
                     _ = session.conn.closed() => break "primary closed",
                     _ = session.bulk.incoming.closed() => break "gateway stopped",
                     _ = tick.tick() => {
-                        let window = sampler.sample(&link.telemetry, &link.conn);
+                        let window = sampler.sample(&link.conn);
                         let mut auxiliary_pressure = (true, true);
                         if let Some((prev, cur)) = window.paths {
                             let baseline = directional.rx_baseline_for(cur.path_id);

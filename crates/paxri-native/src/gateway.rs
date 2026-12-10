@@ -245,16 +245,26 @@ impl NativeTransport {
         self.connections.peer_info.subscribe()
     }
 
-    /// Capability exchange follows connection admission, including on the first UDP packet.
-    pub async fn require_forward_protocol(&self, session: &impl PeerSession, protocol: paxri_config::ForwardProtocol) -> Result<()> {
-        if protocol.is_tcp() { return Ok(()); }
+    /// Capability exchange follows connection admission.
+    async fn forward_capabilities(&self, session: &impl PeerSession) -> Result<DeviceCapabilities> {
         let id = session.peer_id();
         let mut info = self.subscribe_device_info();
         let advertised = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             info.wait_for(|peers| peers.contains_key(&id)),
-        ).await.with_context(|| format!("Peer did not advertise {} forwarding support", protocol.label()))??;
-        let caps = advertised[&id].capabilities;
+        ).await.context("Peer did not advertise forwarding capabilities")??;
+        Ok(advertised[&id].capabilities)
+    }
+
+    pub async fn require_paused_forward_creation(&self, session: &impl PeerSession) -> Result<()> {
+        ensure!(self.forward_capabilities(session).await?.create_paused_forwards,
+            "Update the destination gateway to move a paused forwarding rule");
+        Ok(())
+    }
+
+    pub async fn require_forward_protocol(&self, session: &impl PeerSession, protocol: paxri_config::ForwardProtocol) -> Result<()> {
+        if protocol.is_tcp() { return Ok(()); }
+        let caps = self.forward_capabilities(session).await?;
         ensure!(protocol.supported_by(caps.udp_forwarding, caps.dual_forwarding), "Peer does not support {} forwarding", protocol.label());
         Ok(())
     }

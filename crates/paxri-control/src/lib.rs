@@ -67,6 +67,7 @@ pub enum Command {
         expected_peer: Option<String>,
         enabled: bool,
     },
+    CreatePausedForward { rule: Forward },
     SaveForward {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,6 +124,16 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery_ack: Option<bool>,
     },
+}
+
+impl Command {
+    pub fn create_forward(rule: Forward, paused: bool) -> Self {
+        if paused {
+            Self::CreatePausedForward { rule }
+        } else {
+            Self::SaveForward { id: String::new(), expected_peer: None, edit: false, rule }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
