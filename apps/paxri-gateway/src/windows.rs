@@ -60,7 +60,7 @@ fn execute() -> Result<()> {
         })
     };
     report(ServiceState::StartPending, 0)?;
-    let result = tokio::runtime::Runtime::new()
+    let result = paxri_native::gateway::runtime()
         .map_err(anyhow::Error::from)
         .and_then(|rt| {
             rt.block_on(super::run(

@@ -1,5 +1,6 @@
 //! Shared passive connection and network topology telemetry.
 mod topology;
+use paxri_core::session::priority;
 pub(crate) use topology::{NetworkTelemetry, NetworkWatch, OsInterface};
 pub(super) use topology::TopologyReport;
 use iroh::{
@@ -100,7 +101,7 @@ impl TrafficTracker {
             Arc::as_ptr(&meter) as usize,
             TrackedStream { meter: meter.clone(), last_tx: 0, last_rx: 0, closed: false },
         );
-        if priority <= 0 {
+        if priority <= priority::NORMAL {
             self.wake.notify_one();
         }
         meter
@@ -133,7 +134,7 @@ impl TrafficTracker {
 
     fn has_eligible_open(&self) -> bool {
         self.streams.lock().expect("traffic tracker").entries.values()
-            .any(|entry| !entry.closed && entry.meter.priority.load(Ordering::Relaxed) <= 0)
+            .any(|entry| !entry.closed && entry.meter.priority.load(Ordering::Relaxed) <= priority::NORMAL)
     }
 
     pub(super) fn start_sampling(&self) {
@@ -163,10 +164,10 @@ impl TrafficTracker {
             window.total_tx = window.total_tx.saturating_add(d_tx);
             window.total_rx = window.total_rx.saturating_add(d_rx);
 
-            if prio < 0 {
+            if prio < priority::NORMAL {
                 window.bulk_tx = window.bulk_tx.saturating_add(d_tx);
                 window.bulk_rx = window.bulk_rx.saturating_add(d_rx);
-            } else if prio == 0 {
+            } else if prio == priority::NORMAL {
                 if d_tx > 0
                     && (tx >= HIGH_BW_STREAM_MIN_TOTAL_BYTES
                         || bytes_per_sec(d_tx, elapsed) >= HIGH_BW_STREAM_MIN_BYTES_PER_SEC)
@@ -181,7 +182,7 @@ impl TrafficTracker {
                 }
             }
 
-            if !closed && prio <= 0 {
+            if !closed && prio <= priority::NORMAL {
                 window.has_eligible_open = true;
                 window.tx_backpressured |= entry.meter.write_pending.load(Ordering::Relaxed);
             }

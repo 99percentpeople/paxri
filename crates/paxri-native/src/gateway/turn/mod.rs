@@ -122,7 +122,7 @@ impl Session {
                 let mut retry_at = Instant::now() + RETRY;
                 let attempt = async {
                     let (mut tx, mut rx) = self.conn.open_bi().await?;
-                    tx.set_priority(2)?;
+                    tx.set_priority(paxri_core::session::priority::CONTROL)?;
                     tx.write_u8(TAG).await?;
                     write(&mut tx, &Credentials::default()).await?;
                     let setup = self.prepare(&mut tx, &mut rx).await?;
@@ -179,7 +179,7 @@ impl Session {
             .incoming
             .try_acquire()
             .context("TURN offer already active")?;
-        tx.set_priority(2)?;
+        tx.set_priority(paxri_core::session::priority::CONTROL)?;
         let mut remote = self.remote.subscribe();
         let caps = timeout(Duration::from_secs(3), remote.wait_for(|v| v.is_some()))
             .await??
@@ -331,7 +331,7 @@ impl Session {
     ) -> Result<()> {
         let target = TransportAddr::Custom(prepared.peer.custom());
         let mut interface = prepared.allocation.interface.clone();
-        let remaining = prepared.allocation.remaining();
+        let renew_after = prepared.allocation.renew_after();
         let control = async {
             timeout(SETUP, async {
                 tx.write_u8(1).await?;
@@ -354,7 +354,7 @@ impl Session {
                     Err(e) => return Err(e).context("reading peer TURN control stream"),
                     Ok(_) => "peer released its allocation",
                 },
-                _ = sleep(remaining.saturating_sub((remaining / 10).min(Duration::from_secs(120)))) => "credential renewal",
+                _ = sleep(renew_after) => "credential renewal",
                 _ = interface.changed() => "outbound interface changed",
             };
             self.journal.turn(
@@ -499,7 +499,7 @@ impl Network {
         let addr = peer_candidate.custom();
         let target = TransportAddr::Custom(addr.clone());
         let allocation = pending.allocation;
-        let remaining = allocation.remaining();
+        let renew_after = allocation.renew_after();
         let withdraw_ep = endpoint.clone();
         let task = tokio::spawn(async move {
             let reason = tokio::select! {
@@ -510,7 +510,7 @@ impl Network {
                     "forward ended"
                 }
                 _ = aux_conn.closed() => "auxiliary connection closed",
-                _ = sleep(remaining.saturating_sub((remaining / 10).min(Duration::from_secs(120)))) => "credential expiry",
+                _ = sleep(renew_after) => "credential expiry",
                 _ = interface.changed() => "outbound interface changed",
             };
             drop(route);

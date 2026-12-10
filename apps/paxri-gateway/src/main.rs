@@ -7,7 +7,7 @@ use tokio::{
     task::JoinSet,
 };
 use paxri_config::{Config, Direction, Forward, startup::IpcTransport};
-use paxri_core::reverse::PortListeners;
+use paxri_core::{reverse::PortListeners, tuning::gateway_queue};
 mod account;
 mod pairing;
 mod probe;
@@ -1252,9 +1252,9 @@ async fn run(
     let path = path.as_ref();
     let tools = terminal::SessionTools::new(path.cloned(), profile_dir);
     let config = Arc::new(config);
-    let (pair_tx, mut pair_requests) = tokio::sync::mpsc::channel(16);
-    let (stream_tx, stream_rx) = tokio::sync::mpsc::channel(64);
-    let (address_tx, mut peer_addresses) = tokio::sync::mpsc::channel(32);
+    let (pair_tx, mut pair_requests) = tokio::sync::mpsc::channel(gateway_queue::PAIRING_REQUESTS);
+    let (stream_tx, stream_rx) = tokio::sync::mpsc::channel(gateway_queue::INCOMING_STREAMS);
+    let (address_tx, mut peer_addresses) = tokio::sync::mpsc::channel(gateway_queue::PEER_ADDRESSES);
     let (transport, router, mapping) = paxri_native::gateway::start(
         key,
         &profile,
@@ -1464,14 +1464,14 @@ fn main() -> Result<()> {
         .subcommand_negates_reqs(true)
         .get_matches();
     if matches.subcommand().is_some() {
-        let runtime = tokio::runtime::Runtime::new()?;
+        let runtime = paxri_native::gateway::runtime()?;
         return match GatewayCommand::from_arg_matches_mut(&mut matches)? {
             GatewayCommand::Probe { command } => runtime.block_on(probe::run(command)),
         };
     }
     let mut options = Options::from_arg_matches_mut(&mut matches)?;
     if let Some(path) = options.fifo.take() {
-        return tokio::runtime::Runtime::new()?.block_on(async {
+        return paxri_native::gateway::runtime()?.block_on(async {
             let mut pipe = Some(paxri_ipc::fifo::connect(&path).await
                 .with_context(|| format!("open private gateway pipe {}", path.display()))?);
             let result = run(options, &mut pipe, std::future::pending(), || Ok(())).await;
@@ -1488,12 +1488,12 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if options.user_managed {
         // Detached processes have no console control handler. Local IPC owns shutdown.
-        return tokio::runtime::Runtime::new()?.block_on(run(
+        return paxri_native::gateway::runtime()?.block_on(run(
             options,
             &mut None,
             std::future::pending(),
             || Ok(()),
         ));
     }
-    tokio::runtime::Runtime::new()?.block_on(run(options, &mut None, signal(), || Ok(())))
+    paxri_native::gateway::runtime()?.block_on(run(options, &mut None, signal(), || Ok(())))
 }

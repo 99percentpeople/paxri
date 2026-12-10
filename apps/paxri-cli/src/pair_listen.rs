@@ -8,6 +8,8 @@ use tokio::{
     time::{Instant, sleep, sleep_until},
 };
 
+const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(750);
+
 pub(super) async fn run(
     options: PairListen,
     mut request: impl AsyncFnMut(Command) -> Result<PairingStatus>,
@@ -77,7 +79,7 @@ pub(super) async fn run(
         } else {
             tokio::select! {
                 _ = &mut stop => break,
-                _ = sleep(Duration::from_millis(750)) => continue,
+                _ = sleep(STATUS_POLL_INTERVAL) => continue,
             }
         }
 
@@ -86,7 +88,7 @@ pub(super) async fn run(
                 biased;
                 _ = &mut stop => break,
                 result = input.next_line() => result?.context("Input closed before pairing approval")?,
-                _ = sleep(Duration::from_millis(750)) => continue,
+                _ = sleep(STATUS_POLL_INTERVAL) => continue,
             };
             matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
         } else {

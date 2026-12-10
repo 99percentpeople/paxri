@@ -13,7 +13,7 @@ impl Input {
     }
 
     pub(super) async fn next(&mut self) -> io::Result<Option<Vec<u8>>> {
-        let mut buf = [0; 8192];
+        let mut buf = [0; paxri_control::terminal::TERMINAL_READ_BYTES];
         let n = self.0.read(&mut buf).await?;
         Ok((n != 0).then(|| buf[..n].to_vec()))
     }
@@ -22,8 +22,8 @@ impl Input {
 pub(super) fn size() -> Result<Size> {
     let size = termios::tcgetwinsize(io::stdout())?;
     Size {
-        rows: size.ws_row.clamp(1, 1024),
-        cols: size.ws_col.clamp(1, 1024),
+        rows: size.ws_row.clamp(1, Size::MAX_DIMENSION),
+        cols: size.ws_col.clamp(1, Size::MAX_DIMENSION),
     }
     .validate()
 }

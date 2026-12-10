@@ -14,6 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Peer details sample every tick. The status and directory views refresh less often.
+pub const PEER_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+pub const STATUS_REFRESH_TICKS: u32 = 3;
+pub const DIRECTORY_REFRESH_TICKS: u32 = 3 * STATUS_REFRESH_TICKS;
+
 const WINDOW: Duration = Duration::from_secs(60);
 // Coalesce incidental status events while allowing normal IPC jitter between one-second ticks.
 const MIN_INTERVAL: Duration = Duration::from_millis(500);

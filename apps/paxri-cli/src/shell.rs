@@ -78,7 +78,7 @@ pub async fn run(ipc: &paxri_control::Endpoint, peer: String, invocation: Option
     let send = async {
         if !attached {
             let mut input = crate::stdio::input()?;
-            let mut bytes = [0; 8192];
+            let mut bytes = [0; paxri_control::terminal::TERMINAL_READ_BYTES];
             let mut open = true;
             loop {
                 let data = tokio::select! {

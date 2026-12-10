@@ -3,6 +3,7 @@
 //! Each auxiliary link generates an ephemeral `SecretKey` and dials a relay URL bound to a
 //! specific physical interface via `ClientBuilder::dial_interface`. Ephemeral identities never
 //! displace the gateway's primary `EndpointId` registration on the relay server.
+use paxri_core::tuning::relay::{INBOUND_DATAGRAMS, OUTBOUND_DATAGRAMS};
 use anyhow::{Context as _, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use iroh::{
@@ -34,9 +35,6 @@ use tokio::{
 };
 
 pub(in crate::gateway) const ID: u64 = 0x7061_7872_6952;
-const OUTBOUND_QUEUE: usize = 128;
-const INBOUND_QUEUE: usize = 128;
-const MAX_OUTBOUND_SOJOURN: Duration = Duration::from_millis(100);
 const VALIDATE_TIMEOUT: Duration = Duration::from_secs(4);
 const PROBE: &[u8; 6] = b"PRLY1\0";
 
@@ -143,7 +141,7 @@ impl AuxRelay {
     }
 
     pub(in crate::gateway) fn new() -> Self {
-        let (inbound, receiver) = mpsc::channel(INBOUND_QUEUE);
+        let (inbound, receiver) = mpsc::channel(INBOUND_DATAGRAMS);
         Self {
             routes: Default::default(),
             inbound,
@@ -199,7 +197,7 @@ impl AuxRelay {
         local_if: Option<u64>,
     ) -> Result<Route> {
         let addr = candidate.custom();
-        let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE);
+        let (tx, rx) = mpsc::channel(OUTBOUND_DATAGRAMS);
         let mut routes = self.routes.lock().expect("aux relay routes");
         let Entry::Vacant(entry) = routes.entry(addr.clone()) else {
             anyhow::bail!("duplicate auxiliary relay candidate");
@@ -463,9 +461,7 @@ async fn forward(
                 },
                 item = route.rx.recv() => match item {
                     Some((queued_at, data)) => {
-                        if !route.rx.is_empty()
-                            && Instant::now().saturating_duration_since(queued_at) > MAX_OUTBOUND_SOJOURN
-                        {
+                        if super::stale_relay_datagram(queued_at, Instant::now(), !route.rx.is_empty()) {
                             continue;
                         }
                         ClientToRelayMsg::Datagrams {

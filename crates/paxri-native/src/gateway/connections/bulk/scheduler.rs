@@ -178,7 +178,7 @@ impl NativeSession {
             }
             result = timeout(DELEGATE_TIMEOUT, async {
                 let (mut tx, mut rx) = self.conn.open_bi().await?;
-                let _ = tx.set_priority(super::super::CONTROL_PRIORITY);
+                let _ = tx.set_priority(paxri_core::session::priority::CONTROL);
                 tx.write_u8(DELEGATE).await?;
                 write_frame(&mut tx, &req).await?;
                 tx.finish()?;
@@ -239,7 +239,7 @@ impl NativeSession {
         mut tx: SendStream,
         mut rx: RecvStream,
     ) {
-        let _ = tx.set_priority(super::super::CONTROL_PRIORITY);
+        let _ = tx.set_priority(paxri_core::session::priority::CONTROL);
         let reply = async {
             let req: DelegateRequest =
                 timeout(DELEGATE_TIMEOUT, read_frame(&mut rx)).await??;

@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{oneshot, watch},
     task::JoinHandle,
     time::{sleep, timeout},
@@ -78,7 +78,7 @@ impl Routes {
             (Target::Port(protocol, target), StreamKind::ForwardedTcp) if protocol.sockets().contains(&SocketProtocol::Tcp) => {
                 let address = target.borrow().clone();
                 let mut tcp = paxri_core::connect_tcp(&address).await?;
-                copy_bidirectional(&mut tcp, &mut stream).await?;
+                paxri_core::copy_forwarded_tcp(&mut tcp, &mut stream).await?;
                 Ok(())
             }
             (Target::Port(protocol, mut target), StreamKind::ForwardedUdp) if protocol.sockets().contains(&SocketProtocol::Udp) => {

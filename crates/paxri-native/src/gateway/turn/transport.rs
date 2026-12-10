@@ -1,4 +1,6 @@
 //! Private per-session routes for iroh. Only the authenticated control stream publishes addresses.
+use paxri_core::tuning::relay::{INBOUND_DATAGRAMS, MAX_OUTBOUND_SOJOURN, OUTBOUND_DATAGRAMS};
+use crate::gateway::stale_relay_datagram;
 use super::allocation::{Allocation, Servers};
 use anyhow::{Context as _, Result};
 use iroh::endpoint::transports::{
@@ -23,9 +25,6 @@ use tokio::{
 };
 
 pub(in crate::gateway) const ID: u64 = 0x7061_7872_6954;
-const OUTBOUND_QUEUE: usize = 128;
-const INBOUND_QUEUE: usize = 128;
-const MAX_OUTBOUND_SOJOURN: Duration = Duration::from_millis(100);
 const PROBE: &[u8; 6] = b"PTURN1";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -91,9 +90,10 @@ struct DropCounters {
 }
 
 impl DropCounters {
-    fn note_outbound_full(&self, carrier: &paxri_config::Url) {
-        let n = self.outbound_full.fetch_add(1, Ordering::Relaxed) + 1;
-        if n == 1 || n % 100 == 0 {
+    fn note_outbound_full(&self, carrier: &paxri_config::Url, count: usize) {
+        let previous = self.outbound_full.fetch_add(count as u64, Ordering::Relaxed);
+        let n = previous + count as u64;
+        if previous == 0 || previous / 100 != n / 100 {
             log::debug!(
                 target: "paxri_native::gateway::turn",
                 "TURN outbound queue full on {carrier}: {n} packets dropped"
@@ -133,6 +133,19 @@ struct Destination {
     packets: mpsc::Sender<(Instant, Vec<u8>)>,
 }
 
+impl Destination {
+    fn enqueue(&self, contents: &[u8], segment_size: Option<usize>) {
+        let now = Instant::now();
+        let mut segments = contents.chunks(segment_size.unwrap_or(contents.len()).max(1));
+        while let Some(segment) = segments.next() {
+            if self.packets.try_send((now, segment.to_vec())).is_err() {
+                self.drops.note_outbound_full(&self.carrier, 1 + segments.len());
+                break;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::gateway) struct Network {
     pub(super) servers: Servers,
@@ -144,7 +157,7 @@ pub(in crate::gateway) struct Network {
 
 impl Network {
     pub(super) fn new(servers: Servers) -> Self {
-        let (inbound, receiver) = mpsc::channel(INBOUND_QUEUE);
+        let (inbound, receiver) = mpsc::channel(INBOUND_DATAGRAMS);
         Self {
             servers,
             routes: Default::default(),
@@ -229,7 +242,7 @@ impl Network {
         local_if: Option<u64>,
     ) -> Result<Route> {
         let addr = candidate.custom();
-        let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE);
+        let (tx, rx) = mpsc::channel(OUTBOUND_DATAGRAMS);
         let drops = Arc::new(DropCounters::default());
         let mut routes = self.routes.lock().expect("TURN routes");
         let Entry::Vacant(entry) = routes.entry(addr.clone()) else {
@@ -319,7 +332,7 @@ impl Route {
         let sender = async {
             while let Some((queued_at, data)) = self.rx.recv().await {
                 // Drop stale backlog ahead of fresher packets so QUIC sees congestion promptly.
-                if should_drop_stale(queued_at, Instant::now(), !self.rx.is_empty()) {
+                if stale_relay_datagram(queued_at, Instant::now(), !self.rx.is_empty()) {
                     self.drops.note_outbound_stale(&self.carrier);
                     continue;
                 }
@@ -395,16 +408,7 @@ impl CustomSender for Network {
         let routes = self.routes.lock().expect("TURN routes");
         // Expired paths can still receive QUIC loss probes until they are retired.
         if let Some(destination) = routes.get(dst) {
-            let now = Instant::now();
-            for segment in tx
-                .contents
-                .chunks(tx.segment_size.unwrap_or(tx.contents.len()).max(1))
-            {
-                if destination.packets.try_send((now, segment.to_vec())).is_err() {
-                    destination.drops.note_outbound_full(&destination.carrier);
-                    break;
-                }
-            }
+            destination.enqueue(tx.contents, tx.segment_size);
         }
         Poll::Ready(Ok(()))
     }
@@ -419,6 +423,11 @@ impl CustomSender for Network {
 }
 
 impl CustomEndpoint for Network {
+    fn max_transmit_segments(&self) -> std::num::NonZeroUsize {
+        // iroh takes the minimum across transports, even while direct UDP is selected.
+        paxri_core::tuning::TURN_MAX_TRANSMIT_SEGMENTS
+    }
+
     fn watch_local_addrs(&self) -> n0_watcher::Direct<Vec<CustomAddr>> {
         self.published.watch()
     }
@@ -457,10 +466,6 @@ impl CustomEndpoint for Network {
         }
         Poll::Ready(Ok(count))
     }
-}
-
-fn should_drop_stale(queued_at: Instant, now: Instant, has_newer: bool) -> bool {
-    has_newer && now.saturating_duration_since(queued_at) > MAX_OUTBOUND_SOJOURN
 }
 
 pub(in crate::gateway) fn local_ip_recoverable(
@@ -527,13 +532,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn turn_batches_keep_datagram_boundaries_and_count_unqueued_segments() {
+        let (packets, mut received) = mpsc::channel(3);
+        let destination = Destination {
+            peer: iroh::SecretKey::generate().public(),
+            carrier: "turn:relay.example:3478".parse().unwrap(),
+            local_ip: None,
+            local_if: None,
+            drops: Default::default(),
+            packets,
+        };
+        destination.enqueue(b"abcde", Some(2));
+        assert_eq!(received.try_recv().unwrap().1, b"ab");
+        assert_eq!(received.try_recv().unwrap().1, b"cd");
+        assert_eq!(received.try_recv().unwrap().1, b"e");
+        destination.enqueue(b"first", None);
+        destination.enqueue(b"abcdefg", Some(2));
+        assert_eq!(received.try_recv().unwrap().1, b"first");
+        assert_eq!(received.try_recv().unwrap().1, b"ab");
+        assert_eq!(received.try_recv().unwrap().1, b"cd");
+        assert!(received.try_recv().is_err());
+        assert_eq!(destination.drops.outbound_full.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn stale_outbound_packets_drop_only_when_newer_backlog_exists() {
         let now = Instant::now();
         let stale = now - MAX_OUTBOUND_SOJOURN - Duration::from_millis(1);
         let fresh = now - MAX_OUTBOUND_SOJOURN / 2;
-        assert!(should_drop_stale(stale, now, true));
-        assert!(!should_drop_stale(stale, now, false));
-        assert!(!should_drop_stale(fresh, now, true));
+        assert!(stale_relay_datagram(stale, now, true));
+        assert!(!stale_relay_datagram(stale, now, false));
+        assert!(!stale_relay_datagram(fresh, now, true));
     }
 
     #[test]

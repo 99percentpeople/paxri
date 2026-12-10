@@ -120,7 +120,7 @@ impl Session {
         });
         let errors = output.clone();
         thread::spawn(move || {
-            let mut buf = [0; 8192];
+            let mut buf = [0; crate::TERMINAL_READ_BYTES];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,

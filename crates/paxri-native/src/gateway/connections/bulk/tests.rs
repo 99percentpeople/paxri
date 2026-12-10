@@ -86,7 +86,7 @@ impl NativeSession {
         observed_bps: u64,
     ) -> Result<DelegateReply> {
         let (mut tx, mut rx) = self.conn.open_bi().await?;
-        let _ = tx.set_priority(super::super::CONTROL_PRIORITY);
+        let _ = tx.set_priority(paxri_core::session::priority::CONTROL);
         tx.write_u8(DELEGATE).await?;
         write_frame(
             &mut tx,

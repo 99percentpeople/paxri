@@ -6,6 +6,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL: &[u8] = b"paxri/session/1";
 
+/// Local QUIC transmit priorities, ordered from bulk data to control traffic.
+pub mod priority {
+    pub const BULK: i32 = -1;
+    pub const NORMAL: i32 = 0;
+    pub const INTERACTIVE: i32 = 1;
+    pub const CONTROL: i32 = 2;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]

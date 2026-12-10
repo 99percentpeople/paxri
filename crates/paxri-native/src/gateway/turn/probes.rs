@@ -1,4 +1,5 @@
 //! Local TURN carrier RTTs. A Binding request uses the selected socket without creating an allocation.
+use paxri_core::tuning::relay::{PROBE_INTERVAL, RTT_VALIDITY_MS};
 use super::{Network, allocation::Servers, credentials::Credentials};
 use anyhow::Result;
 use iroh_relay::client::InterfaceWatch;
@@ -12,7 +13,6 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
-const RECHECK: Duration = Duration::from_secs(300);
 const CONFIRM: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,7 +24,7 @@ fn next_probe(previous: Option<u64>, current: Option<u64>) -> Duration {
         (_, None) => RETRY,
         (None, Some(_)) => CONFIRM,
         (Some(old), Some(new)) if new.saturating_sub(old) >= old.max(50) => CONFIRM,
-        _ => RECHECK,
+        _ => PROBE_INTERVAL,
     }
 }
 
@@ -148,7 +148,7 @@ pub(super) fn rank(endpoints: &mut [TurnEndpoint], probes: &TurnProbes, now: i64
     let fresh = |ep: &TurnEndpoint| {
         let sample = probes.get(&ep.url())?;
         let age = now.checked_sub(sample.checked_at_ms?)?;
-        (0..=2 * RECHECK.as_millis() as i64)
+        (0..=RTT_VALIDITY_MS)
             .contains(&age)
             .then_some(sample.rtt_ms)
             .flatten()
@@ -170,10 +170,10 @@ mod tests {
     #[test]
     fn a_cold_or_regressed_carrier_confirms_once_and_a_failed_carrier_retries() {
         assert_eq!(next_probe(None, Some(857)), CONFIRM);
-        assert_eq!(next_probe(Some(857), Some(41)), RECHECK);
+        assert_eq!(next_probe(Some(857), Some(41)), PROBE_INTERVAL);
         assert_eq!(next_probe(Some(41), Some(857)), CONFIRM);
-        assert_eq!(next_probe(Some(857), Some(850)), RECHECK);
-        assert_eq!(next_probe(Some(4), Some(9)), RECHECK);
+        assert_eq!(next_probe(Some(857), Some(850)), PROBE_INTERVAL);
+        assert_eq!(next_probe(Some(4), Some(9)), PROBE_INTERVAL);
         assert_eq!(next_probe(Some(41), None), RETRY);
         assert_eq!(next_probe(None, None), RETRY);
     }

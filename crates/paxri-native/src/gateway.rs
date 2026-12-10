@@ -32,6 +32,18 @@ pub mod pairing;
 pub mod unpair;
 pub use connections::{NativeSession, NativeStream};
 pub use paxri_core::connection::ConnectionPhase;
+
+pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(paxri_core::tuning::GATEWAY_WORKER_THREADS)
+        .enable_all()
+        .build()
+}
+
+fn stale_relay_datagram(queued_at: std::time::Instant, now: std::time::Instant, has_newer: bool) -> bool {
+    has_newer && now.saturating_duration_since(queued_at) > paxri_core::tuning::relay::MAX_OUTBOUND_SOJOURN
+}
+
 pub struct NativeTransport {
     endpoint: Endpoint,
     pub directory: crate::directory::Directory,

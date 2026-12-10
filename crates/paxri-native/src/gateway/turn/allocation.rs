@@ -157,12 +157,15 @@ pub(super) struct Allocation {
 }
 
 impl Allocation {
-    pub fn remaining(&self) -> Duration {
-        Duration::from_millis(
+    pub(super) fn renew_after(&self) -> Duration {
+        const MAX_RENEWAL_LEAD: Duration = Duration::from_secs(120);
+        const RENEWAL_LEAD_DIVISOR: u32 = 10;
+        let remaining = Duration::from_millis(
             self.expires_at
                 .saturating_sub(paxri_core::connection::unix_time_ms())
                 .max(0) as u64,
-        )
+        );
+        remaining.saturating_sub((remaining / RENEWAL_LEAD_DIVISOR).min(MAX_RENEWAL_LEAD))
     }
 }
 

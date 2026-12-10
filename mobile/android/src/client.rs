@@ -11,6 +11,7 @@ use paxri_config::{Config, PendingUnpair};
 use paxri_core::{
     PeerSession, StreamKind,
     connection::{PeerConnection, unix_time_ms},
+    tuning::gateway_queue,
 };
 use paxri_native::{
     gateway::{
@@ -37,7 +38,7 @@ pub(super) struct HistoryLayout {
 
 const ATTACH_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CREATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
-const SLOW_ATTACH_PROBE_DELAY: Duration = Duration::from_secs(3);
+pub(super) const SLOW_ATTACH_PROBE_DELAY: Duration = Duration::from_secs(3);
 
 /// Raised when the underlying peer connection is closed or superseded by a newer one.
 #[derive(Debug)]
@@ -244,9 +245,9 @@ impl Client {
         let devices = SavedDevices::read(&config)?;
         let native = config.native.clone();
         let limits = config.gateway.limits;
-        let (incoming, mut requests) = mpsc::channel(16);
-        let (streams, mut unsolicited) = mpsc::channel(16);
-        let (addresses, mut changes) = mpsc::channel(16);
+        let (incoming, mut requests) = mpsc::channel(gateway_queue::PAIRING_REQUESTS);
+        let (streams, mut unsolicited) = mpsc::channel(gateway_queue::INCOMING_STREAMS);
+        let (addresses, mut changes) = mpsc::channel(gateway_queue::PEER_ADDRESSES);
         let (transport, router, mapping) = gateway::start(
             key,
             &file,
@@ -565,7 +566,7 @@ impl Client {
                 };
                 // Sample the visible connection's graphs each second. The list only needs to age its labels.
                 if page.peer.as_deref().is_some_and(|id| snapshot.online(id)) {
-                    interval = Duration::from_secs(1);
+                    interval = paxri_pages::connections::PEER_SAMPLE_INTERVAL;
                 }
                 if let Some(list_interval) = page.list_interval { interval = list_interval; }
                 updates.send(Update::Presence(snapshot)).await;

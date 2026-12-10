@@ -113,7 +113,7 @@ impl NativeSession {
                 )
             })?
             .map_err(|e| StageError::new("open_control", FailureKind::TransientTimeout, e))?;
-        let _ = tx.set_priority(super::super::CONTROL_PRIORITY);
+        let _ = tx.set_priority(paxri_core::session::priority::CONTROL);
 
         let hello = ClientHello {
             token: self.token,
@@ -253,7 +253,7 @@ impl Connections {
         let (mut tx, mut rx) = timeout(CONNECT_STAGE_TIMEOUT, conn.accept_bi())
             .await
             .context("accepting auxiliary control stream timed out")??;
-        let _ = tx.set_priority(super::super::CONTROL_PRIORITY);
+        let _ = tx.set_priority(paxri_core::session::priority::CONTROL);
         let hello: ClientHello = timeout(HELLO_STAGE_TIMEOUT, read_frame(&mut rx))
             .await
             .context("reading auxiliary hello timed out")??;

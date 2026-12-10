@@ -48,7 +48,7 @@ impl Listener {
                 Ok(socket) => socket,
                 Err(error) => {
                     eprintln!("accept terminal forwarding socket: {error}");
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    tokio::time::sleep(paxri_core::tuning::LISTENER_RETRY_DELAY).await;
                     continue;
                 }
             };

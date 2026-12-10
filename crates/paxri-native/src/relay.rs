@@ -17,7 +17,6 @@ use tokio::{
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-const RECHECK: Duration = Duration::from_secs(300);
 const RETRY: Duration = Duration::from_secs(10);
 
 async fn measure(url: RelayUrl, dns: DnsResolver, key: SecretKey, interface: InterfaceWatch) -> Result<Duration> {
@@ -209,7 +208,7 @@ impl RelayPool {
                 } else {
                     Instant::now()
                         + if connected(&home) {
-                            RECHECK
+                            paxri_core::tuning::relay::PROBE_INTERVAL
                         } else {
                             RETRY
                         }

@@ -13,6 +13,9 @@ use tokio::{
 };
 
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_CONCURRENT_QUERIES: usize = 8;
+const MAX_QUERIES_PER_PEER: usize = 2;
+const RETRY_BACKOFF_MS: std::ops::RangeInclusive<u64> = 200..=400;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct QueryLimits {
@@ -23,7 +26,7 @@ pub struct QueryLimits {
 impl Default for QueryLimits {
     fn default() -> Self {
         Self {
-            global: Semaphore::new(8),
+            global: Semaphore::new(MAX_CONCURRENT_QUERIES),
             peers: Mutex::new(BTreeMap::new()),
         }
     }
@@ -36,7 +39,7 @@ impl QueryLimits {
             return slots;
         }
         peers.retain(|_, slots| slots.strong_count() > 0);
-        let slots = Arc::new(Semaphore::new(2));
+        let slots = Arc::new(Semaphore::new(MAX_QUERIES_PER_PEER));
         peers.insert(peer_id.to_owned(), Arc::downgrade(&slots));
         slots
     }
@@ -103,7 +106,7 @@ pub async fn read_only<T: QueryTransport, R, F: Future<Output = Result<R>>>(
             match result {
                 Err(error) if !retried && interrupted_io(&error) => {
                     retried = true;
-                    sleep(Duration::from_millis(fastrand::u64(200..=400))).await;
+                    sleep(Duration::from_millis(fastrand::u64(RETRY_BACKOFF_MS))).await;
                 }
                 result => return result,
             }

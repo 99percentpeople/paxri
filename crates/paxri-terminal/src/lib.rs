@@ -10,6 +10,8 @@ pub mod pty;
 
 pub use open::open;
 
+/// Bytes read at a time from a local terminal or redirected input.
+pub const TERMINAL_READ_BYTES: usize = 8 * 1024;
 pub const MAX_DATA: usize = 32 * 1024;
 pub const READY: u8 = 0;
 pub const DENIED: u8 = 1;
@@ -25,10 +27,12 @@ pub struct Size {
 }
 
 impl Size {
+    pub const MAX_DIMENSION: u16 = 1024;
+
     pub fn validate(self) -> Result<Self> {
         ensure!(
-            (1..=1024).contains(&self.rows) && (1..=1024).contains(&self.cols),
-            "terminal dimensions must be between 1 and 1024"
+            (1..=Self::MAX_DIMENSION).contains(&self.rows) && (1..=Self::MAX_DIMENSION).contains(&self.cols),
+            "terminal dimensions must be between 1 and {}", Self::MAX_DIMENSION
         );
         Ok(self)
     }

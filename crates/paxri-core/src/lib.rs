@@ -16,6 +16,7 @@ use tokio::{
 pub mod connection;
 pub mod request;
 pub mod reverse;
+pub mod tuning;
 pub mod udp;
 
 pub mod session;
@@ -142,8 +143,22 @@ pub async fn forward(
     mut local: TcpStream,
 ) -> Result<()> {
     let mut stream = open_tcp(transport, peer, target).await?;
-    tokio::io::copy_bidirectional(&mut local, &mut stream).await?;
+    copy_forwarded_tcp(&mut local, &mut stream).await?;
     Ok(())
+}
+
+pub async fn copy_forwarded_tcp(
+    first: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    second: &mut (impl AsyncRead + AsyncWrite + Unpin),
+) -> std::io::Result<(u64, u64)> {
+    use tuning::TCP_FORWARD_BUFFER_BYTES;
+    tokio::io::copy_bidirectional_with_sizes(
+        first,
+        second,
+        TCP_FORWARD_BUFFER_BYTES,
+        TCP_FORWARD_BUFFER_BYTES,
+    )
+    .await
 }
 
 /// Connect to a validated TCP target. When an IPv4 loopback target refuses a connection,
@@ -175,8 +190,8 @@ async fn accept_tcp(
     mut target: impl AsyncRead + AsyncWrite + Unpin,
 ) -> Result<()> {
     write_frame(stream, &Answer::Ok).await?;
-    stream.set_priority(0);
-    tokio::io::copy_bidirectional(stream, &mut target).await?;
+    stream.set_priority(session::priority::NORMAL);
+    copy_forwarded_tcp(stream, &mut target).await?;
     Ok(())
 }
 
@@ -254,7 +269,7 @@ async fn serve_services(
         Ok(address) if matches!(request, Request::OpenUdp { .. }) => match udp::connect(&address).await {
             Ok(socket) => {
                 write_frame(&mut stream, &Answer::Ok).await?;
-                stream.set_priority(0);
+                stream.set_priority(session::priority::NORMAL);
                 return Ok(udp::serve_target(stream, socket).await?);
             }
             Err(e) if e.kind() == ErrorKind::TimedOut => "TARGET_TIMEOUT",

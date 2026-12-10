@@ -122,8 +122,8 @@ pub(super) fn size() -> Result<Size> {
     }
     let rect = info.srWindow;
     Ok(Size {
-        rows: (i32::from(rect.Bottom) - i32::from(rect.Top) + 1).clamp(1, 1024) as u16,
-        cols: (i32::from(rect.Right) - i32::from(rect.Left) + 1).clamp(1, 1024) as u16,
+        rows: (i32::from(rect.Bottom) - i32::from(rect.Top) + 1).clamp(1, i32::from(Size::MAX_DIMENSION)) as u16,
+        cols: (i32::from(rect.Right) - i32::from(rect.Left) + 1).clamp(1, i32::from(Size::MAX_DIMENSION)) as u16,
     })
 }
 

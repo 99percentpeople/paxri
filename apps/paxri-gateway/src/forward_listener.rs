@@ -1,7 +1,7 @@
 use paxri_config::{Forward, ForwardProtocol, SocketProtocol};
-use paxri_core::{Transport, reverse::PortListeners};
+use paxri_core::{Transport, reverse::PortListeners, tuning::LISTENER_RETRY_DELAY};
 use paxri_native::gateway::NativeTransport;
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 use tokio::{
     sync::{Semaphore, watch},
     task::JoinHandle,
@@ -70,7 +70,7 @@ impl LocalListener {
                             Ok((tcp, _)) => tcp,
                             Err(e) => {
                                 eprintln!("accept on {address}: {e}");
-                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                tokio::time::sleep(LISTENER_RETRY_DELAY).await;
                                 continue;
                             }
                         };
@@ -93,7 +93,7 @@ impl LocalListener {
                                     SocketProtocol::Tcp,
                                 )
                                 .await?;
-                                tokio::io::copy_bidirectional(&mut tcp, &mut stream).await?;
+                                paxri_core::copy_forwarded_tcp(&mut tcp, &mut stream).await?;
                                 anyhow::Ok(())
                             }
                             .await;
@@ -128,7 +128,7 @@ impl LocalListener {
                         result = paxri_core::udp::listen(&socket, slots.clone(), open) => {
                             if let Err(e) = result {
                                 eprintln!("UDP listener {address}: {e}");
-                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                tokio::time::sleep(LISTENER_RETRY_DELAY).await;
                             }
                         }
                     }

@@ -3,7 +3,7 @@
 mod bulk;
 use crate::journal::{ConnectionLog, Journal};
 use super::telemetry::{ConnectionTelemetry, SNAPSHOT_MAX_AGE, StreamMeter};
-use paxri_core::network_log::{EventKind, Level};
+use paxri_core::{network_log::{EventKind, Level}, session::priority};
 
 pub(super) use bulk::PROTOCOL as BULK_PROTOCOL;
 
@@ -176,12 +176,10 @@ impl paxri_core::session::StreamPriority for NativeStream {
     }
 }
 
-const CONTROL_PRIORITY: i32 = 2;
-
 /// Higher-priority streams stay on the low-latency primary path; normal and bulk data
 /// streams (`<= 0`) are eligible for transparent auxiliary routing.
 pub(super) fn is_low_latency_priority(priority: i32) -> bool {
-    priority > 0
+    priority > priority::NORMAL
 }
 
 pub(super) fn stream_priority(kind: StreamKind) -> i32 {
@@ -190,12 +188,12 @@ pub(super) fn stream_priority(kind: StreamKind) -> i32 {
         | StreamKind::Terminal
         | StreamKind::Command
         | StreamKind::ForwardRules
-        | StreamKind::Listen => 1,
+        | StreamKind::Listen => priority::INTERACTIVE,
         StreamKind::Services
         | StreamKind::ForwardedTcp
         | StreamKind::ForwardedUdp
-        | StreamKind::Pipe => 0,
-        StreamKind::Files => -1,
+        | StreamKind::Pipe => priority::NORMAL,
+        StreamKind::Files => priority::BULK,
     }
 }
 
@@ -213,7 +211,7 @@ fn incoming_stream_priority(kind: StreamKind) -> i32 {
     match kind {
         // Start incoming Services streams at probe priority so DeviceInfo replies
         // jump ahead of bulk forwarding; serve_services demotes TCP/UDP forwards to 0.
-        StreamKind::Services => CONTROL_PRIORITY,
+        StreamKind::Services => priority::CONTROL,
         other => stream_priority(other),
     }
 }
@@ -425,7 +423,7 @@ impl PeerSession for NativeSession {
     }
     async fn open(&self, request: impl Into<StreamRequest> + Send) -> Result<NativeStream> {
         let (kind, priority, direction) = match request.into() {
-            StreamRequest::ServiceProbe => (StreamKind::Services, CONTROL_PRIORITY, None),
+            StreamRequest::ServiceProbe => (StreamKind::Services, priority::CONTROL, None),
             StreamRequest::File { direction } => (
                 StreamKind::Files,
                 stream_priority(StreamKind::Files),
@@ -943,7 +941,7 @@ impl Connections {
     }
 
     fn exchange_info(&self, slot: &Arc<Slot>, conn: &Connection, tx: SendStream, rx: RecvStream) {
-        let _ = tx.set_priority(CONTROL_PRIORITY);
+        let _ = tx.set_priority(priority::CONTROL);
         let slot = slot.clone();
         let conn = conn.clone();
         let local = self.local_info.subscribe();
@@ -1735,7 +1733,7 @@ mod tests {
             let forward = session.open(StreamKind::Services).await?;
             let file = session.open(StreamKind::Files).await?;
 
-            assert_eq!(probe.io.writer().priority()?, CONTROL_PRIORITY);
+            assert_eq!(probe.io.writer().priority()?, priority::CONTROL);
             assert_eq!(terminal.io.writer().priority()?, 1);
             assert_eq!(forward.io.writer().priority()?, 0);
             assert_eq!(file.io.writer().priority()?, -1);
@@ -1748,7 +1746,7 @@ mod tests {
                 let incoming = at_b.recv().await.context("missing incoming stream")?;
                 match incoming.kind {
                     StreamKind::Services => {
-                        assert_eq!(incoming.stream.io.writer().priority()?, CONTROL_PRIORITY);
+                        assert_eq!(incoming.stream.io.writer().priority()?, priority::CONTROL);
                         incoming.stream.set_priority(0);
                         assert_eq!(incoming.stream.io.writer().priority()?, 0);
                         saw_services = true;
@@ -1811,14 +1809,14 @@ mod tests {
         let (control_a, control_b) = tokio::try_join!(
             async {
                 let (mut tx, mut rx) = outgoing.open_bi().await?;
-                let _ = tx.set_priority(CONTROL_PRIORITY);
+                let _ = tx.set_priority(priority::CONTROL);
                 tx.write_u8(0).await?;
                 anyhow::ensure!(rx.read_u8().await? == 1, "test control acknowledgement");
                 Ok::<_, anyhow::Error>((tx, rx))
             },
             async {
                 let (mut tx, mut rx) = incoming.accept_bi().await?;
-                let _ = tx.set_priority(CONTROL_PRIORITY);
+                let _ = tx.set_priority(priority::CONTROL);
                 anyhow::ensure!(rx.read_u8().await? == 0, "test control request");
                 tx.write_u8(1).await?;
                 Ok::<_, anyhow::Error>((tx, rx))

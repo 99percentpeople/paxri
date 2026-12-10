@@ -5,7 +5,6 @@ use gpui::{prelude::*, *};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
-    time::Duration,
 };
 use paxri_client::gateway::{self, Action as GatewayAction};
 use paxri_config::{
@@ -14,6 +13,7 @@ use paxri_config::{
 };
 use paxri_control::{Command, Endpoint, GuiChange, Status};
 type DesktopGateway = std::sync::Arc<tokio::sync::Mutex<gateway::DesktopGateway>>;
+use paxri_pages::connections::{DIRECTORY_REFRESH_TICKS, PEER_SAMPLE_INTERVAL, STATUS_REFRESH_TICKS};
 use paxri_pages::directory::{DeviceFilters, SessionFilters};
 mod chrome;
 mod components;
@@ -690,12 +690,12 @@ impl Dashboard {
             cx,
         );
         cx.spawn(async move |this, cx| {
-            // Every third tick already supplies connection metrics for all peers.
-            for tick in (0..9).cycle() {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+            // A full status refresh already supplies connection metrics for all peers.
+            for tick in (0..DIRECTORY_REFRESH_TICKS).cycle() {
+                cx.background_executor().timer(PEER_SAMPLE_INTERVAL).await;
                 if this
                     .update(cx, |view, cx| {
-                        if tick % 3 == 0 {
+                        if tick % STATUS_REFRESH_TICKS == 0 {
                             if Workspace::shows_devices(&cx.entity(), cx) {
                                 view.refresh_hosted_sessions(tick == 0, cx);
                                 if tick == 0 || view.devices_pane == Some(pages::DevicesPane::Forwards) {

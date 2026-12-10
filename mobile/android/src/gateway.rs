@@ -205,11 +205,7 @@ pub(crate) static GATEWAY: LazyLock<MobileGateway> = LazyLock::new(MobileGateway
 
 impl MobileGateway {
     fn new() -> Self {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("Mobile gateway runtime");
+        let rt = paxri_native::gateway::runtime().expect("Mobile gateway runtime");
         Self {
             rt,
             lifecycle: tokio::sync::Mutex::new(()),

@@ -5,8 +5,9 @@ use anyhow::{Context, Result, bail, ensure};
 use paxri_config::{Config, ForwardProtocol, SocketProtocol};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::{sync::Arc, time::Duration};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
+use std::sync::Arc;
+use crate::tuning::LISTENER_RETRY_DELAY;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::{
     net::{TcpListener, UdpSocket},
     sync::{Semaphore, watch},
@@ -195,7 +196,7 @@ impl Listeners {
                     accepted = accept => {
                         let (mut tcp, _) = match accepted {
                             Ok(pair) => pair,
-                            Err(e) => { eprintln!("accept on {listen}: {e}"); sleep(Duration::from_millis(250)).await; continue; }
+                            Err(e) => { eprintln!("accept on {listen}: {e}"); sleep(LISTENER_RETRY_DELAY).await; continue; }
                         };
                         let Ok(permit) = self.streams.clone().try_acquire_owned() else { continue };
                         let session = session.clone();
@@ -204,7 +205,7 @@ impl Listeners {
                             let mut stream = session.open(StreamKind::ForwardedTcp).await?;
                             stream.write_all(&id).await?;
                             stream.flush().await?;
-                            copy_bidirectional(&mut tcp, &mut stream).await?;
+                            crate::copy_forwarded_tcp(&mut tcp, &mut stream).await?;
                             Ok::<(), anyhow::Error>(())
                         });
                     }

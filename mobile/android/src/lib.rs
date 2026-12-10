@@ -26,6 +26,7 @@ use paxri_config::shortcuts::{TerminalAction, TerminalControls};
 use paxri_terminal::managed::{Key as SessionKey, Request as TerminalRequest};
 use paxri_terminal::{Frame, Size as PtySize};
 use paxri_pages::{
+    connections::{DIRECTORY_REFRESH_TICKS, PEER_SAMPLE_INTERVAL, STATUS_REFRESH_TICKS},
     directory::{DeviceFilters, SessionFilters, SessionListRequest},
     forwarding::ForwardFilters,
     sessions::title::TabTitle,
@@ -639,7 +640,7 @@ impl Mobile {
                 *id,
                 self.page != page
                     && session.job.is_some()
-                    && session.attempt_started_at.elapsed() >= std::time::Duration::from_secs(3),
+                    && session.attempt_started_at.elapsed() >= client::SLOW_ATTACH_PROBE_DELAY,
             ))
         } else {
             None
@@ -695,8 +696,8 @@ impl Mobile {
                 },
                 match self.page {
                     Page::Sessions(_) | Page::Network =>
-                        Some(std::time::Duration::from_secs(3)),
-                    Page::Devices | Page::Forwards(_) => Some(std::time::Duration::from_secs(9)),
+                        Some(PEER_SAMPLE_INTERVAL * STATUS_REFRESH_TICKS),
+                    Page::Devices | Page::Forwards(_) => Some(PEER_SAMPLE_INTERVAL * DIRECTORY_REFRESH_TICKS),
                     _ => None,
                 },
                 self.page == Page::Network,

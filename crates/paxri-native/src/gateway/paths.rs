@@ -1,5 +1,6 @@
 //! Measurements used to rank validated paths on the admitted primary connection.
 mod stability;
+use paxri_core::tuning::relay::RTT_VALIDITY_MS;
 use stability::Challenge;
 use super::{aux_relay, direct, turn, telemetry::{ConnectionTelemetry, PathReading, RttSample as Sample, SNAPSHOT_MAX_AGE}};
 use iroh::{
@@ -18,7 +19,6 @@ use std::{
 };
 use tokio::sync::watch;
 
-const MAX_AGE_MS: i64 = 600_000;
 const MARGIN: Duration = Duration::from_millis(5);
 // Fits the existing 4096-byte admission frame including device name and capabilities.
 const MAX_ROWS: usize = 32;
@@ -47,7 +47,7 @@ pub(super) struct Leg {
 
 impl Leg {
     fn fresh(self, now: i64) -> Option<Duration> {
-        (1..=MAX_AGE_MS)
+        (1..=RTT_VALIDITY_MS)
             .contains(&self.expires.saturating_sub(now))
             .then(|| Duration::from_millis(self.ms.into()))
     }
@@ -64,7 +64,7 @@ pub(super) fn received(report: Report, now: i64) -> PeerLegs {
         .filter_map(|(key, (ms, ttl))| {
             (matches!(key.len(), 32 | 64)
                 && key.bytes().all(|b| b.is_ascii_hexdigit())
-                && i64::from(ttl) <= MAX_AGE_MS)
+                && i64::from(ttl) <= RTT_VALIDITY_MS)
                 .then_some((
                     key,
                     Leg {
@@ -92,7 +92,7 @@ impl Observations {
             rows.filter_map(|(url, ms, checked)| {
                 let leg = Leg {
                     ms: ms?.try_into().ok()?,
-                    expires: checked?.saturating_add(MAX_AGE_MS),
+                    expires: checked?.saturating_add(RTT_VALIDITY_MS),
                 };
                 let key = match url.scheme() {
                     "turn" | "turns" => {
@@ -602,12 +602,12 @@ mod tests {
             }],
             &Default::default(),
         );
-        let wire = observations.report(MAX_AGE_MS);
+        let wire = observations.report(RTT_VALIDITY_MS);
         let remote = received(wire, 800);
         let key = fingerprint("https://a.example/");
         assert_eq!(remote[&key].fresh(899), Some(Duration::from_millis(7)));
         assert_eq!(remote[&key].fresh(900), None);
-        assert!(observations.report(MAX_AGE_MS + 100).is_empty());
+        assert!(observations.report(RTT_VALIDITY_MS + 100).is_empty());
         assert!(!remote.contains_key(&fingerprint("https://b.example/")));
     }
 
