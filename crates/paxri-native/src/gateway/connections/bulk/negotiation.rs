@@ -216,13 +216,13 @@ impl NativeSession {
         .map_err(|e| StageError::new("commit", FailureKind::TransientTimeout, e))?;
 
         self.install_bulk(
-            Some(attempt_id),
+            attempt_id,
             conn,
             addr,
             aux_identity,
             carrier,
             secondary_lease,
-            Some((tx, rx)),
+            (tx, rx),
         )
         .map_err(|e| StageError::new("install", FailureKind::TransientTimeout, e))?;
         candidate.0.take();
@@ -375,13 +375,13 @@ impl Connections {
             // Installation is synchronous, so no report can interleave with this acknowledgement.
             tx.write_u8(1).await?;
             session.install_bulk(
-                Some(attempt_id),
+                attempt_id,
                 conn.clone(),
                 addr,
                 aux_identity,
                 carrier,
                 secondary_lease,
-                Some((tx, rx)),
+                (tx, rx),
             )?;
             guard.disarm();
             Ok::<_, anyhow::Error>(())

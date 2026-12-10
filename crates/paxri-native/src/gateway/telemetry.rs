@@ -259,26 +259,13 @@ impl PathReading {
     }
 }
 
-/// Atomic view of the peer's negotiated auxiliary support and topology hint.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct PeerNetwork {
-    pub(super) bulk_supported: bool,
-    pub(super) topology: Option<TopologyReport>,
-}
-
-impl PeerNetwork {
-    pub(super) fn secondary_possible(self) -> bool {
-        self.topology.is_none_or(|r| r.secondary_possible)
-    }
-}
-
 /// One instance per physical QUIC connection. Counters are registered only when
 /// multi-interface scheduling is enabled. Reading RTT/status never starts a timer.
 #[derive(Debug, Default)]
 pub(super) struct ConnectionTelemetry {
     pub(super) traffic: TrafficTracker,
     paths: Mutex<BTreeMap<PathId, CachedPath>>,
-    pub(super) peer_network: watch::Sender<PeerNetwork>,
+    pub(super) peer_topology: watch::Sender<Option<TopologyReport>>,
 }
 
 impl ConnectionTelemetry {

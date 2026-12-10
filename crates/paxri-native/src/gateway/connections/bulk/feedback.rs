@@ -8,19 +8,11 @@ const MAX_REPORT_AGE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default)]
 pub(super) struct PeerLoad {
-    required: bool,
     observed_at: Option<Instant>,
     report: LoadReport,
 }
 
 impl PeerLoad {
-    pub(super) fn new(required: bool) -> Self {
-        Self {
-            required,
-            ..Default::default()
-        }
-    }
-
     pub(super) fn observe(&mut self, now: Instant, report: LoadReport) {
         self.observed_at = Some(now);
         self.report = report;
@@ -51,7 +43,7 @@ impl PeerLoad {
 
     /// The peer's TX is our download and its RX is our upload. An idle link may
     /// admit its first real stream before feedback; an occupied link requires a
-    /// current report when feedback is enabled. Local pacing is enforced by Load.
+    /// current report from the peer. Local pacing is enforced by Load.
     pub(super) fn admits(
         &self,
         now: Instant,
@@ -59,7 +51,7 @@ impl PeerLoad {
         active_streams: usize,
     ) -> bool {
         if !self.fresh(now) {
-            return !self.required || active_streams == 0;
+            return active_streams == 0;
         }
         let pressured = match direction {
             Some(FileDirection::Upload) => self.report.auxiliary_rx,
@@ -77,7 +69,7 @@ mod tests {
     #[test]
     fn primary_pressure_maps_peer_directions_and_preserves_local_observations() {
         let now = Instant::now();
-        let mut peer = PeerLoad::new(true);
+        let mut peer = PeerLoad::default();
         peer.observe(
             now,
             LoadReport {
@@ -111,7 +103,7 @@ mod tests {
             (false, true, false, true, false),
             (true, true, false, false, false),
         ] {
-            let mut peer = PeerLoad::new(true);
+            let mut peer = PeerLoad::default();
             peer.observe(
                 now,
                 LoadReport {
@@ -131,7 +123,7 @@ mod tests {
     #[test]
     fn false_reports_and_expiry_clear_only_peer_pressure() {
         let now = Instant::now();
-        let mut peer = PeerLoad::new(true);
+        let mut peer = PeerLoad::default();
         peer.observe(
             now,
             LoadReport {
@@ -159,7 +151,7 @@ mod tests {
     #[test]
     fn an_idle_link_can_start_but_active_streams_require_fresh_feedback() {
         let now = Instant::now();
-        let mut peer = PeerLoad::new(true);
+        let mut peer = PeerLoad::default();
         for direction in [
             Some(FileDirection::Upload),
             Some(FileDirection::Download),
@@ -174,28 +166,9 @@ mod tests {
     }
 
     #[test]
-    fn optional_feedback_still_respects_fresh_pressure() {
-        let now = Instant::now();
-        let mut peer = PeerLoad::new(false);
-        assert!(peer.admits(now, None, 3));
-        peer.observe(
-            now,
-            LoadReport {
-                auxiliary_tx: true,
-                ..Default::default()
-            },
-        );
-        assert!(!peer.admits(now, Some(FileDirection::Download), 0));
-        assert!(!peer.admits(now, Some(FileDirection::Download), 3));
-        assert!(peer.admits(now, Some(FileDirection::Upload), 3));
-        let expired = now + MAX_REPORT_AGE + Duration::from_millis(1);
-        assert!(peer.admits(expired, Some(FileDirection::Download), 3));
-    }
-
-    #[test]
     fn primary_reports_do_not_create_auxiliary_load_or_admission_credit() {
         let now = Instant::now();
-        let mut peer = PeerLoad::new(true);
+        let mut peer = PeerLoad::default();
         peer.observe(
             now,
             LoadReport {

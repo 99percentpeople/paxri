@@ -300,13 +300,13 @@ impl NativeSession {
 
     pub(super) fn install_bulk(
         &self,
-        expected_attempt: Option<u64>,
+        expected_attempt: u64,
         conn: Connection,
         address: TransportAddr,
         identity: PathIdentity,
         carrier: AuxCarrier,
         secondary_lease: SecondaryLease,
-        control: Option<(SendStream, RecvStream)>,
+        control: (SendStream, RecvStream),
     ) -> Result<()> {
         let link = Arc::new(Link {
             conn,
@@ -318,7 +318,7 @@ impl NativeSession {
                 idle_since: Instant::now(),
                 draining: false,
                 load: Load::default(),
-                peer: PeerLoad::new(control.is_some()),
+                peer: PeerLoad::default(),
             }),
             telemetry: Arc::default(),
             _carrier: carrier,
@@ -326,16 +326,10 @@ impl NativeSession {
         });
         {
             let mut state = self.bulk.state.lock().expect("bulk path");
-            let phase_ok = match (&state.phase, expected_attempt) {
-                (
-                    Phase::PreparingOutgoing { attempt_id, .. }
-                    | Phase::AcceptingInbound { attempt_id, .. },
-                    Some(id),
-                ) => *attempt_id == id,
-                (Phase::Idle, None) => true,
-                (Phase::Active(old), None) => old.conn.close_reason().is_some(),
-                _ => false,
-            };
+            let phase_ok = matches!(&state.phase,
+                Phase::PreparingOutgoing { attempt_id, .. } | Phase::AcceptingInbound { attempt_id }
+                    if *attempt_id == expected_attempt
+            );
             anyhow::ensure!(
                 self.conn.close_reason().is_none() && phase_ok,
                 "auxiliary path already retired or occupied"
@@ -372,9 +366,8 @@ impl NativeSession {
                 auxiliary_tx: false,
                 auxiliary_rx: false,
             });
-            if let Some((tx, rx)) = control {
-                link.spawn_feedback(tx, rx, report_rx, &mut tasks);
-            }
+            let (tx, rx) = control;
+            link.spawn_feedback(tx, rx, report_rx, &mut tasks);
             let mut tick = tokio::time::interval(MONITOR_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut sampler = Sampler::new(&link.telemetry, &link.conn);

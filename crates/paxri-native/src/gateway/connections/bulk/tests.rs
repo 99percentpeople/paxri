@@ -29,23 +29,13 @@ impl NativeSession {
         &self,
         conn: Connection,
         address: TransportAddr,
-    ) -> Result<()> {
-        self.install_test_auxiliary_with_control(conn, address, None)
-    }
-
-    pub(in crate::gateway::connections) fn install_test_auxiliary_with_control(
-        &self,
-        conn: Connection,
-        address: TransportAddr,
-        control: Option<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)>,
+        control: (iroh::endpoint::SendStream, iroh::endpoint::RecvStream),
     ) -> Result<()> {
         let identity = self.bulk.path_identity(conn.remote_id(), &address, None);
-        #[cfg(target_os = "android")]
-        let lease = None;
-        #[cfg(not(target_os = "android"))]
-        let lease = ();
+        let (attempt_id, lease) = self.bulk.begin_inbound(conn.remote_id(), &self.journal)
+            .map_err(|err| anyhow::anyhow!("test auxiliary admission: {}", err.message()))?;
         self.install_bulk(
-            None,
+            attempt_id,
             conn,
             address,
             identity,
@@ -53,6 +43,15 @@ impl NativeSession {
             lease,
             control,
         )
+    }
+
+    pub(in crate::gateway::connections) async fn wait_for_test_peer_report(&self) -> Result<()> {
+        let link = self.bulk.live().context("test auxiliary is active")?;
+        timeout(Duration::from_secs(3), async {
+            while !link.usage.lock().unwrap().peer.admits(Instant::now(), None, 1) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.context("waiting for the peer's first unpressured auxiliary report")
     }
 
     pub(in crate::gateway::connections) fn test_peer_primary_pressure(&self) -> (bool, bool) {
@@ -107,8 +106,8 @@ impl NativeSession {
         tx_goodput_bps: Option<u64>,
         rx_goodput_bps: Option<u64>,
     ) -> Result<()> {
-        let mut watch = self.bulk.telemetry.peer_network.subscribe();
-        timeout(Duration::from_secs(5), watch.wait_for(|s| s.bulk_supported))
+        let mut watch = self.bulk.telemetry.peer_topology.subscribe();
+        timeout(Duration::from_secs(5), watch.wait_for(Option::is_some))
             .await
             .context("timed out waiting for bulk capability exchange")??;
         let (attempt_id, cancel_rx) = self
@@ -1021,11 +1020,11 @@ async fn auxiliary_outgoing_admission_counts_inbound_load_and_paces_each_sample(
             .is_none()
     );
 
-    link.usage
-        .lock()
-        .unwrap()
-        .load
-        .observe(Instant::now(), false, false);
+    {
+        let mut usage = link.usage.lock().unwrap();
+        usage.peer.observe(Instant::now(), Default::default());
+        usage.load.observe(Instant::now(), false, false);
+    }
     let outgoing = link
         .lease_when_ready(StreamKind::Files, Some(FileDirection::Upload))
         .expect("fresh unpressured feedback admits one stream");

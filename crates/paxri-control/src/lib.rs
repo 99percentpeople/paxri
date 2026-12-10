@@ -94,7 +94,6 @@ pub enum Command {
     },
     OpenFiles {
         peer: String,
-        #[serde(default)]
         download: bool,
     },
     ManagedTerminal { peer: String, action: terminal::managed::Request },

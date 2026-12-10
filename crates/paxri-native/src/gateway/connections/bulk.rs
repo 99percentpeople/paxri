@@ -19,7 +19,7 @@ mod state;
 mod tests;
 
 pub(super) use link::Lease;
-use crate::gateway::telemetry::{ConnectionTelemetry, PeerNetwork, StreamMeter, TopologyReport};
+use crate::gateway::telemetry::{ConnectionTelemetry, StreamMeter, TopologyReport};
 use state::{FailureKind, State};
 
 use super::NativeSession;
@@ -165,40 +165,32 @@ impl Bulk {
     }
 
     pub(in crate::gateway::connections) fn is_supported(&self) -> bool {
-        self.telemetry.peer_network.borrow().bulk_supported
+        self.telemetry.peer_topology.borrow().is_some()
     }
 
-    /// Unknown reports retain compatibility with peers without topology telemetry.
     pub(super) fn peer_can_prepare(&self) -> bool {
-        self.telemetry.peer_network.borrow().secondary_possible()
+        self.telemetry.peer_topology.borrow().is_some_and(|r| r.secondary_possible)
     }
 
     pub(super) fn can_monitor(&self) -> bool {
-        let peer = *self.telemetry.peer_network.borrow();
-        peer.bulk_supported
-            && (self.multi_routes.topology().snapshot().report().secondary_possible
-                || peer.secondary_possible()
-                || self.has_live_link.load(Ordering::Acquire))
+        self.telemetry.peer_topology.borrow().is_some_and(|peer| {
+            peer.secondary_possible || self.multi_routes.topology().snapshot().report().secondary_possible
+                || self.has_live_link.load(Ordering::Acquire)
+        })
     }
 
-    pub(in crate::gateway::connections) fn update_peer_network(
-        &self, supported: bool, report: Option<TopologyReport>, journal: &ConnectionLog,
+    pub(in crate::gateway::connections) fn update_peer_topology(
+        &self, report: Option<TopologyReport>, journal: &ConnectionLog,
     ) {
-        let next = PeerNetwork {
-            bulk_supported: self.enabled && supported,
-            topology: report,
-        };
-        let previous = *self.telemetry.peer_network.borrow();
-        if previous == next { return; }
+        let previous = *self.telemetry.peer_topology.borrow();
+        if previous == report { return; }
         // Only newly available bindings can accelerate a missing-candidate retry.
-        // A peer releasing its own cellular request is not such an event.
-        if next.bulk_supported
-            && report.is_some_and(|new| new.secondary_possible
-                && previous.topology.is_none_or(|old| !old.secondary_possible || old.binding_epoch != new.binding_epoch))
+        if report.is_some_and(|new| new.secondary_possible
+            && previous.is_none_or(|old| !old.secondary_possible || old.binding_epoch != new.binding_epoch))
         {
             self.on_peer_secondary_available(journal);
         }
-        self.telemetry.peer_network.send_replace(next);
+        self.telemetry.peer_topology.send_replace(report);
     }
 
     pub(in crate::gateway::connections) fn register_primary_stream(

@@ -960,9 +960,10 @@ impl Connections {
                     && session.id() == conn.stable_id()
                 {
                     let local_caps = current_info.borrow().capabilities;
-                    session.bulk.update_peer_network(
-                        local_caps.bulk_paths && info.capabilities.bulk_paths,
-                        peer_topology,
+                    session.bulk.update_peer_topology(
+                        peer_topology.filter(|_| {
+                            session.bulk.is_enabled() && local_caps.bulk_paths && info.capabilities.bulk_paths
+                        }),
                         &session.journal,
                     );
                     let enabled = local_caps.relay_rtts && info.capabilities.relay_rtts;
@@ -1782,14 +1783,6 @@ mod tests {
         sa: &NativeSession,
         sb: &NativeSession,
     ) -> Result<(Endpoint, Endpoint)> {
-        install_distinct_test_auxiliary_with_control(sa, sb, false).await
-    }
-
-    async fn install_distinct_test_auxiliary_with_control(
-        sa: &NativeSession,
-        sb: &NativeSession,
-        with_control: bool,
-    ) -> Result<(Endpoint, Endpoint)> {
         use std::net::{IpAddr, Ipv6Addr};
         let alt_ip = match bulk_test_endpoint(IpAddr::V6(Ipv6Addr::LOCALHOST)).await {
             Ok(ep) => {
@@ -1809,31 +1802,27 @@ mod tests {
             .context("auxiliary responder path")?.remote_addr().clone();
         let address_b = outgoing.paths().iter().find(|p| p.is_selected())
             .context("auxiliary initiator path")?.remote_addr().clone();
-        let (control_a, control_b) = if with_control {
-            // Make the bidi stream visible, then consume its handshake ACK before
-            // handing both halves to the production feedback reader and writer.
-            let (control_a, control_b) = tokio::try_join!(
-                async {
-                    let (mut tx, mut rx) = outgoing.open_bi().await?;
-                    let _ = tx.set_priority(CONTROL_PRIORITY);
-                    tx.write_u8(0).await?;
-                    anyhow::ensure!(rx.read_u8().await? == 1, "test control acknowledgement");
-                    Ok::<_, anyhow::Error>((tx, rx))
-                },
-                async {
-                    let (mut tx, mut rx) = incoming.accept_bi().await?;
-                    let _ = tx.set_priority(CONTROL_PRIORITY);
-                    anyhow::ensure!(rx.read_u8().await? == 0, "test control request");
-                    tx.write_u8(1).await?;
-                    Ok::<_, anyhow::Error>((tx, rx))
-                },
-            )?;
-            (Some(control_a), Some(control_b))
-        } else {
-            (None, None)
-        };
-        sb.install_test_auxiliary_with_control(incoming, address_a, control_b)?;
-        sa.install_test_auxiliary_with_control(outgoing, address_b, control_a)?;
+        // Make the bidi stream visible, then consume its handshake ACK before
+        // handing both halves to the production feedback reader and writer.
+        let (control_a, control_b) = tokio::try_join!(
+            async {
+                let (mut tx, mut rx) = outgoing.open_bi().await?;
+                let _ = tx.set_priority(CONTROL_PRIORITY);
+                tx.write_u8(0).await?;
+                anyhow::ensure!(rx.read_u8().await? == 1, "test control acknowledgement");
+                Ok::<_, anyhow::Error>((tx, rx))
+            },
+            async {
+                let (mut tx, mut rx) = incoming.accept_bi().await?;
+                let _ = tx.set_priority(CONTROL_PRIORITY);
+                anyhow::ensure!(rx.read_u8().await? == 0, "test control request");
+                tx.write_u8(1).await?;
+                Ok::<_, anyhow::Error>((tx, rx))
+            },
+        )?;
+        sb.install_test_auxiliary(incoming, address_a, control_b)?;
+        sa.install_test_auxiliary(outgoing, address_b, control_a)?;
+        sa.wait_for_test_peer_report().await?;
         Ok((a, b))
     }
 
@@ -1856,7 +1845,7 @@ mod tests {
             sa.set_test_primary_pressure(false, false);
             sb.set_test_primary_pressure(true, false);
             let (aux_a, aux_b) =
-                install_distinct_test_auxiliary_with_control(&sa, &sb, true).await?;
+                install_distinct_test_auxiliary(&sa, &sb).await?;
 
             timeout(Duration::from_secs(3), async {
                 while sa.test_peer_primary_pressure() != (false, true) {
@@ -2248,8 +2237,8 @@ mod tests {
             assert_eq!(sa.connection_statuses().len(), 1);
             #[cfg(not(target_os = "android"))]
             {
-                let mut peer_topology = sa.bulk.telemetry.peer_network.subscribe();
-                peer_topology.wait_for(|r| r.topology.is_some_and(|r| !r.secondary_possible)).await?;
+                let mut peer_topology = sa.bulk.telemetry.peer_topology.subscribe();
+                peer_topology.wait_for(|r| r.is_some_and(|r| !r.secondary_possible)).await?;
                 assert!(!sa.bulk.can_monitor(), "both single-interface peers should sleep");
                 let first_id = sa.id();
                 let primary = b_routes.candidates()[0].network.clone();
@@ -2260,11 +2249,11 @@ mod tests {
                     transport: NetworkTransport::Ethernet,
                     default: false,
                 }]);
-                peer_topology.wait_for(|r| r.topology.is_some_and(|r| r.secondary_possible)).await?;
+                peer_topology.wait_for(|r| r.is_some_and(|r| r.secondary_possible)).await?;
                 assert!(sa.bulk.can_monitor(), "remote topology report wakes the load monitor");
                 assert_eq!(pa.live(b.id()).unwrap().id(), first_id);
                 b_routes.replace(vec![primary]);
-                peer_topology.wait_for(|r| r.topology.is_some_and(|r| !r.secondary_possible)).await?;
+                peer_topology.wait_for(|r| r.is_some_and(|r| !r.secondary_possible)).await?;
                 assert!(!sa.bulk.can_monitor());
                 assert_eq!(sa.connection_statuses().len(), 1);
             }

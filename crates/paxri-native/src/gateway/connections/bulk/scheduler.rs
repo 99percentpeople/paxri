@@ -28,7 +28,7 @@ impl NativeSession {
         tokio::spawn(async move {
             let mut topology = session.bulk.multi_routes.topology().subscribe();
 
-            let mut peer_network = session.bulk.telemetry.peer_network.subscribe();
+            let mut peer_topology = session.bulk.telemetry.peer_topology.subscribe();
             loop {
                 // No load sampling and no delegation if both sides report a single network.
                 // Watch notifications resume sampling when an additional network appears.
@@ -36,7 +36,7 @@ impl NativeSession {
                 tokio::select! {
                     _ = session.conn.closed() => return,
                     _ = session.bulk.incoming.closed() => return,
-                    res = peer_network.changed() => { if res.is_err() { return; } continue; },
+                    res = peer_topology.changed() => { if res.is_err() { return; } continue; },
                     result = topology.major_changed() => {
                         if result.is_err() { return; }
                         session.bulk.on_topology_changed(&session.journal);
@@ -58,7 +58,7 @@ impl NativeSession {
                     tokio::select! {
                         _ = session.conn.closed() => return,
                         _ = session.bulk.incoming.closed() => return,
-                        res = peer_network.changed() => {
+                        res = peer_topology.changed() => {
                             if res.is_err() { return; }
                             if !session.bulk.can_monitor() {
                                 session.bulk.set_pressure(false, false);
