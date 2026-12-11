@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn edit_native_config_and_preserve_external_changes() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("node.toml");
+        let path = directory.path().join("config.toml");
         let original = format!(
             "# paired manually\nversion=1\nforwards={{}}\n[peers.lab]\nendpoint_id='{}'\n",
             "ab".repeat(32)

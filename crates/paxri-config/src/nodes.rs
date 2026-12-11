@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn tag_groups_preserve_pins_empty_selections_and_reset_independently() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("node.toml");
+        let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
             "version=1\n[network]\nupnp=false # keep\nrelay_url='https://old.test'\n",

@@ -261,7 +261,7 @@ impl RelayPool {
                                 let observations = (v4, report.mapping_varies_by_dest_ipv4, v6, report.mapping_varies_by_dest_ipv6);
                                 if last_observations != Some(observations) {
                                     let mapping = |v| match v { Some(true) => "varies", Some(false) => "consistent", None => "unknown" };
-                                    eprintln!("UDP discovery: IPv4 observers={v4} mapping={}, IPv6 observers={v6} mapping={}", mapping(observations.1), mapping(observations.3));
+                                    log::info!("UDP discovery: IPv4 observers={v4} mapping={}, IPv6 observers={v6} mapping={}", mapping(observations.1), mapping(observations.3));
                                     last_observations = Some(observations);
                                 }
                             }
@@ -293,7 +293,7 @@ impl RelayPool {
                 let next = fastest(&times, self.selected.as_ref());
                 if next != self.selected {
                     if let Some(url) = &next {
-                        eprintln!("Relay {url} selected ({:.0} ms min ping)", times[url].as_secs_f64() * 1000.);
+                        log::info!("Relay {url} selected ({:.0} ms min ping)", times[url].as_secs_f64() * 1000.);
                     }
                     self.selected = next;
                     self.sync_home_relays(&ep, &mut installed).await;

@@ -9,7 +9,7 @@ use paxri_native::{EndpointTicket, gateway::{pairing::matches_pairing_generation
 use serde::Serialize;
 use toml_edit::{DocumentMut, Item, TableLike, ser::ValueSerializer};
 
-pub(crate) const CONFIG_FILE: &str = "node.toml";
+pub(crate) use file::DEFAULT_CONFIG as CONFIG_FILE;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Peer {

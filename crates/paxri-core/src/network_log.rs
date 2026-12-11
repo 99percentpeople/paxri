@@ -1,7 +1,14 @@
 //! Local network diagnostic records shared by the gateway and both front ends.
 use serde::{Deserialize, Serialize};
 
-pub const CAPACITY: usize = 192;
+pub const CAPACITY: usize = 4096;
+pub const MAX_MESSAGE_BYTES: usize = 768;
+
+/// Return just the new records for an existing subscription.
+pub fn after(events: &std::collections::VecDeque<NetworkEvent>, cursor: u64) -> Vec<NetworkEvent> {
+    let start = events.partition_point(|event| event.seq <= cursor);
+    events.range(start..).cloned().collect()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionKey {

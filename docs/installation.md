@@ -41,7 +41,11 @@ Extract the complete archive. On Windows double-click `paxri-gui.exe`. On macOS 
 
 For a headless per-user installation, run `paxri gateway start`. Use `gateway status`, `stop`, or `restart` to manage it. Commands below assume the directory containing the binaries is on PATH. In PowerShell you can use `.\paxri.exe` in the extracted directory. In a Unix archive you can use `./bin/paxri`.
 
-The CLI and GUI share `node.toml` and a sibling `device.key`. Stop the gateways using the directory before copying the profiles and `state.db` together. Keep the TOML filenames to retain learned peer addresses and pending unpair deliveries. The default directory is `$XDG_CONFIG_HOME/paxri` (usually `~/.config/paxri`) on Linux, `~/Library/Application Support/paxri` on macOS, and `%LOCALAPPDATA%\paxri` on Windows. To inspect or change startup policy use **Settings → Gateway → Startup behavior** or the CLI:
+The CLI and GUI share `config.toml` and a sibling `device.key`. The default directory is `$XDG_CONFIG_HOME/paxri` (usually `~/.config/paxri`) on Linux, `~/Library/Application Support/paxri` on macOS, and `%LOCALAPPDATA%\paxri` on Windows.
+
+On upgrade, paxri renames the old default `node.toml` to `config.toml` and its active journal to `log.jsonl`. The migration carries over the associated SQLite rows, directory cache and IPC hint. Previously registered startup commands can still refer to the old filename. If both TOML files exist, each remains a separate profile. Run `paxri config init ./config.toml` to initialize a fresh profile or migrate a stopped installation before starting its service. Stop the gateways using the directory before copying the profiles and `state.db` together. Keep the TOML filenames to retain learned peer addresses and pending unpair deliveries.
+
+To inspect or change startup policy use **Settings → Gateway → Startup behavior** or the CLI:
 
 ```sh
 paxri gateway startup
@@ -60,7 +64,7 @@ For a temporary issuer, run `paxri --oneshot --profile FILE pair listen`. To pri
 
 To pair a fresh profile, run `paxri --oneshot --profile FILE pair join "PAIRING_CODE"` and approve on the issuing device. The command creates the profile and its sibling `device.key` if needed, waits for approval and prints the saved alias.
 
-For a script, run `paxri --oneshot exec --pipe PEER -- PROGRAM` or `paxri --oneshot connect PEER TARGET`. Add `--profile FILE` to select a paired profile with its own sibling `device.key`. Keep the gateway executable beside the CLI. The child uses a private pair of Unix FIFOs or a single Windows named pipe. The launcher creates and removes the FIFO names automatically. Its stdout and stderr go to the profile’s `gateway.log`. The CLI’s standard streams carry command input and output. A busy key reports an error, including when another one-shot command owns it. For independent CLI processes or a CLI and GUI using the same profile concurrently, use a resident gateway.
+For a script, run `paxri --oneshot exec --pipe PEER -- PROGRAM` or `paxri --oneshot connect PEER TARGET`. Add `--profile FILE` to select a paired profile with its own sibling `device.key`. Keep the gateway executable beside the CLI. The child uses a private pair of Unix FIFOs or a single Windows named pipe. The launcher creates and removes the FIFO names automatically. The child sends diagnostics to the [platform log](connectivity.md) and returns startup errors over its private pipe. The CLI’s standard streams carry command input and output. A busy key reports an error, including when another one-shot command owns it. For independent CLI processes or a CLI and GUI using the same profile concurrently, use a resident gateway.
 
 In desktop settings, switches and selections save as soon as you change them. The device name saves when you press Enter or leave the field. Network server selections save when you toggle a suggestion, remove a tag or add a custom URL. You can rename the device while its gateway is stopped. The gateway uses the saved name the next time it starts. Clear the device name to use the computer name. Choose **Reset** in the relay dropdown to restore automatic selection.
 
@@ -78,16 +82,16 @@ paxri gateway restart
 paxri gateway status
 ```
 
-On Unix, `paxri gateway status` shows the active transport. Run `paxri gateway ipc-transport` to read the saved choice. Use `socket` to restore the default. The preference is stored as `ipc_transport = "fifo"` or `"socket"` in `[gateway]`. For an externally launched gateway, `paxri-gateway --ipc-transport fifo --config ./node.toml --key ./device.key` overrides the preference for that run. Use the service manager to restart an installed service.
+On Unix, `paxri gateway status` shows the active transport. Run `paxri gateway ipc-transport` to read the saved choice. Use `socket` to restore the default. The preference is stored as `ipc_transport = "fifo"` or `"socket"` in `[gateway]`. For an externally launched gateway, `paxri-gateway --ipc-transport fifo --config ./config.toml --key ./device.key` overrides the preference for that run. Use the service manager to restart an installed service.
 
 The same `--ipc PATH` or `PAXRI_IPC` selects either transport. In FIFO mode this path is a gateway-owned directory, even when its name ends in `.sock`. Independent clients can connect simultaneously. The parent directory must allow the gateway to create FIFOs. A mode-0750 parent can grant the gateway's group access. Windows uses its native local named pipe. Temporary gateways use private pipes.
 
 ## Standalone gateway
 
-Pair the device first, for example with `paxri --oneshot --profile ./node.toml pair listen`. Stop the provisioning gateway. Start the standalone executable with the same profile and key.
+Pair the device first, for example with `paxri --oneshot --profile ./config.toml pair listen`. Stop the provisioning gateway. Start the standalone executable with the same profile and key.
 
 ```sh
-paxri-gateway --no-ipc --config ./node.toml --key ./device.key
+paxri-gateway --no-ipc --config ./config.toml --key ./device.key
 ```
 
 The gateway runs in the foreground. It starts configured forwarding rules and serves authenticated terminal, file and forwarding requests from paired devices. It skips the local socket or named pipe and ignores `PAXRI_IPC`. New pairing requests are declined, including those using a previously issued code. Stop it with Ctrl+C or the service manager before reopening the profile for management.
@@ -101,7 +105,7 @@ GUI terminals, `paxri shell`, and both forms of `paxri exec` share the host gate
 - Gateways with shared IPC set `PAXRI_IPC`. Private and standalone gateways clear it for hosted commands. The value identifies the host gateway’s Unix socket, FIFO directory or Windows pipe, including when multiple gateways run on the same computer.
 - `PAXRI_CALLER_ID` is the full paired device ID of the computer that opened this session. Inside a Unix terminal, `paxri cp ./build.log "${PAXRI_CALLER_ID}:Downloads/"` sends a file back to that computer. In PowerShell, use `paxri cp .\build.log "${env:PAXRI_CALLER_ID}:Downloads/"`.
 
-To add a tool, place a native executable (or an executable script with a shebang on Unix) in `tools/bin/` next to the host’s active `node.toml`. Create this directory if needed. Open a new session to pick it up. For example, an independently installed `paxri-inspect` or `paxri-inspect.exe` can be called as `paxri exec home -- paxri-inspect`. Arguments and the tool’s exit status follow the normal `exec` behavior.
+To add a tool, place a native executable (or an executable script with a shebang on Unix) in `tools/bin/` next to the host’s active `config.toml`. Create this directory if needed. Open a new session to pick it up. For example, an independently installed `paxri-inspect` or `paxri-inspect.exe` can be called as `paxri exec home -- paxri-inspect`. Arguments and the tool’s exit status follow the normal `exec` behavior.
 
 An extension runs as the gateway account in its OS session. A desktop tool needs access to the intended graphical session and the platform’s screen capture or accessibility permissions. With a PNG-producing `paxri-screenshot` installed, a caller can capture its output directly:
 
@@ -129,7 +133,7 @@ docker compose logs -f gateway
 
 The default tag is `dev`. To use the same commit as a particular desktop build, run `docker compose --env-file build.env up -d --wait` with the file from that run. You can also set `PAXRI_VERSION=sha-<full Git commit>` in the Compose project's `.env`. To update a running `dev` installation, run `docker compose pull` and `docker compose up -d --wait`. The registry serves AMD64 and ARM64 from the same tag.
 
-Compose uses the host network and hostname on native Linux. A forward to `127.0.0.1` can reach the host’s loopback services. Remote terminals run the container’s shell as UID/GID `10001:10001`. The named volume at `/var/lib/paxri` holds the identity, peers, and configuration. Reuse the same Compose project name across upgrades. Removing the volume removes that device identity. To bring an existing node, stop its old gateway, mount the whole directory containing both `node.toml` and `device.key`, allow UID 10001 to write the directory, and keep the key private.
+Compose uses the host network and hostname on native Linux. A forward to `127.0.0.1` can reach the host’s loopback services. Remote terminals run the container’s shell as UID/GID `10001:10001`. The named volume at `/var/lib/paxri` holds the identity, peers, and configuration. Reuse the same Compose project name across upgrades. Removing the volume removes that device identity. To bring an existing node, stop its old gateway, mount the whole directory containing both `config.toml` and `device.key`, allow UID 10001 to write the directory, and keep the key private.
 
 ### Offline or local image
 
@@ -175,9 +179,9 @@ To run a separate node for your user, give the CLI its own configuration and soc
 ```sh
 state_dir="$HOME/.local/share/paxri/node"
 install -d -m 0700 "$state_dir"
-./bin/paxri --ipc "$state_dir/gateway.sock" gateway start --config "$state_dir/node.toml"
+./bin/paxri --ipc "$state_dir/gateway.sock" gateway start --config "$state_dir/config.toml"
 ./bin/paxri --ipc "$state_dir/gateway.sock" status
-./bin/paxri --ipc "$state_dir/gateway.sock" gateway stop --config "$state_dir/node.toml"
+./bin/paxri --ipc "$state_dir/gateway.sock" gateway stop --config "$state_dir/config.toml"
 ```
 
 Pass the same `--ipc` to the CLI. For macOS and Windows system-service templates and OS integration details, see [Architecture](architecture.md).

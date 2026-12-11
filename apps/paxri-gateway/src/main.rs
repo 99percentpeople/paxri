@@ -847,7 +847,7 @@ async fn serve_client(
                 result = async {
                     let mut cursor = 0;
                     loop {
-                        let rows: Vec<_> = journal.borrow_and_update().iter().filter(|r| r.seq > cursor).cloned().collect();
+                        let rows = paxri_core::network_log::after(&journal.borrow_and_update(), cursor);
                         if let Some(last) = rows.last() { cursor = last.seq; }
                         paxri_control::write_network_log(&mut writer, &rows).await?;
                         if journal.changed().await.is_err() { return Ok(()); }
@@ -1232,10 +1232,11 @@ async fn run(
         paxri_native::identity::load(&options.key)?
     };
     let _profile_lock = temporary::acquire_identity(&options.key, private).await?;
+    let profile = paxri_config::file::resolve_owned_profile(&profile)?;
     if options.user_managed {
-        paxri_config::file::init(&options.config)?;
+        paxri_config::file::init(&profile)?;
     }
-    let (text, config) = paxri_config::file::read_gateway(&options.config)?;
+    let (text, config) = paxri_config::file::read_gateway(&profile)?;
     let ipc_transport = if private || cfg!(windows) { IpcTransport::Fifo } else {
         options.ipc_transport.unwrap_or(config.gateway.ipc_transport)
     };
@@ -1283,7 +1284,7 @@ async fn run(
     for name in config.forwards.keys() {
         if let Err(err) = Gateway::set_forward(&gateway, name, true, None).await {
             let message = format!("{err:#}");
-            eprintln!("Starting forward {name}: {message}");
+            log::warn!("Starting forward {name}: {message}");
             gateway
                 .lock()
                 .await
@@ -1300,7 +1301,7 @@ async fn run(
         .await
         .unwrap_or_else(|e| Err(e.into()))
         {
-            eprintln!("Could not record local gateway address: {error:#}");
+            log::warn!("Could not record local gateway address: {error:#}");
         }
     }
     ready()?;
@@ -1313,9 +1314,11 @@ async fn run(
         listener = Some(Box::new(paxri_ipc::pipe_server(pipe)));
     }
     if let Some(path) = path {
-        eprintln!("gateway {transport_id} ready at {}", path.display());
+        log::info!("gateway {transport_id} ready at {}", path.display());
     } else if options.no_ipc {
-        eprintln!("gateway {transport_id} ready (local IPC disabled)");
+        log::info!("gateway {transport_id} ready (local IPC disabled)");
+    } else {
+        log::info!("gateway {transport_id} ready on private IPC");
     }
     clients.spawn(terminal::watch_capabilities(transport.clone()));
     clients.spawn(transport.clone().announce_presence());
@@ -1333,7 +1336,7 @@ async fn run(
         clients.spawn(async move {
             while peer_changes.changed().await.is_ok() {
                 if let Err(err) = Gateway::persist_peer_changes(&gateway).await {
-                    eprintln!("Saving peer connection times: {err:#}");
+                    log::warn!("Saving peer connection times: {err:#}");
                 }
             }
         });
@@ -1343,7 +1346,7 @@ async fn run(
         clients.spawn(async move {
             while device_info.changed().await.is_ok() {
                 if let Err(err) = Gateway::persist_peer_info(&gateway).await {
-                    eprintln!("Saving peer information: {err:#}");
+                    log::warn!("Saving peer information: {err:#}");
                 }
             }
         });
@@ -1353,7 +1356,7 @@ async fn run(
         clients.spawn(async move {
             while let Some(ticket) = peer_addresses.recv().await {
                 if let Err(err) = Gateway::update_peer_ticket(&gateway, ticket).await {
-                    eprintln!("Saving peer addresses: {err:#}");
+                    log::warn!("Saving peer addresses: {err:#}");
                 }
             }
         });
@@ -1378,7 +1381,7 @@ async fn run(
                         clients.spawn(async move {
                             let result = unpair::receive_unpair(&gateway, &authenticated_id, pairing_id.as_deref()).await;
                             let _ = reply.send(result.map_err(|e| {
-                                eprintln!("Unpairing {authenticated_id}: {e:#}");
+                                log::warn!("Unpairing {authenticated_id}: {e:#}");
                                 "Could not save the unpair request".into()
                             }));
                         });
@@ -1396,7 +1399,7 @@ async fn run(
                 let shutdown = shutdown.clone();
                 clients.spawn(async move {
                     if let Err(e) = serve_client(socket, gateway, management_slot, shutdown, private).await {
-                        eprintln!("IPC client: {e:#}");
+                        log::warn!("IPC client: {e:#}");
                     }
                 });
             },
@@ -1413,8 +1416,9 @@ async fn run(
     }
     let result = result.and(router.shutdown().await.map_err(anyhow::Error::from));
     if let Err(err) = Gateway::persist_peer_changes(&gateway).await {
-        eprintln!("Saving peer connection times: {err:#}");
+        log::warn!("Saving peer connection times: {err:#}");
     }
+    if result.is_ok() { log::info!("gateway {transport_id} stopped"); }
     drop(gateway);
     drop(_profile_lock);
     drop(listener);
@@ -1445,21 +1449,22 @@ async fn signal() -> Result<()> {
 #[cfg(windows)]
 mod windows;
 
-fn main() -> Result<()> {
+mod diagnostics;
+
+fn main() -> std::process::ExitCode {
+    match start() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            diagnostics::record_failure(&error);
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn start() -> Result<()> {
     #[cfg(windows)]
     terminal::launch_if_requested()?;
-    {
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            tracing_subscriber::EnvFilter::new(
-                "paxri_native::gateway::turn=warn,turn::client=warn,paxri_native::gateway::bulk=info",
-            )
-        });
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
-            .with_ansi(false)
-            .try_init();
-    }
+    diagnostics::init();
     let mut matches = GatewayCommand::augment_subcommands(Options::command())
         .subcommand_negates_reqs(true)
         .get_matches();
@@ -1476,6 +1481,7 @@ fn main() -> Result<()> {
                 .with_context(|| format!("open private gateway pipe {}", path.display()))?);
             let result = run(options, &mut pipe, std::future::pending(), || Ok(())).await;
             if let Err(error) = &result && let Some(mut pipe) = pipe {
+                diagnostics::record_failure(error);
                 let _ = paxri_control::respond::<()>(&mut pipe, Err(anyhow::anyhow!("{error:#}"))).await;
             }
             result

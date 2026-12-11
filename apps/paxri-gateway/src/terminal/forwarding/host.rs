@@ -47,7 +47,7 @@ impl Listener {
             let socket = match incoming {
                 Ok(socket) => socket,
                 Err(error) => {
-                    eprintln!("accept terminal forwarding socket: {error}");
+                    log::warn!("accept terminal forwarding socket: {error}");
                     tokio::time::sleep(paxri_core::tuning::LISTENER_RETRY_DELAY).await;
                     continue;
                 }

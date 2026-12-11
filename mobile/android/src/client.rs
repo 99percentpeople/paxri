@@ -87,6 +87,7 @@ impl Presence {
 
 #[derive(Clone, Default, PartialEq)]
 struct ViewedPage {
+    attachment: u64,
     network: bool,
     peer: Option<String>,
     list_interval: Option<Duration>,
@@ -469,16 +470,17 @@ impl Client {
     }
 
     pub fn notify_ui_attached(&self) {
-        self.viewed_peer.send_modify(|_| {});
+        self.viewed_peer.send_modify(|page| page.attachment = page.attachment.wrapping_add(1));
     }
 
     pub fn watch_peer(&self, id: Option<&str>, list_interval: Option<Duration>, network: bool) {
-        let page = ViewedPage {
-            network,
-            peer: id.map(str::to_owned),
-            list_interval,
-        };
         self.viewed_peer.send_if_modified(|current| {
+            let page = ViewedPage {
+                attachment: current.attachment,
+                network,
+                peer: id.map(str::to_owned),
+                list_interval,
+            };
             if *current == page {
                 return false;
             }
@@ -498,6 +500,7 @@ impl Client {
         };
         let mut journal = transport.network_log();
         let mut log_cursor = 0;
+        let mut attachment = 0;
         let mut changes = transport.subscribe_peer_changes();
         let mut relays = transport.subscribe_relays();
         let mut turn_probes = transport.subscribe_turn_probes();
@@ -534,6 +537,10 @@ impl Client {
             }
             let visible = *foreground.borrow_and_update();
             let page = viewed.borrow_and_update().clone();
+            if page.attachment != attachment {
+                attachment = page.attachment;
+                log_cursor = 0;
+            }
             let mut interval = Duration::from_secs(60);
             let paths = transport.connections();
             let states: BTreeMap<String, PeerConnectionState> = transport
@@ -551,7 +558,7 @@ impl Client {
             if visible {
                 let network_log = if page.network || page.peer.is_some() {
                     let rows = journal.borrow_and_update();
-                    let events: Vec<_> = rows.iter().filter(|e| e.seq > log_cursor).cloned().collect();
+                    let events = paxri_core::network_log::after(&rows, log_cursor);
                     if let Some(last) = events.last() { log_cursor = last.seq; }
                     (!events.is_empty()).then_some(events)
                 } else { None };
@@ -579,8 +586,8 @@ impl Client {
                 result = directory.changed() => if result.is_err() { break; },
                 result = phases.changed() => if result.is_err() { break; },
                 result = config.changed() => if result.is_err() { break; },
-                result = viewed.changed() => { if result.is_err() { break; } log_cursor = 0; },
-                result = foreground.changed() => { if result.is_err() { break; } log_cursor = 0; },
+                result = viewed.changed() => if result.is_err() { break; },
+                result = foreground.changed() => if result.is_err() { break; },
                 _ = tokio::time::sleep(interval), if visible => {}
             }
         }

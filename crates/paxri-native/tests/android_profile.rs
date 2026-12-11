@@ -50,7 +50,7 @@ fn first_start_uses_node_defaults_even_with_old_android_files() -> Result<()> {
     assert!(cfg.gui.keybar.is_some());
     assert!(!cfg.native.upnp);
 
-    let path = dir.join("node.toml");
+    let path = dir.join("config.toml");
     let saved = fs::read_to_string(&path)?;
     assert!(saved.contains("[network]"));
     assert_eq!(profile::load(dir)?.gui, cfg.gui);
@@ -67,7 +67,7 @@ fn first_start_uses_node_defaults_even_with_old_android_files() -> Result<()> {
 fn current_profile_preserves_pairings_and_pending_notice_deadlines() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let dir = dir.path();
-    let path = dir.join("node.toml");
+    let path = dir.join("config.toml");
     let (id, ticket) = address(3);
     let (other, other_ticket) = address(4);
     fs::write(&path, format!(
@@ -114,7 +114,7 @@ fn current_profile_preserves_pairings_and_pending_notice_deadlines() -> Result<(
 fn aliases_round_trip_through_updates_and_unpair() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let dir = dir.path();
-    let path = dir.join("node.toml");
+    let path = dir.join("config.toml");
     let (id, _) = address(5);
     fs::write(
         &path,
@@ -149,7 +149,7 @@ fn aliases_round_trip_through_updates_and_unpair() -> Result<()> {
 fn network_defaults_preserve_saved_turn_settings_under_either_name() -> Result<()> {
     for section in ["network", "native"] {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("node.toml");
+        let path = dir.path().join("config.toml");
         fs::write(&path, format!("version=1\n[{section}.turn] # transport\nenabled=false\n"))?;
         let cfg = profile::load(dir.path())?;
         assert!(!cfg.native.upnp && !cfg.native.turn.enabled);
@@ -164,7 +164,7 @@ fn network_defaults_preserve_saved_turn_settings_under_either_name() -> Result<(
 #[test]
 fn invalid_current_profile_is_reported_without_writing_defaults() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("node.toml");
+    let path = dir.path().join("config.toml");
     let original = "version=1\n[pending_unpairs.desk]\nname='Desk'\nticket='addr'\nrequest_id='request'\n";
     fs::write(&path, original)?;
     assert!(profile::load(dir.path()).unwrap_err().to_string().contains("expires_at_ms"));
@@ -175,7 +175,7 @@ fn invalid_current_profile_is_reported_without_writing_defaults() -> Result<()> 
 #[test]
 fn duplicate_aliases_preserve_pairing_generation_checks() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("node.toml");
+    let path = dir.path().join("config.toml");
     let (id, _) = address(8);
     let base = format!("version=1\n[peers.a]\nendpoint_id='{id}'\n[peers.b]\nendpoint_id='{id}'\npairing_id='one'\n");
     fs::write(&path, &base)?;

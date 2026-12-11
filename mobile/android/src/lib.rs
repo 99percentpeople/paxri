@@ -1364,15 +1364,16 @@ impl Mobile {
 
 #[unsafe(no_mangle)]
 fn android_main(android: AndroidApp) {
+    let disk = android.internal_data_path();
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)
-            .with_filter(android_logger::FilterBuilder::new()
-                .parse("warn,paxri_native::gateway::paths=info,paxri_native::gateway::bulk=info").build())
+            .with_filter(android_logger::FilterBuilder::new().parse(
+                "warn,paxri_android::gateway=info,paxri_native::journal=info,paxri_native::relay=info,paxri_native::gateway::lan_mapping=info,paxri_native::gateway::paths=info,paxri_native::gateway::turn=info,paxri_native::gateway::bulk=info"
+            ).build())
             .with_tag("paxri"),
     );
     let handle = GATEWAY.handle();
-    let disk = android.internal_data_path();
     // Load local settings/peers and attach to the process-wide embedded gateway
     // immediately so network bootstrap runs in parallel with Vulkan/GPUI init and
     // survives Activity recreation or closing the window.

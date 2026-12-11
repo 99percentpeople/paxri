@@ -4,7 +4,7 @@ Guidance for coding agents working in this repository. Read [README.md](README.m
 
 ## Project at a glance
 
-paxri pairs computers and opens shells, copies files, and forwards TCP ports between them over authenticated iroh connections. On desktop and servers, every device runs one **gateway** (`paxri-gateway`), and the CLI (`paxri`) and GPUI desktop app (`paxri-gui`) use a shared Unix socket, Unix FIFO directory or Windows named pipe for a resident gateway, or private named pipes for a client-owned gateway. A standalone gateway can serve preconfigured peers with `--no-ipc`. Settings live in one TOML file (`node.toml`) and the private key in a separate file. The Android client embeds the iroh transport in-process without a separate gateway daemon and stores its settings in its private `files/node.toml`.
+paxri pairs computers and opens shells, copies files, and forwards TCP ports between them over authenticated iroh connections. On desktop and servers, every device runs one **gateway** (`paxri-gateway`), and the CLI (`paxri`) and GPUI desktop app (`paxri-gui`) use a shared Unix socket, Unix FIFO directory or Windows named pipe for a resident gateway, or private named pipes for a client-owned gateway. A standalone gateway can serve preconfigured peers with `--no-ipc`. Settings live in one TOML file (`config.toml`) and the private key in a separate file. The Android client embeds the iroh transport in-process without a separate gateway daemon and stores its settings in its private `files/config.toml`.
 
 ## Repository layout
 
@@ -28,7 +28,7 @@ paxri pairs computers and opens shells, copies files, and forwards TCP ports bet
 | `scripts/` | Integration checks (`check-gateway.py`, `check-nat*.{py,sh}`) and Windows dev sync |
 | `packaging/` | Release archives, Windows portable ZIP, systemd and launchd units, Docker entrypoint, rolling-release publishing |
 | `docs/` | User and developer documentation |
-| `examples/` | Example `node.toml` files. Validate them with `paxri config check` |
+| `examples/` | Example `config.toml` files. Validate them with `paxri config check` |
 
 ## Build and test
 
@@ -55,12 +55,12 @@ Android shares the root `Cargo.lock` but is not a default workspace member. From
 - **Formatting.** The tree is not `rustfmt`-clean. Do **not** run `cargo fmt` on the whole workspace, because it rewrites hundreds of unrelated files. Match the surrounding style and keep diffs limited to the code you change.
 - **Wire and config compatibility.** Peers can run different builds. New `Status` fields and config keys use `#[serde(default)]`. Gateways advertise capabilities, so check them before relying on a new peer feature (as `exec --pipe` and unpair confirmation do). Config structs use `deny_unknown_fields`, so a new key must be added to the schema in `crates/paxri-config`.
 - **Config edits** go through `crates/paxri-config/src/file.rs` (`set_gateway`, `set_gui`, …) with `toml_edit`. These functions preserve user comments and write atomically. Don't serialize the whole file again.
-- **New preferences.** Declare a `SettingSpec` in `crates/paxri-pages/src/settings/catalog.rs`, update the config schema (`crates/paxri-config/src/gui.rs` or `startup.rs`) and `file.rs` with round-trip tests (including `crates/paxri-config/tests/gui.rs` for GUI settings), add a `GuiChange`/`GatewayChange` variant handled in the gateway's `Command` handler, and wire shared preferences in `mobile/android/src/settings.rs` (`files/node.toml`). The settings-editor paragraphs under "Desktop workspace" in `docs/architecture.md` describe how this fits together.
+- **New preferences.** Declare a `SettingSpec` in `crates/paxri-pages/src/settings/catalog.rs`, update the config schema (`crates/paxri-config/src/gui.rs` or `startup.rs`) and `file.rs` with round-trip tests (including `crates/paxri-config/tests/gui.rs` for GUI settings), add a `GuiChange`/`GatewayChange` variant handled in the gateway's `Command` handler, and wire shared preferences in `mobile/android/src/settings.rs` (`files/config.toml`). The settings-editor paragraphs under "Desktop workspace" in `docs/architecture.md` describe how this fits together.
 - **Dependency patches.** Keep shared dependency edits in `compat/<crate>/changes.patch`. Run `python3 compat/prepare.py` and use the resulting patch path in the workspace manifest. Document shared or Android-only changes in the matching `LOCAL_CHANGES.md` or `patches/README.md`. Android patches must also be listed in `PATCH_SERIES` in `mobile/android/build.py`.
 - **Platforms.** Code runs on Linux, macOS, Windows (ConPTY, named pipes, services) and Android. Put platform-specific code behind `cfg` and keep the other targets compiling. For shortcuts, use `Modifiers::secondary_key()` (Ctrl, or Cmd on macOS). In Windows releases, keep `conpty.dll` and `OpenConsole.exe` in the same directory as `paxri-gateway.exe`.
 - **Security.** Pairing grants shell, file and TCP access as the gateway account. Keep access checks in the gateway, not in the clients. Terminal links are restricted to `http`, `https` and `mailto` (see `sanitize_uri`). Don't weaken this kind of filtering.
 - **Commits.** Use `type(scope): summary`, for example `feat(ui,gateway): …` or `fix(android,terminal): …`. Common scopes are `ui`, `gateway`, `terminal`, `android`, `packaging`, `build`. The body is a short bullet list.
-- **Secrets.** Never commit `node.toml`, `*.key`, `*.p12`/`*.pfx` or `.env*`. They are gitignored. `target/` and `dist/` are build outputs.
+- **Secrets.** Never commit a device’s `config.toml`, `log.jsonl`, `*.key`, `*.p12`/`*.pfx` or `.env*`. They are gitignored. `target/` and `dist/` are build outputs.
 
 ## Documentation
 

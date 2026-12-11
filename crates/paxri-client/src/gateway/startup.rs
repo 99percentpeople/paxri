@@ -20,6 +20,7 @@ fn task_id(config: &Path) -> Result<String> {
         }
         Err(err) => return Err(err.into()),
     };
+    let path = file::startup_profile_name(&path)?;
     let hash = path
         .as_os_str()
         .as_encoded_bytes()
@@ -36,6 +37,8 @@ pub(super) fn inspect(config: &Path) -> Result<Vec<String>> {
 }
 
 pub(super) fn configure(config: &Path, ipc: Option<&Path>, mode: Startup) -> Result<()> {
+    let selected = file::resolve_profile(config)?;
+    let config = selected.as_path();
     file::init(config)?;
     let old = file::startup(config)?;
     let id = task_id(config)?;

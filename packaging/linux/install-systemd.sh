@@ -28,9 +28,14 @@ getent passwd "$account" >/dev/null || useradd --system --gid "$account" --no-cr
     --home-dir "/var/lib/$account" --shell /bin/bash "$account"
 install -d -m 0700 -o "$account" -g "$account" "/etc/$account"
 install -D -m 0755 -t /usr/local/bin "$bin_dir/paxri" "$bin_dir/paxri-gateway"
-install -D -m 0644 /dev/stdin "/usr/local/lib/tmpfiles.d/$account.conf" <<EOF
+# Retire the old template so a later boot cannot recreate the migrated node.toml.
+rule="/usr/local/lib/tmpfiles.d/$account.conf"
+if [ -f "$rule" ] && cmp -s "$rule" - <<EOF
 f /etc/$account/node.toml :0600 :$account :$account - version = 1\n
 EOF
+then
+    rm -f -- "$rule"
+fi
 install -D -m 0644 "$here/paxri-gateway.service" "/etc/systemd/system/$unit"
 systemctl daemon-reload
 systemctl enable "$unit"

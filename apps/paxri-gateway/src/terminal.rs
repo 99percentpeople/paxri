@@ -159,7 +159,7 @@ impl Terminals {
             command
                 .and_then(|cmd| Session::spawn(cmd, size.into()))
                 .map_err(|e| {
-                    eprintln!("start native terminal: {e:#}");
+                    log::warn!("start native terminal: {e:#}");
                     wire::UNAVAILABLE
                 })
         })

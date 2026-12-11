@@ -1,5 +1,7 @@
 //! Locked edits to a node profile and its runtime state for desktop and embedded gateways.
+mod names;
 mod state;
+pub use names::{DEFAULT_CONFIG, DEFAULT_LOG, existing_profile, journal_path, prepare_log_names, resolve_owned_profile, resolve_profile, startup_profile_name};
 pub use state::{InvitationRecord, local_address_hint, save_invitation, save_local_address_hint, saved_invitation};
 
 use crate::gui::{GuiChange, GuiSettings};
@@ -21,28 +23,33 @@ pub struct LocalSettings {
     pub gui: GuiSettings,
 }
 
+fn read_profile(path: &Path) -> Result<Option<String>> {
+    let selected = existing_profile(path)?;
+    match read_optional(&selected)? {
+        // A concurrent upgrade may have renamed the TOML between lookup and open.
+        None if selected.ends_with(names::OLD_CONFIG) => read_optional(&existing_profile(&selected)?),
+        text => Ok(text),
+    }
+}
+
 /// Read and validate a standalone TOML document, including its inline peer definitions.
 pub fn read_config(path: &Path) -> Result<crate::Config> {
-    let data = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let data = read_profile(path)?.ok_or_else(|| std::io::Error::from(ErrorKind::NotFound))
+        .with_context(|| format!("read {}", path.display()))?;
     crate::parse(&data)
         .map_err(anyhow::Error::msg)
         .with_context(|| format!("parse {}", path.display()))
 }
 
 pub fn read_local(path: &Path) -> Result<LocalSettings> {
-    match fs::read_to_string(path) {
-        Ok(text) => {
-            let config = state::parse_settings(&text)?;
-            Ok(LocalSettings {
-                device_name: config.device_name,
-                native: config.native,
-                gateway: config.gateway,
-                gui: config.gui,
-            })
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(LocalSettings::default()),
-        Err(e) => Err(e.into()),
-    }
+    let Some(text) = read_profile(path)? else { return Ok(LocalSettings::default()); };
+    let config = state::parse_settings(&text)?;
+    Ok(LocalSettings {
+        device_name: config.device_name,
+        native: config.native,
+        gateway: config.gateway,
+        gui: config.gui,
+    })
 }
 
 pub fn read_gui(path: &Path) -> Result<GuiSettings> {
@@ -81,7 +88,29 @@ pub fn prepare_dir(config: &Path) -> Result<()> {
     Ok(create.create(dir)?)
 }
 
-fn with_lock<T>(path: &Path, create: bool, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+/// Serialize a profile edit or a replacement of its associated on-disk state.
+pub fn with_lock<T>(path: &Path, create: bool, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let selected = resolve_profile(path)?;
+    if !selected.ends_with(names::OLD_CONFIG) {
+        return lock_path(&selected, create, None, work);
+    }
+    // A live legacy gateway may exit after resolution. Recheck under its lock so
+    // an editor waiting behind migration cannot recreate the retired file or state.
+    let mut work = Some(work);
+    let result = lock_path(&selected, create, None, |locked| {
+        ensure!(existing_profile(&selected)? == selected, "Profile moved during lookup");
+        work.take().expect("profile edit runs once")(locked)
+    });
+    if let Some(work) = work {
+        let current = existing_profile(&selected)?;
+        if current != selected {
+            return lock_path(&current, create, None, work);
+        }
+    }
+    result
+}
+
+fn lock_path<T>(path: &Path, create: bool, owner: Option<&fs::Metadata>, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let path = match path.canonicalize() {
         Ok(path) => path,
         Err(e) if create && e.kind() == ErrorKind::NotFound => std::path::absolute(path)?,
@@ -93,6 +122,7 @@ fn with_lock<T>(path: &Path, create: bool, work: impl FnOnce(&Path) -> Result<T>
     // All profile writers use the same lock, including the Android activity and service.
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(path.with_added_extension("lock"))?;
+    if owner.is_some() { inherit_profile_owner(&lock, owner)?; }
     lock.lock()?;
     work(&path)
 }
@@ -151,7 +181,7 @@ pub fn user_config() -> Option<PathBuf> {
     let base = dirs::data_local_dir()?;
     #[cfg(not(windows))]
     let base = dirs::config_dir()?;
-    Some(base.join("paxri").join("node.toml"))
+    Some(base.join("paxri").join(DEFAULT_CONFIG))
 }
 
 // This hint can survive shutdown. Clients verify the live endpoint's configuration
@@ -583,7 +613,7 @@ mod network_tests {
     #[test]
     fn relay_selection_round_trips_and_rejects_stale_edits() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("node.toml");
+        let path = dir.path().join(DEFAULT_CONFIG);
         fs::write(&path, "version = 1\n[native]\n# retain this comment\nrelay_url = 'https://old.example' # home\n")?;
         let old = crate::validate_relay_url("https://old.example").unwrap();
         let new = crate::validate_relay_url("http://localhost:3340").unwrap();
@@ -608,7 +638,7 @@ mod network_tests {
     #[test]
     fn legacy_network_tables_keep_their_values_and_comments_on_edit() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("node.toml");
+        let path = dir.path().join(DEFAULT_CONFIG);
         for settings in [
             "[native] # router\nupnp=true\n[native.turn] # transport\n# keep\nenabled = false # flag\n",
             "[native.turn] # transport\n# keep\nenabled=false\n",
@@ -629,7 +659,7 @@ mod network_tests {
     #[test]
     fn conflicting_network_table_names_leave_the_profile_untouched() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("node.toml");
+        let path = dir.path().join(DEFAULT_CONFIG);
         for tables in ["[native]\n[network.turn]\n", "[network]\n[native.turn]\n"] {
             let original = format!("version=1\n{tables}");
             fs::write(&path, &original)?;
@@ -643,7 +673,7 @@ mod network_tests {
     #[test]
     fn unpair_notices_require_a_deadline_and_reading_never_extends_it() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("node.toml");
+        let path = dir.path().join(DEFAULT_CONFIG);
         let notice = "version = 1 # keep\n[pending_unpairs.desk]\nname='Desk'\nticket='addr'\nrequest_id='one'\n";
         fs::write(&path, notice)?;
         assert!(read_gateway(&path).unwrap_err().to_string().contains("expires_at_ms"));
@@ -665,7 +695,7 @@ mod network_tests {
     #[test]
     fn offline_device_name_round_trips_without_rewriting_other_settings() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("node.toml");
+        let path = dir.path().join(DEFAULT_CONFIG);
         assert_eq!(read_local(&path)?.device_name, None);
         set_device_name(&path, Some("First name"))?;
         assert_eq!(read_local(&path)?.device_name.as_deref(), Some("First name"));
@@ -686,7 +716,7 @@ mod network_tests {
     #[test]
     fn renamed_network_settings_survive_stale_gateway_writes_and_invalid_relay_input() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("node.toml");
+        let path = dir.path().join(DEFAULT_CONFIG);
         let initial = "version = 1\n[native]\nlan_port_mapping = true # keep this\n[native.turn]\nurls=[]\n";
         fs::write(&path, initial)?;
         assert!(read_local(&path)?.native.upnp);
@@ -722,7 +752,7 @@ mod network_tests {
     #[test]
     fn bypass_preserves_legacy_profiles_comments_and_status_wire_format() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("node.toml");
+        let path = dir.path().join(DEFAULT_CONFIG);
         fs::write(&path, "version=1\n[native]\nlan_port_mapping = true # routing\n")?;
         let previous = read_local(&path)?.native;
         assert!(previous.allow_proxy_bypass);
@@ -747,7 +777,7 @@ mod network_tests {
     fn gateway_session_keep_alive_round_trips_and_survives_gateway_saves() -> Result<()> {
         use crate::startup::{GatewayChange, SessionKeepAlive};
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("node.toml");
+        let path = dir.path().join(DEFAULT_CONFIG);
         let initial = "version = 1\n[gateway]\nstartup = 'gui' # keep\n";
         fs::write(&path, initial)?;
         assert_eq!(
@@ -795,7 +825,7 @@ mod network_tests {
     #[test]
     fn gateway_limits_load_validate_and_survive_gateway_saves() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("node.toml");
+        let path = dir.path().join(DEFAULT_CONFIG);
         let initial = "\
 version = 1
 [gateway]
@@ -848,7 +878,7 @@ max_concurrent_streams = 128
         assert!(crate::validate_relay_url("mailto:user@example.org").is_err());
 
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("node.toml");
+        let path = dir.path().join(DEFAULT_CONFIG);
         set_gui(&path, GuiChange::Appearance(crate::gui::Appearance::Dark), true)?;
         let native = set_native(
             &path,

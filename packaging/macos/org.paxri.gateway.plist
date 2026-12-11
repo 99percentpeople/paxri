@@ -6,7 +6,7 @@
     <key>ProgramArguments</key>
     <array>
         <string>/usr/local/bin/paxri-gateway</string>
-        <string>--config</string><string>/Library/Application Support/paxri/node.toml</string>
+        <string>--config</string><string>/Library/Application Support/paxri/config.toml</string>
         <string>--key</string><string>/Library/Application Support/paxri/device.key</string>
         <string>--ipc</string><string>/Library/Application Support/paxri/run/gateway.sock</string>
     </array>

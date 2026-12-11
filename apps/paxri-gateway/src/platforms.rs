@@ -31,7 +31,7 @@ pub(super) async fn fill_missing(gateway: Arc<Mutex<Gateway>>) {
                     return;
                 };
                 if let Err(err) = Gateway::save_peer_platform(&gateway, &name, &id, platform).await {
-                    eprintln!("save platform for {name}: {err:#}");
+                    log::warn!("save platform for {name}: {err:#}");
                 }
             });
         }

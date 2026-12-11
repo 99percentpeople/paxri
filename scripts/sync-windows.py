@@ -35,8 +35,8 @@ def source_path(name):
     if name not in ROOT_FILES and parts[0] not in SOURCE_DIRS and not android_member:
         return False
     return not (EXCLUDED_DIRS.intersection(p.lower() for p in parts)
-                or leaf == ".env" or leaf.startswith(".env.") or leaf == "node.toml"
-                or leaf.endswith((".key", ".pem", ".pfx", ".p12", ".pyc")))
+                or leaf == ".env" or leaf.startswith(".env.") or leaf in {"node.toml", "config.toml"}
+                or leaf.endswith((".key", ".pem", ".pfx", ".p12", ".pyc", ".jsonl")))
 
 
 def snapshot():

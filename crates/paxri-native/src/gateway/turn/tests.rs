@@ -49,7 +49,7 @@ struct Auth;
 fn old_issuer_profile_loads_without_opening_credential_files() -> Result<()> {
     use paxri_config::{NativeChange, file};
     let dir = tempfile::tempdir()?;
-    let profile = dir.path().join("node.toml");
+    let profile = dir.path().join("config.toml");
     std::fs::write(
         &profile,
         "version=1\n[native.turn]\nkey_id='retired'\ntoken_file='absent'\ncredentials_file='absent'\n",
@@ -214,7 +214,7 @@ async fn new_allocation_tries_the_measured_entry_first_and_retains_fallbacks() -
         node_directory(servers.selected_urls(), 1, Duration::from_millis(450)).await?;
     let profile = tempfile::tempdir()?;
     let directory = crate::directory::Directory::start(
-        &profile.path().join("node.toml"),
+        &profile.path().join("config.toml"),
         Some(&[source]),
         true,
     );

@@ -24,3 +24,6 @@ compat/.sources/
 **/*.p12
 **/*.pfx
 **/node.toml
+**/config.toml
+**/*.jsonl
+**/*.network.jsonl.*

@@ -51,7 +51,7 @@ fn upgrading_keeps_grants_and_history_and_discards_the_invitation_token() -> Res
 #[test]
 fn observed_addresses_follow_the_grant_and_preserve_explicit_bootstrap_edits() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let file = dir.path().join("node.toml");
+    let file = dir.path().join("config.toml");
     let initial = format!(
         "version=1\n[peers.lab]\n\"ticket\"='seed' # manual\nendpoint_id='{}'\n",
         "ad".repeat(32)
@@ -93,7 +93,7 @@ fn observed_addresses_follow_the_grant_and_preserve_explicit_bootstrap_edits() -
 #[test]
 fn learning_an_address_preserves_inline_format_and_windows_line_endings() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let file = dir.path().join("node.toml");
+    let file = dir.path().join("config.toml");
     let original = format!(
         "# manual\r\nversion=1\r\npeers = {{ lab = {{ endpoint_id = '{}', 'ticket' = 'seed' }} }}",
         "ad".repeat(32)
@@ -116,7 +116,7 @@ fn learning_an_address_preserves_inline_format_and_windows_line_endings() -> Res
 #[test]
 fn interrupted_unpair_recovers_only_if_the_grant_was_revoked() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let file = dir.path().join("node.toml");
+    let file = dir.path().join("config.toml");
     let id = "ab".repeat(32);
     let before = format!("version=1\n[peers.lab]\nendpoint_id='{id}'\npairing_id='one'\n");
     let after = "version=1\n";
@@ -157,7 +157,7 @@ fn interrupted_unpair_recovers_only_if_the_grant_was_revoked() -> Result<()> {
 #[test]
 fn committed_unpair_survives_a_failed_database_publication() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("node.toml");
+    let path = dir.path().join("config.toml");
     let id = "ab".repeat(32);
     fs::write(
         &path,
@@ -264,7 +264,7 @@ fn profiles_in_one_directory_keep_independent_rows_and_udp_hints() -> Result<()>
 #[test]
 fn observing_a_peer_preserves_concurrently_edited_inline_preferences() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("node.toml");
+    let path = dir.path().join("config.toml");
     fs::write(
         &path,
         format!(
@@ -293,7 +293,7 @@ fn observing_a_peer_preserves_concurrently_edited_inline_preferences() -> Result
 #[test]
 fn a_state_change_only_writes_the_affected_rows() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("node.toml");
+    let path = dir.path().join("config.toml");
     let initial = format!(
         "version=1\n[peers.a]\nendpoint_id='{}'\n[peers.b]\nendpoint_id='{}'\n",
         "ab".repeat(32),
@@ -332,7 +332,7 @@ fn json_import_resolves_interrupted_edits_before_removing_old_files() -> Result<
     let grant = format!("[peers.lab]\nendpoint_id='{id}'\npairing_id='first'\n");
     for committed in [false, true] {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("node.toml");
+        let path = dir.path().join("config.toml");
         let text = if committed {
             "version=1\n".into()
         } else {
@@ -377,7 +377,7 @@ fn json_import_resolves_interrupted_edits_before_removing_old_files() -> Result<
 #[test]
 fn unrelated_database_is_preserved_and_offline_settings_still_work() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("node.toml");
+    let path = dir.path().join("config.toml");
     let database = dir.path().join("state.db");
     let db = rusqlite::Connection::open(&database)?;
     db.execute_batch("CREATE TABLE other(data TEXT); INSERT INTO other VALUES ('keep')")?;

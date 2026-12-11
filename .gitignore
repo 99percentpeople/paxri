@@ -4,6 +4,11 @@
 *.key
 __pycache__/
 node.toml
+config.toml
+*.jsonl
+gateway.log
+gateway.log.*
+*.network.jsonl.*
 .env
 .env.*
 *.p12

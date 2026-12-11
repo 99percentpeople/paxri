@@ -143,6 +143,10 @@ pub struct Directory {
 
 impl Directory {
     pub fn start(profile: &Path, configured: Option<&[Url]>, enabled: bool) -> Self {
+        Self::with_journal(profile, configured, enabled, Default::default())
+    }
+
+    pub(crate) fn with_journal(profile: &Path, configured: Option<&[Url]>, enabled: bool, journal: crate::journal::Journal) -> Self {
         let urls = if enabled {
             configured
                 .map(<[_]>::to_vec)
@@ -152,7 +156,6 @@ impl Directory {
         };
         let (requests, input) = watch::channel((urls, 0));
         let (publish, state) = watch::channel(DirectoryStatus::default());
-        let journal = crate::journal::Journal::default();
         tokio::spawn(run(
             profile.with_extension("nodes-cache.json"),
             input,
@@ -447,7 +450,7 @@ mod tests {
             }
         });
         let dir = tempfile::tempdir()?;
-        let profile = dir.path().join("node.toml");
+        let profile = dir.path().join("config.toml");
         // This source accepts a TCP connection but never returns HTTP headers.
         let slow = TcpListener::bind("127.0.0.1:0").await?;
         let sources = [url, format!("http://{}/nodes", slow.local_addr()?).parse()?];

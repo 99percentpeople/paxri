@@ -20,7 +20,7 @@ pub fn dispatch() -> Result<()> {
 
 fn service_main(_: Vec<OsString>) {
     if let Err(e) = execute() {
-        eprintln!("gateway service: {e:#}");
+        super::diagnostics::record_failure(&e);
     }
 }
 

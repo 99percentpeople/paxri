@@ -29,12 +29,6 @@ impl PrivateGateway {
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         let listener = paxri_ipc::fifo::Listener::bind().await?;
         file::prepare_dir(&profile)?;
-        let log_path = profile.with_file_name("gateway.log");
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .with_context(|| format!("open {}", log_path.display()))?;
         let mut child = command
             .arg("--fifo")
             .arg(listener.path())
@@ -44,8 +38,8 @@ impl PrivateGateway {
             .arg("--key")
             .arg(profile.with_file_name("device.key"))
             .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("start {}", exe.display()))?;
@@ -53,7 +47,7 @@ impl PrivateGateway {
             let mut io = tokio::select! {
                 biased;
                 io = listener.accept() => io?,
-                exit = child.wait() => anyhow::bail!("gateway exited ({}). See {}", exit?, log_path.display()),
+                exit = child.wait() => anyhow::bail!("gateway exited ({}). Check the platform log for paxri-gateway.", exit?),
             };
             paxri_control::read_ack(&mut io).await?;
             Ok::<_, anyhow::Error>(io)

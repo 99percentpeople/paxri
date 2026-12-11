@@ -164,7 +164,7 @@ impl Registry {
                         Output::Exited(status) => {
                             return status.map(|s| s.exit_code()).unwrap_or(1);
                         }
-                        Output::Error(error) => eprintln!("terminal I/O: {error}"),
+                        Output::Error(error) => log::warn!("terminal I/O: {error}"),
                     }
                 }
                 1

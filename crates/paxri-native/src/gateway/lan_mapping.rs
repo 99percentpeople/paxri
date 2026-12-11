@@ -180,7 +180,7 @@ impl LanRouter {
                         if let Some((_, old)) = &current {
                             ep.remove_external_addr(old).await;
                         }
-                        eprintln!(
+                        log::info!(
                             "Direct UDP mapping {addr} -> {}:{port} via {}",
                             self.local, self.gateway
                         );
@@ -191,7 +191,7 @@ impl LanRouter {
                 }
                 Err(err) => {
                     if !failed {
-                        eprintln!("Direct UDP mapping via {}: {err:#}", self.gateway);
+                        log::warn!("Direct UDP mapping via {}: {err:#}", self.gateway);
                     }
                     failed = true;
                     delay = Duration::from_secs(10);

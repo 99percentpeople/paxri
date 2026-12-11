@@ -1,6 +1,6 @@
 //! Persist observations separately from the user-edited profile. An observation can only
 //! decorate an existing grant for the same endpoint and pairing generation.
-mod db;
+pub(super) mod db;
 use super::{replace, sync_directory, with_lock};
 use crate::{Config, Peer, PendingUnpair};
 use anyhow::{Context, Result};
@@ -203,7 +203,7 @@ fn separate(doc: &mut DocumentMut, original: &DocumentMut, config: Config) -> Re
             }
             has_observation |= record.ticket.is_some();
             // Writers may have replaced the key as well as its value. Restore both in place
-            // to keep the original quotes, comments, whitespace and key order in node.toml.
+            // to keep the original quotes, comments, whitespace and key order in config.toml.
             match item {
                 Item::Table(table) => {
                     table.insert_formatted(key, Item::Value(seed.clone()));

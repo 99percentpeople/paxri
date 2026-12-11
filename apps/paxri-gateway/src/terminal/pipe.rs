@@ -87,7 +87,7 @@ pub(super) async fn serve(
         let cfg = config.borrow_and_update();
         if cfg.is_paired(peer) {
             builder.and_then(Process::spawn).map_err(|e| {
-                eprintln!("start piped command: {e:#}");
+                log::warn!("start piped command: {e:#}");
                 wire::UNAVAILABLE
             })
         } else {

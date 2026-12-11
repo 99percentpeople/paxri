@@ -92,7 +92,7 @@ pub async fn serve<S: PeerSession>(
                         StreamKind::ForwardedTcp | StreamKind::ForwardedUdp => routes.forward(&peer, kind, config, stream).await,
                     };
                     if let Err(e) = result {
-                        eprintln!("{} stream from {peer}: {e:#}", kind.label());
+                        log::warn!("{} stream from {peer}: {e:#}", kind.label());
                     }
                 });
             }

@@ -19,7 +19,7 @@ pub struct GatewayOptions {
     /// Run this gateway operation through a private gateway child and exit
     #[arg(long, global = true, conflicts_with = "ipc")]
     pub oneshot: bool,
-    /// Select the temporary gateway's node.toml (device.key is beside it)
+    /// Select the temporary gateway's config.toml (device.key is beside it)
     #[arg(long, global = true, requires = "oneshot", value_name = "FILE")]
     pub profile: Option<PathBuf>,
     /// Gateway socket or FIFO directory on Unix, or local pipe name on Windows
@@ -139,6 +139,8 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum ConfigCommand {
+    /// Initialize a profile, migrating the former default filename when present
+    Init { file: PathBuf },
     /// Validate a TOML file
     Check { file: PathBuf },
 }

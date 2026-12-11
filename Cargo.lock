@@ -5874,6 +5874,7 @@ version = "0.0.0-dev"
 dependencies = [
  "anyhow",
  "fastrand",
+ "log",
  "paxri-config",
  "serde",
  "serde_json",
@@ -5897,9 +5898,11 @@ name = "paxri-gateway"
 version = "0.0.0-dev"
 dependencies = [
  "anyhow",
+ "cc",
  "clap",
  "gethostname",
  "getrandom 0.4.3",
+ "log",
  "paxri-args",
  "paxri-config",
  "paxri-control",
@@ -5912,6 +5915,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml_edit 0.25.19+spec-1.1.0",
+ "tracing-core",
  "tracing-subscriber",
  "vte",
  "windows-service",

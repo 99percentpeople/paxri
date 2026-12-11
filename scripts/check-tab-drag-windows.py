@@ -33,7 +33,7 @@ def check(binary, sidebar_only=False):
         raise RuntimeError("The primary mouse button is in use")
 
     profile = tempfile.TemporaryDirectory(prefix="p2p-tab-test-")
-    config = Path(profile.name) / "node.toml"
+    config = Path(profile.name) / "config.toml"
     config.write_text('version = 1\n[gateway]\nstartup = "manual"\n', encoding="utf8")
     foreground = gui.GetForegroundWindow()
     original = api.GetCursorPos()

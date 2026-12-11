@@ -347,7 +347,7 @@ async def check_pair_listener(root, cli):
     def device(name):
         directory = root / name
         directory.mkdir(mode=0o700)
-        profile = directory / "node.toml"
+        profile = directory / "config.toml"
         profile.write_text(f'version=1\ndevice_name="{name}"\n[network]\nrelay_urls=[]\ndirectory_urls=[]\n')
         return [cli, "--oneshot", "--profile", str(profile), "pair"]
 
@@ -375,10 +375,10 @@ async def check_pair_listener(root, cli):
     try:
         code, _ = await finish(await start(*issuer, "code"))
         sql = "SELECT expires_at_ms FROM pairing_invitations WHERE profile=?"
-        deadline = state_value(root / "Issuer", sql, (b"node.toml",))
+        deadline = state_value(root / "Issuer", sql, (b"config.toml",))
         listener = await start(*issuer, "listen")
         assert await read_code(listener) == code
-        assert state_value(root / "Issuer", sql, (b"node.toml",)) == deadline
+        assert state_value(root / "Issuer", sql, (b"config.toml",)) == deadline
         # A rejected request does not use the default one-device allowance.
         join = await start(*alice, "join", code.decode())
         await prompt(listener)
@@ -391,7 +391,7 @@ async def check_pair_listener(root, cli):
         listener.stdin.write(b"yes\n")
         assert (await finish(join))[0] == b"Paired with Issuer."
         await finish(listener)
-        assert "[peers.Alice]" in (root / "Issuer/node.toml").read_text()
+        assert "[peers.Alice]" in (root / "Issuer/config.toml").read_text()
 
         fresh, _ = await finish(await start(*issuer, "refresh"))
         assert fresh != code
@@ -402,7 +402,7 @@ async def check_pair_listener(root, cli):
         for device_args in (alice, alice, bob):
             assert (await finish(await start(*device_args, "join", fresh.decode())))[0] == b"Paired with Issuer."
         await finish(listener)
-        assert "[peers.Bob]" in (root / "Issuer/node.toml").read_text()
+        assert "[peers.Bob]" in (root / "Issuer/config.toml").read_text()
 
         listener = await start(*issuer, "listen", "--timeout", "2")
         assert await read_code(listener) == fresh
@@ -417,7 +417,7 @@ async def check_pair_listener(root, cli):
         await prompt(listener)
         await asyncio.wait_for(listener.wait(), 12)
         _, err = await finish(listener, False)
-        assert b"timed out" in err and "[peers.Waiting]" not in (root / "Issuer/node.toml").read_text()
+        assert b"timed out" in err and "[peers.Waiting]" not in (root / "Issuer/config.toml").read_text()
         if waiting.returncode is None:
             waiting.kill()
         await waiting.communicate()
@@ -426,7 +426,7 @@ async def check_pair_listener(root, cli):
         directory = root / "Issuer"
         ipc = str(directory / "ipc") if os.name != "nt" else f"listen-{root.name}"
         gateway = Path(cli).with_name("paxri-gateway" + (".exe" if os.name == "nt" else ""))
-        daemon = await start(str(gateway), "--no-relay", "--config", str(directory / "node.toml"),
+        daemon = await start(str(gateway), "--no-relay", "--config", str(directory / "config.toml"),
                              "--key", str(directory / "device.key"), "--ipc", ipc)
         for _ in range(100):
             status = await start(cli, "--ipc", ipc, "status", "--json")
@@ -448,7 +448,7 @@ async def check_pair_listener(root, cli):
 
         # Simulate a restart after expiry without stretching the suite by another minute.
         with state_database(directory) as db:
-            db.execute("UPDATE pairing_invitations SET expires_at_ms=0 WHERE profile=?", (b"node.toml",))
+            db.execute("UPDATE pairing_invitations SET expires_at_ms=0 WHERE profile=?", (b"config.toml",))
         replaced, _ = await finish(await start(*issuer, "code"))
         assert replaced != fresh
         # A different device key cannot restore this device's invitation.
@@ -463,7 +463,7 @@ async def check_pair_listener(root, cli):
 
 
 def check_oneshot_pairing(root, cli, call, wait, host_id):
-    profile = root / "fresh" / "node.toml"
+    profile = root / "fresh" / "config.toml"
     temporary = [cli, "--oneshot", "--profile", str(profile)]
     rejected = subprocess.run([*temporary, "pair", "join", "invalid"], capture_output=True, timeout=10)
     assert rejected.returncode and b"Invalid pairing code" in rejected.stderr and not profile.parent.exists()
@@ -922,11 +922,21 @@ def check_lifecycle(client):
     with tempfile.TemporaryDirectory(prefix="p2p-lifecycle-") as tmp:
         root = Path(tmp)
         ipc = root.name if os.name == "nt" else str(root / "run" / "gateway.sock")
-        config = str(root / "node profile" / "node.toml")
+        config = str(root / "node profile" / "config.toml")
+
+        env = dict(os.environ)
+        if sys.platform.startswith("linux"):
+            # An unrelated default journal conflict must not block an explicitly selected profile.
+            env["XDG_CONFIG_HOME"] = str(root)
+            default = root / "paxri"
+            default.mkdir(mode=0o700)
+            (default / "node.toml").write_text("version=1\n")
+            for journal in ("node.jsonl", "log.jsonl"):
+                (default / journal).write_text('{"kind":"fixture"}\n')
 
         def call(*args):
             return subprocess.check_output([client, "--ipc", ipc, *args], stdin=subprocess.DEVNULL,
-                                           stderr=subprocess.PIPE, timeout=45, encoding="utf-8")
+                                           stderr=subprocess.PIPE, env=env, timeout=45, encoding="utf-8")
 
         def manage(*args):
             return call("gateway", *args, "--config", config)
@@ -941,7 +951,6 @@ def check_lifecycle(client):
             assert initial["ipc_path"] == ipc
             assert Path(initial["executable"]).resolve().parent == Path(client).resolve().parent
             # A second installation can recover this address by the profile alone.
-            env = dict(os.environ)
             env.pop("PAXRI_IPC", None)
             reused = subprocess.check_output([client, "gateway", "start", "--config", config],
                                              env=env, stderr=subprocess.PIPE, timeout=45, encoding="utf-8")
@@ -1750,6 +1759,14 @@ ticket="{ticket}"
             client_config += "\n[gui.controls]\nssh_agent_forwarding=true\n"
         if args.oneshot:
             check_oneshot_pairing(root, cli, call, wait, keys["host"])
+            with tempfile.TemporaryDirectory(dir=root) as directory:
+                invalid = Path(directory) / "config.toml"
+                invalid.write_text("version=0\n")
+                failed = subprocess.run([cli, "--oneshot", "--profile", invalid, "status", "--json"],
+                                        capture_output=True, timeout=30)
+                assert failed.returncode != 0
+                assert b"unsupported configuration version 0" in failed.stderr, failed.stderr
+                assert not (invalid.parent / "gateway.log").exists()
             profile = root / "client.toml"
             profile.write_text(client_config + '\n[gateway]\nstartup="temporary"\n[network]\nrelay_urls=[]\ndirectory_urls=[]\n')
             key = root / "device.key"
@@ -1779,7 +1796,7 @@ ticket="{ticket}"
             if sys.platform.startswith("linux") and not Path("/run/paxri/gateway.sock").exists():
                 user = root / "paxri"
                 user.mkdir()
-                shutil.copyfile(profile, user / "node.toml")
+                shutil.copyfile(profile, user / "node.toml")  # previous default on upgrade
                 os.link(key, user / "device.key")
                 env = {**os.environ, "XDG_CONFIG_HOME": str(root), "XDG_RUNTIME_DIR": str(root)}
                 env.pop("PAXRI_IPC", None)
@@ -1793,6 +1810,7 @@ ticket="{ticket}"
                     finally:
                         if join.poll() is None:
                             join.kill()
+                assert (user / "config.toml").is_file() and not (user / "node.toml").exists()
                 def auto():
                     return subprocess.run([cli, "exec", "--pipe", "host", "--", sys.executable, "-c", "print(42)"],
                                           env=env, capture_output=True, timeout=30)
@@ -1839,7 +1857,7 @@ ticket="{ticket}"
                     sock.sendall(b"paired gateway")
                     sock.shutdown(socket.SHUT_WR)
                     assert sock.makefile("rb").read() == b"ready\nyawetag deriap"
-                fresh = root / "guest" / "node.toml"
+                fresh = root / "guest" / "config.toml"
                 fresh.parent.mkdir()
                 fresh.write_text('version=1\n[network]\nrelay_urls=[]\ndirectory_urls=[]\n')
                 denied = subprocess.run([cli, "--oneshot", "--profile", fresh, "pair", "join", invitation],

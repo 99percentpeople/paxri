@@ -822,8 +822,8 @@ mod tests {
     fn overlapping_snapshots_and_gateway_restart() {
         let mut page = NetworkPage::default();
         let sample = |n| event(n, 1, 0, EventKind::Route);
-        page.receive((1..=192).map(sample), false);
-        page.receive((2..=193).map(sample), false);
+        page.receive((1..=CAPACITY as u64).map(sample), false);
+        page.receive((2..=CAPACITY as u64 + 1).map(sample), false);
         assert_eq!(page.entries.len(), CAPACITY);
         assert_eq!(page.entries.front().unwrap().seq, 2);
         page.receive([sample(1)], true);

@@ -71,29 +71,34 @@ fn initialize_schema(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+pub(in crate::file) fn connect(path: &Path) -> Result<Connection> {
+    let dir = path.parent().context("missing profile directory")?;
+    let db_path = dir.join("state.db");
+    if !db_path.try_exists()? {
+        // Publish a private, correctly owned inode even when two profiles start together.
+        let tmp = NamedTempFile::new_in(dir)?;
+        inherit_profile_owner(tmp.as_file(), fs::metadata(path).ok().as_ref())?;
+        if let Err(error) = tmp.persist_noclobber(&db_path)
+            && error.error.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(error.error.into());
+        }
+    }
+    let mut conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .with_context(|| format!("open {}", db_path.display()))?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "synchronous", "EXTRA")?;
+    initialize_schema(&mut conn)
+        .with_context(|| format!("initialize {}", db_path.display()))?;
+    Ok(conn)
+}
+
 impl Database {
     // The caller holds the profile's existing file lock through recovery and subsequent edits.
     pub fn open(path: &Path, doc: &DocumentMut) -> Result<Self> {
         // An invalid hand edit cannot decide whether a staged revocation was committed.
         super::parse_settings(&doc.to_string())?;
-        let dir = path.parent().context("missing profile directory")?;
-        let db_path = dir.join("state.db");
-        if !db_path.try_exists()? {
-            // Publish a private, correctly owned inode even when two profiles start together.
-            let tmp = NamedTempFile::new_in(dir)?;
-            inherit_profile_owner(tmp.as_file(), fs::metadata(path).ok().as_ref())?;
-            if let Err(error) = tmp.persist_noclobber(&db_path)
-                && error.error.kind() != ErrorKind::AlreadyExists
-            {
-                return Err(error.error.into());
-            }
-        }
-        let mut conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .with_context(|| format!("open {}", db_path.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.pragma_update(None, "synchronous", "EXTRA")?;
-        initialize_schema(&mut conn)
-            .with_context(|| format!("initialize {}", db_path.display()))?;
+        let conn = connect(path)?;
         let mut db = Self {
             conn,
             profile: path

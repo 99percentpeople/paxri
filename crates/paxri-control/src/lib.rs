@@ -600,7 +600,10 @@ pub async fn read_network_log(stream: &mut ControlStream) -> Result<Vec<paxri_co
 }
 
 pub async fn write_network_log(stream: &mut (impl AsyncWrite + Unpin), rows: &[paxri_core::network_log::NetworkEvent]) -> Result<()> {
-    write(stream, &rows).await
+    // Even maximally escaped gateway messages fit the IPC frame limit in batches of 128.
+    if rows.is_empty() { return write(stream, &rows).await; }
+    for batch in rows.chunks(128) { write(stream, &batch).await?; }
+    Ok(())
 }
 
 pub async fn watch_desktop(endpoint: &Endpoint) -> Result<ControlStream> {
@@ -835,6 +838,29 @@ async fn receive_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn large_network_replay_and_empty_snapshot_fit_management_frames() -> Result<()> {
+        use paxri_core::network_log::{CAPACITY, MAX_MESSAGE_BYTES, EventKind, Level, NetworkEvent};
+        let events: Vec<_> = (1..=CAPACITY as u64).map(|seq| NetworkEvent {
+            seq, time_ms: 0, connection: None, kind: EventKind::Route, level: Level::Debug,
+            message: "\0".repeat(MAX_MESSAGE_BYTES),
+        }).collect();
+        let mut wire = Vec::new();
+        write_network_log(&mut wire, &[]).await?;
+        write_network_log(&mut wire, &events).await?;
+        let mut input = wire.as_slice();
+        assert!(read::<Vec<NetworkEvent>>(&mut input).await?.is_empty());
+        let mut next = 1;
+        while !input.is_empty() {
+            for event in read::<Vec<NetworkEvent>>(&mut input).await? {
+                assert_eq!(event.seq, next);
+                next += 1;
+            }
+        }
+        assert_eq!(next, CAPACITY as u64 + 1);
+        Ok(())
+    }
 
     #[test]
     fn management_frame_limit_counts_only_the_json_payload() -> Result<()> {

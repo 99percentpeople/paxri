@@ -11,7 +11,7 @@ use paxri_config::{
 #[test]
 fn terminal_shortcuts_round_trip_and_conflicting_edits_preserve_the_file() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("node.toml");
+    let path = dir.path().join("config.toml");
     let original = "version = 1\ndevice_name = 'Desk' # keep\n";
     fs::write(&path, original).unwrap();
     let defaults = read_gui(&path).unwrap().controls;
@@ -60,7 +60,7 @@ fn terminal_shortcuts_round_trip_and_conflicting_edits_preserve_the_file() {
 #[test]
 fn retired_copy_switch_is_rejected_without_rewriting_shortcuts() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("node.toml");
+    let path = dir.path().join("config.toml");
     let old = "version=1\n[gui.controls]\ncopy_selection_on_ctrl_c=true\n[gui.controls.shortcuts]\ncopy='Ctrl+K'\n";
     fs::write(&path, old).unwrap();
     assert!(read_gui(&path).unwrap_err().to_string().contains("copy_selection_on_ctrl_c"));
@@ -73,7 +73,7 @@ fn retired_copy_switch_is_rejected_without_rewriting_shortcuts() {
 #[test]
 fn editing_one_gui_key_preserves_siblings_comments_and_gateway_data() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("node.toml");
+    let file = dir.path().join("config.toml");
     let common = "version = 1\ndevice_name = 'Studio' # kept\n";
     fs::write(
         &file,
@@ -128,7 +128,7 @@ fn editing_one_gui_key_preserves_siblings_comments_and_gateway_data() {
 #[test]
 fn concurrent_gateway_and_desktop_writes_keep_all_edits() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("node.toml");
+    let file = dir.path().join("config.toml");
     let original = "version=1\n";
     fs::write(&file, original).unwrap();
     let ready = Barrier::new(4);
@@ -160,7 +160,7 @@ fn concurrent_gateway_and_desktop_writes_keep_all_edits() {
 #[test]
 fn gateway_merges_local_preferences_but_detects_external_node_edits() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("node.toml");
+    let file = dir.path().join("config.toml");
     let initial = "# head\nversion = 1";
     fs::write(&file, initial).unwrap();
     set_gui(&file, GuiChange::Scheme(TerminalScheme::Midnight), false).unwrap();
@@ -186,7 +186,7 @@ fn gateway_merges_local_preferences_but_detects_external_node_edits() {
 #[test]
 fn fresh_and_partial_nodes_use_defaults_and_offline_edits_target_the_selected_file() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("profile/node.toml");
+    let file = dir.path().join("profile/config.toml");
     assert_eq!(read_gui(&file).unwrap(), GuiSettings::default());
     assert!(set_gui(&file, GuiChange::BlinkCursor(true), false).is_err());
     let gui = set_gui(&file, GuiChange::CursorShape(CursorShape::Block), true).unwrap();
@@ -201,7 +201,7 @@ fn fresh_and_partial_nodes_use_defaults_and_offline_edits_target_the_selected_fi
 fn terminal_key_rows_keep_order_and_validate_before_saving() {
     use paxri_config::keybar::KeybarSettings;
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("node.toml");
+    let path = dir.path().join("config.toml");
     let original = "version = 1\n[gui]\nappearance = 'dark' # keep\n";
     fs::write(&path, original).unwrap();
     assert!(read_gui(&path).unwrap().keybar.is_none());

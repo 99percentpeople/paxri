@@ -196,7 +196,7 @@ impl Listeners {
                     accepted = accept => {
                         let (mut tcp, _) = match accepted {
                             Ok(pair) => pair,
-                            Err(e) => { eprintln!("accept on {listen}: {e}"); sleep(LISTENER_RETRY_DELAY).await; continue; }
+                            Err(e) => { log::warn!("accept on {listen}: {e}"); sleep(LISTENER_RETRY_DELAY).await; continue; }
                         };
                         let Ok(permit) = self.streams.clone().try_acquire_owned() else { continue };
                         let session = session.clone();

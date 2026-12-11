@@ -393,7 +393,13 @@ pub async fn start(
         .then(|| direct::DirectUdp::new(routes.clone(), allow_bypass));
     let relays = crate::relay::RelayPool::configured(&config.native, no_relay, routes.clone());
     let aux_relay = aux_relay::AuxRelay::configured(&config.native, relays.as_ref());
-    let directory = crate::directory::Directory::start(profile, config.native.directory_urls.as_deref(), !no_relay);
+    let journal_profile = profile.to_owned();
+    let journal = tokio::task::spawn_blocking(move || crate::journal::Journal::open(&journal_profile))
+        .await?.unwrap_or_else(|e| {
+            log::warn!("Network log unavailable for {}: {e}", profile.display());
+            Default::default()
+        });
+    let directory = crate::directory::Directory::with_journal(profile, config.native.directory_urls.as_deref(), !no_relay, journal);
     let turn = turn::Network::configured(&config.native.turn, no_relay, directory.subscribe(), routes.clone());
     capabilities.turn_paths = turn.is_some();
     capabilities.turn_local = turn.is_some();
@@ -444,7 +450,7 @@ pub async fn start(
             .fold(EndpointAddr::new(endpoint.id()), |addr, socket| addr.with_ip_addr(socket));
         let hint = EndpointTicket::new(bound).to_string();
         if let Err(err) = tokio::task::spawn_blocking(move || paxri_config::file::save_local_address_hint(&path, hint)).await? {
-            eprintln!("Could not save UDP port hint: {err:#}");
+            log::warn!("Could not save UDP port hint: {err:#}");
         }
     }
     routes.topology().start(endpoint.clone(), routes.clone(), direct.clone(), allow_bypass).await;

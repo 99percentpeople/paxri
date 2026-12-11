@@ -403,6 +403,7 @@ impl MobileGateway {
         }.await;
         match result {
             Ok((client, native)) => {
+                log::info!("Embedded gateway ready");
                 let peers = client.list().await;
                 let status = GatewayStatus::Running {
                     device_id: client.device_id().to_owned(),
@@ -417,6 +418,7 @@ impl MobileGateway {
             Err(error) => {
                 crate::bridge::monitor_bypass_networks(false);
                 let message = format!("{error:#}");
+                log::error!("Starting embedded gateway: {}", message.lines().next().unwrap_or("unknown error"));
                 self.publish_status(GatewayStatus::Failed(message.clone()));
                 sink.send(Update::Error(message)).await;
             }
@@ -433,6 +435,7 @@ impl MobileGateway {
         if let Some(client) = client {
             self.publish_status(GatewayStatus::Stopping);
             client.shutdown().await;
+            log::info!("Embedded gateway stopped");
         }
         crate::bridge::monitor_bypass_networks(false);
         self.publish_status(GatewayStatus::Stopped);

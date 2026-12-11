@@ -65,7 +65,6 @@ impl super::NativeTransport {
             let peer = session.conn.remote_id();
             if !alive && transport.connections.retire(peer, &session) {
                 let message = format!("Retiring unresponsive connection to {peer}");
-                log::warn!("{message}");
                 session.journal.write(EventKind::Connection, Level::Warn, message);
                 transport.refresh_presence();
             }
@@ -278,11 +277,7 @@ impl NativeSession {
                     None => format!("Initial route: {route}"),
                 };
                 previous = Some((path_id, route));
-                let address = row.turn_url.as_ref().map_or(row.address.as_str(), |u| u.as_str());
                 let measured = rtt.map(|ms| format!(" (peer RTT {ms} ms)")).unwrap_or_default();
-                log::info!(target: "paxri_native::gateway::paths", "Selected {:?} for {} on connection {}: {}, RTT {}",
-                    row.kind, conn.remote_id().fmt_short(), conn.stable_id(), address,
-                    rtt.map(|ms| format!("{ms} ms")).unwrap_or_else(|| "unavailable".into()));
                 journal.write(EventKind::Route, Level::Info, format!("{change}{measured}"));
             }
             journal.write(EventKind::Connection, Level::Info, format!("Connection closed: {}",

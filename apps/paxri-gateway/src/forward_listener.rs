@@ -69,7 +69,7 @@ impl LocalListener {
                         let mut tcp = match socket.accept().await {
                             Ok((tcp, _)) => tcp,
                             Err(e) => {
-                                eprintln!("accept on {address}: {e}");
+                                log::warn!("accept on {address}: {e}");
                                 tokio::time::sleep(LISTENER_RETRY_DELAY).await;
                                 continue;
                             }
@@ -98,7 +98,7 @@ impl LocalListener {
                             }
                             .await;
                             if let Err(e) = result {
-                                eprintln!("forward to {}/{}: {e:#}", route.peer, route.target);
+                                log::warn!("forward to {}/{}: {e:#}", route.peer, route.target);
                             }
                         });
                     }
@@ -127,7 +127,7 @@ impl LocalListener {
                         closed = async { destination.wait_for(|r| r != &route).await.is_err() } => if closed { return; },
                         result = paxri_core::udp::listen(&socket, slots.clone(), open) => {
                             if let Err(e) = result {
-                                eprintln!("UDP listener {address}: {e}");
+                                log::warn!("UDP listener {address}: {e}");
                                 tokio::time::sleep(LISTENER_RETRY_DELAY).await;
                             }
                         }

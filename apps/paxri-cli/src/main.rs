@@ -163,6 +163,10 @@ async fn run_connected(command: Command, ipc: Endpoint, active: Option<paxri_con
                 .ticket
         ),
         Command::Forward { action, owner } => management::forward(action, &ipc, owner).await?,
+        Command::Config { command: ConfigCommand::Init { file } } => {
+            paxri_config::file::prepare_dir(&file)?;
+            paxri_config::file::init(&file)?;
+        }
         Command::Config {
             command: ConfigCommand::Check { file },
         } => {

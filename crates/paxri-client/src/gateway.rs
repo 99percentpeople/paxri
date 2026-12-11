@@ -49,7 +49,7 @@ pub async fn discover(ipc: Option<&Path>, config: Option<&Path>) -> Result<Optio
         return mismatch.map_or(Ok(None), Err);
     }
     let profile = config.map(Path::to_owned).or_else(file::user_config)
-        .and_then(|p| p.canonicalize().ok());
+        .map(|p| file::existing_profile(&p)).transpose()?.and_then(|p| p.canonicalize().ok());
     if let Some(profile) = profile
         && let Some(candidate) = file::gateway_address(&profile)
         && candidate != preferred
@@ -94,10 +94,8 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 pub fn profile_path(path: Option<PathBuf>) -> Result<PathBuf> {
-    Ok(std::path::absolute(
-        path.or_else(file::user_config)
-            .context("Cannot find the user configuration directory")?,
-    )?)
+    let path = path.or_else(file::user_config).context("Cannot find the user configuration directory")?;
+    Ok(std::path::absolute(path)?)
 }
 
 pub fn gateway_exe() -> Result<PathBuf> {
@@ -151,15 +149,9 @@ pub async fn set_device_name(
     Ok(None)
 }
 
-fn launch(config: &Path, ipc: &Path) -> Result<(Child, PathBuf)> {
+fn launch(config: &Path, ipc: &Path) -> Result<Child> {
     let exe = gateway_exe()?;
     file::prepare_dir(config)?;
-    let log_path = config.with_file_name("gateway.log");
-    let log = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&log_path)
-        .with_context(|| format!("open {}", log_path.display()))?;
     let mut cmd = Command::new(&exe);
     cmd.arg("--user-managed")
         .arg("--config")
@@ -169,8 +161,8 @@ fn launch(config: &Path, ipc: &Path) -> Result<(Child, PathBuf)> {
         .arg("--ipc")
         .arg(ipc)
         .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -180,8 +172,8 @@ fn launch(config: &Path, ipc: &Path) -> Result<(Child, PathBuf)> {
                 GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
             },
         };
-        // Redirected callers may supply inheritable pipes. The child has its own log
-        // and NUL handles. Let the caller receive EOF as soon as this launcher exits.
+        // Redirected callers may supply inheritable pipes. The child has its own NUL handles.
+        // Let the caller receive EOF as soon as this launcher exits.
         for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
             let handle = unsafe { GetStdHandle(which) };
             if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
@@ -200,15 +192,11 @@ fn launch(config: &Path, ipc: &Path) -> Result<(Child, PathBuf)> {
             cmd.pre_exec(|| rustix::process::setsid().map(|_| ()).map_err(Into::into));
         }
     }
-    Ok((
-        cmd.spawn()
-            .with_context(|| format!("start {}", exe.display()))?,
-        log_path,
-    ))
+    cmd.spawn().with_context(|| format!("start {}", exe.display()))
 }
 
 async fn start(ipc: &Path, config: &Path) -> Result<Status> {
-    let (mut child, log) = launch(config, ipc)?;
+    let mut child = launch(config, ipc)?;
     let deadline = Instant::now() + Duration::from_secs(35);
     loop {
         if let Ok(Some(s)) = status(ipc).await {
@@ -220,12 +208,12 @@ async fn start(ipc: &Path, config: &Path) -> Result<Status> {
             return Ok(s);
         }
         if let Some(code) = child.try_wait()? {
-            bail!("Gateway exited ({code}). See {}", log.display());
+            bail!("Gateway exited ({code}). Check the platform log for paxri-gateway.");
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("Gateway did not become ready. See {}", log.display());
+            bail!("Gateway did not become ready. Check the platform log for paxri-gateway.");
         }
         sleep(Duration::from_millis(100)).await;
     }
@@ -234,7 +222,7 @@ async fn start(ipc: &Path, config: &Path) -> Result<Status> {
 fn check_profile(status: &Status, config: &Path) -> Result<()> {
     if let Some(active) = &status.config_path {
         ensure!(
-            config.canonicalize().ok().as_ref() == Some(&active.canonicalize()?),
+            file::existing_profile(config)?.canonicalize().ok().as_ref() == Some(&active.canonicalize()?),
             "This IPC address already serves {}",
             active.display()
         );
@@ -397,7 +385,7 @@ mod tests {
     #[tokio::test]
     async fn cli_rejects_auto_start_when_startup_is_manual() -> Result<()> {
         let dir = tempfile::Builder::new().prefix("paxri-cli-manual-").tempdir()?;
-        let config = dir.path().join("node.toml");
+        let config = dir.path().join("config.toml");
         std::fs::write(&config, "version = 1\n[gateway]\nstartup = \"manual\"\n")?;
         #[cfg(unix)]
         let ipc = dir.path().join("gateway.sock");

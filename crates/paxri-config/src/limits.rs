@@ -22,7 +22,7 @@ pub const MAX_CONCURRENT_STREAMS_CEILING: usize = 1024;
 pub const DEFAULT_MAX_MANAGEMENT_CONNECTIONS: usize = 32;
 pub const DEFAULT_MAX_PENDING_PAIRINGS: usize = 32;
 
-/// Optional `[gateway.limits]` quotas loaded from `node.toml`.
+/// Optional `[gateway.limits]` quotas loaded from `config.toml`.
 ///
 /// Every key defaults to its `DEFAULT_*` constant and is bounded by a hard safety ceiling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

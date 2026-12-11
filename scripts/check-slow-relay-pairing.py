@@ -113,7 +113,7 @@ https_bind_addr="127.0.0.1:3341"
     async def paxri(name, *command):
         directory = root / name
         directory.mkdir()
-        profile = directory / "node.toml"
+        profile = directory / "config.toml"
         profile.write_text("version=1\n" + ("" if args.case in ("default", "directory") else
                            f'[network]\ndirectory_urls=[]\nrelay_urls=["https://{home}"]\n'))
         with (directory / "stderr").open("wb") as log:
