@@ -202,6 +202,8 @@ Type 8 takes the same length-prefixed invocation as type 3 and omits the termina
 
 After ready, the client sends a big-endian `u16` length followed by up to 32768 bytes of stdin. A zero length closes the child's stdin. The client keeps the transport open to receive results. The host prefixes each output chunk with 1 for stdout or 2 for stderr, then a big-endian `u16` length (1–32768) and the original bytes. After both pipes drain, the host sends 3 and the big-endian `u32` exit code. A Unix signal exit uses 128 plus the signal number.
 
+When the command stream disconnects, the host closes the child's stdin. Unix hosts also send `SIGTERM` to its process group. The host drains and discards stdout and stderr while watching for the Unix group or Windows job to finish. A descendant can close its pipes and continue saving data after its launcher exits. The host releases the session when it observes completion. A ten-second deadline bounds cleanup when processes remain or their state cannot be verified. Revoking pairing terminates the command immediately, including during cleanup.
+
 ## File transfer
 
 The local IPC command `open_files` requires the peer and a boolean `download` field. Downloads use receive pressure when choosing a connection, and uploads use send pressure.

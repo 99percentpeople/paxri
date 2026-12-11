@@ -105,7 +105,21 @@ With the terminal focused, the default zoom shortcuts are **Ctrl++** or **Ctrl+=
 
 Inside a terminal hosted by a gateway with shared IPC, `paxri status` queries that gateway. From the initiating computer, `paxri exec home -- paxri status` does the same. Keep the CLI beside the gateway executable. To add commands for this device, put executables in `tools/bin/` beside its `config.toml`. [Session tools and examples](docs/installation.md#remote-terminal-tools)
 
-Use `exec --pipe` for scripts and binary tools. It streams stdin, stdout and stderr separately, forwards stdin EOF, and returns the remote exit code. Both gateways must support this mode. With a screenshot tool installed on the peer, an application can read its PNG directly from stdout. Use a binary-safe caller such as Python’s `subprocess.run(..., capture_output=True)`.
+Use `paxri exec --pipe PEER -- PROGRAM [ARG ...]` to run a noninteractive program available to the remote gateway account. It streams stdin, stdout and stderr separately, forwards stdin EOF, and returns the remote exit code. Both gateways must support this mode. With a screenshot tool installed on the peer, an application can read its PNG directly from stdout. Use a binary-safe caller such as Python’s `subprocess.run(..., capture_output=True)`.
+
+```sh
+printf 'one\ntwo\n' | paxri exec --pipe home -- gzip -c > lines.gz
+paxri exec --pipe home -- python3 -c 'import sys; print(sys.version)'
+```
+
+When the caller finishes writing stdin, the remote program can finish processing and return its output. When the caller disconnects, the gateway closes stdin. On Unix it also sends `SIGTERM` to the command’s process group. The gateway releases the session when cleanup finishes and stops any remaining processes after ten seconds. Each program determines what it saves on interruption.
+
+With rsync installed on both computers, use paxri as its remote shell. Repeat the same command after Ctrl+C to reuse data saved in the destination’s partial directory.
+
+```sh
+rsync -s --partial-dir=.rsync-partial -e 'paxri exec --pipe' build.zip home:Downloads/
+rsync -s --partial-dir=.rsync-partial -e 'paxri exec --pipe' home:Downloads/build.zip ./
+```
 
 **Temporary gateway.** Choose **Settings → Gateway → Startup behavior → While the app is open** to run a private gateway over named pipes. Devices, pairing, terminals and forwarding stay available until the last desktop window closes. The CLI can run its own gateway for a single command with `--oneshot`. Each device key has one owner at a time. Choose a resident startup mode to share a gateway between the GUI and CLI. To pair a new profile and reuse it from a script, run these commands on the computer receiving the code.
 

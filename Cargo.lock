@@ -5902,6 +5902,7 @@ dependencies = [
  "clap",
  "gethostname",
  "getrandom 0.4.3",
+ "libc",
  "log",
  "paxri-args",
  "paxri-config",

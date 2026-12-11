@@ -1,12 +1,16 @@
 use anyhow::{Context, Result, bail};
 use paxri_config::Config;
 use paxri_terminal::{self as wire, pipe, pty::CommandBuilder};
-use std::{io, process::Stdio, sync::Arc};
+use std::{io, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::{Child, ChildStdin, Command},
     sync::watch,
 };
+
+mod cleanup;
+
+const MAX_DISCONNECT_CLEANUP: Duration = Duration::from_secs(10);
 
 struct Process {
     child: Child,
@@ -52,6 +56,46 @@ impl Process {
             #[cfg(windows)]
             job,
         })
+    }
+
+    async fn exchange(
+        &mut self,
+        recv: &mut (impl AsyncRead + Unpin),
+        send: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<()> {
+        let stdin = self.child.stdin.take().context("missing command stdin")?;
+        send.write_u8(wire::READY).await?;
+        send.flush().await?;
+        tokio::select! {
+            result = drain_output(&mut self.child, send) => result,
+            result = forward_input(recv, stdin) => result,
+        }
+    }
+
+    async fn finish_disconnected(&mut self) {
+        // exchange has closed stdin. Keep both output pipes readable while the
+        // command saves partial work, even if its cleanup writes diagnostics.
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id().and_then(|id| rustix::process::Pid::from_raw(id as i32))
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+        }
+        let (Some(mut stdout), Some(mut stderr)) = (self.child.stdout.take(), self.child.stderr.take()) else {
+            return;
+        };
+        let discard = async {
+            let (mut out, mut err) = (tokio::io::sink(), tokio::io::sink());
+            let _ = tokio::join!(
+                tokio::io::copy(&mut stdout, &mut out),
+                tokio::io::copy(&mut stderr, &mut err),
+            );
+        };
+        let finished = tokio::time::timeout(MAX_DISCONNECT_CLEANUP, cleanup::wait_for_exit(self));
+        tokio::pin!(finished);
+        tokio::select! {
+            _ = &mut finished => {}
+            _ = discard => { let _ = finished.await; }
+        }
     }
 }
 
@@ -102,18 +146,16 @@ pub(super) async fn serve(
             return Ok(());
         }
     };
-    send.write_u8(wire::READY).await?;
-    send.flush().await?;
-    let stdin = process
-        .child
-        .stdin
-        .take()
-        .context("missing command stdin")?;
     tokio::select! {
         biased;
         _ = config.wait_for(|cfg| !cfg.is_paired(peer)) => Ok(()),
-        result = drain_output(&mut process.child, &mut send) => result,
-        result = forward_input(&mut recv, stdin) => result,
+        result = async {
+            let result = process.exchange(&mut recv, &mut send).await;
+            if result.is_err() && process.child.id().is_some() {
+                process.finish_disconnected().await;
+            }
+            result
+        } => result,
     }
 }
 
@@ -140,8 +182,8 @@ async fn forward_input(input: &mut (impl AsyncRead + Unpin), stdin: ChildStdin) 
 }
 
 async fn drain_output(child: &mut Child, send: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
-    let mut stdout = child.stdout.take().context("missing command stdout")?;
-    let mut stderr = child.stderr.take().context("missing command stderr")?;
+    let stdout = child.stdout.as_mut().context("missing command stdout")?;
+    let stderr = child.stderr.as_mut().context("missing command stderr")?;
     let (mut out_open, mut err_open) = (true, true);
     let mut out = vec![0; wire::MAX_DATA];
     let mut err = vec![0; wire::MAX_DATA];

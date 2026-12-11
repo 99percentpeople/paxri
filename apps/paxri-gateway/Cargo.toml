@@ -26,6 +26,7 @@ paxri-ipc = { path = "../../crates/paxri-ipc" }
 paxri-terminal = { path = "../../crates/paxri-terminal" }
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 tempfile = "3"
 rustix = { version = "1", features = ["process"] }
 

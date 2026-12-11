@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import signal
 import socket
@@ -553,30 +555,117 @@ exit 23"""
                           stderr=subprocess.PIPE) as child:
         assert child.wait(timeout=20) == 7
         assert (child.stdout.read(), child.stderr.read()) == (b"out", b"err")
-    # A disconnect after stdin EOF also releases a subprocess started by the command.
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         listener.settimeout(15)
         port = listener.getsockname()[1]
-        job = f"import socket,time; s=socket.create_connection(('127.0.0.1',{port})); time.sleep(30)"
-        launcher = "import subprocess,sys; subprocess.call([sys.executable,'-c',sys.argv[1]])"
-        with subprocess.Popen([*cmd, "--", sys.executable, "-c", launcher, job],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as client:
+        # Close a client with stdin still open. Cleanup can emit more than a pipe buffer.
+        cleanup = f"""
+import os, signal, socket, sys
+signal.signal(signal.SIGTERM, lambda *_: None)
+with socket.create_connection(('127.0.0.1', {port})) as sock:
+    sock.sendall(str(os.getpid()).encode() + b'\\n')
+    assert sys.stdin.buffer.read() == b''
+    for output in (sys.stdout.buffer, sys.stderr.buffer):
+        output.write(b'x' * 262144)
+        output.flush()
+    sock.sendall(b'done')
+"""
+        with subprocess.Popen([*cmd, "--", sys.executable, "-c", cleanup],
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as caller:
             try:
                 conn, _ = listener.accept()
-                with conn:
-                    client.kill()
-                    client.wait(10)
+                with conn, conn.makefile("rb") as reply:
                     conn.settimeout(5)
-                    try:
-                        assert conn.recv(1) == b""
-                    except ConnectionResetError:
-                        pass
+                    pid = int(reply.readline())
+                    interrupted = time.monotonic()
+                    caller.kill()
+                    caller.wait(10)
+                    assert reply.read() == b"done", "command could not finish cleanup"
+                    if sys.platform.startswith("linux"):
+                        # The process remains in procfs until the gateway releases its PID.
+                        while Path(f"/proc/{pid}").exists():
+                            assert time.monotonic() - interrupted < 1.5, "exited command still held"
+                            time.sleep(.01)
+                        print(f"PASS: command reaped {time.monotonic() - interrupted:.3f}s after disconnect")
             finally:
-                if client.poll() is None:
-                    client.kill()
+                if caller.poll() is None:
+                    caller.kill()
+        # Let a descendant outlive its launcher with all three pipes closed.
+        launcher = "import subprocess,sys; subprocess.Popen([sys.executable,'-c',sys.argv[1]]); sys.stdin.buffer.read()"
+        for delay, expected in ((3, b"saved"), (30, b"")):
+            job = f"""
+import os, signal, socket, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with socket.create_connection(('127.0.0.1', {port})) as sock:
+    sys.stdin.buffer.read()
+    for fd in (0, 1, 2):
+        os.close(fd)
+    time.sleep({delay})
+    sock.sendall(b'saved')
+"""
+            with subprocess.Popen([*cmd, "--", sys.executable, "-c", launcher, job],
+                                  stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as caller:
+                try:
+                    conn, _ = listener.accept()
+                    with conn, conn.makefile("rb") as reply:
+                        conn.settimeout(15)
+                        interrupted = time.monotonic()
+                        caller.kill()
+                        caller.wait(10)
+                        try:
+                            result = reply.read()
+                        except ConnectionResetError:
+                            result = b""
+                        assert result == expected, (delay, result)
+                        print(f"PASS: {delay}s descendant cleanup ended after {time.monotonic() - interrupted:.2f}s")
+                finally:
+                    if caller.poll() is None:
+                        caller.kill()
     print("PASS: piped binary I/O, argv, stdin EOF, exit status, early exit and disconnect")
+
+
+def check_rsync_resume(client, root):
+    # The send and receive gateways share this temporary filesystem. Only rsync
+    # transfers the payload between the distinct source and destination paths.
+    source = root / "source file.bin"
+    source.write_bytes(os.urandom(4 * 1024 * 1024))
+    size = source.stat().st_size
+    transport = shlex.join([*client, "exec", "--pipe"])
+    env = {**os.environ, "LC_ALL": "C"}
+    for direction in ("upload", "download"):
+        dest = root / f"{direction} file.bin"
+        paths = ([str(source), f"host:{dest}"] if direction == "upload"
+                 else [f"host:{source}", str(dest)])
+        args = ["rsync", "-s", "--partial-dir=.rsync-partial", "-e", transport]
+        with subprocess.Popen([*args, "--bwlimit=640", *paths], start_new_session=True,
+                              stderr=subprocess.PIPE, env=env) as first:
+            try:
+                deadline = time.monotonic() + 15
+                while not any(f.stat().st_size >= size // 8 for f in root.glob(f".{dest.name}.*")):
+                    assert first.poll() is None and time.monotonic() < deadline, f"{direction} didn't start"
+                    time.sleep(.05)
+                os.killpg(first.pid, signal.SIGINT)  # Ctrl+C in the local foreground group
+                _, err = first.communicate(timeout=10)
+                assert first.returncode != 0, err
+            finally:
+                if first.poll() is None:
+                    os.killpg(first.pid, signal.SIGKILL)
+
+        partial = root / ".rsync-partial" / dest.name
+        deadline = time.monotonic() + 5
+        while not partial.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert partial.exists(), f"{direction} didn't save its partial file: {err!r}"
+        assert 0 < partial.stat().st_size < size
+        retry = subprocess.run([*args, "--stats", *paths], env=env, capture_output=True,
+                               text=True, timeout=30, check=True)
+        match = re.search(r"^Matched data: ([0-9,]+) bytes$", retry.stdout, re.MULTILINE)
+        assert match, retry.stdout
+        reused = int(match[1].replace(",", ""))
+        assert 0 < reused < size and dest.read_bytes() == source.read_bytes(), retry.stdout
+        print(f"PASS: rsync {direction} reused {reused:,} of {size:,} bytes after Ctrl+C, file verified")
 
 
 def check_session_tools(root, keys, call, cli):
@@ -1880,7 +1969,14 @@ ticket="{ticket}"
             return check_session_tools(root, keys, call, cli)
         if args.pipe_exec:
             wait("client", lambda s: s["peer_connections"].get("host"))
-            return check_pipe([cli, "--ipc", ipc("client")])
+            client = [cli, "--ipc", ipc("client")]
+            check_pipe(client)
+            if sys.platform.startswith("linux"):
+                if shutil.which("rsync"):
+                    check_rsync_resume(client, root)
+                else:
+                    print("SKIP: rsync resume checks require rsync")
+            return
         if args.file_copy:
             return check_file_copy(root, cli, ipc, keys["host"][:8])
         command = [cli, "--ipc", ipc("client"), "connect", "host"]
