@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::{Arc, Weak}};
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -105,9 +105,24 @@ impl Listener {
     }
 }
 
+// The GUI's status and network monitors consume the normal stream budget. Pin their
+// permits across the reservation so a closing monitor cannot make room for a transfer.
+#[derive(Default)]
+struct Monitors(Vec<Weak<OwnedSemaphorePermit>>);
+
+impl Monitors {
+    fn subscribe(&mut self, streams: Arc<Semaphore>) -> Option<Arc<OwnedSemaphorePermit>> {
+        let permit = Arc::new(streams.try_acquire_owned().ok()?);
+        self.0.retain(|watch| watch.strong_count() > 0);
+        self.0.push(Arc::downgrade(&permit));
+        Some(permit)
+    }
+}
+
 // Reserve both pools before closing either. A failed attempt leaves admission unchanged.
-fn reserve_idle(outbound: &Semaphore, inbound: &Semaphore, limit: u32) -> bool {
-    let Ok(_outgoing) = outbound.try_acquire_many(limit) else { return false };
+fn reserve_idle(outbound: &Semaphore, inbound: &Semaphore, limit: u32, monitors: &Monitors) -> bool {
+    let watching: Vec<_> = monitors.0.iter().filter_map(Weak::upgrade).collect();
+    let Ok(_outgoing) = outbound.try_acquire_many(limit - watching.len() as u32) else { return false };
     let Ok(_incoming) = inbound.try_acquire_many(limit) else { return false };
     outbound.close();
     inbound.close();
@@ -116,13 +131,16 @@ fn reserve_idle(outbound: &Semaphore, inbound: &Semaphore, limit: u32) -> bool {
 
 #[test]
 fn update_waits_for_incoming_and_outgoing_work() {
-    let (a, b) = (Semaphore::new(2), Semaphore::new(2));
-    for active in [&a, &b] {
+    let (a, b) = (Arc::new(Semaphore::new(3)), Semaphore::new(3));
+    let mut monitors = Monitors::default();
+    let _presence = monitors.subscribe(a.clone()).unwrap();
+    let _log = monitors.subscribe(a.clone()).unwrap();
+    for active in [a.as_ref(), &b] {
         let _stream = active.try_acquire().unwrap();
-        assert!(!reserve_idle(&a, &b, 2));
+        assert!(!reserve_idle(&a, &b, 3, &monitors));
         assert!(!a.is_closed() && !b.is_closed());
     }
-    assert!(reserve_idle(&a, &b, 2));
+    assert!(reserve_idle(&a, &b, 3, &monitors));
     assert!(a.try_acquire().is_err() && b.try_acquire().is_err());
 }
 
@@ -144,6 +162,7 @@ struct Gateway {
     reverse_routes: Routes,
     streams: Arc<Semaphore>,
     incoming_streams: Arc<Semaphore>,
+    monitors: Monitors,
     terminal_slots: Arc<Semaphore>,
 }
 
@@ -173,6 +192,7 @@ impl Gateway {
             peer_changes: transport.subscribe_peer_changes(), device_info: transport.subscribe_device_info(),
             transport: Arc::new(transport), listeners: BTreeMap::new(), reverse_routes: Routes::default(),
             terminal_slots: Arc::new(Semaphore::new(config.gateway.limits.max_terminal_sessions)),
+            monitors: Monitors::default(),
             incoming_streams: Arc::new(Semaphore::new(config.gateway.limits.max_concurrent_streams)),
             streams: Arc::new(Semaphore::new(config.gateway.limits.max_concurrent_streams)), config,
         }
@@ -838,7 +858,7 @@ async fn serve_client(
                     // A detached managed shell keeps its terminal slot even without a stream.
                     if state.terminal_slots.available_permits() != state.config.gateway.limits.max_terminal_sessions
                         || !reserve_idle(&state.streams, &state.incoming_streams,
-                        state.config.gateway.limits.max_concurrent_streams as u32)
+                            state.config.gateway.limits.max_concurrent_streams as u32, &state.monitors)
                     {
                         drop(state);
                         return paxri_control::respond::<()>(&mut socket,
@@ -872,12 +892,13 @@ async fn serve_client(
         }
         Command::WatchNetworkLog => {
             use tokio::io::AsyncReadExt;
-            let state = gateway.lock().await;
+            let mut state = gateway.lock().await;
             let mut journal = state.transport.network_log();
-            let permit = state.streams.clone().try_acquire_owned();
+            let slots = state.streams.clone();
+            let permit = state.monitors.subscribe(slots);
             drop(state);
             drop(management_slot);
-            let Ok(_permit) = permit else {
+            let Some(_permit) = permit else {
                 return paxri_control::respond::<()>(&mut socket, Err(anyhow::anyhow!("gateway stream limit reached"))).await;
             };
             paxri_control::respond(&mut socket, Ok(())).await?;
@@ -897,7 +918,7 @@ async fn serve_client(
         }
         Command::WatchPeerConnections | Command::WatchDesktop => {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let state = gateway.lock().await;
+            let mut state = gateway.lock().await;
             let mut changes = state.transport.subscribe_peer_changes();
             let mut relays = state.transport.subscribe_relays();
             let mut turn_probes = state.transport.subscribe_turn_probes();
@@ -906,13 +927,14 @@ async fn serve_client(
             let mut config = state.transport.subscribe_config();
             let desktop = matches!(command, Command::WatchDesktop).then(|| state.desktops.clone());
             let subscription = if desktop.is_some() {
-                Ok(management_slot)
+                Some(Arc::new(management_slot))
             } else {
                 drop(management_slot);
-                state.streams.clone().try_acquire_owned()
+                let slots = state.streams.clone();
+                state.monitors.subscribe(slots)
             };
             drop(state);
-            let Ok(_subscription) = subscription else {
+            let Some(_subscription) = subscription else {
                 return paxri_control::respond::<()>(&mut socket, Err(anyhow::anyhow!("gateway stream limit reached"))).await;
             };
             let _desktop = desktop.map(temporary::Desktop::attach);

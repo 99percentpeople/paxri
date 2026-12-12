@@ -541,16 +541,12 @@ impl paxri_pages::settings::updates::UpdateHost for Mobile {
         let worker = self.rt.spawn_blocking(move || {
             package.verify().map_err(|e| e.to_string())?;
             let path = package.path().to_str().ok_or("Invalid APK path")?;
-            activity_action(&android, ActivityAction::InstallUpdate(path))?;
-            Ok::<_, String>(package)
+            activity_action(&android, ActivityAction::InstallUpdate(path))
         });
         cx.spawn(async move |this, cx| {
             let result = worker.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update(cx, move |view, cx| {
-                match result {
-                    Ok(package) => view.app_updates.wait_for_android(package),
-                    Err(error) => view.app_updates.failed_install(error),
-                }
+                view.app_updates.install_finished(result.err());
                 cx.notify();
             });
         }).detach();

@@ -41,6 +41,7 @@ jobs:
       - run: cargo build --locked -p paxri-cli -p paxri-gateway
       - run: python3 scripts/check-gateway.py --probe
       - run: python3 scripts/check-gateway.py --file-copy
+      - run: python3 scripts/check-gateway.py --update
       - run: python3 scripts/check-gateway.py --pipe-exec
 
   android:

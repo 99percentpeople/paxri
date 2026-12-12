@@ -194,7 +194,46 @@ impl Prepared {
                 return result.context(format!("Restore the remaining files from {}", backup.display()));
             }
         }
+        // A running Windows executable can be renamed, but cannot always be deleted
+        // until its process exits. Never mark an incomplete rollback for cleanup.
+        #[cfg(windows)]
+        if result.is_ok() {
+            let path = self.scratch.path().to_owned();
+            if self.scratch.close().is_err() && path.is_dir() {
+                let _ = File::create(path.join(".retired"));
+            }
+        }
         result
+    }
+}
+
+#[cfg(windows)]
+pub fn clean_retired() {
+    let Ok(exe) = env::current_exe().and_then(|exe| exe.canonicalize()) else {
+        return;
+    };
+    let Some(bin) = exe.parent() else { return };
+    let Ok(entries) = bin.read_dir() else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_name().to_string_lossy().starts_with(".paxri-update-")
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            || !path.canonicalize().is_ok_and(|real| real == path)
+            || !path.join(".retired").is_file()
+        {
+            continue;
+        }
+        // Only remove known retired program names. An old CLI may still be mapped.
+        let mut busy = false;
+        for name in FILES {
+            if let Err(error) = fs::remove_file(path.join(name)) {
+                busy |= error.kind() != std::io::ErrorKind::NotFound;
+            }
+        }
+        if !busy {
+            let _ = fs::remove_file(path.join(".retired"));
+            let _ = fs::remove_dir(path);
+        }
     }
 }
 

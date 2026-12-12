@@ -1277,7 +1277,8 @@ def check_udp_forwards(root, call, rule_state, tcp_listeners, tcp_reverse):
     print("PASS: UDP forward/reverse, independent senders, empty and large datagrams, TCP/UDP coexistence, bilateral edits, retargeting, pause/resume, protocol changes and unpaired isolation")
 
 
-def local_request(root, node, command, **fields):
+@contextlib.contextmanager
+def local_stream(root, node, command, **fields):
     payload = json.dumps(dict(version=1, command=command, **fields)).encode()
     with socket.socket(socket.AF_UNIX) as control:
         control.settimeout(10)
@@ -1286,8 +1287,36 @@ def local_request(root, node, command, **fields):
         with control.makefile("rb") as reader:
             length, = struct.unpack(">I", reader.read(4))
             result = json.loads(reader.read(length))["result"]
-            assert "Ok" in result, (command, result)
-            return result["Ok"]
+            yield result
+
+
+def local_request(root, node, command, **fields):
+    with local_stream(root, node, command, **fields) as result:
+        assert "Ok" in result, (command, result)
+        return result["Ok"]
+
+
+def check_update(root, call, client):
+    with contextlib.ExitStack() as monitors:
+        # Keep the real GUI subscriptions open throughout the update.
+        for watch in ("watch_peer_connections", "watch_network_log"):
+            reply = monitors.enter_context(local_stream(root, "client", watch))
+            assert "Ok" in reply, reply
+        for download in (True, False):
+            with local_stream(root, "client", "open_files", peer="host", download=download) as opening:
+                assert "Ok" in opening, opening
+                with local_stream(root, "client", "shutdown_for_update") as reply:
+                    assert "Finish active sessions" in reply.get("Err", ""), reply
+                assert json.loads(call("client", "status", "--json"))["updates"]["auto_check"]
+        deadline = time.monotonic() + 8
+        while True:
+            with local_stream(root, "client", "shutdown_for_update") as reply:
+                if "Ok" in reply:
+                    break
+                assert "Finish active sessions" in reply.get("Err", "") and time.monotonic() < deadline, reply
+            time.sleep(.1)
+        assert client.wait(10) == 0
+    print("PASS: update waits for uploads and downloads but permits desktop monitors")
 
 
 def check_dual_forwards(root, call, rule_state, tcp_target):
@@ -1728,8 +1757,11 @@ def main():
     parser.add_argument("--pipe-exec", action="store_true", help="check binary command I/O between two unprivileged gateways")
     parser.add_argument("--file-copy", action="store_true", help="copy files and directories between two isolated gateways")
     parser.add_argument("--forwarding", action="store_true", help="exercise shared forwarding and management from both endpoints")
+    parser.add_argument("--update", action="store_true", help="guard gateway updates during file transfers on Unix sockets")
     parser.add_argument("--lifecycle", action="store_true", help="exercise background launch, restart and stop")
     args = parser.parse_args()
+    if args.update and (os.name != "posix" or args.ipc_transport == "fifo"):
+        parser.error("--update requires Unix socket IPC")
     if (args.native_terminal or args.terminal_forwarding) and (not sys.platform.startswith("linux") or os.geteuid() == 0):
         parser.error("these terminal checks require a standard Linux user")
     bins = args.bin_dir.resolve()
@@ -1793,6 +1825,8 @@ def main():
                 for name in ("SSH_AUTH_SOCK", "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"):
                     env.pop(name, None)
             transport_args = ["--ipc-transport", args.ipc_transport] if args.ipc_transport else []
+            if args.update:
+                transport_args.append("--user-managed")
             process = subprocess.Popen([gateway, *transport_args, "--no-relay", "--config", str(root / (node + ".toml")),
                                         "--key", str(key or root / (node + ".key")), "--ipc", ipc(node)], stderr=log, env=env)
 
@@ -1967,6 +2001,9 @@ ticket="{ticket}"
         if args.session_tools:
             wait("client", lambda s: s["peer_connections"].get("host"))
             return check_session_tools(root, keys, call, cli)
+        if args.update:
+            wait("client", lambda s: s["peer_connections"].get("host"))
+            return check_update(root, call, direct)
         if args.pipe_exec:
             wait("client", lambda s: s["peer_connections"].get("host"))
             client = [cli, "--ipc", ipc("client")]

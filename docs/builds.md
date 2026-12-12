@@ -20,6 +20,8 @@ Linux desktop builds require development libraries for Fontconfig, FreeType, XKB
 
 Run the checks that cover the change, for example `cargo test --locked -p paxri-files` or `python3 scripts/check-gateway.py --file-copy` after building the headless binaries. On Linux, `python3 scripts/check-bulk-paths.py passive` keeps a real primary transfer running while checking auxiliary routing for files, port forwards and `exec --pipe`, terminal continuity, return to primary after load subsides, and idle retirement in isolated network namespaces. The `download`, `slower`, `asymmetric`, `simultaneous`, `revoke`, `disabled`, and `shared` modes cover direction, link rate, arbitration, revocation, and single-interface cases without preclassifying auxiliary bandwidth. It uses `ip`, `tc`, `ethtool` and `unshare`. To keep a Windows checkout in sync from Linux, use `python3 scripts/sync-windows.py --host WINDOWS_SSH_HOST --watch --dev`. [Development and architecture](architecture.md)
 
+On Linux, `python3 scripts/check-gateway.py --update` checks that uploads and downloads block an update while read-only subscriptions stay open.
+
 On Linux, `python3 scripts/check-gateway.py --terminal-forwarding` tests CLI reattachment, X11 windows and SSH agent signing between two temporary gateways. It uses the debug CLI and gateway, Xvfb, xauth, xdpyinfo, xmessage, xwininfo, xdotool and the OpenSSH client tools.
 
 ## Dependency patches

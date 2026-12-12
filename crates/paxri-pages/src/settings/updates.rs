@@ -23,7 +23,7 @@ enum Phase {
     Available(updater::Release),
     Downloading(u8),
     Ready(Arc<Download>),
-    Installing,
+    Installing(Arc<Download>),
 }
 
 pub struct Updates {
@@ -98,12 +98,18 @@ impl Updates {
     }
 
     pub fn installing(&self) -> bool {
-        matches!(self.phase, Phase::Installing)
+        matches!(self.phase, Phase::Installing(_))
     }
 
-    pub fn failed_install(&mut self, error: String) {
-        self.error = Some(error);
-        self.phase = Phase::Idle;
+    pub fn install_finished(&mut self, error: Option<String>) {
+        self.error = error;
+        if let Phase::Installing(item) = &self.phase {
+            if self.settings.rolling == item.release.rolling && item.path().is_file() {
+                self.phase = Phase::Ready(item.clone());
+            } else {
+                self.phase = Phase::Idle;
+            }
+        }
     }
 
     pub fn hint(&self, hint: &str) -> String {
@@ -117,7 +123,7 @@ impl Updates {
             Phase::Available(release) => format!("{} is available.", release.label()),
             Phase::Downloading(_) => "Downloading and verifying the update…".into(),
             Phase::Ready(item) => format!("{} is ready to install.", item.release.label()),
-            Phase::Installing => "Installing update…".into(),
+            Phase::Installing(_) => "Installing update…".into(),
         }
     }
 
@@ -129,7 +135,7 @@ impl Updates {
             Phase::Downloading(n) => (format!("Downloading {n}%"), false),
             Phase::Ready(_) if cfg!(target_os = "android") => ("Install update".into(), true),
             Phase::Ready(_) => ("Restart to update".into(), true),
-            Phase::Installing => ("Installing…".into(), false),
+            Phase::Installing(_) => ("Installing…".into(), false),
         }
     }
 
@@ -151,13 +157,10 @@ impl Updates {
         self.error = Some(message.to_owned());
     }
 
-    #[cfg(target_os = "android")]
-    pub fn wait_for_android(&mut self, item: Arc<Download>) {
-        self.phase = Phase::Ready(item);
-    }
-
     pub fn installing_now(&mut self) {
-        self.phase = Phase::Installing;
+        if let Phase::Ready(item) = &self.phase {
+            self.phase = Phase::Installing(item.clone());
+        }
     }
 
     fn check<T: UpdateHost>(&mut self, automatic: bool, cx: &mut Context<T>) {

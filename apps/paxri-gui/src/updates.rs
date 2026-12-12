@@ -89,7 +89,7 @@ impl UpdateHost for Dashboard {
                 let _ = this.update(cx, |view, cx| match result {
                     Ok(()) => cx.quit(),
                     Err(error) => {
-                        view.updates.failed_install(format!("{error:#}"));
+                        view.updates.install_finished(Some(format!("{error:#}")));
                         cx.notify();
                     }
                 });

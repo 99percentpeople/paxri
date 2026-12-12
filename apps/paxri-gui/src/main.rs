@@ -769,6 +769,12 @@ fn main() -> anyhow::Result<()> {
     let Some(listener) = runtime.block_on(instance::start(options.after_update))? else {
         return Ok(());
     };
+    #[cfg(windows)]
+    runtime.spawn(async {
+        // The old process releases its instance listener just before exiting.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        tokio::task::spawn_blocking(paxri_pages::settings::updates::updater::desktop::clean_retired);
+    });
     let (requests, activations) = async_channel::bounded(8);
     let server = runtime.spawn(instance::serve(listener, requests));
     let ipc = options.gateway.ipc;
