@@ -261,7 +261,7 @@ public final class ConnectionService extends Service {
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Action stopAction = new Notification.Action.Builder(null, "Stop", stopPending).build();
         return new Notification.Builder(this, CHANNEL)
-                .setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setSmallIcon(R.drawable.paxri_notification)
                 .setContentTitle("paxri")
                 .setContentText(text)
                 .setContentIntent(content)

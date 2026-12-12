@@ -201,6 +201,19 @@ pub struct TerminalSettings {
 }
 
 impl TerminalSettings {
+    /// Discard uncommitted edits only after the reset has been saved and applied.
+    pub fn reset_inputs(&self, cx: &mut App) {
+        let style = theme::current(cx).terminal;
+        for number in &self.numbers {
+            number.update(cx, |field, cx| {
+                field.saved = field.metric.value(&style);
+                field.error = None;
+                field.input.update(cx, |input, cx| input.set_text(&field.saved, cx));
+                cx.notify();
+            });
+        }
+    }
+
     pub fn new<V: 'static>(
         change: fn(&mut V, GuiChange, &mut Context<V>),
         cx: &mut Context<V>,

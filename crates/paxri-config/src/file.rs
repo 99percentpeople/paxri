@@ -349,6 +349,12 @@ pub fn edit_gui(doc: &mut DocumentMut, change: GuiChange) -> Result<()> {
     let gui = subtable(doc.as_table_mut(), "gui")?;
     let ser = ValueSerializer::new();
     let (table, key, value) = match change {
+        GuiChange::Reset => {
+            // Don't discard an unrecognized setting from a newer version of the app.
+            state::parse_settings(&doc.to_string())?;
+            doc.remove("gui");
+            return Ok(());
+        }
         GuiChange::Shortcut(action, shortcut) => (
             subtable(subtable(gui, "controls")?, "shortcuts")?,
             action.key(),
@@ -432,7 +438,7 @@ pub fn edit_gui(doc: &mut DocumentMut, change: GuiChange) -> Result<()> {
     Ok(())
 }
 
-/// Each edit changes one key and reads its siblings from the latest revision.
+/// Apply a preference edit or reset the GUI table in one locked transaction.
 pub fn set_gui(path: &Path, change: GuiChange, create: bool) -> Result<GuiSettings> {
     Ok(edit_settings(path, create, |doc| edit_gui(doc, change))?.gui)
 }

@@ -1,6 +1,26 @@
 # Build and distribute paxri
 
-Each build is identified by its Git commit. Cargo uses `0.0.0-dev` as the workspace package version. Native archives and Docker images use the `distribution` Cargo profile. It optimizes for size, uses full link-time optimization with one codegen unit per crate, and strips symbols. [Profile settings](../packaging/distribution.toml)
+Each build is identified by its Git commit. The workspace version in `Cargo.toml` supplies the CLI, gateway, desktop, macOS bundle and Android version name. Native archives and Docker images use the `distribution` Cargo profile. It optimizes for size, uses full link-time optimization with one codegen unit per crate, and strips symbols. [Profile settings](../packaging/distribution.toml)
+
+## Build from source
+
+CI builds use Rust 1.98.1. The default workspace build produces the headless CLI and gateway. The desktop and Android apps are separate packages that share one pinned GPUI core.
+
+```sh
+python3 compat/prepare.py
+cargo build --locked
+cargo build --locked -p paxri-gui
+target/debug/paxri --help
+target/debug/paxri config check examples/home.toml
+```
+
+After checkout or a dependency patch update, run the preparation command with Python 3 and Git. Release and Android build scripts run it automatically. [Dependency patches](#dependency-patches)
+
+Linux desktop builds require development libraries for Fontconfig, FreeType, XKB (including X11), Wayland, X11 and Vulkan. A graphical session and a working Vulkan driver are required to open the GUI. For the Windows desktop use MSVC Build Tools and the Windows SDK. macOS desktop builds use Xcode and its Metal tools. The CI workflow lists the Linux packages.
+
+Run the checks that cover the change, for example `cargo test --locked -p paxri-files` or `python3 scripts/check-gateway.py --file-copy` after building the headless binaries. On Linux, `python3 scripts/check-bulk-paths.py passive` keeps a real primary transfer running while checking auxiliary routing for files, port forwards and `exec --pipe`, terminal continuity, return to primary after load subsides, and idle retirement in isolated network namespaces. The `download`, `slower`, `asymmetric`, `simultaneous`, `revoke`, `disabled`, and `shared` modes cover direction, link rate, arbitration, revocation, and single-interface cases without preclassifying auxiliary bandwidth. It uses `ip`, `tc`, `ethtool` and `unshare`. To keep a Windows checkout in sync from Linux, use `python3 scripts/sync-windows.py --host WINDOWS_SSH_HOST --watch --dev`. [Development and architecture](architecture.md)
+
+On Linux, `python3 scripts/check-gateway.py --terminal-forwarding` tests CLI reattachment, X11 windows and SSH agent signing between two temporary gateways. It uses the debug CLI and gateway, Xvfb, xauth, xdpyinfo, xmessage, xwininfo, xdotool and the OpenSSH client tools.
 
 ## Dependency patches
 
@@ -33,14 +53,42 @@ The workflow manages all attachments on the `rolling` prerelease. It verifies ev
 
 Pushes to `ci/android-jvm-cache` run all platform builds and upload the packages and checksums as Actions artifacts without updating `rolling` or pushing images to GHCR. You can also start **Build** manually on another branch to produce the same preview artifacts. [Build runs](../../../actions/workflows/builds.yml)
 
-Both paths collect the platform artifacts once. Collection checks the filenames before generating checksums. When adding a target, update the build matrix and the expected package list together. [Package collection](../.github/actions/collect-build/action.yml)
+Both paths collect the platform artifacts once. Collection checks the filenames before generating checksums. When adding a target, update the build matrix and the sorted [package list](../packaging/packages.txt) together. [Package collection](../.github/actions/collect-build/action.yml)
 
 ```sh
 gh workflow run builds.yml --ref main
 gh run list --workflow builds.yml --branch main
 ```
 
+## Stable release
+
+A push to `main` updates the rolling prerelease. A stable version uses the [Release workflow](../.github/workflows/release.yml) and the signed files from one successful **Build** run. Pushing a tag alone does not publish packages.
+
+1. Set the workspace version in `Cargo.toml`, update `Cargo.lock`, increment Android’s `versionCode` and add a matching heading such as `## 0.1.0` to [CHANGELOG.md](../CHANGELOG.md). Use a new version for each release.
+2. Let **Build** finish on `main`. Copy its numeric run ID. Check the signed APK and desktop archives before publishing.
+3. Run **Release** on `main` with that ID. Leave **Publish** unchecked to preview the notes and verify the packages without creating a release.
+4. Run **Release** with the same ID and **Publish** checked. The selected commit must still be the tip of `main`. Verify the new [latest release](../../../releases/latest), checksums and both Docker architectures.
+
+The workflow checks the nine packages, Compose file, commit and manifest. It uploads a draft and checks every uploaded digest before publishing `vVERSION` as Latest. It promotes the GHCR image by the digest recorded in `build.env` to `VERSION` and `latest`. No signing key is used during promotion. A retry can complete a matching draft. An existing public release or tag stops publication.
+
+## Application icon
+
+Edit [assets/paxri.svg](../assets/paxri.svg). Keep the 64 × 64 view box, background rectangle and solid filled paths. Android uses the same paths for the launcher and renders them in white for notifications.
+
+Run `python3 scripts/generate-icons.py` with `rsvg-convert` and ImageMagick’s `convert` installed. Commit the SVG, Windows ICO, macOS ICNS and Android resources together. Linux and the **About paxri** page use the SVG directly. Normal builds use the checked-in files.
+
 ## Android APK
+
+To build the development APK, install JDK 17, Python 3, Android SDK Platform 35, Build Tools 35.0.0 and the NDK (tested with r26b). Set `ANDROID_HOME` to the SDK directory and `ANDROID_NDK_HOME` to the NDK directory. From the repository root run:
+
+```sh
+rustup target add aarch64-linux-android
+cargo install cargo-ndk --locked
+python3 mobile/android/build.py
+adb install -r dist/android/paxri-android-arm64.apk
+```
+
+On ARM64 Linux, the SDK tools must also run on the build host. If you already have an NDK cross toolchain, set `CC_aarch64_linux_android`, `CXX_aarch64_linux_android`, and `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` to its compiler drivers. With an explicit linker the packaging script invokes Cargo directly.
 
 Android shares the root `Cargo.lock` with the desktop and headless packages. The APK builder selects `paxri-android` and uses the `android-dev` Cargo profile by default. Rolling APKs use `android-release`, a size-optimized profile for the ARM64 native library.
 
@@ -60,7 +108,7 @@ The `android-signing` GitHub Actions environment allows only the `main` branch. 
 
 ## Download a build
 
-Download the package for your OS and CPU from the rolling prerelease or an Actions run. Actions serves the original `.zip`, `.tar.gz`, or `.apk` file directly. The `paxri-build-info` artifact groups `SHA256SUMS`, `compose.yaml`, and the `build.env` file that pins the gateway image to the same commit.
+For a stable build use the [latest release](../../../releases/latest). For a development build use the rolling prerelease or an Actions run. Actions serves the original `.zip`, `.tar.gz`, or `.apk` file directly. The `paxri-build-info` artifact groups `SHA256SUMS`, `compose.yaml`, and the `build.env` file that pins the gateway image to the same commit. Main builds also record the multi-platform image digest there.
 
 For example, to download and verify the current ARM64 musl package from the repository checkout:
 

@@ -13,16 +13,13 @@ runs:
       working-directory: dist/release
       shell: bash
       run: |
-        expected=(
-          paxri-linux-{amd64-glibc,arm64-glibc,arm64-musl}.tar.gz
-          paxri-macos-{amd64,arm64}.tar.gz
-          paxri-windows-x64.zip
-          paxri-android-arm64.apk
-          paxri-docker-linux-{amd64,arm64}.tar.gz
-        )
-        diff -u <(printf '%s\n' "${expected[@]}" | sort) <(printf '%s\n' paxri* | sort)
+        export LC_ALL=C
+        diff -u "$GITHUB_WORKSPACE/packaging/packages.txt" <(printf '%s\n' paxri* | sort)
         cp "$GITHUB_WORKSPACE/compose.yaml" .
         printf 'PAXRI_VERSION=%s\n' "$IMAGE_TAG" > build.env
+        if [[ -n "${PAXRI_IMAGE_DIGEST:-}" ]]; then
+          printf 'PAXRI_IMAGE_DIGEST=%s\n' "$PAXRI_IMAGE_DIGEST" >> build.env
+        fi
         sha256sum paxri-* compose.yaml build.env > SHA256SUMS
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:

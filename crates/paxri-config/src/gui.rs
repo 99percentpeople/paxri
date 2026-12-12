@@ -155,6 +155,8 @@ impl GuiSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GuiChange {
+    /// Restore the app preferences without changing the rest of the profile.
+    Reset,
     Appearance(Appearance),
     TabPlacement(TabPlacement),
     Scheme(TerminalScheme),

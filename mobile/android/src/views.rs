@@ -794,6 +794,25 @@ impl Mobile {
         let cancel = cx.listener(|this, _: &(), window, cx| this.dismiss_modal(Some(window), cx));
         let on_cancel = move |window: &mut Window, cx: &mut App| cancel(&(), window, cx);
         let dialog = match modal {
+            Modal::ResetAppSettings => {
+                use paxri_pages::settings::about;
+                let confirm = cx.listener(|this, _: &(), window, cx| {
+                    if this.modal_motion.is_open()
+                        && this.change_gui(paxri_config::gui::GuiChange::Reset, cx)
+                    {
+                        this.dismiss_modal(Some(window), cx);
+                    }
+                });
+                ModalDialog::new(
+                    "reset-app-modal",
+                    about::RESET_TITLE,
+                    about::reset_body(ui),
+                    about::RESET_LABEL,
+                    move |window, cx| confirm(&(), window, cx),
+                    on_cancel,
+                )
+                .confirm_variant(Destructive)
+            }
             Modal::Unpair {
                 id,
                 generation,

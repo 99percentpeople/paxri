@@ -1,0 +1,100 @@
+"""Exercise stable promotion without creating a tag, uploading files or contacting GHCR."""
+from importlib import import_module
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from scripts import release_docs
+
+release = import_module("publish-stable")
+
+
+class ReleaseTest(unittest.TestCase):
+    sha = "1" * 40
+    image = "sha256:" + "2" * 64
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dist = Path(directory.name)
+        self.names = (release.ROOT / "packaging/packages.txt").read_text().splitlines()
+        for name in self.names:
+            (self.dist / name).write_bytes(name.encode())
+        (self.dist / "compose.yaml").write_bytes((release.ROOT / "compose.yaml").read_bytes())
+        (self.dist / "build.env").write_text(
+            f"PAXRI_VERSION=sha-{self.sha}\nPAXRI_IMAGE_DIGEST={self.image}\n")
+        self.names += ["compose.yaml", "build.env"]
+        (self.dist / "SHA256SUMS").write_text("".join(
+            f"{release.digest(self.dist / name)}  {name}\n" for name in self.names))
+
+    def test_exact_build(self):
+        image, hashes = release.verify(self.dist, self.sha)
+        self.assertEqual(image, self.image)
+        self.assertEqual(set(hashes), {*self.names, "SHA256SUMS"})
+        with self.assertRaisesRegex(ValueError, "commit"):
+            release.verify(self.dist, "3" * 40)
+        extra = self.dist / "extra"
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            release.verify(self.dist, self.sha)
+        extra.unlink()
+        package = self.dist / self.names[0]
+        package.write_bytes(b"replaced")
+        with self.assertRaisesRegex(ValueError, "checksums"):
+            release.verify(self.dist, self.sha)
+        package.unlink()
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            release.verify(self.dist, self.sha)
+
+    def test_release_notes(self):
+        version = "0.1.0"
+        body = release.notes(version, "owner/project", "123")
+        self.assertIn(f"/releases/download/v{version}/paxri-android-arm64.apk", body)
+        self.assertNotIn("/tag/rolling", body)
+        with self.assertRaises(ValueError):
+            release.notes("1.0.0-dev", "owner/project", "123")
+
+    @patch.dict(os.environ, GITHUB_SHA=sha, GITHUB_SERVER_URL="https://github.com",
+                GITHUB_REPOSITORY="owner/project")
+    def test_archive_links(self):
+        files = dict(release_docs.release_files())
+        readme = files["README.md"].decode()
+        install = files["installation.md"].decode()
+        self.assertIn("](installation.md)", readme)
+        self.assertIn("](CHANGELOG.md)", install)
+        self.assertIn("](https://github.com/owner/project/releases/latest)", install)
+        self.assertIn(f"](https://github.com/owner/project/blob/{self.sha}/docs/usage.md)", readme)
+        for name in ("assets/paxri.svg", "assets/desktop.png"):
+            self.assertIn(f"]({name})", readme)
+            self.assertIn(name, files)
+
+    @patch.object(release, "output")
+    def test_existing_release_is_never_replaced(self, command):
+        command.return_value = '[[{"tag_name":"v0.1.0","draft":false}]]'
+        with self.assertRaisesRegex(ValueError, "replace"):
+            release.publish("0.1.0", "owner/project", self.sha, "notes", self.image, {})
+        self.assertEqual(command.call_count, 1)
+
+    @patch.object(release, "output")
+    def test_incomplete_upload_stays_in_draft(self, command):
+        command.side_effect = ["[[]]", "", self.sha, self.sha, "", '{"id":1}', "[]", "", "[]"]
+        with self.assertRaisesRegex(ValueError, "Uploaded"):
+            release.publish("0.1.0", "owner/project", self.sha, "notes", self.image, {"file": "wrong"})
+        self.assertFalse(any("draft=false" in c.args or "create" in c.args for c in command.call_args_list))
+
+    @patch.object(release, "output")
+    def test_retry_draft_uses_pinned_image_and_skips_completed_uploads(self, command):
+        image, hashes = release.verify(self.dist, self.sha)
+        draft = {"id": 1, "tag_name": "v0.1.0", "draft": True, "target_commitish": self.sha}
+        assets = json.dumps([{"name": k, "digest": v} for k, v in hashes.items()])
+        command.side_effect = [json.dumps([[draft]]), "", self.sha, self.sha, "", assets, assets, "", "", ""]
+        release.publish("0.1.0", "owner/project", self.sha, "notes", image, hashes)
+        calls = [c.args for c in command.call_args_list]
+        self.assertFalse(any("upload" in command for command in calls))
+        self.assertIn("draft=false", calls[-2])
+        self.assertIn("make_latest=true", calls[-2])
+        for command in calls[-3::2]:
+            self.assertEqual(command[-1], f"ghcr.io/owner/project@{self.image}")

@@ -20,6 +20,14 @@ pub const TERMINAL_CONTROLS: SettingsSection =
     SettingsSection::new(SettingsTable::Named("gui.controls"), "Terminal controls", Icon::Terminal);
 pub const SHORTCUTS: SettingsSection =
     SettingsSection::new(SettingsTable::Named("gui.controls.shortcuts"), "Keyboard shortcuts", Icon::Terminal);
+pub const ABOUT: SettingsSection =
+    SettingsSection::new(SettingsTable::About, "About paxri", Icon::Info);
+pub const RESET_APP: SettingSpec = SettingSpec::new(
+    "",
+    "Reset app settings",
+    "Restore the default interface and terminal preferences.",
+    "reset restore defaults appearance shortcuts keyboard controls zoom",
+);
 
 pub const X11_FORWARDING: SettingSpec = SettingSpec::new(
     "x11_forwarding",

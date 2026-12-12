@@ -1,4 +1,5 @@
 //! Configuration sections and rows shared by the desktop and mobile settings screens.
+pub mod about;
 pub mod catalog;
 pub mod relays;
 pub mod controls;
@@ -32,6 +33,7 @@ pub enum SettingsLayout {
 pub enum SettingsTable {
     Root,
     Named(&'static str),
+    About,
 }
 
 impl SettingsTable {
@@ -43,6 +45,7 @@ impl SettingsTable {
         match self {
             Self::Root => "Top level".into(),
             Self::Named(name) => format!("[{name}]").into(),
+            Self::About => "About".into(),
         }
     }
 
@@ -60,6 +63,7 @@ impl SettingsTable {
         match self {
             Self::Root => Some(key.to_owned()),
             Self::Named(table) => Some(format!("{table}.{key}")),
+            Self::About => None,
         }
     }
 }
@@ -106,18 +110,29 @@ impl SettingSpec {
     }
 }
 
+enum RowLayout {
+    Preference,
+    WithIcon(AnyElement),
+    Action,
+}
+
 pub struct SettingRow {
     title: SharedString,
     description: SharedString,
     path: Option<String>,
     search: String,
     control: AnyElement,
+    layout: RowLayout,
     pub details: Option<AnyElement>,
     subsection: Option<&'static str>,
 }
 
 impl SettingRow {
     fn render(self, ui: Ui) -> Div {
+        if matches!(self.layout, RowLayout::Action) {
+            // The button paints its own hover and focus states inside the card.
+            return div().min_w_0().flex_none().mx(-SPACE_2).py(SPACE_1).child(self.control);
+        }
         let title = actions()
             .child(
                 div()
@@ -149,6 +164,19 @@ impl SettingRow {
                 d.child(ui.muted(self.description))
             });
 
+        let copy = if let RowLayout::WithIcon(icon) = self.layout {
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex_basis(px(260.))
+                .flex()
+                .items_center()
+                .gap(SPACE_3)
+                .child(icon)
+                .child(copy.flex_basis(px(0.)))
+        } else {
+            copy
+        };
         let control = div()
             .min_w_0()
             .max_w_full()
@@ -190,6 +218,7 @@ impl SettingRow {
 
 pub struct SettingsGroup {
     pub section: SettingsSection,
+    id: &'static str,
     rows: Vec<SettingRow>,
     pub notice: Option<AnyElement>,
     pub footer: Option<AnyElement>,
@@ -205,6 +234,7 @@ impl SettingsGroup {
     pub fn new(section: SettingsSection) -> Self {
         Self {
             section,
+            id: section.title,
             rows: Vec::new(),
             notice: None,
             footer: None,
@@ -263,6 +293,7 @@ impl SettingsGroup {
             path,
             search,
             control: control.into_any_element(),
+            layout: RowLayout::Preference,
             details: None,
             subsection: None,
         })
@@ -286,7 +317,7 @@ impl SettingsGroup {
         let section_needs_title =
             self.section.title != page.title || self.section.table != page.table;
         let mut section = div()
-            .id((ElementId::from("settings-table"), self.section.title))
+            .id((ElementId::from("settings-table"), self.id))
             .w_full()
             .min_w_0()
             .flex()
@@ -414,6 +445,13 @@ impl SettingsPage {
 #[cfg(test)]
 mod tests {
     use super::{catalog, SettingSpec, SettingsGroup, SettingsTable};
+    #[test]
+    fn about_has_no_configuration_table() {
+        assert!(catalog::page_for(catalog::ABOUT) == catalog::ABOUT);
+        assert!(catalog::ABOUT.table.heading_label().is_none());
+        assert!(catalog::ABOUT.table.path("version").is_none());
+    }
+
     #[test]
     fn settings_search_indexes_toml_paths_and_rendered_descriptions() {
         let mut group = SettingsGroup::new(catalog::NETWORK);

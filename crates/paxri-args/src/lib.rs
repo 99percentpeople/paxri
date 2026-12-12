@@ -67,7 +67,7 @@ pub enum Command {
         #[command(subcommand)]
         action: NetworkAction,
     },
-    /// Pair devices by code and approval for terminal, file and TCP access
+    /// Pair devices by code and approval for terminal, file and TCP/UDP access
     Pair {
         #[command(subcommand)]
         action: PairAction,

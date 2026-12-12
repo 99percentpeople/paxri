@@ -40,6 +40,7 @@ if [[ $platform == macos-* ]]; then
     app="$root/paxri.app/Contents"
     install -d "$app/Resources/licenses"
     install -m 0644 crates/paxri-ui/fonts/OFL.txt "$app/Resources/licenses/terminal-symbols-ofl.txt"
+    install -m 0644 assets/paxri.icns "$app/Resources/paxri.icns"
     mkdir -p "$app/MacOS"
     version=$("$bins/paxri" --version | awk '{print $2}')
     # Apple's bundle version fields take the numeric part of the Cargo version.
@@ -51,6 +52,7 @@ if [[ $platform == macos-* ]]; then
 <key>CFBundleName</key><string>paxri</string>
 <key>CFBundleIdentifier</key><string>org.paxri.desktop</string>
 <key>CFBundleExecutable</key><string>paxri-gui</string>
+<key>CFBundleIconFile</key><string>paxri.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>CFBundleVersion</key><string>$version</string>
@@ -68,61 +70,11 @@ else
     install -d "$root/licenses"
     install -m 0644 crates/paxri-ui/fonts/OFL.txt "$root/licenses/terminal-symbols-ofl.txt"
     for bin in paxri paxri-gateway paxri-gui; do install -m 0755 "$bins/$bin" "$root/bin/$bin"; done
+    install -Dm 0644 packaging/linux/paxri.desktop "$root/share/applications/paxri.desktop"
+    install -Dm 0644 assets/paxri.svg "$root/share/icons/hicolor/scalable/apps/paxri.svg"
     cp packaging/linux/{install-systemd.sh,paxri-gateway.service} "$root/"
 fi
-rewrite_release_doc() {
-    local doc=$1 src=$2 dst=$3
-    local repo="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-99percentpeople/paxri}"
-    awk -v doc="$doc" -v repo="$repo" '
-        /^```/ { code = !code; print; next }
-        code { print; next }
-        {
-            out = ""
-            rest = $0
-            while ((i = index(rest, "](")) > 0) {
-                out = out substr(rest, 1, i + 1)
-                rest = substr(rest, i + 2)
-                j = index(rest, ")")
-                if (j == 0) break
-                target = substr(rest, 1, j - 1)
-                rest = substr(rest, j)
-                if (target ~ /^(https?:|mailto:|#)/) {
-                    # Keep external URLs and in-page anchors unchanged.
-                } else if (doc == "readme") {
-                    if (target ~ /^docs\/installation\.md($|#)/) {
-                        sub(/^docs\//, "", target)
-                    } else if (target ~ /^(README|installation)\.md($|#)/) {
-                        # Already relative to the archive root.
-                    } else if (target ~ /^\.\.\/\.\.\//) {
-                        sub(/^\.\.\/\.\.\//, "", target)
-                        target = repo "/" target
-                    } else {
-                        target = repo "/blob/main/" target
-                    }
-                } else if (doc == "installation") {
-                    if (target ~ /^\.\.\/README\.md($|#)/) {
-                        sub(/^\.\.\//, "", target)
-                    } else if (target ~ /^(README|installation)\.md($|#)/) {
-                        # Already relative to the archive root.
-                    } else if (target ~ /^\.\.\/\.\.\/\.\.\//) {
-                        sub(/^\.\.\/\.\.\/\.\.\//, "", target)
-                        target = repo "/" target
-                    } else if (target ~ /^\.\.\//) {
-                        sub(/^\.\.\//, "", target)
-                        target = repo "/blob/main/" target
-                    } else {
-                        target = repo "/blob/main/docs/" target
-                    }
-                }
-                out = out target
-            }
-            print out rest
-        }
-    ' "$src" > "$dst"
-    chmod 0644 "$dst"
-}
-rewrite_release_doc readme README.md "$root/README.md"
-rewrite_release_doc installation docs/installation.md "$root/installation.md"
+python3 scripts/release_docs.py "$root"
 tar -cf - -C "$work" "$name" | gzip -9n > "$work/$name.tar.gz"
 mv "$work/$name.tar.gz" "$dist/$name.tar.gz"
 echo "$dist/$name.tar.gz"

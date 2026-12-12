@@ -1,0 +1,65 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful Build run ID for the current main commit
+        required: true
+        type: string
+      publish:
+        description: Publish the version from Cargo.toml and update the stable Docker tags
+        type: boolean
+        default: false
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency: paxri-stable-release
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+    env:
+      BUILD_ID: ${{ inputs.run_id }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require a completed main build at this commit
+        run: |
+          [[ "$BUILD_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_ID" |
+            jq -e '(.path == ".github/workflows/builds.yml") and
+              (.head_repository.full_name == env.GITHUB_REPOSITORY) and
+              (.head_branch == "main") and (.head_sha == env.GITHUB_SHA) and
+              (.event == "push" or .event == "workflow_dispatch") and
+              (.status == "completed") and (.conclusion == "success")'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+          pattern: paxri*.*
+          path: dist/release
+          merge-multiple: true
+          skip-decompress: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+          name: paxri-build-info
+          path: dist/release
+      - name: Check release files and preview notes
+        run: python3 packaging/publish-stable.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Publish the verified build
+        if: inputs.publish
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          python3 packaging/publish-stable.py --publish

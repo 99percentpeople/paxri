@@ -120,10 +120,15 @@ impl Mobile {
     }
 
     pub(super) fn change_gui(&mut self, change: GuiChange, cx: &mut Context<Self>) -> bool {
+        let reset = matches!(change, GuiChange::Reset);
         match config_path(self.data_dir.as_deref())
             .and_then(|path| file::set_gui(&path, change, true))
         {
             Ok(settings) => {
+                if reset {
+                    self.terminal_zoom = settings.terminal.zoom.unwrap_or(1.);
+                    self.key_editor = None;
+                }
                 self.font = cx
                     .global::<theme::fonts::MonospaceFonts>()
                     .resolve(&settings.terminal);
@@ -131,6 +136,9 @@ impl Mobile {
                 self.keybar = settings.keybar.clone().unwrap_or_default();
                 *HARDWARE_CONTROLS.lock().unwrap() = settings.controls.clone();
                 theme::apply(settings, cx);
+                if reset {
+                    self.terminal_settings.reset_inputs(cx);
+                }
                 cx.notify();
                 true
             }
@@ -445,11 +453,22 @@ impl Mobile {
                 let _ = view.update(cx, |view, cx| view.change_gui(change, cx));
             };
             groups.push(shortcuts::features_group(ui, cx, change));
+        } else if selected == Some(catalog::ABOUT) {
+            let android = self.android.clone();
+            let window = self.window;
+            groups.push(SettingsGroup::about(ui, move |url, cx| {
+                if let Err(error) = activity_action(&android, ActivityAction::OpenUrl(url)) {
+                    Toast::show(error, window, cx);
+                }
+            }));
+            groups.push(SettingsGroup::reset_app(ui, true,
+                cx.listener(|this, _, _, cx| this.open_modal(Modal::ResetAppSettings, cx)),
+            ));
         }
         let mut body = Self::settings_column().gap_3();
         if selected.is_none() {
             let categories = [catalog::DEVICE, catalog::GATEWAY, catalog::NETWORK,
-                catalog::INTERFACE, catalog::TERMINAL_CONTROLS]
+                catalog::INTERFACE, catalog::TERMINAL_CONTROLS, catalog::ABOUT]
                 .into_iter()
                 .map(|section| {
                     mobile_category_row(

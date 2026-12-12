@@ -138,6 +138,7 @@ enum Page {
 }
 
 enum Modal {
+    ResetAppSettings,
     Unpair {
         id: String,
         generation: Option<String>,

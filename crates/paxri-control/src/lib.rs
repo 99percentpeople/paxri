@@ -327,6 +327,9 @@ pub struct Status {
     pub config_path: Option<PathBuf>,
     #[serde(default, deserialize_with = "read_status_gui")]
     pub gui: GuiSettings,
+    /// The gateway accepts a single atomic reset of the GUI preferences.
+    #[serde(default)]
+    pub gui_reset: bool,
     #[serde(default)]
     pub pairing: PairingStatus,
     pub device_id: String,
@@ -912,6 +915,7 @@ mod tests {
                 "shortcuts": {"copy": "Ctrl+K"}
             }}
         }))?;
+        assert!(!status.gui_reset);
         assert!(!status.gui.controls.remote_clipboard);
         let copy = paxri_config::shortcuts::TerminalAction::Copy;
         assert_eq!(status.gui.controls.shortcut(copy).to_string(), "Ctrl+K");

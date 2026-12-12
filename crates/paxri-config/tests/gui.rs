@@ -9,6 +9,48 @@ use paxri_config::{
 };
 
 #[test]
+fn reset_app_settings_only_removes_the_gui_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let profile = concat!(
+        "version = 1\ndevice_name = 'Desk' # keep this comment\n",
+        "[gateway]\nstartup = 'manual'\n[network]\nupnp = false\n",
+        "[peers.home]\nendpoint_id = '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c'\n",
+        "[forwards.web]\nlisten = '127.0.0.1:8080'\npeer = 'home'\ntarget = '127.0.0.1:3000'\n",
+    );
+    fs::write(&path, profile).unwrap();
+    for change in [
+        GuiChange::Appearance(Appearance::Dark),
+        GuiChange::TabPlacement(TabPlacement::Left),
+        GuiChange::Zoom(Some(1.5)),
+        GuiChange::FontSize(Some(19.)),
+        GuiChange::TerminalBell(false),
+        GuiChange::Shortcut(TerminalAction::Paste, Some("Ctrl+K".parse().unwrap())),
+        GuiChange::Keybar(paxri_config::keybar::KeybarSettings { row_height: 48, ..Default::default() }),
+    ] {
+        set_gui(&path, change, false).unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(set_gui(&path, GuiChange::Reset, false).unwrap(), GuiSettings::default());
+        assert_eq!(read_gui(&path).unwrap(), GuiSettings::default());
+        assert_eq!(fs::read_to_string(&path).unwrap(), profile);
+    }
+}
+
+#[test]
+fn reset_preserves_unrecognized_settings_and_handles_inline_gui_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let future = "version=1\n[gui]\nappearance = 'dark'\nfuture_setting = 1\n";
+    fs::write(&path, future).unwrap();
+    assert!(set_gui(&path, GuiChange::Reset, true).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), future);
+    fs::write(&path, "version=1\ngui = { appearance = 'dark' }\n[network]\nupnp=false\n").unwrap();
+    assert_eq!(set_gui(&path, GuiChange::Reset, true).unwrap(), GuiSettings::default());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "version=1\n[network]\nupnp=false\n");
+}
+
+#[test]
 fn terminal_shortcuts_round_trip_and_conflicting_edits_preserve_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

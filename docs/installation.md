@@ -1,6 +1,8 @@
 # Install paxri
 
-Download your system's package and `SHA256SUMS` from the **paxri rolling build** prerelease. The release notes identify the source commit. Save both files in the same directory. On Linux run `sha256sum -c --ignore-missing SHA256SUMS`. On Windows compare `Get-FileHash -Algorithm SHA256 FILE` with the entry for that file in `SHA256SUMS`. [Download the rolling build](../../../releases/tag/rolling)
+Download your system's package and `SHA256SUMS` from the [latest release](../../../releases/latest). Use the [rolling prerelease](../../../releases/tag/rolling) for development builds. Keep both files in the same directory.
+
+On Linux, run `sha256sum -c --ignore-missing SHA256SUMS`. On macOS, compare `shasum -a 256 FILE` with the matching entry. On Windows, use `Get-FileHash -Algorithm SHA256 FILE`.
 
 | System | Package |
 | --- | --- |
@@ -12,7 +14,7 @@ Download your system's package and `SHA256SUMS` from the **paxri rolling build**
 | Intel Mac | `paxri-macos-amd64.tar.gz` |
 | ARM64 Android | `paxri-android-arm64.apk` |
 
-Every archive has `README.md` and this guide, `installation.md`, at its top level. Third-party licenses are in `licenses/`. On macOS they are inside `paxri.app/Contents/Resources/licenses/`.
+Each desktop archive includes `README.md`, `CHANGELOG.md` and this guide, `installation.md`, at its top level. Third-party licenses are in `licenses/`. On macOS they are inside `paxri.app/Contents/Resources/licenses/`.
 
 On Windows, extract the whole ZIP into one directory. Keep `conpty.dll` and `OpenConsole.exe` beside the gateway to support mouse input and screen switching in remote terminal applications. Restart the gateway after updating those files.
 
@@ -21,6 +23,29 @@ To show a remote Unix application on a Windows desktop, install VcXsrv for the c
 For SSH agent forwarding on Windows, start the **OpenSSH Authentication Agent** service or your compatible local agent and check its identities with `ssh-add -l`. Enable **SSH agent forwarding** in the same Features group for desktop terminals, or run `paxri shell -A PEER` for one CLI session. [Windows OpenSSH key management](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_keymanagement)
 
 Every Linux archive includes `bin/paxri`, `bin/paxri-gateway`, and `bin/paxri-gui`, plus `install-systemd.sh` and `paxri-gateway.service` for a system service. The glibc builds target Debian 12 (glibc 2.36). The musl build targets Alpine 3.23. Opening the GUI requires a graphical session, a Vulkan driver, and the desktop runtime libraries, including Fontconfig and XKB.
+
+## Linux desktop launcher
+
+To install for your user, run these commands inside the extracted directory. Make sure `~/.local/bin` is on your desktop session’s `PATH`.
+
+```sh
+install -d ~/.local/bin
+install -m 755 bin/paxri bin/paxri-gateway bin/paxri-gui ~/.local/bin/
+install -Dm 644 share/applications/paxri.desktop ~/.local/share/applications/paxri.desktop
+install -Dm 644 share/icons/hicolor/scalable/apps/paxri.svg ~/.local/share/icons/hicolor/scalable/apps/paxri.svg
+```
+
+## Android
+
+Install `paxri-android-arm64.apk` on an ARM64 device running Android 10 or later with Vulkan support. Open **Devices** and tap **+** to scan a computer’s pairing QR code or enter an invitation. [Android controls](usage.md#android-controls)
+
+## Upgrading
+
+Open **Settings → About paxri → View downloads** or check the [release notes](../CHANGELOG.md). Run `paxri --version` to inspect a CLI installation.
+
+- **Desktop** · End or save active work before stopping the gateway. Close the app and replace all three programs together. Start the gateway from the new directory. Check `paxri gateway status` for a service pointing to an older installation.
+- **Android** · Install over an existing release or fixed-signature rolling build to keep pairings. A development key is different. Uninstalling the old app clears its data and requires pairing again.
+- **Docker** · Keep the same Compose project and data volume. See [Docker on Linux](#docker-on-linux).
 
 ## Headless ARM64 musl installation
 
@@ -122,22 +147,22 @@ The byte string can be passed directly to an image consumer. Diagnostics go to s
 
 ## Docker on Linux
 
-The image includes the CLI and gateway. Use the repository's `compose.yaml` or extract it from the `paxri-build-info` artifact. Run Compose in that directory.
+The image includes the CLI and gateway. Download `compose.yaml` and `build.env` from the same release. The environment file pins the exact image from that build. Run Compose in that directory.
 
 ```sh
-docker compose up -d --wait
+docker compose --env-file build.env up -d --wait
 docker compose exec gateway paxri status
 docker compose exec gateway paxri pair code
 docker compose logs -f gateway
 ```
 
-The default tag is `dev`. To use the same commit as a particular desktop build, run `docker compose --env-file build.env up -d --wait` with the file from that run. You can also set `PAXRI_VERSION=sha-<full Git commit>` in the Compose project's `.env`. To update a running `dev` installation, run `docker compose pull` and `docker compose up -d --wait`. The registry serves AMD64 and ARM64 from the same tag.
+Without `build.env`, Compose defaults to the rolling `dev` tag. Set `PAXRI_VERSION=0.1.0` or `PAXRI_VERSION=latest` in the project’s `.env` for a specific release or the latest stable version. To update a running `dev` installation, run `docker compose pull` and `docker compose up -d --wait`. The registry serves AMD64 and ARM64 from the same tag.
 
 Compose uses the host network and hostname on native Linux. A forward to `127.0.0.1` can reach the host’s loopback services. Remote terminals run the container’s shell as UID/GID `10001:10001`. The named volume at `/var/lib/paxri` holds the identity, peers, and configuration. Reuse the same Compose project name across upgrades. Removing the volume removes that device identity. To bring an existing node, stop its old gateway, mount the whole directory containing both `config.toml` and `device.key`, allow UID 10001 to write the directory, and keep the key private.
 
 ### Offline or local image
 
-Download the Docker `.tar.gz` for the target CPU. Extract `paxri-build-info` from the same Actions run into the directory containing the tarball. For example, on ARM64 run:
+Download the Docker `.tar.gz` for the target CPU. Save the matching `compose.yaml` and `build.env` alongside it. Actions groups these files in `paxri-build-info`. For example, on ARM64 run:
 
 ```sh
 docker load -i paxri-docker-linux-arm64.tar.gz

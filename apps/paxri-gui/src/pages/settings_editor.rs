@@ -15,7 +15,7 @@ use paxri_pages::settings::{SettingsLayout, SettingsPage};
 
 pub(crate) struct SettingsEditor {
     pub(crate) search: Entity<Input>,
-    pub(super) terminal: paxri_pages::settings::terminal::TerminalSettings,
+    pub(crate) terminal: paxri_pages::settings::terminal::TerminalSettings,
     query: String,
     category: SettingsTable,
     search_category: Option<SettingsTable>,

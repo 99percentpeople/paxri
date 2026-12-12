@@ -102,9 +102,10 @@ def main():
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--format-version=1", "--filter-platform", TARGET], cwd=APP))
     crates = {p["name"]: p for p in metadata["packages"]}
-    version = crates["rustls-platform-verifier-android"]["version"]
-    if not specs["verifier"]["url"].endswith(f"/rustls-platform-verifier-{version}.aar"):
-        raise SystemExit(f"Update {JVM_DEPENDENCIES.name} for rustls-platform-verifier-android {version}")
+    app_version = crates["paxri-android"]["version"]
+    verifier_version = crates["rustls-platform-verifier-android"]["version"]
+    if not specs["verifier"]["url"].endswith(f"/rustls-platform-verifier-{verifier_version}.aar"):
+        raise SystemExit(f"Update {JVM_DEPENDENCIES.name} for rustls-platform-verifier-android {verifier_version}")
     deps = fetch_dependencies(specs)
     sources = {name: patched_source(crates[name]) for name in PATCH_SERIES}
     override = "paths = " + json.dumps(list(sources.values()))
@@ -133,6 +134,7 @@ def main():
             for entry in bundle.namelist():
                 if entry.startswith("res/"):
                     bundle.extract(entry, tmp)
+        shutil.copytree(APP / "res", tmp / "res", dirs_exist_ok=True)
         generated = tmp / "generated"
         generated.mkdir()
         compiled = tmp / "compiled"
@@ -141,7 +143,7 @@ def main():
         package = tmp / "base.apk"
         debug_flags = [] if args.unsigned_release else ["--debug-mode"]
         run(tools / "aapt2", "link", *debug_flags, "-I", platform, "--manifest", APP / "AndroidManifest.xml",
-            "--java", generated, "--extra-packages", "com.google.zxing.client.android",
+            "--version-name", app_version, "--java", generated, "--extra-packages", "com.google.zxing.client.android",
             "-o", package, *sorted(compiled.glob("*.flat")))
         java = host / "java/dev/gpui/mobile"
         support = [java / (name + ".java") for name in
@@ -159,6 +161,10 @@ def main():
             apk.write(APP.parents[1] / "crates/paxri-ui/fonts/OFL.txt", "assets/licenses/terminal-symbols-ofl.txt")
         aligned = tmp / "aligned.apk"
         run(tools / "zipalign", "-f", "4", package, aligned)
+        badging = subprocess.check_output([tools / "aapt2", "dump", "badging", aligned], text=True)
+        expected = crates["paxri-android"]["version"]
+        if f"versionName='{expected}'" not in badging.splitlines()[0]:
+            raise SystemExit(f"APK version does not match paxri-android {expected}")
         if args.unsigned_release:
             output = OUT / f"{APK_BASENAME}-unsigned.apk"
             aligned.replace(output)

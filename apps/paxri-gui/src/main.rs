@@ -240,6 +240,7 @@ impl Dashboard {
             _ => None,
         };
         let moved_peer = matches!(command, Operation::MovePeerForward { .. });
+        let reset_gui = matches!(command, Operation::Api(Command::SetGui { change: GuiChange::Reset }));
         let name_saved = matches!(command, Operation::Api(Command::SetDeviceName { .. }));
         let relay_saved = matches!(
             command,
@@ -589,6 +590,10 @@ impl Dashboard {
                     let turn = live.map_or_else(|| native.turn.urls.as_deref(), |r| r.turn_urls.as_deref());
                     view.node_editors.sync(sources, configured, turn, live.map(|r| r.nodes.as_slice()),
                         live.and_then(|r| r.directory.as_ref()), cx);
+                }
+                if reset_gui && outcome.is_ok() {
+                    terminal::reset_zoom(cx);
+                    view.settings_editor.terminal.reset_inputs(cx);
                 }
                 if name_saved {
                     view.name_field.finish(&outcome, cx);

@@ -28,6 +28,13 @@ use std::{
 struct TerminalZoom(f32);
 impl Global for TerminalZoom {}
 
+pub(crate) fn reset_zoom(cx: &mut App) {
+    if cx.has_global::<TerminalZoom>() {
+        cx.remove_global::<TerminalZoom>();
+        cx.refresh_windows();
+    }
+}
+
 impl TerminalZoom {
     fn current(cx: &App) -> f32 {
         cx.try_global::<Self>().map_or_else(|| paxri_ui::theme::terminal_zoom(cx), |zoom| zoom.0)

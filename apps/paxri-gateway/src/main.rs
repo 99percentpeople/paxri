@@ -642,6 +642,7 @@ impl Gateway {
             local_endpoint: None,
             config_path: Some(self.file.path.clone()),
             gui: local.map_or_else(|| config.gui.clone(), |p| p.gui),
+            gui_reset: true,
             pairing: self.pairing.status(config),
             device_id: self.transport.id(),
             computer_name: gethostname::gethostname().to_string_lossy().into_owned(),

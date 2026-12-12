@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=paxri
+Comment=Open remote terminals and forward ports between paired devices
+Exec=paxri-gui
+Icon=paxri
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupWMClass=paxri

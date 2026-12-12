@@ -1,62 +1,12 @@
-# Native protocol and configuration
+# Native protocol
 
 paxri gateways share an authenticated connection using the iroh QUIC ALPN `paxri/session/1`. Each application operation opens an independent reliable, ordered, bidirectional stream.
 
 ## Node configuration
 
-Each computer owns one version 1 TOML file. For a working pair of device configurations, start with [home.toml](../examples/home.toml) and [laptop.toml](../examples/laptop.toml). Replace the example Ed25519 public keys with your devices’ keys or pair interactively. `paxri config check FILE` validates a file locally.
+See the [configuration reference](configuration.md) for profile files, settings and migration.
 
-Network settings belong in `[network]` and `[network.turn]`. Existing profiles using `[native]` and `[native.turn]` remain readable. Saving a network setting renames the table and keeps its other values and comments. Use one table name per profile. Older builds that share the file still require `[native]`.
-
-| Key | Meaning |
-| --- | --- |
-| `version` | Integer `1` |
-| `device_name` | Display name, defaulting to the computer name |
-| `peers.<alias>.pairing_id` | Approval request ID for pairings established by two gateways with unpair support |
-| `gateway.ipc_transport` | Resident Unix IPC transport, `socket` (default) or `fifo`. Takes effect on the next start |
-| `gateway.startup` | `manual`, `gui`, `temporary`, `login`, or `system`. Use the GUI or CLI to also update OS registration |
-| `gateway.session_keep_alive` | How long hosted terminal sessions survive after their device disconnects: `5m` (default), `30m`, `1h`, `6h`, `24h`, or `forever`. Changes apply to running sessions |
-| `gateway.background_service` | Keep the embedded mobile gateway running in a background foreground service when switching apps or closing the window (default `true`) |
-| `gateway.screen_off_keep_alive` | Hold CPU and low-latency Wi-Fi locks while the embedded mobile gateway runs so screen-off does not drop connections (default `true`) |
-| `gateway.limits.max_peers` | Maximum paired devices allowed when adding new pairings (default `64`, range `1`–`256`) |
-| `gateway.limits.max_terminal_sessions` | Maximum concurrent hosted terminal and command sessions (default `16`, range `1`–`128`; takes effect on gateway restart) |
-| `gateway.limits.max_forwards` | Maximum forwarding rules stored in this node’s configuration when creating new rules (default `64`, range `1`–`256`) |
-| `gateway.limits.max_forwards_per_peer` | Maximum forwarding rules a paired peer can create via type 7 rule management, capped by `max_forwards` (default `32`, range `1`–`256`) |
-| `gateway.limits.max_reverse_listeners` | Maximum active peer-requested TCP and UDP listeners accepted on type 4 streams (default `64`, range `1`–`256`; takes effect on gateway restart) |
-| `gateway.limits.max_concurrent_streams` | Maximum concurrent application streams per direction (default `256`, range `1`–`1024`; takes effect on gateway restart) |
-| `gui.controls.shortcuts.copy` | Custom copy shortcut, for example `"Ctrl+K"` |
-| `gui.controls.remote_clipboard`, `clickable_links`, `terminal_bell` | Allow OSC 52 clipboard writes, open terminal links, and play the terminal bell. All default to `true` |
-| `gui.controls.x11_forwarding`, `gui.controls.ssh_agent_forwarding` | Enable display or SSH agent forwarding when opening a desktop terminal on a capable peer. Both default to `false`. The CLI enables forwarding per invocation with `-X` and `-A`. |
-| `gui.appearance` | `system` (default), `light`, or `dark` |
-| `gui.tab_placement` | Position of the workspace tab bar in all windows, `top` (default) or `left` |
-| `gui.terminal.scheme` | `follow-app` (default), `light`, `dark`, or `midnight` |
-| `gui.terminal.zoom` | Initial terminal scale from 0.5 to 2.0 (default 1.0). Android saves pinch and keyboard zoom here |
-| `gui.terminal.cursor_shape`, `blink_cursor` | `underline` (default), `bar`, or `block`. Blinking defaults to false |
-| `network.directory_urls` | Directory source URLs. Omit to use the paxri Worker. An empty array disables fetching. |
-| `network.relay_urls` | Up to 64 distinct HTTP(S) relay URLs without embedded credentials or fragments. Omit to use official and discovered nodes. An empty array disables native relays. Use HTTPS for public deployments. |
-| `network.relay_url` | Existing single-relay setting. Use one of these two keys per profile. |
-| `network.upnp` | Allow UPnP discovery and UDP mappings on the default router (desktop default `true`, Android default `false`). PCP and NAT-PMP remain enabled |
-| `network.allow_proxy_bypass` | Compare the system route and available non-VPN routes by RTT. Defaults to false. Reads the older `lan_port_mapping` key |
-| `network.turn.urls` | Optional pinned TURN URIs. An empty array disables TURN. Omit to follow the selected directories. |
-| `network.turn.enabled` | Allow TURN candidates from either paired gateway (default `true`). `--no-relay` disables them. |
-| `peers.<alias>.endpoint_id`, `ticket` | 64 hex digits identifying the device and an optional user-supplied bootstrap ticket |
-| `forwards.<id>.name` | Optional display label (duplicates allowed; omitted when unnamed) |
-| `forwards.<id>.listen`, `direction` | Listen address and `local` (default) or `remote` |
-| `forwards.<id>.peer` | Paired device that owns the other end |
-| `forwards.<id>.protocol` | `tcp` (default), `udp` or `both` |
-| `forwards.<id>.target` | Destination host and port, or a loopback port |
-
-The gateway stores learned addresses, device details and last connection changes in `peer_state`, local UDP port hints in `local_transport`, and queued notifications in `pending_unpairs`. These tables live in the SQLite database `state.db` beside the profile. Profiles in the same directory have separate rows keyed by their TOML filenames. Each cached peer must match a configured endpoint and its pairing generation. Only the TOML configuration grants access. Renaming the default profile from `node.toml` to `config.toml` moves its rows, including `pairing_invitations` and pending `profile_edits`, in one SQLite transaction. A migration marker lets a restart finish moving the files.
-
-Desktop and Android use the same database format. On first open, an existing profile moves its observations and pending notices out of TOML and discards any legacy TOML invitation token. Previous JSON state files are removed after their data is committed to SQLite. Recovery checks the grants before importing an interrupted edit. Explicit bootstrap tickets remain in the profile.
-
-A listener can bind to loopback, a particular interface, `0.0.0.0` or `[::]`. Port zero asks the OS for an available port. A bare port in the GUI or CLI uses IPv4 loopback. Each receiving (listening) host enforces unique non-zero listen ports per protocol, while the same source/target port can be forwarded to any number of receiving devices (or distinct listen ports) in either direction.
-
-Both endpoints can manage a forwarding rule. The creating gateway stores each rule under a unique key in `[forwards.<id>]` (auto-generated as 8 hex digits when created from the GUI or Android) with an optional, non-unique `name` display label. Use `paxri forward list` to see the rule ID, display name, storage owner, protocol, direction from this device, actual bound port, target and state.
-
-The configuration reader rejects the retired `[services]` and `[port_access]` tables, the peer fields `ssh`, `allow_terminal` and `ports`, and `gui.controls.copy_selection_on_ctrl_c`. Remove these entries before starting the gateway. Forwarding rules use `target` for the destination address. Terminal copy bindings belong in `[gui.controls.shortcuts]`.
-
-The local `paxri status --json` response includes `relays.configured` for the saved selection and `relays.nodes` for the running gateway. Each node reports its URL, connection flag, last probe time in Unix milliseconds, and minimum RTT in milliseconds. A completed probe with a null RTT failed. Older gateways omit `relays`. Each physical peer connection can include `path_candidates`, the snapshot of its open QUIC paths. Each entry has `kind`, `address`, `selected` and end-to-end `rtt_ms`. Direct paths can include `direct_route` (system or bypass) and `local_ip`. TURN paths can include the local carrier URI in `turn_url`. The existing connection-level `path`, `address` and `rtt_ms` still describe the selected path. Older gateways omit the candidate list.
+The local gateway advertises `gui_reset` in its IPC status. Clients treat a missing flag as false. When supported, `set_gui` with `change` set to `"reset"` removes only the `[gui]` table and its subtables in one configuration edit.
 
 ## Pairing and addressing
 

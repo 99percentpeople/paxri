@@ -16,8 +16,8 @@ import time
 import zipfile
 
 
-ROOT_FILES = {".dockerignore", ".gitattributes", ".gitignore", "Cargo.toml", "Cargo.lock", "Dockerfile", "README.md", "compose.yaml"}
-SOURCE_DIRS = {"apps", "compat", "crates", "docs", "examples", "packaging", "scripts"}
+ROOT_FILES = {".dockerignore", ".gitattributes", ".gitignore", "Cargo.toml", "Cargo.lock", "Dockerfile", "CHANGELOG.md", "README.md", "compose.yaml"}
+SOURCE_DIRS = {"apps", "assets", "compat", "crates", "docs", "examples", "packaging", "scripts"}
 EXCLUDED_DIRS = {".git", ".sources", "target", "__pycache__"}
 # The command is constant. Paths and source bytes travel inside the zipapp on stdin.
 RECEIVE_COMMAND = (
@@ -166,7 +166,8 @@ def receive():
 def build_inputs(hashes):
     return {name: value for name, value in hashes.items()
             if name.startswith(("apps/", "crates/", "compat/")) or name in {
-                "Cargo.toml", "Cargo.lock", "scripts/dev-update.py", "scripts/dev_windows.py",
+                "Cargo.toml", "Cargo.lock", "assets/paxri.svg", "assets/paxri.ico",
+                "scripts/dev-update.py", "scripts/dev_windows.py",
                 "scripts/windows_conpty.py"}}
 
 

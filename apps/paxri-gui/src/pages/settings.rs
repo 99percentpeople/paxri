@@ -2,12 +2,13 @@ use super::settings_catalog as catalog;
 use crate::{
     Dashboard, GatewayOffline,
     components::{
-        ButtonVariant::Secondary, Icon, Select, SettingsGroup, SettingsSection, SettingsTable,
+        ButtonVariant::{Destructive, Secondary}, Dialog, DialogContent, DialogMode, DialogSuccess,
+        Icon, Select, SettingsGroup, SettingsSection, SettingsTable,
         Ui, actions, setting_field,
     },
     theme::{self, Appearance, CONTROL_RADIUS, SPACE_2, SPACE_3},
 };
-use paxri_pages::settings::{controls::{setting_choice, theme_cards}, shortcuts};
+use paxri_pages::settings::{about, controls::{setting_choice, theme_cards}, shortcuts};
 use gpui::{prelude::*, *};
 use paxri_config::gui::TabPlacement;
 use paxri_client::gateway::Action;
@@ -15,6 +16,25 @@ use paxri_config::startup::{GatewayChange, SessionKeepAlive, Startup};
 use paxri_control::{Command, GuiChange};
 
 impl Dashboard {
+    fn confirm_reset_app_settings(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let dashboard = cx.entity();
+        Dialog::open(
+            window, cx, DialogMode::Modal, about::RESET_TITLE, size(px(460.), px(284.)),
+            dashboard, None,
+            |view, ui, cx| {
+                let reset = ui.button(Destructive, "confirm-reset-app", about::RESET_LABEL)
+                    .disabled(view.saving)
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.send_from_dialog(
+                            Command::SetGui { change: GuiChange::Reset },
+                            w, DialogSuccess::Close, cx,
+                        );
+                    }));
+                DialogContent::new(about::reset_body(ui), "Cancel").action(reset)
+            },
+        );
+    }
+
     fn appearance_settings(&self, ui: Ui, cx: &Context<Self>) -> SettingsGroup {
         let settings = theme::current(cx);
         let cards = theme_cards(ui, settings.appearance, cx.listener(|view, mode: &Appearance, _, cx| {
@@ -267,6 +287,18 @@ impl Dashboard {
         sources.push((
             catalog::SHORTCUTS,
             Box::new(move || shortcuts::group(ui, cx, change)),
+        ));
+        sources.push((
+            catalog::ABOUT,
+            Box::new(move || SettingsGroup::about(ui, |url, cx| cx.open_url(url))),
+        ));
+        sources.push((
+            catalog::ABOUT,
+            Box::new(move || SettingsGroup::reset_app(
+                ui,
+                self.status.as_ref().is_none_or(|status| status.gui_reset),
+                cx.listener(|view, _, w, cx| view.confirm_reset_app_settings(w, cx)),
+            )),
         ));
         let selected = requested.map(|page| {
             if sources.iter().any(|(s, _)| catalog::page_for(*s).table == page) {

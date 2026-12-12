@@ -5793,7 +5793,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-args"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "clap",
  "paxri-config",
@@ -5801,7 +5801,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-cli"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "anstream",
@@ -5823,7 +5823,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-client"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -5840,7 +5840,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-config"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -5855,7 +5855,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-control"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5870,7 +5870,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-core"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "fastrand",
@@ -5883,7 +5883,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-files"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "filetime",
@@ -5895,7 +5895,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-gateway"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -5925,7 +5925,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-gui"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5962,7 +5962,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-identity"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "iroh-base",
@@ -5971,7 +5971,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-ipc"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5992,7 +5992,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-native"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6029,7 +6029,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-pages"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "gpui-pre",
  "lyon_path",
@@ -6045,7 +6045,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-terminal"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -6060,7 +6060,7 @@ dependencies = [
 
 [[package]]
 name = "paxri-ui"
-version = "0.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "gpui-pre",

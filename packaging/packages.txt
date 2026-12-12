@@ -1,0 +1,9 @@
+paxri-android-arm64.apk
+paxri-docker-linux-amd64.tar.gz
+paxri-docker-linux-arm64.tar.gz
+paxri-linux-amd64-glibc.tar.gz
+paxri-linux-arm64-glibc.tar.gz
+paxri-linux-arm64-musl.tar.gz
+paxri-macos-amd64.tar.gz
+paxri-macos-arm64.tar.gz
+paxri-windows-x64.zip

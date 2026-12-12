@@ -33,6 +33,7 @@ jobs:
         with:
           cache-bin: false
       - run: python3 scripts/check-binary-deps.py
+      - run: python3 -m unittest discover -s packaging -p 'test_*.py'
       - run: cargo test --locked -p paxri-config -p paxri-control -p paxri-ipc -p paxri-core -p paxri-files -p paxri-native -p paxri-terminal --lib
       - run: cargo build --locked -p paxri-cli -p paxri-gateway
       - run: python3 scripts/check-gateway.py --probe
@@ -169,7 +170,7 @@ jobs:
         run: |
           docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src \
             -v "$HOME/.cargo/registry:/usr/local/cargo/registry" -e CARGO_TARGET_DIR \
-            -e CARGO_INCREMENTAL -e GITHUB_SERVER_URL -e GITHUB_REPOSITORY \
+            -e CARGO_INCREMENTAL -e GITHUB_SERVER_URL -e GITHUB_REPOSITORY -e GITHUB_SHA \
             "$RUST_IMAGE" sh packaging/linux/build-in-container.sh
       - name: Give the cache action access to container build files
         if: runner.os == 'Linux' && steps.rust-cache.outputs.cache-hit != 'true'
@@ -280,14 +281,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/collect-build
       - name: Publish the multi-platform image for this commit
         run: |
           image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/paxri
           printf '%s\n' "IMAGE=$image" >> "$GITHUB_ENV"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx imagetools create -t "$image:$IMAGE_TAG" \
+          docker buildx imagetools create --metadata-file "$RUNNER_TEMP/image.json" -t "$image:$IMAGE_TAG" \
             "$image:$IMAGE_TAG-linux-amd64" "$image:$IMAGE_TAG-linux-arm64"
+          digest=$(jq -er '.["containerimage.descriptor"].digest' "$RUNNER_TEMP/image.json")
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "PAXRI_IMAGE_DIGEST=$digest" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/collect-build
       - name: Check publication order
         id: order
         run: |
