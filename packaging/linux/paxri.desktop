@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=paxri
+Name=Paxri
 Comment=Open remote terminals and forward ports between paired devices
 Exec=paxri-gui
 Icon=paxri

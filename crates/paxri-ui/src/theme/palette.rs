@@ -20,6 +20,7 @@ pub struct Palette {
     pub input_border: u32,
     pub ring: u32,
     pub selection: u32,
+    /// Shared theme color for primary actions, active switches and progress indicators.
     pub primary: ColorPair,
     pub primary_hover: u32,
     pub secondary: ColorPair,

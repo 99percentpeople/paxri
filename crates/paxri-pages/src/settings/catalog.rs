@@ -21,7 +21,7 @@ pub const TERMINAL_CONTROLS: SettingsSection =
 pub const SHORTCUTS: SettingsSection =
     SettingsSection::new(SettingsTable::Named("gui.controls.shortcuts"), "Keyboard shortcuts", Icon::Terminal);
 pub const ABOUT: SettingsSection =
-    SettingsSection::new(SettingsTable::About, "About paxri", Icon::Info);
+    SettingsSection::new(SettingsTable::About, "About Paxri", Icon::Info);
 pub const RESET_APP: SettingSpec = SettingSpec::new(
     "",
     "Reset app settings",

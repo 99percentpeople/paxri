@@ -1,4 +1,4 @@
-# Install paxri
+# Install Paxri
 
 Download your system's package and `SHA256SUMS` from the [latest release](../../../releases/latest). Use the [dev prerelease](../../../releases/tag/dev) for development builds. Keep both files in the same directory.
 
@@ -41,13 +41,15 @@ Install `paxri-android-arm64.apk` on an ARM64 device running Android 10 or later
 
 ## Upgrading
 
-Open **Settings → About paxri → Check for updates**. Choose the offered update to download it. paxri verifies the signed manifest, package size and SHA-256 digest. If the channel has no signed manifest yet, use **View downloads**. You can also review the [release notes](../CHANGELOG.md).
+Select the download icon in the desktop title bar or Android app bar to download and install in one step. To download first and install later, open **Settings → About Paxri**, select the circular arrow to check for updates, then select the download icon. Paxri verifies the signed manifest, package size and SHA-256 digest. If the channel has no signed manifest yet, use **View downloads**. You can also review the [release notes](../CHANGELOG.md).
 
-On desktop, finish active sessions and transfers before choosing **Restart to update**. The updater needs a complete installation in a writable directory and the system `tar` utility. It replaces the CLI, gateway and desktop together, including the ConPTY files on Windows or the entire app bundle on macOS. The gateway restarts if it was running. If a session or transfer blocks the update, finish it and retry without downloading again. Services managed by an external launcher require a manual upgrade.
+On desktop, finish active sessions and transfers before choosing the circular arrow for **Restart to update**. The updater needs a complete installation in a writable directory and the system `tar` utility. It replaces the CLI, gateway and desktop together, including the ConPTY files on Windows or the entire app bundle on macOS. The gateway restarts if it was running. If a session or transfer blocks the update, finish it and retry without downloading again. Services managed by an external launcher require a manual upgrade.
 
-On Android, select **Install update**. Grant permission to install from paxri if prompted, then select **Install update** again and follow any system prompts. The APK must match the installed signing certificate.
+On Android, tap the circular arrow to install the downloaded update. Grant permission to install from Paxri if prompted, then tap the arrow again and follow any system prompts. The APK must match the installed signing certificate.
 
-For a manual upgrade, use **View downloads**. Run `paxri --version` to inspect a CLI installation.
+The CLI has no standalone update command. For a headless installation, download the matching [release archive](../../../releases/latest), stop the gateway and replace the CLI and gateway together. Restart the gateway and run `paxri --version` and `paxri gateway status` to check the installation.
+
+For a manual app upgrade, use **View downloads**.
 
 - **Desktop** · End or save active work before stopping the gateway. Close the app and replace all three programs together. Start the gateway from the new directory. Check `paxri gateway status` for a service pointing to an older installation.
 - **Android** · Install over an existing release or official dev build to keep pairings. Local and preview APKs use a different key. Uninstalling the old app clears its data and requires pairing again.

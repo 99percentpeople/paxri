@@ -24,9 +24,9 @@ impl UpdateHost for Dashboard {
 
     fn install(&mut self, package: Arc<Download>, cx: &mut Context<Self>) {
         if Workspace::has_active_terminal(cx) {
-            self.updates.defer("Close active terminal tabs before updating.");
+            Updates::install_finished(self, Some("Close active terminal tabs before updating.".into()), cx);
         } else if self.saving || self.gateway_action.is_some() {
-            self.updates.defer("Wait for pending changes to finish.");
+            Updates::install_finished(self, Some("Wait for pending changes to finish.".into()), cx);
         } else {
             self.updates.installing_now();
             let gateway = self.gateway.clone();
@@ -88,10 +88,7 @@ impl UpdateHost for Dashboard {
                 let result = worker.await.map_err(anyhow::Error::from).and_then(|r| r);
                 let _ = this.update(cx, |view, cx| match result {
                     Ok(()) => cx.quit(),
-                    Err(error) => {
-                        view.updates.install_finished(Some(format!("{error:#}")));
-                        cx.notify();
-                    }
+                    Err(error) => Updates::install_finished(view, Some(format!("{error:#}")), cx),
                 });
             })
             .detach();

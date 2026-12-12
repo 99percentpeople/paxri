@@ -40,7 +40,7 @@ def main():
     sha = os.environ["GITHUB_SHA"]
     root = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
     run = f"{root}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-    notes = f"paxri built from [`{sha[:12]}`]({root}/commit/{sha}). [Build logs]({run})"
+    notes = f"Paxri built from [`{sha[:12]}`]({root}/commit/{sha}). [Build logs]({run})"
     dist = Path("dist/release")
     manifest = dist / "SHA256SUMS"
     hashes = {}
@@ -62,7 +62,7 @@ def main():
         raise ValueError("Refusing to overwrite a stable release")
     if release is None:
         release = api("", "POST", tag_name=tag, target_commitish=sha,
-                      name="paxri dev build", prerelease=True, draft=True)
+                      name="Paxri dev build", prerelease=True, draft=True)
     release_path = f"/{release['id']}"
     assets = release_assets(release_path)
     changed = [p for p in files if assets.get(p.name, {}).get("digest") != hashes[p.name]]
@@ -104,7 +104,7 @@ def main():
         if previous != sha:
             output("git", "push", f"--force-with-lease={ref}:{previous}", "origin", f"{sha}:{ref}")
             moved = True
-        api(release_path, "PATCH", name="paxri dev build", body=notes,
+        api(release_path, "PATCH", name="Paxri dev build", body=notes,
             target_commitish=sha, prerelease=True, draft=False, make_latest="false")
     except Exception:
         if moved:

@@ -78,7 +78,7 @@ def publish(version, repo, sha, body, image_digest, hashes):
     output("docker", "buildx", "imagetools", "inspect", source)
     release = existing or json.loads(output(
         "gh", "api", releases, "-f", f"tag_name={tag}", "-f", f"target_commitish={sha}",
-        "-f", f"name=paxri {version}", "-F", "draft=true", "-f", f"body={body}",
+        "-f", f"name=Paxri {version}", "-F", "draft=true", "-f", f"body={body}",
     ))
     path = f"{releases}/{release['id']}"
 
@@ -108,7 +108,7 @@ def main():
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     image_digest, hashes = verify(DIST, sha)
     body = notes(version, repo, os.environ["BUILD_ID"])
-    print(f"## paxri {version} · {sha[:12]}\n\n{body}")
+    print(f"## Paxri {version} · {sha[:12]}\n\n{body}")
     if args.publish:
         sign(DIST, "stable", os.environ["BUILD_ID"], hashes, os.environ.pop("PAXRI_UPDATE_SIGNING_KEY"))
         publish(version, repo, sha, body, image_digest, hashes)

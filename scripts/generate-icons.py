@@ -11,6 +11,16 @@ SVG = ROOT / "assets/paxri.svg"
 RES = ROOT / "mobile/android/res"
 
 
+def light_logo():
+    # Use the same curves with less padding once the launcher tile is gone.
+    _, mark, prompt = ET.parse(SVG).getroot()
+    (ROOT / "assets/paxri-light.svg").write_text(f"""<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="5 4 54 54">
+  <path d="{mark.attrib['d']}" fill="#171717"/>
+  <path d="{prompt.attrib['d']}" fill="#008573"/>
+</svg>
+""")
+
+
 def desktop():
     with tempfile.TemporaryDirectory() as tmp:
         images = []
@@ -62,5 +72,6 @@ def android():
 
 
 if __name__ == "__main__":
+    light_logo()
     desktop()
     android()

@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first paxri release brings the desktop app, CLI, gateway and Android client together.
+The first Paxri release brings the desktop app, CLI, gateway and Android client together.
 
 ### Highlights
 
@@ -11,7 +11,7 @@ The first paxri release brings the desktop app, CLI, gateway and Android client 
 - Copy files and directories with `paxri cp`. Run scripts with separate input, output and error streams using `paxri exec --pipe`.
 - Forward TCP and UDP ports in either direction. Manage rules from either paired device.
 - Inspect direct, relay and TURN routes with live throughput and round-trip time charts.
-- Check for signed updates from **Settings → About paxri**. Choose **Stable** or **Dev** and opt into automatic downloads.
+- Check for signed updates from **Settings → About Paxri**. Choose **Stable** or **Dev** and opt into automatic downloads.
 
 ### Before you upgrade from a development build
 

@@ -1,6 +1,6 @@
-# Using paxri
+# Using Paxri
 
-[Install paxri](installation.md) on both computers. Start with the [quick start](../README.md#get-started) to pair them. On a computer without a desktop, run `paxri pair listen` and approve the second device at the prompt.
+[Install Paxri](installation.md) on both computers. Start with the [quick start](../README.md#get-started) to pair them. On a computer without a desktop, run `paxri pair listen` and approve the second device at the prompt.
 
 ## Pairing and revocation
 
@@ -152,12 +152,16 @@ Use **Settings → Gateway → Background service** to keep the embedded gateway
 
 ## Updates
 
-Open **Settings → About paxri** on desktop or Android to see the installed version next to the app icon. Choose **Check for updates** and then **Update to…** to download a new version. After verification choose **Restart to update** on desktop or **Install update** on Android. See [Upgrading](installation.md#upgrading) for permissions and manual installation.
+When a new version is available, a download icon appears in the desktop title bar or on Android’s main screens. Select it to download, verify and install the update. The desktop app restarts automatically. Android may ask for confirmation.
 
-**Update channel** defaults to **Stable**. Choose **Dev** for development builds from `main`. Each channel checks only its own signed update list. Changing channels discards a pending download. Switching back waits for a newer stable version. Automatic checks run shortly after startup and daily while the app stays open. Turn on **Download updates automatically** to fetch the package in advance. Installation still requires your confirmation.
+A ring fills around the arrow as the download progresses. Hover over the ring on desktop or open **Settings → About Paxri** to see the percentage. If a terminal or transfer blocks installation, finish your work and select the circular arrow to retry. The verified package stays available until you change channels or quit.
+
+For a manual check, open **Settings → About Paxri** and select the circular arrow beside the installed version. The download icon on this page lets you download first and install later. Select the circular arrow once the package is ready to install. See [Upgrading](installation.md#upgrading) for permissions and manual installation.
+
+**Update channel** defaults to **Stable**. Choose **Dev** for development builds from `main`. Each channel checks only its own signed update list. Changing channels discards a pending download. Switching back waits for a newer stable version. Automatic checks run shortly after startup and daily while the app stays open. Turn on **Download updates automatically** to fetch the package in advance. Background downloads wait for you to select the circular arrow to install.
 
 ## Reset app settings
 
-In the separate **Reset app settings** card under **Settings → About paxri**, choose **Reset…**. Confirm with **Reset settings** to restore the default theme, tab position, terminal display, zoom, shortcuts and controls. This also resets the Android keyboard toolbar. Remote clipboard access and clickable links are enabled by default.
+In the separate **Reset app settings** card under **Settings → About Paxri**, choose **Reset…**. Confirm with **Reset settings** to restore the default theme, tab position, terminal display, zoom, shortcuts and controls. This also resets the Android keyboard toolbar. Remote clipboard access and clickable links are enabled by default.
 
 Your device name, keys, pairings, forwarding rules, gateway and network settings stay unchanged.

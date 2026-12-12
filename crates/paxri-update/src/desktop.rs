@@ -128,7 +128,7 @@ impl Prepared {
         }
         ensure!(
             programs(&live).join(format!("paxri-gui{}", env::consts::EXE_SUFFIX)) == exe,
-            "Update the complete paxri installation manually"
+            "Update the complete Paxri installation manually"
         );
         Self::stage(live, download)
     }

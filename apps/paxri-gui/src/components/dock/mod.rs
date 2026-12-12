@@ -92,7 +92,7 @@ impl RenderOnce for DockPanel {
 #[derive(IntoElement)]
 pub struct DockLayout<K: Clone + PartialEq + 'static> {
     root: Div,
-    title: SharedString,
+    title: AnyElement,
     actions: AnyElement,
     tabs: DockTabs<K>,
     panel: DockPanel,
@@ -101,14 +101,14 @@ pub struct DockLayout<K: Clone + PartialEq + 'static> {
 
 impl<K: Clone + PartialEq + 'static> DockLayout<K> {
     pub fn new(
-        title: impl Into<SharedString>,
+        title: impl IntoElement,
         tabs: DockTabs<K>,
         panel: DockPanel,
         actions: impl IntoElement,
     ) -> Self {
         Self {
             root: workspace_keyboard(div()),
-            title: title.into(),
+            title: title.into_any_element(),
             actions: actions.into_any_element(),
             tabs,
             panel,
@@ -152,7 +152,6 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockLayout<K> {
                     .flex()
                     .items_center()
                     .px(SPACE_3)
-                    .text_role(TextRole::Subtitle)
                     .child(self.title);
                 if let Some(nav) = navigation {
                     self.tabs = self.tabs.sidebar_content(nav);

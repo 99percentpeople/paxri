@@ -4,7 +4,7 @@ The CLI and desktop app share a profile. See [installation](installation.md#desk
 
 ## Settings
 
-**Settings → About paxri → Reset…** removes the `[gui]` table and its subtables after confirmation. This includes terminal preferences, shortcuts and Android keyboard settings. All other tables and the device key are preserved.
+**Settings → About Paxri → Reset…** removes the `[gui]` table and its subtables after confirmation. This includes terminal preferences, shortcuts and Android keyboard settings. All other tables and the device key are preserved.
 
 Each computer owns one version 1 TOML file. For a working pair of device configurations, start with [home.toml](../examples/home.toml) and [laptop.toml](../examples/laptop.toml). Replace the example Ed25519 public keys with your devices’ keys or pair interactively. `paxri config check FILE` validates a file locally.
 

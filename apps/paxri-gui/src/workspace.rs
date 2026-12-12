@@ -63,8 +63,8 @@ impl Page {
 
     fn window_title(&self) -> SharedString {
         match self {
-            Self::Home => "paxri".into(),
-            Self::Settings => "Settings — paxri".into(),
+            Self::Home => "Paxri".into(),
+            Self::Settings => "Settings — Paxri".into(),
             Self::Terminal { peer, key, .. } => format!("{peer} — Terminal {}", key.number).into(),
         }
     }
@@ -612,7 +612,8 @@ impl Render for Workspace {
         let ui = Ui::new(window, cx);
         let tabs = self.tab_bar(ui, window, cx);
         let panel = self.active_panel(ui, window, cx);
-        let dock = DockLayout::new("paxri", tabs, panel, self.titlebar_actions(ui, cx));
+        let logo = ui.app_logo(24.).id("titlebar-logo").role(Role::Image).aria_label("Paxri");
+        let dock = DockLayout::new(logo, tabs, panel, self.titlebar_actions(ui, cx));
         let searches = match self.active {
             Page::Settings => self.dashboard.read(cx).visible_searches(true),
             Page::Home => self.dashboard.read(cx).visible_searches(false),

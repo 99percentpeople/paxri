@@ -163,7 +163,7 @@ async fn acquire(path: &Path, token: &str) -> Result<Option<Box<dyn StreamAccept
         }
     })
     .await
-    .context("the running paxri desktop did not respond")?
+    .context("the running Paxri desktop did not respond")?
 }
 
 async fn notify(path: &Path, token: &str) -> Result<bool> {

@@ -1,6 +1,7 @@
-//! Monochrome interface icons shared by the desktop and mobile apps.
+//! App logo and monochrome interface icons shared by the desktop and mobile apps.
 use gpui::{prelude::*, *};
 use paxri_config::DevicePlatform;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
@@ -11,7 +12,7 @@ pub enum Icon {
     Windows,
     Android,
     Penguin,
-    Finder,
+    MacOs,
     Globe,
     Sun,
     Moon,
@@ -21,6 +22,7 @@ pub enum Icon {
     Book,
     Code,
     ArrowUpRight,
+    Download,
     Refresh,
     Filter,
     FilterX,
@@ -57,13 +59,13 @@ impl Icon {
             DevicePlatform::Windows => Self::Windows,
             DevicePlatform::Android => Self::Android,
             DevicePlatform::Linux => Self::Penguin,
-            DevicePlatform::MacOs => Self::Finder,
+            DevicePlatform::MacOs => Self::MacOs,
             DevicePlatform::Web => Self::Globe,
             DevicePlatform::Unknown => Self::Monitor,
         }
     }
 
-    /// Draw a monochrome icon on a 16-point grid using the element's text color.
+    /// Draw a monochrome icon using the element's text color.
     pub fn draw(self, size: f32) -> impl IntoElement {
         self.draw_rotated(size, 0.)
     }
@@ -92,18 +94,27 @@ impl Icon {
             ]
         }
         const ELLIPSIS: &[&[(f32, f32)]] = &[&dot(3.), &dot(8.), &dot(13.)];
+        let platform = |path: &'static str, data: &'static [u8]| {
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    let color = window.text_style().color;
+                    let _ = window.paint_svg(bounds, path.into(), Some(data), Default::default(), color, cx);
+                },
+            )
+            .size(px(size))
+            .flex_none()
+            .into_any_element()
+        };
+        // The atlas key and the embedded mask must always refer to the same file.
+        macro_rules! platform_icon {
+            ($path:literal) => { platform($path, include_bytes!($path)) };
+        }
         let strokes: &[&[(f32, f32)]] = match self {
             Self::Menu => &[
                 &[(2., 3.5), (14., 3.5)], &[(2., 8.), (14., 8.)], &[(2., 12.5), (14., 12.5)],
             ],
             Self::Stop => &[&[(5.1, 5.1), (10.9, 5.1), (10.9, 10.9), (5.1, 10.9), (5.1, 5.1)]],
-            Self::Android => &[
-                &[(1., 12.5), (1.3, 10.), (2.4, 7.6), (4.1, 5.9), (6.3, 4.9),
-                  (8., 4.7), (9.7, 4.9), (11.9, 5.9), (13.6, 7.6), (14.7, 10.),
-                  (15., 12.5), (1., 12.5)],
-                &[(3.2, 2.5), (5.1, 5.5)], &[(12.8, 2.5), (10.9, 5.5)],
-                &[(4.7, 9.), (5.7, 9.)], &[(10.3, 9.), (11.3, 9.)],
-            ],
             Self::Home => &[
                 &[(1., 7.4), (8., 1.8), (15., 7.4)],
                 &[
@@ -117,91 +128,12 @@ impl Icon {
                     (13., 6.),
                 ],
             ],
-            Self::Monitor => &[
-                &[(1.5, 2.5), (14.5, 2.5), (14.5, 11.), (1.5, 11.), (1.5, 2.5)],
-                &[(8., 11.), (8., 14.)],
-                &[(5., 14.), (11., 14.)],
-            ],
-            Self::Windows => &[
-                &[(1.5, 1.5), (7.3, 1.5), (7.3, 7.3), (1.5, 7.3), (1.5, 1.5)],
-                &[(8.7, 1.5), (14.5, 1.5), (14.5, 7.3), (8.7, 7.3), (8.7, 1.5)],
-                &[(1.5, 8.7), (7.3, 8.7), (7.3, 14.5), (1.5, 14.5), (1.5, 8.7)],
-                &[
-                    (8.7, 8.7),
-                    (14.5, 8.7),
-                    (14.5, 14.5),
-                    (8.7, 14.5),
-                    (8.7, 8.7),
-                ],
-            ],
-            Self::Penguin => &[
-                &[
-                    (4.1, 12.),
-                    (3.1, 10.6),
-                    (3.7, 8.7),
-                    (5.2, 6.2),
-                    (5.4, 3.3),
-                    (6.4, 1.9),
-                    (8., 1.4),
-                    (9.6, 1.9),
-                    (10.6, 3.3),
-                    (10.8, 6.2),
-                    (12.3, 8.7),
-                    (12.9, 10.6),
-                    (11.9, 12.),
-                ],
-                &[(6.4, 4.1), (6.6, 4.8)],
-                &[(9.6, 4.1), (9.4, 4.8)],
-                &[(6.3, 6.), (8., 5.4), (9.7, 6.), (8., 7.1), (6.3, 6.)],
-                &[
-                    (5.1, 11.2),
-                    (2.6, 13.6),
-                    (3.1, 14.5),
-                    (6.3, 14.2),
-                    (6.7, 13.1),
-                    (9.3, 13.1),
-                    (9.7, 14.2),
-                    (12.9, 14.5),
-                    (13.4, 13.6),
-                    (10.9, 11.2),
-                ],
-            ],
-            Self::Finder => &[
-                FRAME,
-                &[(8.6, 2.5), (7.1, 8.6), (9., 8.6), (9.3, 13.5)],
-                &[(4.7, 5.2), (4.7, 6.8)],
-                &[(11.5, 5.2), (11.5, 6.8)],
-                &[(4., 9.4), (6., 10.7), (8., 11.), (10., 10.7), (12., 9.4)],
-            ],
-            Self::Globe => &[
-                &[
-                    (8., 1.5),
-                    (11.3, 2.4),
-                    (13.6, 4.7),
-                    (14.5, 8.),
-                    (13.6, 11.3),
-                    (11.3, 13.6),
-                    (8., 14.5),
-                    (4.7, 13.6),
-                    (2.4, 11.3),
-                    (1.5, 8.),
-                    (2.4, 4.7),
-                    (4.7, 2.4),
-                    (8., 1.5),
-                ],
-                &[
-                    (8., 1.5),
-                    (6.2, 4.4),
-                    (5.5, 8.),
-                    (6.2, 11.6),
-                    (8., 14.5),
-                    (9.8, 11.6),
-                    (10.5, 8.),
-                    (9.8, 4.4),
-                    (8., 1.5),
-                ],
-                &[(1.5, 8.), (14.5, 8.)],
-            ],
+            Self::Monitor => return platform_icon!("platform/monitor.svg"),
+            Self::Windows => return platform_icon!("platform/windows.svg"),
+            Self::Penguin => return platform_icon!("platform/linux.svg"),
+            Self::MacOs => return platform_icon!("platform/macos.svg"),
+            Self::Android => return platform_icon!("platform/android.svg"),
+            Self::Globe => return platform_icon!("platform/web.svg"),
             Self::Sun => &[
                 &[
                     (8., 4.6),
@@ -246,6 +178,11 @@ impl Icon {
             Self::Copy => &[
                 &[(6., 6.), (14., 6.), (14., 14.), (6., 14.), (6., 6.)],
                 &[(9.8, 4.), (9.8, 2.), (2., 2.), (2., 9.8), (4., 9.8)],
+            ],
+            Self::Download => &[
+                &[(8., 1.5), (8., 10.)],
+                &[(4.5, 6.5), (8., 10.), (11.5, 6.5)],
+                &[(2., 10.), (2., 13.5), (14., 13.5), (14., 10.)],
             ],
             Self::Refresh => &[
                 &[
@@ -414,7 +351,7 @@ impl Icon {
                     ));
                 }
                 let mut path = match self {
-                    Self::Windows | Self::Ellipsis | Self::Stop => PathBuilder::fill(),
+                    Self::Ellipsis | Self::Stop => PathBuilder::fill(),
                     _ => PathBuilder::stroke(px(1.4 * scale)),
                 };
                 for stroke in strokes {
@@ -439,6 +376,7 @@ impl Icon {
         )
         .size(px(size))
         .flex_none()
+        .into_any_element()
     }
 
     pub fn label(self, text: impl Into<SharedString>) -> Div {
@@ -449,5 +387,85 @@ impl Icon {
             .gap_2()
             .child(self.draw(16.))
             .child(div().min_w_0().truncate().child(text.into()))
+    }
+}
+
+#[derive(Default)]
+struct LogoCache(HashMap<(bool, Size<DevicePixels>), Arc<RenderImage>>);
+
+impl Global for LogoCache {}
+
+impl super::Ui {
+    pub fn app_logo(self, size: f32) -> Div {
+        let light = std::ptr::eq(self.colors, &crate::theme::LIGHT);
+        let logo = canvas(
+            move |bounds, window, cx| {
+                // img(ImageFormat::Svg) uses one fixed raster, which aliases at small sizes.
+                let pixels = bounds.size.to_device_pixels(window.scale_factor());
+                let key = (light, pixels);
+                if let Some(image) = cx.try_global::<LogoCache>().and_then(|cache| cache.0.get(&key)) {
+                    return Some(Arc::clone(image));
+                }
+                let bytes: &[u8] = if light {
+                    include_bytes!("../../../../assets/paxri-light.svg")
+                } else {
+                    include_bytes!("../../../../assets/paxri.svg")
+                };
+                let renderer = cx.svg_renderer();
+                let svg = renderer.parse_svg(bytes).ok()?;
+                let image = renderer.render_parsed(&svg, SvgSize::ExactSize(pixels)).ok()?;
+                cx.default_global::<LogoCache>().0.insert(key, Arc::clone(&image));
+                Some(image)
+            },
+            |bounds, image, window, _| {
+                if let Some(image) = image {
+                    let _ = window.paint_image(bounds, bounds, Default::default(), image, 0, false);
+                }
+            },
+        );
+        div().flex_none().size(px(size)).child(logo.size_full())
+    }
+
+    /// A determinate ring around a glyph, starting at twelve o'clock.
+    pub fn progress_ring(self, icon: Icon, percent: u8, diameter: f32) -> Div {
+        let ring = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let stroke = px(2.);
+                let radius = px(diameter / 2.);
+                let accent = rgb(self.colors.primary.background);
+                let track = if percent >= 100 { accent } else { rgb(self.colors.input_border) };
+                window.paint_quad(quad(
+                    bounds, radius, transparent_black(), stroke, track, BorderStyle::default(),
+                ));
+                if percent == 0 || percent >= 100 {
+                    return;
+                }
+
+                let arc_radius = radius - stroke / 2.;
+                let at = |step: u8| {
+                    let (sin, cos) = (std::f32::consts::TAU * f32::from(step) / 100.).sin_cos();
+                    point(radius + arc_radius * sin, radius - arc_radius * cos)
+                };
+                let mut arc = PathBuilder::stroke(stroke);
+                arc.move_to(at(0));
+                for step in 1..=percent {
+                    arc.line_to(at(step));
+                }
+                arc.translate(bounds.origin);
+                if let Ok(path) = arc.build() {
+                    window.paint_path(path, accent);
+                }
+            },
+        );
+        div()
+            .relative()
+            .size(px(diameter))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(ring.absolute().inset_0())
+            .child(icon.draw(diameter * 0.6))
     }
 }

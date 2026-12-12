@@ -6,7 +6,6 @@ use paxri_ui::components::{
     ButtonVariant::{Ghost, Secondary},
     Icon, ListItem, Ui, tooltip,
 };
-use std::sync::{Arc, LazyLock};
 
 const DOWNLOADS: &str = "https://github.com/99percentpeople/paxri/releases/latest";
 const DOWNLOAD_LABEL: &str = "View downloads";
@@ -27,22 +26,6 @@ pub fn reset_body(ui: Ui) -> Div {
         .child(ui.muted("Your device identity, pairings, forwarding rules, gateway and network settings stay unchanged."))
 }
 
-fn app_icon() -> AnyElement {
-    static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
-        Arc::new(Image::from_bytes(
-            ImageFormat::Svg,
-            include_bytes!("../../../../assets/paxri.svg").to_vec(),
-        ))
-    });
-    div()
-        .id("about-logo")
-        .flex_none()
-        .size(px(48.))
-        .tooltip(tooltip(FULL_NAME.into()))
-        .child(img(LOGO.clone()).size_full())
-        .into_any_element()
-}
-
 impl SettingsGroup {
     pub fn about<T: UpdateHost>(
         ui: Ui,
@@ -53,20 +36,20 @@ impl SettingsGroup {
         let mut group = Self::new(catalog::ABOUT);
         let dev = paxri_ui::theme::current(cx).updates.channel == UpdateChannel::Dev;
         let downloads = if dev { DEV } else { DOWNLOADS };
-        let (label, enabled) = updates.button();
-        let action = ui
-            .button(Secondary, "about-latest", label)
-            .disabled(!enabled)
-            .on_click(cx.listener(|host, _, _, cx| Updates::act(host, cx)));
         group
             .add(
                 "",
                 concat!("Version ", env!("CARGO_PKG_VERSION")),
                 updates.hint(if dev { "Development builds" } else { "Stable releases" }),
                 &format!("{FULL_NAME} installed version updates latest release {DOWNLOAD_LABEL}"),
-                action,
+                updates.about_action(ui, cx),
             )
-            .layout = RowLayout::WithIcon(app_icon());
+            .layout = RowLayout::WithIcon(
+                ui.app_logo(48.)
+                    .id("about-logo")
+                    .tooltip(tooltip(FULL_NAME.into()))
+                    .into_any_element(),
+            );
         for (id, label, icon, keywords, url) in [
             (
                 "about-changes",

@@ -258,7 +258,7 @@ impl Mobile {
         group.add(
             "",
             "Battery optimization",
-            "Current Android background power policy for paxri.",
+            "Current Android background power policy for Paxri.",
             "background doze power battery unrestricted keep alive",
             actions()
                 .justify_end()
@@ -529,9 +529,9 @@ impl paxri_pages::settings::updates::UpdateHost for Mobile {
     }
 
     fn install(&mut self, package: Arc<paxri_pages::settings::updates::Download>, cx: &mut Context<Self>) {
+        use paxri_pages::settings::updates::Updates;
         if !self.sessions.is_empty() {
-            self.app_updates.defer("Close terminal tabs before installing.");
-            cx.notify();
+            Updates::install_finished(self, Some("Close terminal tabs before installing.".into()), cx);
             return;
         }
         // Keep the verified file alive while the system copies it into its install session.
@@ -546,8 +546,7 @@ impl paxri_pages::settings::updates::UpdateHost for Mobile {
         cx.spawn(async move |this, cx| {
             let result = worker.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update(cx, move |view, cx| {
-                view.app_updates.install_finished(result.err());
-                cx.notify();
+                Updates::install_finished(view, result.err(), cx);
             });
         }).detach();
     }

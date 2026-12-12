@@ -5,6 +5,7 @@ use paxri_pages::{
     devices::{self, DeviceCounts},
     directory,
     network,
+    settings::updates::Updates,
 };
 use paxri_ui::components::{
     ButtonVariant::{Destructive, Ghost, Secondary},
@@ -286,6 +287,11 @@ impl Mobile {
                         labels.child(ui.caption(subtitle).truncate())
                     }),
             )
+            .when(back.is_none() && end.is_none(), |bar| {
+                bar.children(self.app_updates.toolbar(ui, cx.listener(|this, _, _, cx| {
+                    Updates::quick_update(this, cx);
+                })))
+            })
             .children(end)
     }
 

@@ -6,6 +6,7 @@ use crate::{
 use paxri_control::DevicePlatform;
 use paxri_pages::{
     devices,
+    settings::updates::Updates,
     sessions::lifecycle::{SessionAction, SessionStatus},
 };
 use paxri_ui::components::{
@@ -196,7 +197,13 @@ impl Workspace {
             .relative()
             .flex()
             .flex_none()
+            .items_center()
             .px_1()
+            .children(self.dashboard.read(cx).updates.toolbar(ui, cx.listener(|this, _, _, cx| {
+                // Let the installer inspect terminal tabs in the window handling this click.
+                let dashboard = this.dashboard.clone();
+                cx.defer(move |cx| dashboard.update(cx, Updates::quick_update));
+            })))
             .when_some(
                 match &self.active {
                     Page::Terminal { view, .. } if view.read(cx).is_running() => {

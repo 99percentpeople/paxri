@@ -13,7 +13,7 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
-    <application android:label="paxri" android:icon="@mipmap/paxri" android:allowBackup="false" android:enableOnBackInvokedCallback="true"
+    <application android:label="Paxri" android:icon="@mipmap/paxri" android:allowBackup="false" android:enableOnBackInvokedCallback="true"
         android:extractNativeLibs="true" android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <receiver android:name="org.paxri.android.UpdateReceiver" android:exported="false" />

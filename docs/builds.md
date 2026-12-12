@@ -1,4 +1,4 @@
-# Build and distribute paxri
+# Build and distribute Paxri
 
 Each build is identified by its Git commit. The workspace version in `Cargo.toml` supplies the CLI, gateway, desktop, macOS bundle and Android version name. Native archives and Docker images use the `distribution` Cargo profile. It optimizes for size, uses full link-time optimization with one codegen unit per crate, and strips symbols. [Profile settings](../packaging/distribution.toml)
 
@@ -85,7 +85,11 @@ Build previews and tests have no access to the production key. The packaging tes
 
 Edit [assets/paxri.svg](../assets/paxri.svg). Keep the 64 × 64 view box, background rectangle and solid filled paths. Android uses the same paths for the launcher and renders them in white for notifications.
 
-Run `python3 scripts/generate-icons.py` with `rsvg-convert` and ImageMagick’s `convert` installed. Commit the SVG, Windows ICO, macOS ICNS and Android resources together. Linux and the **About paxri** page use the SVG directly. Normal builds use the checked-in files.
+Run `python3 scripts/generate-icons.py` with `rsvg-convert` and ImageMagick’s `convert` installed. Commit both SVGs, the Windows ICO, macOS ICNS and Android resources together. Normal builds use the checked-in files.
+
+The desktop title bar, Android drawer and **About Paxri** page use [the transparent logo](../assets/paxri-light.svg) in light mode. The generator reuses the original paths with darker fills. Dark mode and the Linux launcher use the original SVG. The app renders each logo at its on-screen pixel size and caches it by theme and size.
+
+Desktop and Android share the device icons in `crates/paxri-ui/src/components/platform/`. The app embeds these SVGs as monochrome masks and uses the surrounding text color. Check new designs at 14, 18 and 25 pixels in both themes.
 
 ## Android APK
 

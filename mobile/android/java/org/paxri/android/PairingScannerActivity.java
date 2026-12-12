@@ -30,7 +30,7 @@ public final class PairingScannerActivity extends Activity {
     static final String CODE = "org.paxri.android.pairingCode";
     private static final int CAMERA = 1;
     private static final int IMAGE = 2;
-    private static final String PROMPT = "Fit the paxri QR code inside the frame.";
+    private static final String PROMPT = "Fit the Paxri QR code inside the frame.";
     private static final String NO_CAMERA = "Camera unavailable. Choose a QR image or return to enter the code.";
     private static native boolean isInvitation(String code);
     static { System.loadLibrary("paxri_android"); }
@@ -187,7 +187,7 @@ public final class PairingScannerActivity extends Activity {
     private void finishWithCode(String text) {
         if (isFinishing() || reading != null) return;
         if (!isInvitation(text)) {
-            scanner.setStatusText("This is not a paxri pairing QR code. Try another code.");
+            scanner.setStatusText("This is not a Paxri pairing QR code. Try another code.");
             return;
         }
         setResult(RESULT_OK, new Intent().putExtra(CODE, text));

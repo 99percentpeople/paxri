@@ -32,7 +32,7 @@ use workspace::Workspace;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Open the paxri desktop app, or run a command in this terminal"
+    about = "Open the Paxri desktop app, or run a command in this terminal"
 )]
 struct Options {
     #[arg(long, hide = true)]

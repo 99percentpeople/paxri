@@ -49,7 +49,8 @@ if [[ $platform == macos-* ]]; then
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleName</key><string>paxri</string>
+<key>CFBundleName</key><string>Paxri</string>
+<key>CFBundleDisplayName</key><string>Paxri</string>
 <key>CFBundleIdentifier</key><string>org.paxri.desktop</string>
 <key>CFBundleExecutable</key><string>paxri-gui</string>
 <key>CFBundleIconFile</key><string>paxri.icns</string>

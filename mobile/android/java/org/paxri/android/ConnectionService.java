@@ -262,7 +262,7 @@ public final class ConnectionService extends Service {
         Notification.Action stopAction = new Notification.Action.Builder(null, "Stop", stopPending).build();
         return new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.paxri_notification)
-                .setContentTitle("paxri")
+                .setContentTitle(getApplicationInfo().loadLabel(getPackageManager()))
                 .setContentText(text)
                 .setContentIntent(content)
                 .addAction(stopAction)

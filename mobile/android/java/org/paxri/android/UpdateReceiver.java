@@ -37,7 +37,7 @@ public final class UpdateReceiver extends BroadcastReceiver {
             }
             if (!pm.canRequestPackageInstalls()) {
                 app.runOnUiThread(() -> {
-                    Toast.makeText(app, "Allow installs from paxri, then tap Install update again.",
+                    Toast.makeText(app, "Allow installs from Paxri, then tap Install update again.",
                                    Toast.LENGTH_LONG).show();
                     Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + name));
                     if (settings.resolveActivity(pm) != null) app.startActivity(settings);

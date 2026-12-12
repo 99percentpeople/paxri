@@ -1,12 +1,12 @@
-![paxri](assets/paxri.svg)
+![Paxri](assets/paxri.svg)
 
-# paxri
+# Paxri
 
 Open a shell, copy files and forward TCP or UDP ports between paired devices. Connect directly across networks or use a relay when a direct path is unavailable.
 
 [Download the latest release](../../releases/latest) · [Installation](docs/installation.md) · [User guide](docs/usage.md) · [Release notes](CHANGELOG.md)
 
-![paxri desktop with paired devices and forwarding rules](assets/desktop.png)
+![Paxri showing two paired Linux devices and five active port forwarding rules](assets/desktop.png)
 
 ## Get started
 
@@ -54,14 +54,18 @@ Open `http://127.0.0.1:8080` to reach the service on port 3000 at home.
 
 The CLI and desktop app share a local gateway. Android runs its own embedded gateway. For a headless computer, see [Docker](docs/installation.md#docker-on-linux) or [Linux system service](docs/installation.md#linux-system-service).
 
-## Documentation
+## App settings
 
-Open **Settings → About paxri** on desktop or Android to check for updates, download a verified build and install it when ready. Automatic checks use **Stable** by default. Select **Dev** to follow development builds. **Reset app settings** restores interface and terminal preferences without removing paired devices.
+Open **Settings → Interface** to choose **Light**, **Dark** or **System**. In light mode, the logo has a transparent background. On desktop, set **Tab bar position** to **Left** to move tabs into the sidebar below the logo.
+
+Select the download icon in the desktop title bar or Android app bar to update. A ring shows download progress. Open **Settings → About Paxri** for the percentage, manual checks and update preferences. Automatic checks use **Stable** by default. Select **Dev** to follow development builds. **Reset app settings** restores interface and terminal preferences without removing paired devices.
+
+## Documentation
 
 | Guide | Topics |
 | --- | --- |
 | [Installation and upgrades](docs/installation.md) | Downloads, checksums, Android, Docker and services |
-| [Using paxri](docs/usage.md) | Pairing, terminal sessions, file transfers and forwarding |
+| [Using Paxri](docs/usage.md) | Pairing, terminal sessions, file transfers and forwarding |
 | [Configuration](docs/configuration.md) | Profiles, keys, settings and examples |
 | [Connectivity](docs/connectivity.md) | Direct paths, relays, TURN and diagnostics |
 | [Builds](docs/builds.md) | Build from source, test, package and release |

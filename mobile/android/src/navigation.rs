@@ -1,6 +1,6 @@
 use super::*;
 use paxri_pages::{devices, network::{NetworkPage, NetworkTab}};
-use paxri_ui::components::{ButtonVariant::Ghost, Icon, heading};
+use paxri_ui::components::{ButtonVariant::Ghost, Icon, heading, single_line};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -953,9 +953,10 @@ impl Mobile {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .pl_3()
-                    .child(heading("paxri"))
+                    .gap_2()
+                    .pl_1()
+                    .child(ui.app_logo(32.))
+                    .child(single_line(heading("Paxri").flex_1()))
                     .child(
                         ui.icon_button(
                             Ghost,

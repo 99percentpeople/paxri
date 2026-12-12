@@ -166,7 +166,7 @@ def receive():
 def build_inputs(hashes):
     return {name: value for name, value in hashes.items()
             if name.startswith(("apps/", "crates/", "compat/")) or name in {
-                "Cargo.toml", "Cargo.lock", "assets/paxri.svg", "assets/paxri.ico",
+                "Cargo.toml", "Cargo.lock", "assets/paxri.svg", "assets/paxri-light.svg", "assets/paxri.ico",
                 "scripts/dev-update.py", "scripts/dev_windows.py",
                 "scripts/windows_conpty.py"}}
 
