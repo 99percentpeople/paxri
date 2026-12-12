@@ -167,9 +167,13 @@ In **Devices**, select a peer to inspect streams, standby routes and the last mi
 
 ## Android controls
 
-Tap the terminal to open the keyboard. Drag to scroll or pinch to zoom. Hold a modifier or tap it to latch it for the next key. Press Back to return to the session list. Customize the toolbar in **Settings → Terminal controls → Terminal keys**.
+Tap the terminal to open the keyboard. Drag to scroll or pinch to zoom. Hold a modifier or tap it to latch it for the next key. Press Back to return to the session list.
+
+The terminal toolbar stays below the terminal as you move or resize a floating window. If the keys do not fit when the keyboard opens, scroll the toolbar vertically. The toolbar slides down when you leave the terminal. Preview and customize the same keys in **Settings → Terminal controls → Terminal keys**.
 
 Use **Settings → Gateway → Background service** to keep the embedded gateway running after leaving the app. **Screen-off keep-alive** holds CPU and Wi-Fi locks while running. See [Android configuration](configuration.md#android) for storage and keyboard settings.
+
+If Android closes the window while the gateway stays running, reopening Paxri returns to the active terminal. Paxri waits for the device to reconnect if needed. It can only reattach while the remote host still has that session. It never creates a replacement shell automatically. Leaving the terminal with **Back** clears this shortcut. After a gateway or app process restart, use **Sessions** to resume a shell.
 
 ## Updates
 

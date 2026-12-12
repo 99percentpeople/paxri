@@ -36,7 +36,7 @@ use paxri_ui::{
     terminal::{
         cursor::Preedit,
         emulator::{Emulator, GridSize},
-        keys,
+        keybar as controls, keys,
     },
     theme::{
         self,
@@ -80,11 +80,10 @@ enum Update {
         id: u64,
         value: String,
         named: bool,
-        first: Modifiers,
-        held: Modifiers,
     },
+    CancelContacts,
+    Flushed(u64, i64),
     DisplayChanged,
-    KeybarSnapshot(u64, Arc<RenderImage>),
     DeviceNameChanged,
     Gesture(u64, touch::Gesture),
     Close,
@@ -171,7 +170,6 @@ struct Mobile {
     font: TerminalFont,
     selection_handles: Option<(u64, [i32; 5], bool)>,
     touch_area: Option<touch::TouchArea>,
-    keybar_snapshot: Option<(u64, Arc<RenderImage>)>,
     keyboard_on_entry: Option<u64>,
     rt: Handle,
     client: Option<Arc<Client>>,
@@ -197,6 +195,11 @@ struct Mobile {
     page: Page,
     route: Router,
     keybar_motion: ControlMotion<u64>,
+    key_reveal: controls::Reveal,
+    contacts: Entity<controls::Contacts>,
+    chord: controls::Chord,
+    pending_keys: BTreeMap<i64, controls::Action>,
+    next_key: i64,
     floating_motion: ControlMotion<views::FloatingAction>,
     drawer: Drawer,
     network_search: paxri_pages::network::NetworkSearch,
@@ -355,7 +358,7 @@ impl Mobile {
         DropdownState::dismiss_active(cx);
         self.drawer.set_open(false);
         if matches!(self.page, Page::Terminal(_)) {
-            self.set_touch_area(0, [0; 5], self.keybar.clone(), false);
+            self.set_touch_area(0, [0; 4], false);
         }
         self.modal_motion.set_open(true, cx);
         self.modal = Some(modal);
@@ -623,10 +626,10 @@ impl Mobile {
         }
         if self.page == Page::SettingsCategory(keybar::SECTION) && self.page != page {
             self.finish_keybar_fields(None, cx);
-            self.set_touch_area(0, [0; 5], self.keybar.clone(), true);
         }
         if let Page::Terminal(id) = self.page {
-            self.set_touch_area(0, [0; 5], self.keybar.clone(), true);
+            self.set_touch_area(0, [0; 4], false);
+            self.cancel_contacts(cx);
             gpui_mobile::set_text_input_callback(None);
             gpui_mobile::hide_keyboard();
             if let Some(session) = self.sessions.get_mut(&id) {
@@ -664,7 +667,10 @@ impl Mobile {
                 _ => None,
             };
             self.keyboard_on_entry = match page {
-                Page::Terminal(id) => Some(id),
+                Page::Terminal(id) => {
+                    self.key_reveal = controls::Reveal::default();
+                    Some(id)
+                }
                 _ => None,
             };
             DropdownState::dismiss_active(cx);
@@ -676,6 +682,7 @@ impl Mobile {
             }
         }
         self.page = page;
+        self.remember_terminal();
         if self.page != Page::SettingsCategory(keybar::SECTION)
             && !self.route.references(&Page::SettingsCategory(keybar::SECTION))
         {
@@ -736,7 +743,9 @@ impl Mobile {
 
     fn confirm_terminal_output(&mut self, attachment: AttachmentId, cx: &mut Context<Self>) {
         let AttachmentId { session: id, generation } = attachment;
-        if let Some(peer) = self.sessions.get(&id).map(|s| s.peer.clone()) {
+        if self.session_state(id).is_some_and(SessionState::is_initializing)
+            && let Some(peer) = self.sessions.get(&id).map(|s| s.peer.clone())
+        {
             self.emit_lifecycle(&peer, LifecycleEvent::HostConfirmed { id, generation }, cx);
         }
     }
@@ -921,11 +930,6 @@ impl Mobile {
                 }
             }
             Update::DisplayChanged => {}
-            Update::KeybarSnapshot(id, image) => {
-                if let Some((_, old)) = self.keybar_snapshot.replace((id, image)) {
-                    cx.drop_image(old, None);
-                }
-            }
             Update::DeviceNameChanged => {
                 let names = DEVICE_NAME.borrow().clone();
                 self.name_input
@@ -1005,42 +1009,21 @@ impl Mobile {
                         activity_action(&self.android, ActivityAction::HardwareText(id, &value));
                 }
             }
-            Update::Key {
-                id,
-                value,
-                named,
-                first,
-                held,
-            } => {
-                if self.page == Page::Terminal(id)
-                    && self.session_connected(id)
+            Update::CancelContacts => self.cancel_contacts(cx),
+            Update::Flushed(id, token) => {
+                if let Some(action) = self.pending_keys.remove(&token)
+                    && self.page == Page::Terminal(id) && self.session_connected(id)
                     && let Some(s) = self.sessions.get_mut(&id)
+                    && let Some(bytes) = self.chord.apply(&action, s.screen.term.mode().contains(TermMode::APP_CURSOR))
                 {
-                    let bytes = if named {
-                        if value == "Space" || value.chars().count() == 1 {
-                            keys::committed_text(
-                                if value == "Space" { " " } else { &value },
-                                first,
-                                held,
-                            )
-                        } else {
-                            let name = if value == "Esc" {
-                                "escape".into()
-                            } else {
-                                value.to_ascii_lowercase()
-                            };
-                            let Some(bytes) = keys::named_key(
-                                &name,
-                                first,
-                                s.screen.term.mode().contains(TermMode::APP_CURSOR),
-                            ) else {
-                                return;
-                            };
-                            bytes
-                        }
-                    } else {
-                        keys::committed_text(&value, first, held)
-                    };
+                    s.write_input(bytes);
+                }
+            }
+            Update::Key { id, value, named } => {
+                if self.page == Page::Terminal(id) && self.session_connected(id)
+                    && let Some(s) = self.sessions.get_mut(&id)
+                    && let Some(bytes) = self.chord.input(&value, named, s.screen.term.mode().contains(TermMode::APP_CURSOR))
+                {
                     s.write_input(bytes);
                 }
             }
@@ -1404,7 +1387,7 @@ fn android_main(android: AndroidApp) {
     *HARDWARE_CONTROLS.lock().unwrap() = preferences.controls.clone();
     let (tx, rx) = async_channel::bounded(128);
     let cleanup_tx = tx.clone();
-    GATEWAY.attach_ui(
+    let resume = GATEWAY.attach_ui(
         disk.clone(),
         gateway_policy,
         Arc::new(AndroidGatewayHost),
@@ -1506,7 +1489,10 @@ fn android_main(android: AndroidApp) {
                 for (input, keyboard) in inputs {
                     Mobile::bind_input(&input, keyboard, cx);
                 }
-                Mobile {
+                let contacts = cx.new(|_| controls::Contacts::default());
+                cx.observe(&contacts, |_, _, cx| cx.notify()).detach();
+                cx.subscribe(&contacts, |this, _, action, cx| this.key_action(action, cx)).detach();
+                let mut mobile = Mobile {
                     app_updates: paxri_pages::settings::updates::Updates::new(handle.clone(), disk.clone(), cx),
                     name_input,
                     node_editors,
@@ -1530,7 +1516,6 @@ fn android_main(android: AndroidApp) {
                     ui_font,
                     font,
                     touch_area: None,
-                    keybar_snapshot: None,
                     keyboard_on_entry: None,
                     selection_handles: None,
                     rt: handle,
@@ -1553,6 +1538,11 @@ fn android_main(android: AndroidApp) {
                     page: Page::Devices,
                     route: Router::default(),
                     keybar_motion: ControlMotion::new(),
+                    contacts,
+                    chord: controls::Chord::default(),
+                    key_reveal: controls::Reveal::default(),
+                    pending_keys: BTreeMap::new(),
+                    next_key: 0,
                     floating_motion: ControlMotion::new(),
                     drawer: Drawer::default(),
                     network_search,
@@ -1572,7 +1562,11 @@ fn android_main(android: AndroidApp) {
                     terminal_settings,
                     generation: 0,
                     pairing: None,
+                };
+                if let Some((client, target)) = resume {
+                    mobile.restore_terminal(client, target, window, cx);
                 }
+                mobile
             })
         })
         .expect("open Android window");

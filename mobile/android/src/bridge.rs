@@ -3,7 +3,7 @@ use super::*;
 use crate::gateway::{GATEWAY, GatewayHost, ServiceState};
 use jni::{
     EnvUnowned, JavaVM, jni_sig, jni_str,
-    objects::{Global, JClass, JIntArray, JObject, JString},
+    objects::{Global, JClass, JObject, JString},
 };
 use paxri_config::shortcuts::{ALT, CTRL, META, SHIFT};
 use std::sync::{
@@ -254,6 +254,7 @@ pub(crate) static HARDWARE_CONTROLS: LazyLock<Mutex<TerminalControls>> =
 pub(crate) static BRIDGE: Mutex<Option<Sender<Update>>> = Mutex::new(None);
 pub(crate) static SYSTEM_UI_REM: Mutex<f32> = Mutex::new(16.);
 pub(crate) static BACK_INSETS: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+pub(crate) static KEYBOARD_EDGE: Mutex<Option<f32>> = Mutex::new(None);
 pub(crate) static EDGES: Mutex<[f32; 4]> = Mutex::new([0.; 4]);
 pub(crate) static CAN_GO_BACK: AtomicBool = AtomicBool::new(false);
 
@@ -314,32 +315,6 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_composingTextChanged
             text: text.to_string(),
             selection: start.max(0) as usize..end.max(0) as usize,
         });
-        Ok::<_, jni::errors::Error>(())
-    })
-    .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_paxri_android_PaxriActivity_keybarSnapshot(
-    mut env: EnvUnowned,
-    _class: JClass,
-    session: i64,
-    width: i32,
-    height: i32,
-    pixels: JIntArray,
-) {
-    env.with_env(|env| {
-        let len = pixels.len(env)?;
-        if width > 0 && height > 0 && (width as usize).checked_mul(height as usize) == Some(len) {
-            let mut argb = vec![0i32; len];
-            pixels.get_region(env, 0, &mut argb)?;
-            // Android packs ARGB into integers. GPUI's image atlas takes BGRA bytes.
-            let bgra = argb.into_iter().map(i32::to_le_bytes).collect::<Vec<_>>().into_flattened();
-            if let Some(buffer) = image::RgbaImage::from_raw(width as u32, height as u32, bgra) {
-                let image = RenderImage::new([image::Frame::new(buffer)]);
-                post(Update::KeybarSnapshot(session as u64, Arc::new(image)));
-            }
-        }
         Ok::<_, jni::errors::Error>(())
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
@@ -470,26 +445,38 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_terminalKey(
     session: i64,
     text: JString,
     named: bool,
-    first: i32,
-    held: i32,
 ) {
-    let modifiers = |bits: i32| Modifiers {
-        control: bits & 1 != 0,
-        alt: bits & 2 != 0,
-        shift: bits & 4 != 0,
-        ..Default::default()
-    };
     env.with_env(|_| {
         post(Update::Key {
             id: session as u64,
             value: text.to_string(),
             named,
-            first: modifiers(first),
-            held: modifiers(held),
         });
         Ok::<_, jni::errors::Error>(())
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_paxri_android_PaxriActivity_keyboardEdge(
+    _env: EnvUnowned, _class: JClass, bottom: f32,
+) {
+    *KEYBOARD_EDGE.lock().unwrap() = (bottom >= 0.).then_some(bottom);
+    post(Update::DisplayChanged);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_paxri_android_PaxriActivity_compositionFlushed(
+    _env: EnvUnowned, _class: JClass, id: i64, token: i64,
+) {
+    post(Update::Flushed(id as u64, token));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_paxri_android_PaxriActivity_cancelContacts(
+    _env: EnvUnowned, _class: JClass,
+) {
+    post(Update::CancelContacts);
 }
 
 #[derive(Clone, Copy)]
@@ -500,8 +487,10 @@ pub(crate) enum ActivityAction<'a> {
     OpenBatterySettings,
     HardwareText(u64, &'a str),
     BackEnabled(bool),
-    Appearance(bool, &'a theme::Palette),
+    Appearance(bool),
     TouchArea(&'a touch::TouchArea),
+    Haptic(i32),
+    Flush(u64, i64, bool),
     SelectionHandles(u64, [i32; 5], bool),
     StopFling(u64),
     ShowTerminalKeyboard(u64),
@@ -590,22 +579,16 @@ pub(crate) fn activity_action(app: &AndroidApp, action: ActivityAction<'_>) -> R
                 jni_sig!("(Z)V"),
                 &[enabled.into()],
             ),
-            ActivityAction::Appearance(dark_icons, colors) => {
-                let argb = |rgb: u32| ((0xff000000 | rgb) as i32).into();
-                env.call_method(
-                    activity,
-                    jni_str!("setChromeAppearance"),
-                    jni_sig!("(ZIIIII)V"),
-                    &[
-                        dark_icons.into(),
-                        argb(colors.border),
-                        argb(colors.secondary.background),
-                        argb(colors.input_border),
-                        argb(colors.secondary.foreground),
-                        argb(colors.terminal.ansi[4]),
-                    ],
-                )
-            }
+            ActivityAction::Appearance(dark_icons) => env.call_method(
+                activity, jni_str!("setChromeAppearance"), jni_sig!("(Z)V"), &[dark_icons.into()],
+            ),
+            ActivityAction::Haptic(strength) => env.call_method(
+                activity, jni_str!("keyHaptic"), jni_sig!("(I)V"), &[strength.into()],
+            ),
+            ActivityAction::Flush(id, token, dismiss) => env.call_method(
+                activity, jni_str!("flushTerminalComposition"), jni_sig!("(JJZ)V"),
+                &[(id as i64).into(), token.into(), dismiss.into()],
+            ),
             ActivityAction::SelectionHandles(id, [x1, y1, x2, y2, h], connected) => env
                 .call_method(
                     activity,
@@ -651,38 +634,12 @@ pub(crate) fn activity_action(app: &AndroidApp, action: ActivityAction<'_>) -> R
                 env.call_method(activity, jni_str!("terminalBell"), jni_sig!("()V"), &[])
             }
             ActivityAction::TouchArea(area) => {
-                let [x, y, width, height, toolbar] = area.rect;
-                let rows: Vec<Vec<_>> = area.keys
-                    .rows
-                    .iter()
-                    .map(|row| {
-                        row.iter()
-                            .map(|key| (key.as_str(), paxri_config::keybar::label(key)))
-                            .collect()
-                    })
-                    .collect();
-                let layout = serde_json::json!({
-                    "rows": rows,
-                    "row_height": area.keys.row_height,
-                    "haptics": area.keys.haptics,
-                })
-                .to_string();
-                let layout = JString::from_str(env, layout).map_err(|e| e.to_string())?;
+                let [x, y, width, height] = area.rect;
                 env.call_method(
                     activity,
                     jni_str!("setTerminalTouchArea"),
-                    jni_sig!("(JIIIIILjava/lang/String;ZZ)V"),
-                    &[
-                        (area.session as i64).into(),
-                        x.into(),
-                        y.into(),
-                        width.into(),
-                        height.into(),
-                        toolbar.into(),
-                        (&layout).into(),
-                        area.touchable.into(),
-                        area.animating.into(),
-                    ],
+                    jni_sig!("(JIIIIZ)V"),
+                    &[(area.session as i64).into(), x.into(), y.into(), width.into(), height.into(), area.touchable.into()],
                 )
             }
             ActivityAction::Scan => {

@@ -3,7 +3,7 @@
 //! Mirrors the desktop `paxri-gateway` model inside the mobile process: the gateway
 //! owns the Tokio runtime, the authenticated [`Client`] transport, network-change
 //! refreshes, and OS background-service synchronization through [`GatewayHost`].
-use crate::{Update, client::Client};
+use crate::{Update, client::Client, sessions::ResumeTerminal};
 use async_channel::Sender;
 use std::{
     path::PathBuf,
@@ -141,6 +141,7 @@ struct GatewayInner {
     manually_stopped: bool,
     status: GatewayStatus,
     client: Option<Arc<Client>>,
+    resume: Option<ResumeTerminal>,
     host: Option<Arc<dyn GatewayHost>>,
     sink: UpdateSink,
 }
@@ -153,6 +154,7 @@ impl Default for GatewayInner {
             manually_stopped: false,
             status: GatewayStatus::Stopped,
             client: None,
+            resume: None,
             host: None,
             sink: UpdateSink::default(),
         }
@@ -259,9 +261,9 @@ impl MobileGateway {
         policy: GatewayPolicy,
         host: Arc<dyn GatewayHost>,
         tx: Sender<Update>,
-    ) {
+    ) -> Option<(Arc<Client>, ResumeTerminal)> {
         enum AttachPlan {
-            Reattach(Arc<Client>, GatewayStatus),
+            Reattach(Arc<Client>, GatewayStatus, Option<ResumeTerminal>),
             ReportOnly(GatewayStatus),
             Start,
         }
@@ -275,7 +277,7 @@ impl MobileGateway {
             guard.host = Some(host.clone());
             guard.sink.replace(tx.clone());
             if let Some(client) = guard.client.clone() {
-                AttachPlan::Reattach(client, guard.status.clone())
+                AttachPlan::Reattach(client, guard.status.clone(), guard.resume.clone())
             } else if guard.status.is_transitioning()
                 || (guard.manually_stopped && matches!(guard.status, GatewayStatus::Stopped))
             {
@@ -288,12 +290,14 @@ impl MobileGateway {
         self.sync_host();
 
         match plan {
-            AttachPlan::Reattach(client, status) => {
+            AttachPlan::Reattach(client, status, resume) => {
+                let restore = resume.map(|target| (client.clone(), target));
                 self.rt.spawn(async move {
                     let _ = tx.send(Update::GatewayStatus(status)).await;
                     let peers = client.list().await;
                     let _ = tx.send(Update::Ready(client, peers)).await;
                 });
+                return restore;
             }
             AttachPlan::ReportOnly(status) => {
                 let _ = tx.try_send(Update::GatewayStatus(status));
@@ -301,6 +305,22 @@ impl MobileGateway {
             AttachPlan::Start => {
                 self.start();
             }
+        }
+        None
+    }
+
+    pub(crate) fn remember_terminal(
+        &self,
+        tx: &Sender<Update>,
+        client: &Arc<Client>,
+        target: Option<ResumeTerminal>,
+    ) {
+        let mut guard = self.inner.lock().unwrap();
+        // A replaced Activity may still receive the old attachment's last events.
+        if guard.client.as_ref().is_some_and(|active| Arc::ptr_eq(active, client))
+            && guard.sink.0.lock().unwrap().as_ref().is_some_and(|active| active.same_channel(tx))
+        {
+            guard.resume = target;
         }
     }
 
@@ -430,6 +450,7 @@ impl MobileGateway {
         let (client, sink) = {
             let mut guard = self.inner.lock().unwrap();
             guard.manually_stopped = manual;
+            guard.resume = None;
             (guard.client.take(), guard.sink.clone())
         };
         if let Some(client) = client {
@@ -447,6 +468,7 @@ impl MobileGateway {
         let (old_client, sink, dir) = {
             let mut guard = self.inner.lock().unwrap();
             guard.manually_stopped = false;
+            guard.resume = None;
             (
                 guard.client.take(),
                 guard.sink.clone(),

@@ -484,6 +484,10 @@ impl Client {
         Ok((paths, state))
     }
 
+    pub fn live_connection_id(&self, peer: &str) -> Option<u64> {
+        self.transport.online_session(peer).ok().map(|s| s.id() as u64)
+    }
+
     pub fn notify_ui_attached(&self) {
         self.viewed_peer.send_modify(|page| page.attachment = page.attachment.wrapping_add(1));
     }
@@ -896,6 +900,14 @@ impl Client {
                 if !self.verify_connection(&connection).await {
                     result = Err(ConnectionReplaced.into());
                 }
+            }
+            if matches!(action, Request::Attach(..))
+                && let Err(error) = &result
+                && let Some(rejected) = error.downcast_ref::<Rejected>()
+                && rejected.to_string() == paxri_terminal::managed::SESSION_ENDED
+            {
+                let _ = out.send(Update::SessionGone(id)).await;
+                return;
             }
             if let Request::End(key) = action
                 && result.as_ref().is_err_and(|e| e.is::<Rejected>())

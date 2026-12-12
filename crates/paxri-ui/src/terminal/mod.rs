@@ -3,6 +3,7 @@ pub mod cursor;
 pub mod display;
 pub mod emulator;
 mod grid_glyph;
+pub mod keybar;
 pub mod keys;
 pub mod links;
 pub mod mouse;

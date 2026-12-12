@@ -1632,3 +1632,29 @@ index 0000000..1dbdf96
 +        );
 +    }
 +}
+diff --git a/src/interactive.rs b/src/interactive.rs
+--- a/src/interactive.rs
++++ b/src/interactive.rs
+@@ -136,6 +136,7 @@
+     pub force: Option<f32>,
+ }
+ 
++impl MouseEvent for TouchEvent {}
+ impl Sealed for TouchEvent {}
+ impl InputEvent for TouchEvent {
+     fn to_platform_input(self) -> PlatformInput {
+diff --git a/src/window.rs b/src/window.rs
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -5686,6 +5686,11 @@
+         if !self.touch_prediction_enabled {
+             event.predicted_position = None;
+         }
++        // Multi-contact controls observe individual fingers before recognition
++        // merges them into a pan or pinch. Keep normal gesture dispatch intact.
++        self.dispatch_mouse_event(&event, cx);
++        cx.propagate_event = true;
++        self.default_prevented = false;
+         let recognized_gestures = self.touch_gestures.handle_event(&event);
+         if event.phase == crate::TouchPhase::Started
+             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)

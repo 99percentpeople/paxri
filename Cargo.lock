@@ -5770,7 +5770,6 @@ dependencies = [
  "async-channel",
  "gpui-mobile",
  "gpui-pre",
- "image",
  "iroh",
  "jni 0.22.4",
  "log",

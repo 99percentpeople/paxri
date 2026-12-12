@@ -4,7 +4,7 @@ use gpui::{prelude::*, *};
 use paxri_config::permissions::{Change, Permissions, Policy, Setting};
 use paxri_ui::{
     components::{Icon, Ui},
-    theme::SPACE_3,
+    theme::{SPACE_3, TextRole, TypographyExt},
 };
 
 fn options(p: Permissions) -> impl Iterator<Item = (SettingSpec, bool, fn(bool) -> Setting)> {
@@ -72,7 +72,7 @@ pub fn device_card(
     for (spec, value, setting) in options(custom.copied().unwrap_or(policy.global)) {
         rows.push(div().w_full().min_w_0().flex().items_center().gap(SPACE_3)
             .py_1().pl(detail_indent()).pr_1()
-            .child(div().min_w_0().flex_1().child(spec.title))
+            .child(div().min_w_0().flex_1().text_role(TextRole::Subtitle).child(spec.title))
             .child(toggle(spec.key, value, setting).disabled(custom.is_none())));
     }
     ui.card_list(rows).id((ElementId::from("device-permissions"), SharedString::from(id)))

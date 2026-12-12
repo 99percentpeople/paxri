@@ -18,6 +18,16 @@ pub(crate) struct AttachmentId {
     pub(crate) generation: u64,
 }
 
+/// Only the identity of the current viewer survives Activity recreation. The
+/// embedded gateway never holds the window, the input queue or terminal text.
+#[derive(Clone)]
+pub(crate) struct ResumeTerminal {
+    peer: String,
+    pairing: Option<String>,
+    key: SessionKey,
+    back: Page,
+}
+
 pub(super) struct Session {
     pub(super) id: u64,
     pub(super) key: SessionKey,
@@ -67,6 +77,64 @@ impl Drop for Session {
 }
 
 impl Mobile {
+    fn resumable_terminal(&self) -> Option<&Session> {
+        let Page::Terminal(id) = self.page else { return None };
+        self.session_state(id)?.can_resume().then(|| &self.sessions[&id])
+    }
+
+    pub(super) fn remember_terminal(&self) {
+        let Some(client) = self.client.as_ref() else { return };
+        let target = self.resumable_terminal().and_then(|session| {
+            let peer = self.peers.get(&session.peer)?;
+            (!peer.conflicting_generations).then(|| ResumeTerminal {
+                peer: session.peer.clone(),
+                pairing: peer.generation.clone(),
+                key: session.key,
+                back: self.terminal_return.clone(),
+            })
+        });
+        GATEWAY.remember_terminal(&self.updates, client, target);
+    }
+
+    pub(super) fn restore_terminal(
+        &mut self,
+        client: Arc<Client>,
+        target: ResumeTerminal,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ResumeTerminal { peer, pairing, key, back } = target;
+        let Some(saved) = self.peers.get(&peer).filter(|p| {
+            p.supports_shell() && !p.conflicting_generations && p.generation == pairing
+        }) else {
+            GATEWAY.remember_terminal(&self.updates, &client, None);
+            return;
+        };
+        let name = saved.name.clone().into();
+        let connection = client.live_connection_id(&peer);
+        self.client = Some(client);
+        self.last_session_number.insert(peer.clone(), key.number);
+        let id = self.insert_terminal(&peer, name, key, window, cx);
+        self.terminal_return = match back {
+            Page::Sessions(scope) => {
+                let scope = scope.filter(|p| self.peers.contains_key(p));
+                self.session_filters.for_device(scope.clone(), cx);
+                Page::Sessions(scope)
+            }
+            Page::Peer(p) if self.peers.contains_key(&p) => Page::Peer(p),
+            _ => Page::Devices,
+        };
+        // This is the initial frame. Make the native touch surface usable immediately.
+        self.page = Page::Terminal(id);
+        self.keybar_motion = ControlMotion::shown(id);
+        self.emit_lifecycle(&peer, LifecycleEvent::RestoreSession { id }, cx);
+        if let Some(connection_id) = connection {
+            let state = PeerConnectionState::Connected { connection_id };
+            self.emit_lifecycle(&peer, LifecycleEvent::ConnectionChanged(state), cx);
+        }
+        self.sync_back(cx);
+    }
+
     pub(super) fn peer_connection(&self, peer: &str) -> PeerConnectionState {
         self.lifecycles
             .get(peer)
@@ -114,12 +182,16 @@ impl Mobile {
         {
             self.listing_peers.remove(peer);
         }
+        let was_resumable = self.resumable_terminal().is_some();
         let effects = self
             .lifecycles
             .entry(peer.to_owned())
             .or_default()
             .handle(event);
         self.apply_lifecycle_effects(peer, effects, cx);
+        if was_resumable != self.resumable_terminal().is_some() {
+            self.remember_terminal();
+        }
     }
 
     pub(super) fn dispatch_all_pending(&mut self, cx: &mut Context<Self>) {
@@ -474,31 +546,7 @@ impl Mobile {
         for stale in stale_ids {
             self.emit_lifecycle(&peer, LifecycleEvent::Dismiss { id: stale }, cx);
         }
-        self.generation += 1;
-        let id = self.generation;
-        let font = self.font.clone().scaled(self.terminal_zoom);
-        let grid = initial_size(window, font.cell, &self.keybar);
-        let title = self.session_names.get(&peer, key).cloned().unwrap_or_default();
-        let (input, _) = mpsc::unbounded_channel();
-        self.sessions.insert(
-            id,
-            Session {
-                id,
-                key,
-                peer: peer.clone(),
-                name,
-                screen: Emulator::with_palette(grid, &Ui::new(window, cx).colors.terminal, font),
-                bell: Default::default(),
-                wheel: Default::default(),
-                touch_mouse: Default::default(),
-                composing: Preedit::default(),
-                title: cx.new(|_| title),
-                input,
-                probe_now: Arc::new(tokio::sync::Notify::new()),
-                job: None,
-                attempt_started_at: std::time::Instant::now(),
-            },
-        );
+        let id = self.insert_terminal(&peer, name, key, window, cx);
         self.emit_lifecycle(
             &peer,
             LifecycleEvent::OpenSession {
@@ -513,6 +561,42 @@ impl Mobile {
         }
         self.navigate(Page::Terminal(id), cx);
         cx.notify();
+    }
+
+    fn insert_terminal(
+        &mut self,
+        peer: &str,
+        name: SharedString,
+        key: SessionKey,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.generation += 1;
+        let id = self.generation;
+        let font = self.font.clone().scaled(self.terminal_zoom);
+        let grid = initial_size(window, font.cell, &self.keybar);
+        let title = self.session_names.get(peer, key).cloned().unwrap_or_default();
+        let (input, _) = mpsc::unbounded_channel();
+        self.sessions.insert(
+            id,
+            Session {
+                id,
+                key,
+                peer: peer.to_owned(),
+                name,
+                screen: Emulator::with_palette(grid, &Ui::new(window, cx).colors.terminal, font),
+                bell: Default::default(),
+                wheel: Default::default(),
+                touch_mouse: Default::default(),
+                composing: Preedit::default(),
+                title: cx.new(|_| title),
+                input,
+                probe_now: Arc::new(tokio::sync::Notify::new()),
+                job: None,
+                attempt_started_at: std::time::Instant::now(),
+            },
+        );
+        id
     }
 
     pub(super) fn start_input(s: &Session) {

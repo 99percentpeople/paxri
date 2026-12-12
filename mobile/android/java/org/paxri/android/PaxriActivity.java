@@ -3,8 +3,6 @@ package org.paxri.android;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
-import android.graphics.Bitmap;
-import android.graphics.Canvas;
 import android.graphics.Rect;
 import android.graphics.Insets;
 import android.database.ContentObserver;
@@ -22,6 +20,8 @@ import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 import android.view.WindowManager;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
@@ -29,8 +29,6 @@ import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.PopupWindow;
-import android.widget.ScrollView;
-import android.widget.LinearLayout;
 import android.widget.Toast;
 import dev.gpui.mobile.GpuiInputActivity;
 
@@ -52,8 +50,10 @@ public final class PaxriActivity extends GpuiInputActivity {
     private static native void backStarted();
     private static native void backProgressed(float progress);
     private static native void backCancelled();
-    private static native void keybarSnapshot(long session, int width, int height, int[] argb);
-    private static native void terminalKey(long session, String value, boolean named, int first, int rest);
+    private static native void terminalKey(long session, String value, boolean named);
+    private static native void compositionFlushed(long session, long token);
+    private static native void cancelContacts();
+    private static native void keyboardEdge(float bottom);
     private static native void composingTextChanged(long terminal, String text, int start, int end);
     private static native void startKeyboardSession();
     private long imeSession;
@@ -63,23 +63,12 @@ public final class PaxriActivity extends GpuiInputActivity {
     private long touchSession;
     private boolean terminalTouchable = true;
     private TerminalGestures gestures;
-    private TerminalKeybar keybar;
-    private TerminalKeybar detachedKeybar;
-    private int keybarHeight;
-    private String keyLayout;
-    private TerminalKeybar.Colors keyColors;
-    private ScrollView keybarScroll;
-    private boolean keybarAnimating;
-    private boolean snapshotPending;
-    private Bitmap snapshotBitmap;
-    private int[] snapshotPixels, previousPixels;
-    private long snapshotSession;
-    private final Runnable snapshot = this::captureKeybar;
     private Rect touchArea = new Rect();
     private boolean visible;
     private static int startedActivities;
     private String scannedCode;
     private Insets previousInsets;
+    private int animatedBottom = -1;
     private Insets previousGestures;
     private float insetDensity;
     private EditText terminalInput;
@@ -237,6 +226,9 @@ public final class PaxriActivity extends GpuiInputActivity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
+            // A replacement window can first inherit the outgoing terminal's IME insets.
+            previousInsets = null;
+            getWindow().getDecorView().requestApplyInsets();
             batteryStatusChanged(isBatteryUnrestricted());
         }
     }
@@ -244,13 +236,15 @@ public final class PaxriActivity extends GpuiInputActivity {
     @Override
     protected void onPause() {
         shortcutKeys.clear();
-        if (keybar != null) keybar.cancelPendingInputEvents();
+        cancelContacts();
         super.onPause();
     }
 
     @Override
     protected void onStop() {
         visible = false;
+        animatedBottom = -1;
+        keyboardEdge(-1);
         ConnectionService.setActivityVisible(this, false);
         dismissTerminalTouch();
         if (--startedActivities == 0) activityVisibilityChanged(false);
@@ -270,6 +264,42 @@ public final class PaxriActivity extends GpuiInputActivity {
         if (state != null) scannedCode = state.getString("scannedCode");
         super.onCreate(state);
         SystemBars.install(this, this::reportInsets);
+        if (Build.VERSION.SDK_INT >= 30) followKeyboard();
+    }
+
+    // Android reports the final insets before the keyboard moves. Follow its
+    // current edge in GPUI without resizing the PTY on every frame.
+    private void followKeyboard() {
+        View decor = getWindow().getDecorView();
+        decor.setWindowInsetsAnimationCallback(new WindowInsetsAnimation.Callback(
+                WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+            private WindowInsetsAnimation ime;
+
+            @Override public void onPrepare(WindowInsetsAnimation animation) {
+                if ((animation.getTypeMask() & WindowInsets.Type.ime()) == 0) return;
+                ime = animation;
+                if (previousInsets == null) return;
+                if (animatedBottom < 0) animatedBottom = previousInsets.bottom;
+                keyboardEdge(animatedBottom / insetDensity);
+            }
+
+            @Override public WindowInsets onProgress(WindowInsets insets,
+                    java.util.List<WindowInsetsAnimation> running) {
+                if (ime != null && animatedBottom >= 0) {
+                    animatedBottom = SystemBars.safeArea(decor, insets).bottom;
+                    keyboardEdge(animatedBottom / insetDensity);
+                }
+                return insets;
+            }
+
+            @Override public void onEnd(WindowInsetsAnimation animation) {
+                if (animation != ime) return;
+                ime = null;
+                if (animatedBottom < 0) return;
+                animatedBottom = -1;
+                keyboardEdge(-1);
+            }
+        });
     }
 
     @Override
@@ -300,34 +330,15 @@ public final class PaxriActivity extends GpuiInputActivity {
         }
     }
 
-    public void setChromeAppearance(boolean darkIcons, int panel, int key, int pressed, int text, int selectedText) {
-        runOnUiThread(() -> {
-            SystemBars.setDarkIcons(getWindow(), darkIcons);
-            keyColors = new TerminalKeybar.Colors(panel, key, pressed, text, selectedText);
-            if (keybar != null) keybar.applyColors(keyColors);
-            else updateTerminalTouch();
-        });
+    public void setChromeAppearance(boolean darkIcons) {
+        runOnUiThread(() -> SystemBars.setDarkIcons(getWindow(), darkIcons));
     }
 
-    public void setTerminalTouchArea(long session, int x, int y, int width, int height,
-            int toolbarHeight, String layout, boolean touchable, boolean animating) {
+    public void setTerminalTouchArea(long session, int x, int y, int width, int height, boolean touchable) {
         runOnUiThread(() -> {
-            if (snapshotPending && (touchSession != session || (!keybarAnimating && animating))) {
-                captureKeybar();
-            }
             if (touchSession != session) dismissTerminalTouch();
-            if (width > 0 && keybarScroll != null && !layout.equals(keyLayout)) {
-                keybarScroll.removeAllViews();
-                keybar = new TerminalKeybar(this, session, layout, keyColors);
-                keybarScroll.addView(keybar);
-                scheduleKeybarSnapshot();
-            }
-            keyLayout = layout;
             touchSession = session;
-            if (terminalTouchable && !touchable && keybar != null) keybar.cancelPendingInputEvents();
             terminalTouchable = touchable;
-            keybarAnimating = animating;
-            keybarHeight = toolbarHeight;
             touchArea.set(x, y, x + width, y + height);
             updateTerminalTouch();
         });
@@ -348,131 +359,39 @@ public final class PaxriActivity extends GpuiInputActivity {
         });
     }
 
-    void scheduleKeybarSnapshot() {
-        if (keybarScroll == null || touchSession == 0) return;
-        snapshotPending = true;
-        keybarScroll.removeCallbacks(snapshot);
-        // Coalesce scroll, layout and modifier changes without copying a bitmap on every frame.
-        keybarScroll.postDelayed(snapshot, 32);
-    }
-
-    private void captureKeybar() {
-        if (keybarScroll == null || touchSession == 0) return;
-        keybarScroll.removeCallbacks(snapshot);
-        snapshotPending = false;
-        int w = keybarScroll.getWidth(), h = keybarScroll.getHeight();
-        if (w == 0 || h == 0) return;
-        if (snapshotBitmap == null || snapshotBitmap.getWidth() != w || snapshotBitmap.getHeight() != h) {
-            if (snapshotBitmap != null) snapshotBitmap.recycle();
-            snapshotBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-            snapshotPixels = new int[w * h];
-            previousPixels = new int[w * h];
-            snapshotSession = 0;
-        }
-        snapshotBitmap.eraseColor(android.graphics.Color.TRANSPARENT);
-        Canvas canvas = new Canvas(snapshotBitmap);
-        canvas.translate(keybar.getLeft() - keybarScroll.getScrollX(),
-                keybar.getTop() - keybarScroll.getScrollY());
-        keybar.draw(canvas);
-        snapshotBitmap.getPixels(snapshotPixels, 0, w, 0, 0, w, h);
-        // GPUI retains the last uploaded image while the native input surface is detached.
-        if (touchSession == snapshotSession && java.util.Arrays.equals(snapshotPixels, previousPixels)) return;
-        keybarSnapshot(touchSession, w, h, snapshotPixels);
-        snapshotSession = touchSession;
-        int[] scratch = previousPixels;
-        previousPixels = snapshotPixels;
-        snapshotPixels = scratch;
-    }
-
     private void dismissTerminalTouch() {
-        if (keybarScroll == null) return;
-        keybarScroll.removeCallbacks(snapshot);
-        snapshotPending = false;
-        keybar.cancelPendingInputEvents();
-        if (terminalTouch != null) {
-            terminalTouch.getContentView().setAlpha(0f);
-            terminalTouch.dismiss();
-            terminalTouch = null;
-        }
+        if (terminalTouch == null) return;
+        terminalTouch.dismiss();
+        terminalTouch = null;
         gestures = null;
-        keybarScroll.removeView(keybar);
-        detachedKeybar = keybar;
-        keybar = null;
-        keybarScroll = null;
     }
 
     private void updateTerminalTouch() {
         View decor = getWindow().getDecorView();
-        // The settings preview uses only the keybar portion, without an active terminal.
-        boolean preview = touchSession == 0 && keybarHeight > 0;
-        if (!visible || keyColors == null || !decor.isAttachedToWindow() || touchArea.width() <= 0
-                || (!preview && (touchSession == 0 || touchArea.isEmpty()))) {
+        if (!visible || !decor.isAttachedToWindow() || touchSession == 0 || touchArea.isEmpty()) {
             dismissTerminalTouch();
             return;
         }
-        int[] origin = new int[2];
-        decor.getLocationOnScreen(origin);
-        int x = origin[0] + touchArea.left, y = origin[1] + touchArea.top;
-        if (keybarScroll == null) {
-            keybar = detachedKeybar;
-            detachedKeybar = null;
-            if (keybar == null || !keybar.reuse(touchSession, keyLayout, keyColors)) {
-                keybar = new TerminalKeybar(this, touchSession, keyLayout, keyColors);
-            }
-            keybarScroll = new ScrollView(this);
-            keybarScroll.setVerticalScrollBarEnabled(false);
-            keybarScroll.addView(keybar);
-            if (!preview) {
-                keybarScroll.addOnLayoutChangeListener((view, l, t, r, b, oldL, oldT, oldR, oldB) -> {
-                    if (oldR == oldL || oldB == oldT) captureKeybar();
-                    else scheduleKeybarSnapshot();
-                });
-                keybarScroll.setOnScrollChangeListener((view, xPos, yPos, oldX, oldY) ->
-                        scheduleKeybarSnapshot());
-            }
-        }
-        if (terminalTouch == null && !preview && keybarAnimating && !terminalTouchable) {
-            // The page paints the moving keys. Lay out their snapshot without allocating a
-            // full-screen Android window until there is a stationary input surface to show.
-            if (keybarScroll.isLayoutRequested() || keybarScroll.getWidth() != touchArea.width()
-                    || keybarScroll.getHeight() != keybarHeight) {
-                keybarScroll.measure(View.MeasureSpec.makeMeasureSpec(touchArea.width(), View.MeasureSpec.EXACTLY),
-                        View.MeasureSpec.makeMeasureSpec(keybarHeight, View.MeasureSpec.EXACTLY));
-                keybarScroll.layout(0, 0, touchArea.width(), keybarHeight);
-            }
-            return;
-        }
+        // GPUI supplies window-local pixels. Only the terminal canvas needs
+        // native selection and gesture handling, including in floating windows.
+        int x = touchArea.left, y = touchArea.top;
         if (terminalTouch == null) {
-            // NativeActivity sends its main surface straight to the NDK input queue.
-            // Use an unfocusable child window over just the canvas so the IME stays with GPUI.
-            LinearLayout panel = new LinearLayout(this);
-            panel.setOrientation(LinearLayout.VERTICAL);
-            panel.setMotionEventSplittingEnabled(true);
-            if (!preview) {
-                gestures = new TerminalGestures(this, touchSession);
-                panel.addView(gestures, new LinearLayout.LayoutParams(-1, 0, 1));
-            }
-            panel.addView(keybarScroll, new LinearLayout.LayoutParams(-1, keybarHeight));
-            panel.setAlpha(keybarAnimating ? 0f : 1f);
-            terminalTouch = new PopupWindow(panel, touchArea.width(), touchArea.height() + keybarHeight, false);
+            gestures = new TerminalGestures(this, touchSession);
+            terminalTouch = new PopupWindow(gestures, touchArea.width(), touchArea.height(), false);
             terminalTouch.setAnimationStyle(0);
             terminalTouch.setSplitTouchEnabled(true);
             terminalTouch.setTouchModal(false);
             terminalTouch.setTouchable(terminalTouchable);
-            terminalTouch.setIsLaidOutInScreen(true);
-            // Chinese IMEs can draw the unfinished spelling just above the keyboard.
-            // Keep their window above the touch surface and shortcut keys.
             terminalTouch.setInputMethodMode(PopupWindow.INPUT_METHOD_NEEDED);
+            if (Build.VERSION.SDK_INT >= 30) {
+                terminalTouch.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+            }
             terminalTouch.showAtLocation(decor, Gravity.TOP | Gravity.LEFT, x, y);
         } else {
-            terminalTouch.getContentView().setAlpha(keybarAnimating ? 0f : 1f);
-            if (keybarScroll.getLayoutParams().height != keybarHeight) {
-                keybarScroll.setLayoutParams(new LinearLayout.LayoutParams(-1, keybarHeight));
-            }
-            // Let GPUI receive touches on menus drawn over the native gesture surface.
             terminalTouch.setTouchable(terminalTouchable);
-            terminalTouch.update(x, y, touchArea.width(), touchArea.height() + keybarHeight);
+            terminalTouch.update(x, y, touchArea.width(), touchArea.height());
         }
+        gestures.setAlpha(terminalTouchable ? 1f : 0f);
     }
 
     @Override
@@ -488,6 +407,7 @@ public final class PaxriActivity extends GpuiInputActivity {
     }
 
     private void reportInsets(Insets safe, Insets gestures) {
+        if (!visible || isFinishing() || isDestroyed()) return;
         float density = getResources().getDisplayMetrics().density;
         if (safe.equals(previousInsets) && gestures.equals(previousGestures) && density == insetDensity) return;
         previousInsets = safe;
@@ -549,21 +469,27 @@ public final class PaxriActivity extends GpuiInputActivity {
         }
     }
 
-    void terminalAction(long session, String key) {
-        if (session == 0 || touchSession != session || keybar == null) return;
-        if (key.equals("Keys")) {
-            TerminalGestures.keyboard(session);
-            return;
-        }
-        finishTerminalComposition();
-        sendTerminalInput(key, true);
+    public void keyHaptic(int strength) {
+        runOnUiThread(() -> getWindow().getDecorView().performHapticFeedback(
+                strength == 1 ? HapticFeedbackConstants.CLOCK_TICK :
+                strength == 3 ? HapticFeedbackConstants.LONG_PRESS : HapticFeedbackConstants.KEYBOARD_TAP));
+    }
+
+    // Finish any native preedit before GPUI applies a modifier or sends a key.
+    public void flushTerminalComposition(long session, long token, boolean dismissSelection) {
+        runOnUiThread(() -> {
+            if (touchSession == session) {
+                finishTerminalComposition();
+                if (dismissSelection && gestures != null) gestures.dismissSelection();
+            }
+            compositionFlushed(session, token);
+        });
     }
 
     private void sendTerminalInput(String value, boolean named) {
-        if (keybar != null && !value.isEmpty()) {
+        if (touchSession != 0 && !value.isEmpty()) {
             if (gestures != null) gestures.dismissSelection();
-            int first = keybar.takeModifiers();
-            terminalKey(touchSession, value, named, first, keybar.heldModifiers());
+            terminalKey(touchSession, value, named);
         }
     }
 

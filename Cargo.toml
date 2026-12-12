@@ -79,7 +79,7 @@ strip = "symbols"
 
 [patch.crates-io]
 # GPUI core patches shared by desktop and Android, plus native desktop fixes.
-gpui-pre = { path = "compat/.sources/gpui-pre-570c68234a8f6bfb" }
+gpui-pre = { path = "compat/.sources/gpui-pre-26b317ccbd305c8f" }
 gpui-pre-linux = { path = "compat/.sources/gpui-pre-linux-511a1573cdc650be" }
 gpui-pre-windows = { path = "compat/.sources/gpui-pre-windows-2c8458cf7c6f49b7" }
 # See compat/iroh/LOCAL_CHANGES.md for the native endpoint extensions.

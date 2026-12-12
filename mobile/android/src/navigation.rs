@@ -432,6 +432,14 @@ impl<T: PartialEq> ControlMotion<T> {
         Self { items: Vec::new(), sampled: None, next_id: 0 }
     }
 
+    pub(super) fn shown(control: T) -> Self {
+        Self {
+            items: vec![MovingControl { id: 0, control, phase: 1., opening: true }],
+            sampled: None,
+            next_id: 1,
+        }
+    }
+
     pub(super) fn update(&mut self, target: Option<T>, window: &Window, cx: &App) {
         let now = Instant::now();
         let step = self.sampled.replace(now).map_or(0., |last| now.duration_since(last).as_secs_f32() / 0.18);

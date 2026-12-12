@@ -112,14 +112,6 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_startKeyboardSession
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_paxri_android_TerminalKeybar_controlRadius(
-    _env: EnvUnowned,
-    _class: JClass,
-) -> f32 {
-    theme::CONTROL_RADIUS.into()
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_paxri_android_TerminalGestures_tap(
     _env: EnvUnowned,
     _class: JClass,
@@ -183,15 +175,6 @@ pub extern "system" fn Java_org_paxri_android_TerminalGestures_paste(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_paxri_android_TerminalGestures_keyboard(
-    _env: EnvUnowned,
-    _class: JClass,
-    session: i64,
-) {
-    post(Update::Gesture(session as u64, Gesture::Keyboard));
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_paxri_android_TerminalGestures_scroll(
     _env: EnvUnowned,
     _class: JClass,
@@ -234,10 +217,8 @@ impl Session {
 #[derive(PartialEq)]
 pub(super) struct TouchArea {
     pub(super) session: u64,
-    pub(super) rect: [i32; 5],
-    pub(super) keys: Arc<KeybarSettings>,
+    pub(super) rect: [i32; 4],
     pub(super) touchable: bool,
-    pub(super) animating: bool,
 }
 
 impl Mobile {
@@ -247,23 +228,15 @@ impl Mobile {
         }
     }
 
-    pub(super) fn set_touch_area(&mut self, id: u64, rect: [i32; 5], keys: Arc<KeybarSettings>, touchable: bool) {
+    pub(super) fn set_touch_area(&mut self, id: u64, rect: [i32; 4], touchable: bool) {
         let connected = self.session_connected(id);
         let drag = self.sessions.get(&id).is_some_and(|s| {
             s.screen.mouse_enabled(connected)
                 && TouchMouseDrag::requested(*s.screen.term.mode())
         });
         DRAG_SESSION.store(if touchable && drag { id } else { 0 }, Ordering::Relaxed);
-        let area = TouchArea {
-            session: id,
-            rect,
-            keys,
-            touchable,
-            animating: id != 0 && (self.route.is_active() || self.keybar_reveal(id) < 1.),
-        };
-        if self.touch_area.as_ref() == Some(&area) {
-            return;
-        }
+        let area = TouchArea { session: id, rect, touchable };
+        if self.touch_area.as_ref() == Some(&area) { return; }
         match activity_action(&self.android, ActivityAction::TouchArea(&area)) {
             Ok(()) => self.touch_area = Some(area),
             Err(error) => log::warn!("Setting terminal touch area: {error}"),

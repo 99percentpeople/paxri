@@ -1,4 +1,4 @@
-//! The Android terminal keybar. Rows and the keys within them are ordered.
+//! The mobile terminal keybar. Rows and the keys within them are ordered.
 use serde::{Deserialize, Serialize};
 
 pub const KEYS: &[&str] = &[

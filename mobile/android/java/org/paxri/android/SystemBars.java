@@ -60,7 +60,7 @@ final class SystemBars {
         }
     }
 
-    private static Insets safeArea(View view, WindowInsets insets) {
+    static Insets safeArea(View view, WindowInsets insets) {
         if (Build.VERSION.SDK_INT >= 30) {
             return insets.getInsets(WindowInsets.Type.displayCutout()
                     | WindowInsets.Type.systemBars() | WindowInsets.Type.ime());

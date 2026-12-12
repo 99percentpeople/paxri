@@ -202,6 +202,11 @@ impl SessionState {
         )
     }
 
+    /// A replacement viewer may only attach to a confirmed, non-closing shell.
+    pub fn can_resume(&self) -> bool {
+        self.is_confirmed_on_host() && !self.is_stopping()
+    }
+
     pub fn status(&self) -> SessionStatus {
         match self {
             Self::Initializing => SessionStatus::Starting,
@@ -373,6 +378,8 @@ pub enum LifecycleEvent {
     ConnectionChanged(PeerConnectionState),
     /// User opened a new (`attach = false`) or existing (`attach = true`) session.
     OpenSession { id: u64, attach: bool },
+    /// Rebuild a lost viewer. Wait for a visible UI and a current connection before attaching.
+    RestoreSession { id: u64 },
     /// Host confirmed `Request::Create` succeeded (PTY exists on host).
     HostConfirmed { id: u64, generation: u64 },
     /// Bidirectional stream & initial probe ready.
@@ -558,6 +565,15 @@ impl PeerLifecycle {
                         }
                     }
                 }
+            }
+            LifecycleEvent::RestoreSession { id } => {
+                self.sessions.entry(id).or_insert(ManagedSession {
+                    state: SessionState::Reconnecting,
+                    generation: 0,
+                    bound_connection: None,
+                    in_flight: false,
+                    retry_ready: true,
+                });
             }
             LifecycleEvent::OpenSession { id, attach } => {
                 let Some(connection_id) = self.connection.connection_id() else {
@@ -856,6 +872,33 @@ impl PeerLifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_a_view_waits_for_visibility_and_attaches_once_without_creating() {
+        let mut peer = PeerLifecycle::default();
+        let dispatch = |visible| LifecycleEvent::DispatchPending { active_session: Some(7), visible };
+        assert!(peer.handle(LifecycleEvent::RestoreSession { id: 7 }).is_empty());
+        assert!(peer.handle(dispatch(true)).is_empty());
+        peer.handle(LifecycleEvent::ConnectionChanged(PeerConnectionState::Connected { connection_id: 8 }));
+        assert!(peer.handle(dispatch(false)).is_empty());
+        assert_eq!(peer.handle(dispatch(true)), [
+            LifecycleEffect::SpawnAttach { id: 7, generation: 0, connection_id: 8 }
+        ]);
+        assert!(peer.handle(dispatch(true)).is_empty());
+        peer.handle(LifecycleEvent::SessionGone { id: 7, generation: 0 });
+        assert!(peer.session(7).is_none());
+        assert!(peer.handle(dispatch(true)).is_empty());
+    }
+
+    #[test]
+    fn only_confirmed_live_sessions_can_resume() {
+        for state in [SessionState::Active, SessionState::Attaching, SessionState::Reconnecting] {
+            assert!(state.can_resume());
+        }
+        for state in [SessionState::Initializing, SessionState::Stopping, SessionState::Ended(String::new())] {
+            assert!(!state.can_resume());
+        }
+    }
 
     #[test]
     fn late_readiness_from_a_timed_out_stream_cannot_open_its_retry() {

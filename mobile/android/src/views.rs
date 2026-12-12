@@ -30,8 +30,8 @@ fn app_bar_height(window: &Window) -> f32 {
 }
 
 
-fn keybar_height(window: &Window, keys: &KeybarSettings) -> f32 {
-    let [_, top, _, bottom] = *EDGES.lock().unwrap();
+fn keybar_height(window: &Window, keys: &KeybarSettings, bottom: f32) -> f32 {
+    let top = EDGES.lock().unwrap()[1];
     let available = f32::from(window.viewport_size().height) - top - bottom - app_bar_height(window);
     (keys.rows.len() as f32 * f32::from(keys.row_height)).min((available * 0.45).max(0.))
 }
@@ -42,7 +42,7 @@ pub(super) fn initial_size(window: &Window, cell: CellSize, keys: &KeybarSetting
     GridSize::from_viewport(
         size(
             available.width - px(left + right),
-            available.height - px(top + bottom + app_bar_height(window) + keybar_height(window, keys)),
+            available.height - px(top + bottom + app_bar_height(window) + keybar_height(window, keys, bottom)),
         ),
         cell,
     )
@@ -685,13 +685,14 @@ impl Mobile {
         (page.into_any_element(), action)
     }
 
-    pub(super) fn keybar_reveal(&self, id: u64) -> f32 {
+    fn keybar_reveal(&self, id: u64) -> f32 {
         self.keybar_motion.items.iter().find(|item| item.control == id).map_or(0., |item| item.amount())
     }
 
     fn terminal(&mut self, id: u64, active: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let keybar_open = self.keybar_reveal(id);
-        let toolbar = keybar_height(window, &self.keybar);
+        let edge = *KEYBOARD_EDGE.lock().unwrap();
+        let toolbar = keybar_height(window, &self.keybar, edge.unwrap_or(self.bottom_inset));
         let connected = self.session_connected(id);
         let s = self.sessions.get_mut(&id).expect("active terminal session");
         let appearance = theme::current(cx).terminal;
@@ -715,28 +716,20 @@ impl Mobile {
                     bounds.origin.y,
                     bounds.size.width,
                     bounds.size.height,
-                    px(toolbar),
                 ]
                 .map(|v| (f32::from(v) * scale).round() as i32);
                 sizing.update(cx, |this, cx| {
-                    if !active || this.page != Page::Terminal(id) {
-                        return;
-                    }
-                    if this.modal.is_some() {
-                        this.set_touch_area(0, [0; 5], this.keybar.clone(), false);
-                        return;
-                    }
-                    if this.route.is_active() || keybar_open < 1. {
-                        // Keep the native layout and keyboard session at their resting position.
-                        // The page paints the visible keys in the same frame as the terminal.
-                        let mut resting_area = area;
-                        resting_area[0] = (EDGES.lock().unwrap()[0] * scale).round() as i32;
-                        this.set_touch_area(id, resting_area, this.keybar.clone(), false);
+                    if !active { return; }
+                    if this.modal.is_some() || this.route.is_active() || keybar_open < 1. {
+                        this.set_touch_area(0, [0; 4], false);
                         this.selection_handles = None;
                         return;
                     }
+                    // The visible canvas tracks the IME. Keep the PTY and
+                    // selection window at their previous size until it settles.
+                    if edge.is_some() { return; }
                     let touchable = !DropdownState::has_open(cx);
-                    this.set_touch_area(id, area, this.keybar.clone(), touchable);
+                    this.set_touch_area(id, area, touchable);
                     let connected = this.session_connected(id);
                     if let Some(s) = this.sessions.get_mut(&id) {
                         let grid = GridSize::from_viewport(bounds.size, s.screen.font.cell);
@@ -792,23 +785,13 @@ impl Mobile {
             .child(
                 Scrollbar::vertical(("terminal-history", id), history).color(indicator_color),
             );
-        let snapshot = self.keybar_snapshot.as_ref()
-            .filter(|(session, _)| *session == id && self.modal.is_none())
-            .map(|(_, image)| {
-                img(image.clone())
-                    .absolute()
-                    .left_0()
-                    .top(px(toolbar * (1. - keybar_open)))
-                    .size_full()
-                    .object_fit(ObjectFit::Fill)
-            });
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .child(grid)
-            .child(div().relative().h(px(toolbar)).flex_none().overflow_hidden().bg(rgb(background)).children(snapshot))
+            .child(div().h(px(toolbar)).flex_none().bg(rgb(background)))
     }
     fn modal_overlay(&self, ui: Ui, progress: f32, cx: &Context<Self>) -> Option<AnyElement> {
         let modal = self.modal.as_ref()?;
@@ -1007,12 +990,13 @@ impl Render for Mobile {
         if self.dark_system_bar_icons != Some(dark_icons) {
             match activity_action(
                 &self.android,
-                ActivityAction::Appearance(dark_icons, ui.colors),
+                ActivityAction::Appearance(dark_icons),
             ) {
                 Ok(()) => self.dark_system_bar_icons = Some(dark_icons),
                 Err(error) => log::warn!("Setting system bar icon appearance: {error}"),
             }
         }
+        let keyboard_edge = *KEYBOARD_EDGE.lock().unwrap();
         let page_sheet = |this: &mut Mobile,
                           page: &Page,
                           active: bool,
@@ -1056,7 +1040,7 @@ impl Render for Mobile {
                 .pl(px(left))
                 .pr(px(right))
                 .pt(px(top))
-                .pb(px(bottom))
+                .pb(px(if matches!(page, Page::Terminal(_)) { keyboard_edge.unwrap_or(bottom) } else { bottom }))
                 .bg(rgb(ui.colors.canvas.background))
                 .child(
                     div()
@@ -1198,6 +1182,22 @@ impl Render for Mobile {
             main_screen = main_screen.child(active_sheet);
             action
         };
+        // Keep one toolbar above both page sheets. It slides vertically,
+        // independently of the page's horizontal back gesture.
+        let enabled = matches!(self.page, Page::Terminal(id) if self.keybar_reveal(id) >= 1. && self.session_connected(id))
+            && !transitioning && !drawer_visible && self.modal.is_none() && !DropdownState::has_open(cx);
+        if !enabled { self.cancel_contacts(cx); }
+        let amount = self.keybar_motion.items.iter().map(|item| item.amount()).fold(0., f32::max);
+        if amount > 0. && !self.keybar.rows.is_empty() {
+            let edge = keyboard_edge.unwrap_or(bottom);
+            let height = keybar_height(window, &self.keybar, edge);
+            let mut bar = controls::Keybar::preview(self.keybar.clone());
+            if enabled { bar = bar.interactive(self.contacts.clone(), &self.chord); }
+            main_screen = main_screen.child(
+                div().absolute().left(px(left)).right(px(right)).bottom(px(edge)).h(px(height))
+                    .child(self.key_reveal.layer(bar, amount, height)),
+            );
+        }
         self.floating_motion.update(floating_action.filter(|_| !drawer_visible), window, cx);
         let floating_layers = self.floating_motion.items.iter().filter_map(|item| {
             let action_opacity = item.amount();

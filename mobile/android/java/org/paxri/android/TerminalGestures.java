@@ -20,7 +20,6 @@ import android.widget.OverScroller;
 // GPUI paints the terminal. This transparent input surface lets Android arbitrate
 // one-finger drags, flings and pinches before any of them becomes a tap.
 final class TerminalGestures extends View {
-    static native void keyboard(long session);
     private static native void tap(long session, float x, float y);
     private static native void select(long session, float x, float y, boolean start);
     private static native boolean wantsAppDrag(long session);

@@ -14,3 +14,4 @@ The patch applies to the published `gpui-pre` 0.3.6 package (Zed `bcf6582ce3500d
 - `src/window.rs` and `src/scene.rs` support painting an overlay at an animated scale around an anchor. Layout, scrolling and input keep their final geometry during the transition.
 - Small controls can request a shorter horizontal drag threshold for the current touch contact without changing vertical scrolling or the thresholds of other controls.
 - Window activation can carry the desktop launcher’s token when bringing an existing window forward.
+- Mobile controls can observe individual GPUI touch contacts through a window listener before gesture recognition. This preserves multi-finger terminal chords while the standard recognizer handles scrolling.

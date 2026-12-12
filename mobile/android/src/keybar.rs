@@ -192,6 +192,38 @@ impl Editor {
 }
 
 impl Mobile {
+    pub(super) fn cancel_contacts(&mut self, cx: &mut Context<Self>) {
+        self.contacts.update(cx, |s, _| s.clear());
+        self.chord = controls::Chord::default();
+        self.pending_keys.clear();
+    }
+
+    pub(super) fn key_action(&mut self, action: &controls::Action, cx: &mut Context<Self>) {
+        let Page::Terminal(id) = self.page else { return };
+        if self.modal.is_some() || self.route.is_active() || !*ACTIVITY_VISIBLE.borrow() { return; }
+        match action {
+            controls::Action::Haptic(strength) => {
+                let strength = match strength {
+                    KeyHaptics::Off => return,
+                    KeyHaptics::Light => 1,
+                    KeyHaptics::Standard => 2,
+                    KeyHaptics::Strong => 3,
+                };
+                let _ = activity_action(&self.android, ActivityAction::Haptic(strength));
+            }
+            controls::Action::Keyboard => self.handle_gesture(id, touch::Gesture::Keyboard, cx),
+            _ => {
+                // Native IME commits must consume the previous modifiers first.
+                self.next_key += 1;
+                let dismiss = matches!(action, controls::Action::Key(_));
+                let flush = ActivityAction::Flush(id, self.next_key, dismiss);
+                if activity_action(&self.android, flush).is_ok() {
+                    self.pending_keys.insert(self.next_key, action.clone());
+                }
+            }
+        }
+    }
+
     pub(super) fn open_keybar(&mut self, cx: &mut Context<Self>) {
         self.key_editor = Some(Editor::load(&self.keybar, cx));
         self.navigate(Page::SettingsCategory(SECTION), cx);
@@ -260,39 +292,8 @@ impl Mobile {
                 .collect(),
         });
         let preview_height = f32::from(draft.row_height) * draft.rows.len() as f32;
-        let view = cx.entity();
-        // Let the terminal's native keybar render and scroll the preview at its actual size.
-        let preview = canvas(
-            move |bounds, window, cx| {
-                let scale = window.scale_factor();
-                view.update(cx, |view, cx| {
-                    if active && view.page == Page::SettingsCategory(SECTION) {
-                        if view.route.is_active() {
-                            view.set_touch_area(0, [0; 5], view.keybar.clone(), false);
-                            return;
-                        }
-                        let visible_height = paxri_ui::components::DropdownState::active_field_popup_top(window, cx)
-                            .map_or(bounds.size.height, |top| {
-                                (top - bounds.origin.y).clamp(px(0.), bounds.size.height)
-                            });
-                        let area = [
-                            bounds.origin.x,
-                            bounds.origin.y,
-                            bounds.size.width,
-                            px(0.),
-                            visible_height,
-                        ]
-                        .map(|v| (f32::from(v) * scale).round() as i32);
-                        view.set_touch_area(0, area, draft.clone(), true);
-                    }
-                })
-            },
-            |_, _, _, _| (),
-        )
-        .w_full()
-        .h(px(preview_height))
-        .max_h(relative(0.35))
-        .flex_none();
+        let preview = div().w_full().h(px(preview_height)).max_h(relative(0.35)).flex_none()
+            .child(controls::Keybar::preview(draft));
         let mut rows = SettingsGroup::new(SECTION);
         rows.notice = Some(ui.muted("Separate keys with commas.").into_any_element());
         for (i, row) in editor.rows.iter().enumerate() {
