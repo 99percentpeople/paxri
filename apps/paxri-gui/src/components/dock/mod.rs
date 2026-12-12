@@ -148,10 +148,13 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockLayout<K> {
                 navigation.map(|nav| nav.into_any_element()),
             ),
             DockPlacement::Left => {
+                // Center against the whole window, independent of the buttons on the right.
                 caption = caption
+                    .w(w.viewport_size().width)
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .px(SPACE_3)
+                    .justify_center()
                     .child(self.title);
                 if let Some(nav) = navigation {
                     self.tabs = self.tabs.sidebar_content(nav);
