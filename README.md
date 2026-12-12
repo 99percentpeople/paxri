@@ -48,7 +48,7 @@ Open `http://127.0.0.1:8080` to reach the service on port 3000 at home.
 - **Terminals** · Reattach to a running shell from **Sessions**. Use `exec --pipe` for scripts and binary output.
 - **Files** · Copy files and directories in either direction with the CLI.
 - **Port forwarding** · Create local or reverse rules for TCP, UDP or both.
-- **Connections** · Inspect live traffic, latency and route changes in the desktop and Android apps.
+- **Connections** · Open a device to see live traffic and latency on desktop and Android. Expand **Route details** for addresses and route changes.
 
 The CLI and desktop app share a local gateway. Android runs its own embedded gateway. For a headless computer, see [Docker](docs/installation.md#docker-on-linux) or [Linux system service](docs/installation.md#linux-system-service).
 

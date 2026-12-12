@@ -420,6 +420,67 @@ fn detail_nav_row(
         )
 }
 
+const DETAIL_PADDING: Pixels = px(14.);
+const DETAIL_ICON: f32 = 32.;
+
+pub(crate) fn detail_indent() -> Pixels {
+    DETAIL_PADDING + px(DETAIL_ICON) + SPACE_3
+}
+
+pub(crate) fn detail_header(
+    ui: Ui,
+    icon: Icon,
+    title: &'static str,
+    link: impl IntoElement,
+    trailing: impl IntoElement,
+) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(SPACE_3)
+        .pl(DETAIL_PADDING)
+        .pr_1()
+        .py_2()
+        .child(ui.icon_tile(icon, DETAIL_ICON, 16.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(div().text_role(TextRole::Subtitle).child(title))
+                .child(link),
+        )
+        .child(trailing)
+}
+
+pub(crate) fn detail_action(ui: Ui, id: &'static str, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap_1()
+        .min_h(px(if cfg!(target_os = "android") { 32. } else { 24. }))
+        .text_role(TextRole::Caption)
+        .text_color(rgb(ui.colors.muted_foreground))
+        .hover(|s| s.text_color(rgb(ui.colors.canvas.foreground)))
+        .focus_visible(|s| s.text_color(rgb(ui.colors.canvas.foreground)))
+}
+
+pub(crate) fn detail_link(ui: Ui, id: &'static str, label: &'static str) -> Stateful<Div> {
+    detail_action(ui, id, label)
+        .child(label)
+        .child(Icon::ArrowUpRight.draw(13.))
+}
+
 pub fn device_detail_sections(
     ui: Ui,
     connection: Div,

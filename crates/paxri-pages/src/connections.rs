@@ -1,13 +1,14 @@
 //! Route summaries and recent traffic and latency samples for device details.
 pub(crate) mod route;
+use crate::devices::{detail_action, detail_header, detail_indent, detail_link};
 use gpui::{prelude::*, *};
 use lyon_path::LineJoin;
 use paxri_core::{
     connection::{ConnectionTraffic, PathKind, PeerConnection, format_bytes},
     network_log::ConnectionKey,
 };
-use paxri_ui::components::{ButtonVariant, Ui, single_line, tooltip};
-use paxri_ui::theme::{CONTROL_RADIUS, PANEL_RADIUS, TextRole, TypographyExt};
+use paxri_ui::components::{Icon, Ui, single_line, tooltip};
+use paxri_ui::theme::{CONTROL_RADIUS, TextRole, TypographyExt};
 use std::{
     collections::{HashMap, VecDeque},
     rc::Rc,
@@ -131,86 +132,19 @@ impl ConnectionHistory {
     ) -> Div {
         let pad_x = px(if view.compact { 12. } else { 14. });
         let open_conn = Rc::new(open_connection_logs);
-        let open_dev = Rc::new(open_device_logs);
-        let title = if view.paths.len() > 1 {
-            "Connections"
-        } else {
-            "Connection"
-        };
-        let mut heading = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().text_role(TextRole::Subtitle).child(title));
-        if view.paths.len() > 1 {
-            heading = heading.child(
-                div()
-                    .rounded_full()
-                    .bg(rgb(ui.colors.accent.background))
-                    .text_color(rgb(ui.colors.muted_foreground))
-                    .px(px(7.))
-                    .py(px(1.))
-                    .text_role(TextRole::Badge)
-                    .child(view.paths.len().to_string()),
-            );
-        }
-        let mut section = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading);
-        if view.paths.is_empty() {
-            let active_transition = matches!(view.state, "Connecting" | "Reconnecting");
-            let dot = div()
-                .size(px(7.))
-                .rounded_full()
-                .flex_none()
-                .border_1()
-                .border_color(rgb(if active_transition {
-                    ui.colors.warning
-                } else {
-                    ui.colors.muted_foreground
-                }))
-                .when(active_transition, |dot| dot.bg(rgb(ui.colors.warning)));
-            let open_dev = open_dev.clone();
-            let card = div()
-                .w_full()
-                .min_w_0()
-                .rounded(PANEL_RADIUS)
-                .border_1()
-                .border_color(rgb(ui.colors.border))
-                .bg(rgb(ui.colors.card))
-                .px(pad_x)
-                .py(px(12.))
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(dot)
-                        .child(div().text_role(TextRole::Label).child(view.state)),
-                )
-                .child(
-                    div().flex().child(
-                        ui.button(ButtonVariant::Outline, "device-view-logs", "View device logs")
-                            .on_click(move |_, w, cx| open_dev(w, cx)),
-                    ),
-                );
-            return section.child(card);
-        }
+        let count = view.paths.len();
+        let link = detail_link(ui, "device-view-logs", "View device logs")
+            .on_click(move |_, w, cx| open_device_logs(w, cx));
+        let mut rows = vec![detail_header(
+            ui,
+            Icon::Globe,
+            if count > 1 { "Connections" } else { "Connection" },
+            link,
+            connection_status(ui, view.state, count),
+        )];
 
-        for (index, path) in view.paths.iter().enumerate() {
+        for path in view.paths {
             let (route, address) = route::Route::selected(path);
-            let (_, endpoint, _) = route.labels();
-            let streams: Vec<_> = path.stream_labels_matching(|_| true).collect();
             let mut header_top = div()
                 .min_w_0()
                 .flex()
@@ -218,7 +152,7 @@ impl ConnectionHistory {
                 .items_center()
                 .gap_2()
                 .child(div().text_role(TextRole::Subtitle).child(path.protocol.clone()));
-            for stream in streams {
+            for stream in path.stream_labels_matching(|_| true) {
                 header_top = header_top.child(
                     div()
                         .rounded_full()
@@ -230,54 +164,26 @@ impl ConnectionHistory {
                         .child(stream),
                 );
             }
-            let mut route_row = div()
+            let summary = div()
+                .w_full()
                 .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap(px(6.))
-                .child(route.badge(ui));
-            if !endpoint.is_empty() {
-                route_row = route_row.child(
-                    ui.caption(endpoint)
-                        .font(view.mono.clone())
-                        .min_w_0()
-                        .truncate()
-                        .text_ellipsis_middle(),
-                );
-            }
-            let card_header = div()
-                .w_full()
-                .min_w_0()
-                .px(pad_x)
-                .py(px(12.))
-                .flex()
-                .flex_col()
-                .gap(px(6.))
+                .justify_between()
+                .gap_2()
                 .child(header_top)
-                .child(route_row);
-
-            let charts = div()
-                .id(("device-traffic", index))
-                .w_full()
-                .min_w_0()
-                .px(pad_x)
-                .py(px(12.))
-                .border_t_1()
-                .border_color(rgb(ui.colors.border))
-                .child(self.metrics(view.peer_id, path, ui, &view.mono));
-
-            let mut details = div()
-                .w_full()
-                .min_w_0()
-                .px(pad_x)
-                .py(px(12.))
-                .border_t_1()
-                .border_color(rgb(ui.colors.border))
-                .flex()
-                .flex_col()
-                .gap_3();
-
+                .child(route.badge(ui));
+            let mut details = Vec::new();
             let mut fields = route.fields();
+            if let route::Route::Other(kind, _) = &route {
+                let (_, endpoint, _) = route.labels();
+                if *kind == PathKind::Turn {
+                    details.push(div().child(ui.caption(endpoint)));
+                } else if !endpoint.is_empty() {
+                    fields.push(("Endpoint".into(), endpoint));
+                }
+            }
             if let Some(addr) = route.remote_allocation(address) {
                 fields.push(("Remote TURN allocation".into(), addr.into()));
             }
@@ -286,7 +192,7 @@ impl ConnectionHistory {
                 for (field_ix, (label, value)) in fields.into_iter().enumerate() {
                     let copy = route::copy_address(
                         ui,
-                        SharedString::from(format!("device-copy-{index}-{field_ix}")),
+                        ("device-copy", field_ix),
                         &label,
                         value.clone(),
                     );
@@ -321,7 +227,7 @@ impl ConnectionHistory {
                             .child(copy),
                     );
                 }
-                details = details.child(list);
+                details.push(list);
             }
 
             let mut standby: Vec<_> = path.path_candidates.iter().filter(|p| !p.selected).collect();
@@ -382,7 +288,7 @@ impl ConnectionHistory {
                             ),
                     );
                 }
-                details = details.child(list);
+                details.push(list);
             }
 
             if let (Some(cid), Some(traffic)) = (path.connection_id, path.traffic) {
@@ -430,47 +336,33 @@ impl ConnectionHistory {
                     );
                 }
                 let open_conn = open_conn.clone();
-                details = details.child(recent_section).child(
-                    div().flex().child(
-                        ui.button(
-                            ButtonVariant::Outline,
-                            SharedString::from(format!("device-conn-logs-{index}")),
-                            "View connection logs",
-                        )
-                        .on_click(move |_, w, cx| open_conn(scope.clone(), w, cx)),
-                    ),
-                );
-            } else {
-                let open_dev = open_dev.clone();
-                details = details.child(
-                    div().flex().child(
-                        ui.button(
-                            ButtonVariant::Outline,
-                            SharedString::from(format!("device-logs-{index}")),
-                            "View device logs",
-                        )
-                        .on_click(move |_, w, cx| open_dev(w, cx)),
-                    ),
-                );
+                let link = detail_link(ui, "device-conn-logs", "View connection logs")
+                    .on_click(move |_, w, cx| open_conn(scope.clone(), w, cx));
+                details.push(recent_section);
+                details.push(div().flex().child(link));
             }
 
-            let card = div()
+            let content = div()
+                .id(connection_row_id(view.peer_id, path))
                 .w_full()
                 .min_w_0()
-                .flex_none()
                 .flex()
                 .flex_col()
-                .rounded(PANEL_RADIUS)
-                .border_1()
-                .border_color(rgb(ui.colors.border))
-                .bg(rgb(ui.colors.card))
-                .overflow_hidden()
-                .child(card_header)
-                .child(charts)
-                .child(details);
-            section = section.child(card);
+                .gap_2()
+                .child(summary)
+                .child(self.metrics(view.peer_id, path, ui, &view.mono))
+                .when(!details.is_empty(), |row| row.child(RouteDetails(details)));
+            rows.push(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pl(if view.compact { pad_x } else { detail_indent() })
+                    .pr(pad_x)
+                    .py_2()
+                    .child(content),
+            );
         }
-        section
+        ui.card_list(rows)
     }
 
     fn metrics(&self, id: &str, path: &PeerConnection, ui: Ui, mono: &Font) -> Div {
@@ -533,6 +425,72 @@ impl ConnectionHistory {
             );
         }
         row
+    }
+}
+
+fn connection_status(ui: Ui, state: &'static str, count: usize) -> Div {
+    let state = state.trim_end_matches('…');
+    let (label, fill) = match count {
+        0 if matches!(state, "Connecting" | "Reconnecting" | "Stopping") => {
+            (state.to_owned(), Some(ui.colors.warning))
+        }
+        0 => (state.to_owned(), None),
+        1 => ("Online".to_owned(), Some(ui.colors.success)),
+        n => (format!("{n} active"), Some(ui.colors.success)),
+    };
+    let dot = div()
+        .size(px(7.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(fill.unwrap_or(ui.colors.muted_foreground)))
+        .when_some(fill, |dot, color| dot.bg(rgb(color)));
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2()
+        .pr(px(10.))
+        .text_role(TextRole::Label)
+        .child(dot)
+        .child(label)
+}
+
+// Keep the disclosure and its child controls with the connection across route changes.
+fn connection_row_id(peer: &str, path: &PeerConnection) -> SharedString {
+    let opened = path.traffic.map(|t| t.connected_at_ms);
+    match path.connection_id {
+        Some(id) => format!("connection-{peer}-{id}-{opened:?}"),
+        None => format!("legacy-{peer}-{}-{opened:?}", path.protocol),
+    }.into()
+}
+
+#[derive(IntoElement)]
+struct RouteDetails(Vec<Div>);
+
+impl RenderOnce for RouteDetails {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let ui = Ui::new(window, cx);
+        let expanded = window.use_keyed_state("route-details", cx, |_, _| false);
+        let open = *expanded.read(cx);
+        let toggle = detail_action(ui, "toggle-route-details", "Route details")
+            .aria_expanded(open)
+            .child(if open { Icon::ChevronDown } else { Icon::ChevronRight }.draw(14.))
+            .child("Route details")
+            .on_click(move |_, _, cx| {
+                expanded.update(cx, |open, cx| {
+                    *open = !*open;
+                    cx.notify();
+                });
+            });
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .child(toggle)
+            .when(open, |row| row.children(self.0))
     }
 }
 
@@ -682,7 +640,7 @@ fn sparkline(samples: &VecDeque<Sample>, metric: Metric, ui: Ui) -> Option<impl 
 
 #[cfg(test)]
 mod tests {
-    use super::{ChartScale, ConnectionHistory, Metric, WINDOW, chart_segments, chart_window, chart_x, sample};
+    use super::{ChartScale, ConnectionHistory, Metric, WINDOW, chart_segments, chart_window, chart_x, connection_row_id, sample};
     use paxri_core::connection::{ConnectionTraffic, PathKind, PeerConnection};
     use std::{
         collections::VecDeque,
@@ -778,6 +736,21 @@ mod tests {
                 sent_bytes: 100,
                 received_bytes: 200,
             }),
+        }
+    }
+
+    #[test]
+    fn route_disclosure_follows_the_connection_but_not_a_new_session() {
+        for id in [Some(7), None] {
+            let mut path = connection(id);
+            let key = connection_row_id("peer", &path);
+            path.path = PathKind::Relay;
+            path.address = Some("https://relay.example".into());
+            assert_eq!(key, connection_row_id("peer", &path));
+            assert_ne!(key, connection_row_id("other", &path));
+            assert_ne!(key, connection_row_id("peer", &connection(Some(8))));
+            path.traffic.as_mut().unwrap().connected_at_ms += 1;
+            assert_ne!(key, connection_row_id("peer", &path));
         }
     }
 
