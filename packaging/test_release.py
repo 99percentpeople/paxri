@@ -92,9 +92,10 @@ class ReleaseTest(unittest.TestCase):
         for doc in (readme, install):
             self.assertIn("](https://github.com/owner/project/releases/tag/dev)", doc)
         self.assertIn(f"](https://github.com/owner/project/blob/{self.sha}/docs/usage.md)", readme)
-        for name in ("assets/paxri.svg", "assets/desktop.png"):
-            self.assertIn(f"]({name})", readme)
-            self.assertIn(name, files)
+        self.assertIn('src="assets/paxri.svg"', readme)
+        self.assertIn("assets/paxri.svg", files)
+        self.assertIn("](assets/desktop.png)", readme)
+        self.assertIn("assets/desktop.png", files)
 
     @patch.object(release, "output")
     def test_existing_release_is_never_replaced(self, command):

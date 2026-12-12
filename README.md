@@ -1,6 +1,4 @@
-![Paxri](assets/paxri.svg)
-
-# Paxri
+# <img src="assets/paxri.svg" width="36" height="36" align="texttop" alt=""> Paxri
 
 Open a shell, copy files and forward TCP or UDP ports between paired devices. Connect directly across networks or use a relay when a direct path is unavailable.
 
