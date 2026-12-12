@@ -116,6 +116,10 @@ impl SettingsFile {
     pub fn prepare(&self, change: &Command) -> Result<(String, Config)> {
         let mut doc: DocumentMut = self.text.parse()?;
         match change {
+            Command::SetPermission { change } => {
+                let config = paxri_config::parse(&self.text).map_err(anyhow::Error::msg)?;
+                paxri_config::file::edit_permission(&mut doc, &config, change)?;
+            }
             Command::SetDeviceName { name } => paxri_config::file::edit_device_name(&mut doc, name.as_deref()),
             Command::SaveForward {
                 id,

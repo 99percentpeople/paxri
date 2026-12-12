@@ -17,6 +17,7 @@ use toml_edit::{DocumentMut, Item, Table, TableLike, ser::ValueSerializer};
 
 #[derive(Default)]
 pub struct LocalSettings {
+    pub permissions: crate::permissions::Permissions,
     pub device_name: Option<String>,
     pub native: crate::Native,
     pub gateway: crate::startup::GatewaySettings,
@@ -45,6 +46,7 @@ pub fn read_local(path: &Path) -> Result<LocalSettings> {
     let Some(text) = read_profile(path)? else { return Ok(LocalSettings::default()); };
     let config = state::parse_settings(&text)?;
     Ok(LocalSettings {
+        permissions: config.permissions,
         device_name: config.device_name,
         native: config.native,
         gateway: config.gateway,
@@ -243,6 +245,47 @@ pub fn remove_peers<'a>(
         subtable(doc.as_table_mut(), "forwards")?.remove(name);
     }
     Ok(())
+}
+
+pub fn edit_permission(doc: &mut DocumentMut, config: &crate::Config, change: &crate::permissions::Change) -> Result<()> {
+    use crate::permissions::Setting;
+    fn put(table: &mut dyn TableLike, key: &str, on: bool) {
+        let mut value = toml_edit::Value::from(on);
+        if let Some(old) = table.get(key).and_then(Item::as_value) {
+            *value.decor_mut() = old.decor().clone();
+        }
+        table.insert(key, Item::Value(value));
+    }
+    let edit = |table: &mut dyn TableLike| match change.setting {
+        Setting::Commands(on) => put(table, "commands", on),
+        Setting::PortForwarding(on) => put(table, "port_forwarding", on),
+        Setting::Inherit(_) => {}
+    };
+    let Some(id) = &change.device else {
+        ensure!(!matches!(change.setting, Setting::Inherit(_)), "Only devices can inherit permissions");
+        edit(subtable(doc.as_table_mut(), "permissions")?);
+        return Ok(());
+    };
+    ensure!(config.is_paired(id), "Device is no longer paired");
+    let peers = subtable(doc.as_table_mut(), "peers")?;
+    for (alias, peer) in &config.peers {
+        if !peer.endpoint_id.eq_ignore_ascii_case(id) { continue; }
+        let table = subtable(peers, alias)?;
+        if matches!(change.setting, Setting::Inherit(true)) {
+            table.remove("permissions");
+        } else {
+            let selected = peer.permissions.unwrap_or_default().resolve(config.permissions);
+            let settings = subtable(table, "permissions")?;
+            if !settings.contains_key("commands") { put(settings, "commands", selected.commands); }
+            if !settings.contains_key("port_forwarding") { put(settings, "port_forwarding", selected.port_forwarding); }
+            edit(settings);
+        }
+    }
+    Ok(())
+}
+
+pub fn set_permission(path: &Path, change: &crate::permissions::Change) -> Result<crate::Config> {
+    edit_node(path, |doc, config| edit_permission(doc, config, change))
 }
 
 pub fn clear_pending(doc: &mut DocumentMut, id: &str) {

@@ -628,6 +628,20 @@ impl Mobile {
                 });
             },
         );
+        let edit = cx.weak_entity();
+        let global = cx.weak_entity();
+        let permissions = paxri_pages::settings::permissions::device_card(
+            ui, &self.permissions, id,
+            move |change, _, cx| {
+                let _ = edit.update(cx, |this, cx| this.change_permission(change, cx));
+            },
+            move |_, cx| {
+                let _ = global.update(cx, |this, cx| {
+                    this.navigate(Page::SettingsCategory(paxri_pages::settings::catalog::PERMISSIONS), cx);
+                    cx.notify();
+                });
+            },
+        );
         let can_connect = self.presence.online(id) && peer.supports_shell();
         let sessions_peer = id.to_owned();
         let forwards_peer = id.to_owned();
@@ -649,6 +663,7 @@ impl Mobile {
             .child(devices::device_detail_sections(
                 ui,
                 connection,
+                Some(permissions),
                 counts,
                 peer.supports_forward_rules(),
                 cx.listener(move |this, _, _, cx| {

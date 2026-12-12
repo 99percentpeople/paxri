@@ -14,7 +14,7 @@ Download the archive for Windows x64, macOS (Apple silicon or Intel) or Linux (A
 2. In **Devices**, choose **Pair a device**. Enter the code on the other computer, or tap **+** on Android and choose **Scan QR code**.
 3. Check the requesting device on the first computer and approve it. Select the connected device to start a terminal.
 
-**Only approve devices you trust.** A paired device can run commands and access files as the gateway account. It can also open listening ports and reach services available to that account.
+**Only approve devices you trust.** By default a paired device can run commands, access files, open listening ports and reach services available to the gateway. Set tighter defaults before pairing in **Settings → Permissions**.
 
 ## Pair from the command line
 
@@ -53,6 +53,10 @@ Open `http://127.0.0.1:8080` to reach the service on port 3000 at home.
 The CLI and desktop app share a local gateway. Android runs its own embedded gateway. For a headless computer, see [Docker](docs/installation.md#docker-on-linux) or [Linux system service](docs/installation.md#linux-system-service).
 
 ## App settings
+
+Use **Settings → Permissions** to control **Command execution** (including shells and file transfers) and **Port forwarding**. Open a device in **Devices** to see its permissions. The switches show the current global values and are read-only until you turn on **Custom permissions**. Turn it off to follow global settings again. Android hosts only port forwarding. [Examples](docs/usage.md#device-permissions)
+
+Choose **Settings → Gateway → Startup behavior → At system startup** to start the gateway before sign-in. Approve the system prompt if asked. [Startup options](docs/installation.md#desktop-and-per-user-gateway)
 
 Open **Settings → Interface** to choose **Light**, **Dark** or **System**. In light mode, the logo has a transparent background. Desktop tabs run across the top by default. Set **Tab bar position** to **Left** to move tabs into the sidebar. The title bar then shows the logo and Paxri name on the left on Windows and in the center on macOS. Linux shows the logo on the left.
 

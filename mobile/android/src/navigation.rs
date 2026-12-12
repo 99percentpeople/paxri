@@ -567,8 +567,11 @@ impl Router {
         let to_depth = to.depth();
         let kind = if explicit_back {
             RouteKind::Pop
-        } else if to_depth > from_depth || matches!((&from, to), (Page::Peer(_), Page::Network)) {
-            // Network status is also a detail page when opened from a device's Connection row.
+        } else if to_depth > from_depth || matches!(
+            (&from, to),
+            (Page::Peer(_), Page::Network | Page::SettingsCategory(paxri_pages::settings::catalog::PERMISSIONS))
+        ) {
+            // Links from device details return to that device.
             RouteKind::Push
         } else if to_depth < from_depth {
             RouteKind::Pop

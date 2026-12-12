@@ -8,7 +8,7 @@ $backup = $null
 $created = $false
 try {
     $user = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $sid = $user.User.Value
+    $sid = $env:PAXRI_TASK_SID
     $mode = $env:PAXRI_STARTUP_MODE
     $service = New-Object -ComObject Schedule.Service
     $service.Connect()

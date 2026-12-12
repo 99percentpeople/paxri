@@ -263,6 +263,16 @@ impl Dashboard {
             catalog::GATEWAY,
             Box::new(move || self.gateway_settings(ui, cx)),
         ));
+        sources.push((catalog::PERMISSIONS, Box::new(move || {
+            let global = match &self.status {
+                Some(status) => status.permissions.as_ref().map(|policy| policy.global),
+                None => Some(self.offline_permissions),
+            };
+            let view = cx.entity().downgrade();
+            paxri_pages::settings::permissions::global_group(ui, global, move |change, _, cx| {
+                let _ = view.update(cx, |view, cx| view.send(Command::SetPermission { change }, cx));
+            })
+        })));
         sources.push((
             catalog::NETWORK,
             Box::new(move || self.network_settings(ui, cx)),

@@ -1,5 +1,5 @@
 use paxri_config::{Forward, ForwardProtocol, SocketProtocol};
-use paxri_core::{Transport, reverse::PortListeners, tuning::LISTENER_RETRY_DELAY};
+use paxri_core::{PeerSession, Transport, reverse::PortListeners, tuning::LISTENER_RETRY_DELAY};
 use paxri_native::gateway::NativeTransport;
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 use tokio::{
@@ -84,17 +84,26 @@ impl LocalListener {
                             let _permit = permit;
                             let result = async {
                                 let session = transport.session(&route.peer).await?;
-                                transport
-                                    .require_forward_protocol(&session, route.required_protocol)
+                                let mut config = transport.subscribe_config();
+                                let peer = session.peer_id();
+                                let forward = async {
+                                    transport
+                                        .require_forward_protocol(&session, route.required_protocol)
+                                        .await?;
+                                    let mut stream = paxri_core::open_port(
+                                        &session,
+                                        &route.target,
+                                        SocketProtocol::Tcp,
+                                    )
                                     .await?;
-                                let mut stream = paxri_core::open_port(
-                                    &session,
-                                    &route.target,
-                                    SocketProtocol::Tcp,
-                                )
-                                .await?;
-                                paxri_core::copy_forwarded_tcp(&mut tcp, &mut stream).await?;
-                                anyhow::Ok(())
+                                    paxri_core::copy_forwarded_tcp(&mut tcp, &mut stream).await?;
+                                    anyhow::Ok(())
+                                };
+                                tokio::select! {
+                                    biased;
+                                    _ = config.wait_for(|cfg| !cfg.allows_forwarding(&peer)) => Ok(()),
+                                    result = forward => result,
+                                }
                             }
                             .await;
                             if let Err(e) = result {

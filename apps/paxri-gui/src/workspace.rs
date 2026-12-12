@@ -355,13 +355,23 @@ impl Workspace {
         self.show_page(Page::Home, w, cx);
     }
 
+    pub(crate) fn show_global_permissions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.dashboard.update(cx, |d, cx| {
+            d.settings_editor.open_category(paxri_pages::settings::catalog::PERMISSIONS, cx);
+            cx.notify();
+        });
+        if !self.focus_open_page(&Page::Settings, w, cx) {
+            self.append_tab(Page::Settings, w, cx);
+        }
+    }
+
     fn show_page(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
         if self.focus_open_page(&page, w, cx) {
             return;
         }
         if page == Page::Settings {
             self.dashboard.update(cx, |d, cx| {
-                d.settings_editor.reset(cx);
+                d.settings_editor.open_category(paxri_pages::settings::catalog::GATEWAY, cx);
             });
         }
         self.append_tab(page, w, cx);

@@ -68,7 +68,7 @@ pub(super) fn register(
     let client = exe.to_str().context("Invalid Windows executable path")?;
     let boot_args = format!(r#"{ipc_arg}boot-gateway --client "{client}" --node-file "{config}""#);
     let output = powershell()?
-        .arg(include_str!("task.ps1"))
+        .arg(concat!("$registration = {\n", include_str!("task.ps1"), "\n}\n", include_str!("authorize.ps1")))
         .env("PAXRI_STARTUP_TASK", id)
         .env("PAXRI_STARTUP_EXE", exe)
         .env("PAXRI_BOOT_SOURCE", std::env::current_exe()?)

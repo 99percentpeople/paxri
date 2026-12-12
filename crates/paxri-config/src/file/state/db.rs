@@ -199,6 +199,7 @@ impl Database {
                 r.get(0)?,
                 ObservedPeer {
                     record: Peer {
+                        permissions: None,
                         endpoint_id: r.get(1)?,
                         pairing_id: r.get(2)?,
                         ticket: r.get(3)?,

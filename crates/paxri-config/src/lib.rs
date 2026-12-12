@@ -11,6 +11,7 @@ pub mod keybar;
 pub mod limits;
 pub mod shortcuts;
 pub mod peer_id;
+pub mod permissions;
 pub mod startup;
 pub mod turn;
 pub mod nodes;
@@ -30,6 +31,8 @@ pub struct Config {
     pub native: Native,
     #[serde(default)]
     pub peers: BTreeMap<String, Peer>,
+    #[serde(default)]
+    pub permissions: permissions::Permissions,
     #[serde(default)]
     pub forwards: BTreeMap<String, Forward>,
 }
@@ -125,6 +128,8 @@ pub struct PendingUnpair {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Peer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<permissions::Overrides>,
     pub endpoint_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pairing_id: Option<String>,
@@ -412,6 +417,20 @@ pub fn parse(input: &str) -> Result<Config, String> {
         {
             return Err(format!("peers.{name}.endpoint_id requires 64 hex digits"));
         }
+    }
+    // A second alias must never bypass a device restriction. Resolve an explicit
+    // grant onto all aliases in memory without rewriting the user's tables.
+    let mut grants = BTreeMap::new();
+    for peer in config.peers.values() {
+        if let Some(grant) = peer.permissions
+            && let Some(previous) = grants.insert(peer.endpoint_id.to_ascii_lowercase(), grant)
+            && previous != grant
+        {
+            return Err("Conflicting permissions for aliases of the same device".into());
+        }
+    }
+    for peer in config.peers.values_mut() {
+        peer.permissions = grants.get(&peer.endpoint_id.to_ascii_lowercase()).copied();
     }
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
     enum ListenHost {

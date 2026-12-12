@@ -11,12 +11,6 @@ use tokio::{
 use paxri_config::Config;
 use paxri_core::{reverse::Listeners, PeerSession, StreamKind, session::IncomingStream};
 
-pub(super) fn is_paired(cfg: &Config, id: &str) -> bool {
-    cfg.peers
-        .values()
-        .any(|p| p.endpoint_id.eq_ignore_ascii_case(id))
-}
-
 pub async fn serve<S: PeerSession>(
     mut incoming: mpsc::Receiver<IncomingStream<S>>,
     config: watch::Receiver<Arc<Config>>,
@@ -62,28 +56,22 @@ pub async fn serve<S: PeerSession>(
                 tasks.spawn(async move {
                     let _permit = permit;
                     let peer = session.peer_id();
-                    if !is_paired(&config.borrow(), &peer) {
+                    if !config.borrow().is_paired(&peer) {
                         return;
                     }
                     let result = match kind {
-                        StreamKind::Services => {
-                            let current = config.clone();
-                            tokio::select! {
-                                biased;
-                                _ = config.wait_for(|cfg| !is_paired(cfg, &peer)) => Ok(()),
-                                result = paxri_core::serve(|| current.borrow().clone(), &peer, stream) => result,
-                            }
-                        }
+                        StreamKind::Services => paxri_core::serve(config, &peer, stream).await,
                         StreamKind::ManagedTerminal => managed.serve(&terminals, session, stream_slots, stream).await,
                         StreamKind::Terminal => Err(anyhow::anyhow!("Interactive shells require managed terminals")),
                         StreamKind::Command | StreamKind::Pipe => terminals.serve(peer.clone(), kind, stream).await,
                         StreamKind::Files => {
                             let allowed = crate::account::is_standard_user();
+                            let granted = config.borrow_and_update().allows_commands(&peer);
                             match allowed {
                                 Ok(allowed) => tokio::select! {
                                     biased;
-                                    _ = config.wait_for(|cfg| !is_paired(cfg, &peer)) => Ok(()),
-                                    result = paxri_control::files::serve(stream, allowed) => result,
+                                    _ = config.wait_for(|cfg| !cfg.allows_commands(&peer)), if granted => Ok(()),
+                                    result = paxri_control::files::serve_with_access(stream, allowed, granted) => result,
                                 },
                                 Err(e) => Err(e),
                             }

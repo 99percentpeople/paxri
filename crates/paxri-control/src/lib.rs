@@ -83,6 +83,7 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_peer: Option<String>,
     },
+    SetPermission { change: paxri_config::permissions::Change },
     SetDeviceName {
         name: Option<String>,
     },
@@ -278,6 +279,8 @@ pub struct RelaySettingsStatus {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Status {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<paxri_config::permissions::Policy>,
     #[serde(default)]
     pub network_log: bool,
     #[serde(default)]

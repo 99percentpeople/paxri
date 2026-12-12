@@ -102,9 +102,11 @@ impl Registry {
     ) -> Result<Arc<Entry>> {
         size.validate()?;
         anyhow::ensure!(
-            crate::account::is_standard_user()?,
-            "Hosting a terminal requires a non-elevated gateway"
+            crate::account::can_launch(),
+            "No regular shell account is configured on this gateway"
         );
+        anyhow::ensure!(!forwards.enabled() || crate::account::is_standard_user()?,
+            "Desktop socket forwarding requires a regular gateway account");
         let slot = host
             .slots
             .clone()
@@ -131,7 +133,7 @@ impl Registry {
         let peer = owner.0.clone();
         let (pty, output) = tokio::task::spawn_blocking(move || {
             let cfg = cfg.borrow();
-            anyhow::ensure!(is_paired(&cfg, &peer), "Device is no longer paired");
+            anyhow::ensure!(cfg.allows_commands(&peer) && (!forwards.enabled() || cfg.allows_forwarding(&peer)), "Terminal permission denied");
             Session::spawn_managed(cmd, size.into())
         })
         .await??;
@@ -173,7 +175,7 @@ impl Registry {
                 biased;
                 _ = shutdown.changed() => 1,
                 _ = stopping.changed() => 0,
-                _ = config.wait_for(|cfg| !is_paired(cfg, &owner.0)) => 1,
+                _ = config.wait_for(|cfg| !cfg.allows_commands(&owner.0) || (forwards.enabled() && !cfg.allows_forwarding(&owner.0))) => 1,
                 _ = disconnected_for(
                     transport.subscribe_peer_changes(),
                     keep_alive,
@@ -210,8 +212,8 @@ impl Registry {
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!(protocol::SESSION_ENDED))
         };
-        if !is_paired(&host.config.borrow(), &peer) {
-            let denied = Err::<(), _>("Device is no longer paired");
+        if !host.config.borrow().allows_commands(&peer) {
+            let denied = Err::<(), _>("Command execution denied for this device");
             return timeout(STREAM_TIMEOUT, protocol::write(&mut stream, &denied)).await?;
         }
         if let Request::Forwarding(key) = request {
@@ -244,6 +246,7 @@ impl Registry {
                         Request::CreateForwarded(_, _, forwards) | Request::AttachForwarded(_, _, forwards) => forwards,
                         _ => Forwards::default(),
                     };
+                    anyhow::ensure!(!forwards.enabled() || host.config.borrow().allows_forwarding(&peer), "Port forwarding denied for this device");
                     size.validate()?;
                     let replay = matches!(request, Request::Attach(..) | Request::AttachForwarded(..));
                     let entry = if replay {

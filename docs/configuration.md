@@ -45,12 +45,36 @@ Network settings belong in `[network]` and `[network.turn]`. Existing profiles u
 | `network.allow_multi_interface` | Use a [second network interface](connectivity.md#multiple-network-interfaces) for sustained transfers when both peers enable it. Defaults to false. |
 | `network.turn.urls` | Optional pinned TURN URIs. An empty array disables TURN. Omit to follow the selected directories. |
 | `network.turn.enabled` | Allow TURN candidates from either paired gateway (default `true`). `--no-relay` disables them. |
+| `permissions.commands` | Allow paired devices to open shells, execute commands and transfer files (default `true`) |
+| `permissions.port_forwarding` | Allow TCP and UDP forwarding, reverse listeners and rule management (default `true`) |
+| `peers.<alias>.permissions` | Device-specific `commands` and `port_forwarding` values. Omitted values inherit the global defaults. |
 | `peers.<alias>.endpoint_id`, `ticket` | 64 hex digits identifying the device and an optional user-supplied bootstrap ticket |
 | `forwards.<id>.name` | Optional display label (duplicates allowed; omitted when unnamed) |
 | `forwards.<id>.listen`, `direction` | Listen address and `local` (default) or `remote` |
 | `forwards.<id>.peer` | Paired device that owns the other end |
 | `forwards.<id>.protocol` | `tcp` (default), `udp` or `both` |
 | `forwards.<id>.target` | Destination host and port, or a loopback port |
+
+## Device permissions
+
+The following profile denies both services globally and allows the paired device `laptop` to forward ports. Replace the example key with the full device ID.
+
+```toml
+version = 1
+
+[permissions]
+commands = false
+port_forwarding = false
+
+[peers.laptop]
+endpoint_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+[peers.laptop.permissions]
+commands = false
+port_forwarding = true
+```
+
+Remove `[peers.laptop.permissions]` and its values to restore global inheritance. All aliases of a device share one policy. Conflicting settings for the same public key fail validation. Unpairing removes its custom permissions. Use [the CLI or settings](usage.md#device-permissions) for live changes. Restart the gateway after editing TOML by hand. Older gateways with a strict configuration schema cannot load profiles containing the new tables.
 
 ## State and migration
 

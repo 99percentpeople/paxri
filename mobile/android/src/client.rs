@@ -132,6 +132,21 @@ impl Peer {
 }
 
 impl Client {
+    pub fn policy(&self) -> paxri_config::permissions::Policy {
+        self.transport.subscribe_config().borrow().policy()
+    }
+
+    pub async fn set_permission(&self, change: paxri_config::permissions::Change) -> Result<paxri_config::permissions::Policy> {
+        let _io = self.devices_io.lock().await;
+        let file = self.file.clone();
+        let mut config = tokio::task::spawn_blocking(move || paxri_config::file::set_permission(&file, &change)).await??;
+        config.native = self.native.clone();
+        config.gateway.limits = self.limits;
+        let policy = config.policy();
+        self.transport.update_config(Arc::new(profile::for_transport(config)));
+        Ok(policy)
+    }
+
     pub fn refresh_directories(&self) { self.transport.directory.refresh(); }
     pub fn set_directories(&self, urls: Option<&[paxri_config::Url]>) { self.transport.directory.configure(urls); }
 
@@ -357,7 +372,7 @@ impl Client {
                                 result = async {
                                     match request.kind {
                                         StreamKind::Listen => listeners.serve(request.session, request.stream).await,
-                                        _ => paxri_core::serve(|| current.borrow().clone(), &id, request.stream).await,
+                                        _ => paxri_core::serve(current, &id, request.stream).await,
                                     }
                                 } => if let Err(error) = result { log::debug!("Forwarding stream: {error:#}"); }
                             }

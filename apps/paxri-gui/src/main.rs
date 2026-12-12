@@ -102,6 +102,7 @@ struct Dashboard {
     relay_field: TextSetting,
     node_editors: paxri_pages::settings::relays::NodeEditors,
     profile_native: Option<Native>,
+    offline_permissions: paxri_config::permissions::Permissions,
     gateway_details: bool,
     pairing_input: Entity<Input>,
     device_filters: DeviceFilters,
@@ -383,11 +384,13 @@ impl Dashboard {
                 Appearance(GuiChange),
                 Gateway(GatewayChange),
                 Network(NativeChange),
+                Permission(paxri_config::permissions::Change),
             }
             let edit = match &command {
                 Command::SetGui { change } => Some(Edit::Appearance(change.clone())),
                 Command::SetGateway { change } => Some(Edit::Gateway(*change)),
                 Command::SetNative { change } => Some(Edit::Network(change.clone())),
+                Command::SetPermission { change } => Some(Edit::Permission(change.clone())),
                 _ => None,
             };
             match paxri_control::request(&path, command).await {
@@ -406,6 +409,10 @@ impl Dashboard {
                             Edit::Gateway(change) => RequestResult::OfflineGateway(
                                 paxri_config::file::set_gateway(&file, change, true)?,
                             ),
+                            Edit::Permission(change) => {
+                                paxri_config::file::set_permission(&file, &change)?;
+                                RequestResult::Stopped(Some(paxri_config::file::read_local(&file)?))
+                            }
                             Edit::Network(change) => RequestResult::OfflineNative(
                                 paxri_config::file::set_native(&file, change, true)?,
                             ),
@@ -451,6 +458,7 @@ impl Dashboard {
                             .as_ref()
                             .map(|s| s.gateway.session_keep_alive)
                             .unwrap_or_default();
+                        view.offline_permissions = local.as_ref().map(|s| s.permissions).unwrap_or_default();
                         view.profile_native = local.map(|s| s.native);
                         view.status = None;
                         view.offline = Some(GatewayOffline::Stopped);
@@ -668,6 +676,7 @@ impl Dashboard {
             name_field: TextSetting::new("", Self::commit_device_name, cx),
             relay_field: TextSetting::new("Automatic public relay", Self::commit_relay_url, cx),
             profile_native: None,
+            offline_permissions: Default::default(),
             gateway_details: false,
             local_code: Input::read_only("", cx),
             pairing_qr: None,

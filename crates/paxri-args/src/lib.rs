@@ -62,6 +62,19 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show or change inbound access. A device inherits global permissions until customized.
+    Permissions {
+        /// Paired device alias or ID. Omit for global settings.
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(long, value_parser = ["allow", "deny"], conflicts_with_all = ["port_forwarding", "inherit"])]
+        commands: Option<String>,
+        #[arg(long, value_parser = ["allow", "deny"], conflicts_with = "inherit")]
+        port_forwarding: Option<String>,
+        /// Remove the device's custom permissions
+        #[arg(long, requires = "peer")]
+        inherit: bool,
+    },
     /// Manage network node directories
     Network {
         #[command(subcommand)]

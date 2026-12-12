@@ -9,7 +9,7 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::launch_if_requested;
 
-use crate::{STREAM_TIMEOUT, streams::is_paired};
+use crate::STREAM_TIMEOUT;
 use anyhow::{Result, bail};
 use paxri_config::Config;
 use paxri_core::StreamKind;
@@ -43,12 +43,12 @@ pub(super) async fn open_shell<T: paxri_core::request::QueryTransport>(
 }
 
 pub(super) fn capabilities() -> paxri_config::DeviceCapabilities {
-    let exec = crate::account::is_standard_user().unwrap_or(false);
+    let exec = crate::account::can_launch();
     #[cfg(unix)]
     let shell = exec && std::path::Path::new(&CommandBuilder::new_default_prog().get_shell()).is_file();
     #[cfg(windows)]
     let shell = exec && windows::has_shell();
-    let forwarding = cfg!(unix) && shell;
+    let forwarding = cfg!(unix) && shell && crate::account::is_standard_user().unwrap_or(false);
     paxri_config::DeviceCapabilities { shell, exec, managed_terminals: shell, terminal_heartbeat: shell, terminal_forwarding: forwarding, terminal_forwarding_info: forwarding, forward_rules: Some(true), create_forward_rules: true, create_paused_forwards: true, udp_forwarding: true, dual_forwarding: true, ..Default::default() }
 }
 
@@ -66,6 +66,10 @@ async fn command_for(
     tools: &SessionTools,
     caller_id: &str,
 ) -> Result<CommandBuilder> {
+    #[cfg(unix)]
+    if !crate::account::is_standard_user()? {
+        return crate::account::unix::command(invocation, caller_id);
+    }
     let mut builder = match invocation {
         Some(Invocation::Program { program, args }) => {
             let mut builder = CommandBuilder::new(program);
@@ -121,7 +125,7 @@ impl Terminals {
         kind: StreamKind,
         stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     ) -> Result<()> {
-        let paired = |cfg: &Config| is_paired(cfg, &id);
+        let allowed = |cfg: &Config| cfg.allows_commands(&id);
         let mut config = self.config.clone();
         let (mut recv, mut send) = tokio::io::split(stream);
         let size = if kind == StreamKind::Pipe {
@@ -129,9 +133,9 @@ impl Terminals {
         } else {
             Some(timeout(STREAM_TIMEOUT, Size::read(&mut recv)).await??)
         };
-        let admission = if !paired(&config.borrow_and_update()) {
+        let admission = if !allowed(&config.borrow_and_update()) {
             Err(wire::DENIED)
-        } else if !crate::account::is_standard_user()? {
+        } else if !crate::account::can_launch() {
             Err(wire::PRIVILEGED)
         } else {
             self.slots.try_acquire().map_err(|_| wire::BUSY)
@@ -153,7 +157,7 @@ impl Terminals {
         let peer_id = id.clone();
         let prepared = tokio::task::spawn_blocking(move || {
             let config = latest.borrow();
-            if !is_paired(&config, &peer_id) {
+            if !config.allows_commands(&peer_id) {
                 return Err(wire::DENIED);
             }
             command
@@ -165,7 +169,7 @@ impl Terminals {
         })
         .await?;
         match prepared {
-            Ok((session, output)) if paired(&config.borrow_and_update()) => {
+            Ok((session, output)) if allowed(&config.borrow_and_update()) => {
                 send.write_u8(wire::READY).await?;
                 let input = async {
                     loop {
@@ -198,7 +202,7 @@ impl Terminals {
                 };
                 let result = tokio::select! {
                     biased;
-                    _ = config.wait_for(|cfg| !paired(cfg)) => Ok(()),
+                    _ = config.wait_for(|cfg| !allowed(cfg)) => Ok(()),
                     result = stream_output => result,
                     result = input => result,
                 };

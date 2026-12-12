@@ -5,6 +5,18 @@ pub const DEVICE: SettingsSection =
     SettingsSection::new(SettingsTable::Root, "This device", Icon::Monitor);
 pub const GATEWAY: SettingsSection =
     SettingsSection::new(SettingsTable::Named("gateway"), "Gateway", Icon::Server);
+pub const PERMISSIONS: SettingsSection =
+    SettingsSection::new(SettingsTable::Named("permissions"), "Permissions", Icon::ShieldCheck);
+pub const COMMANDS: SettingSpec = SettingSpec::new(
+    "commands", "Command execution",
+    "Allow paired devices to open shells, run commands and transfer files on this device.",
+    "permissions allow deny terminal exec file copy",
+);
+pub const PORT_FORWARDING: SettingSpec = SettingSpec::new(
+    "port_forwarding", "Port forwarding",
+    "Allow paired devices to access TCP and UDP ports, open listeners and manage forwarding rules.",
+    "permissions allow deny proxy reverse forwarding",
+);
 pub const NETWORK: SettingsSection =
     SettingsSection::new(SettingsTable::Named("network"), "Network", Icon::Globe);
 pub const APPEARANCE: SettingsSection =
@@ -47,7 +59,7 @@ pub fn page_for(section: SettingsSection) -> SettingsSection {
         return TERMINAL_CONTROLS;
     }
     let table = section.table.top_level();
-    [DEVICE, GATEWAY, NETWORK, INTERFACE]
+    [DEVICE, GATEWAY, PERMISSIONS, NETWORK, INTERFACE]
         .into_iter()
         .find(|page| page.table == table)
         .unwrap_or(SettingsSection { table, ..section })

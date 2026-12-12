@@ -98,6 +98,28 @@ impl Mobile {
         if let Err(error) = self.save_native(change, cx) { Toast::show(error, self.window, cx); }
     }
 
+    pub(super) fn change_permission(&mut self, change: paxri_config::permissions::Change, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            match config_path(self.data_dir.as_deref()).and_then(|path| file::set_permission(&path, &change)) {
+                Ok(config) => self.permissions = config.policy(),
+                Err(error) => Toast::show(format!("{error:#}"), self.window, cx),
+            }
+            cx.notify();
+            return;
+        };
+        let worker = self.rt.spawn(async move { client.set_permission(change).await });
+        cx.spawn(async move |this, cx| {
+            let result = worker.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, move |view, cx| {
+                match result {
+                    Ok(policy) => view.permissions = policy,
+                    Err(error) => Toast::show(format!("{error:#}"), view.window, cx),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub(super) fn change_gateway(
         &mut self,
         change: GatewayChange,
@@ -409,6 +431,11 @@ impl Mobile {
             )));
         } else if selected == Some(catalog::GATEWAY) {
             groups.push(self.gateway_settings(ui, cx));
+        } else if selected == Some(catalog::PERMISSIONS) {
+            let view = cx.weak_entity();
+            groups.push(paxri_pages::settings::permissions::global_group(ui, Some(self.permissions.global), move |change, _, cx| {
+                let _ = view.update(cx, |v, cx| v.change_permission(change, cx));
+            }));
         } else if selected == Some(catalog::INTERFACE) {
             let mut appearance = SettingsGroup::new(catalog::APPEARANCE);
             let settings = theme::current(cx);
@@ -468,7 +495,7 @@ impl Mobile {
         }
         let mut body = Self::settings_column().gap_3();
         if selected.is_none() {
-            let categories = [catalog::DEVICE, catalog::GATEWAY, catalog::NETWORK,
+            let categories = [catalog::DEVICE, catalog::GATEWAY, catalog::PERMISSIONS, catalog::NETWORK,
                 catalog::INTERFACE, catalog::TERMINAL_CONTROLS, catalog::ABOUT]
                 .into_iter()
                 .map(|section| {

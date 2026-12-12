@@ -146,11 +146,20 @@ pub async fn copy(
 
 /// The gateway checks the current pairing and its account before allowing filesystem access.
 pub async fn serve(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send,
+    host_allowed: bool,
+) -> Result<()> {
+    serve_with_access(stream, host_allowed, true).await
+}
+
+pub async fn serve_with_access(
     mut stream: impl AsyncRead + AsyncWrite + Unpin + Send,
     host_allowed: bool,
+    granted: bool,
 ) -> Result<()> {
     let result = async {
         let req = tokio::time::timeout(Duration::from_secs(20), wire::read(&mut stream)).await??;
+        ensure!(granted, "File transfer denied by the remote command execution permission");
         ensure!(
             host_allowed,
             "The remote gateway must run as a non-elevated user to host file transfers"

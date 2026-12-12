@@ -1068,6 +1068,37 @@ def check_lifecycle(client):
                 assert Path(ipc).is_socket() and json.loads(call("status", "--json"))["ipc_transport"] == "socket"
             assert "Gateway stopped" in manage("stop")
             assert "Gateway stopped" in manage("status")
+            if sys.platform.startswith("linux") and os.getuid() != 0:
+                # Exercise both authorization outcomes without changing the user's login manager.
+                control = root / "loginctl"
+                control.write_text("""#!/bin/sh
+echo "$@" >> "$XDG_CONFIG_HOME/requests"
+case "$1" in
+    show-user) echo no ;;
+    enable-linger) test -f "$XDG_CONFIG_HOME/approve" || { echo 'authorization canceled' >&2; exit 1; } ;;
+    *) exit 2 ;;
+esac
+""")
+                control.chmod(0o700)
+                env["PATH"] = str(root) + os.pathsep + env["PATH"]
+                manage("startup", "login")
+                desktop, = (root / "autostart").glob("*.desktop")
+                try:
+                    manage("startup", "system")
+                    raise AssertionError("Expected the authorization request to fail")
+                except subprocess.CalledProcessError as error:
+                    assert "authorization canceled" in error.stderr, error.stderr
+                assert desktop.exists() and manage("startup").strip().endswith("login")
+                assert not list((root / "systemd").rglob("*.service"))
+                (root / "approve").touch()
+                manage("startup", "system")
+                unit, = (root / "systemd/user").glob("*.service")
+                link = unit.parent / "default.target.wants" / unit.name
+                assert link.resolve() == unit and "--user-managed" in unit.read_text()
+                assert not desktop.exists() and manage("startup").strip().endswith("system")
+                assert "--no-ask-password" not in (root / "requests").read_text()
+                manage("startup", "manual")
+                assert not unit.exists() and not link.is_symlink()
             if os.name == "nt":
                 try:
                     manage("startup", "login")
@@ -1294,6 +1325,81 @@ def local_request(root, node, command, **fields):
     with local_stream(root, node, command, **fields) as result:
         assert "Ok" in result, (command, result)
         return result["Ok"]
+
+
+def check_permissions(root, call, cli, ipc, wait, rule_state, target_port):
+    client = [cli, "--ipc", ipc("client")]
+    def deny(*args):
+        result = subprocess.run([*client, *args], input=b"", capture_output=True, timeout=18)
+        assert result.returncode and b"denied" in result.stderr.lower(), (args, result)
+    def permissions(*args):
+        return call("host", "permissions", *args)
+    def execute():
+        assert call("client", "exec", "--pipe", "host", "--", sys.executable, "-c", "print(123)") == "123"
+
+    wait("client", lambda s: s["peer_connections"].get("host"))
+    assert "Inherited" in permissions("--peer", "client")
+    execute()
+    socket_ipc = os.name != "nt" and (root / "client.sock").is_socket()
+    if socket_ipc:
+        key = dict(number=1, nonce=123)
+        local_request(root, "client", "managed_terminal", peer="host",
+                      action={"Create": [key, dict(rows=24, cols=80)]})
+        assert local_request(root, "client", "managed_terminal", peer="host", action="List") == [key]
+    with subprocess.Popen([*client, "exec", "--pipe", "host", "--", sys.executable, "-c",
+                           "import time; print('started', flush=True); time.sleep(25)"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as command:
+        assert command.stdout.readline().strip() == b"started"
+        permissions("--commands", "deny")
+        command.wait(8)
+    deny("exec", "--pipe", "host", "--", sys.executable, "-c", "print(1)")
+    deny("exec", "host", "--", sys.executable, "-c", "print(1)")
+    if socket_ipc:
+        with local_stream(root, "client", "managed_terminal", peer="host", action="List") as result:
+            assert "denied" in result["Err"].lower(), result
+    source = root / "test.txt"
+    source.write_text("permissions")
+    destination = root / "copy.txt"
+    deny("cp", str(source), f"host:{destination}")
+    assert not destination.exists()
+    assert "Custom" in permissions("--peer", "client", "--commands", "allow")
+    assert "[peers.client.permissions]" in (root / "host.toml").read_text()
+    execute()
+    if socket_ipc:
+        assert not local_request(root, "client", "managed_terminal", peer="host", action="List")
+    address = f"127.0.0.1:{target_port}"
+    call("host", "forward", "add", "live", "--peer", "client", "--listen", "0", "--target", address)
+    call("host", "forward", "add", "paused", "--peer", "client", "--listen", "0", "--target", address)
+    call("host", "forward", "pause", "paused")
+    call("client", "forward", "add", "reverse", "--remote", "--peer", "host", "--listen", "0", "--target", address)
+    rule_state("client", "reverse", lambda r: r["bound"])
+    permissions("--port-forwarding", "deny")
+    assert "Port forwarding: allow" in permissions("--peer", "client")
+    with subprocess.Popen([*client, "connect", "host", str(target_port)], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as flow:
+        assert flow.stdout.readline() == b"ready\n"
+        permissions("--peer", "client", "--inherit")
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                assert pool.submit(flow.stdout.read, 1).result(timeout=8) == b""
+            finally:
+                flow.stdin.close()
+        flow.wait(8)
+    assert ".permissions]" not in (root / "host.toml").read_text()
+    deny("connect", "host", str(target_port))
+    deny("forward", "remove", "live", "--owner", "host")
+    rule_state("client", "reverse", lambda r: not r["bound"] and "DENIED" in (r["error"] or ""))
+    rule_state("host", "live", lambda r: not r["bound"] and "denied" in (r["error"] or ""))
+    permissions("--port-forwarding", "allow")
+    rule_state("host", "live", lambda r: r["bound"])
+    rule_state("host", "paused", lambda r: not r["bound"] and not r["enabled"])
+    rule_state("client", "reverse", lambda r: r["bound"])
+    permissions("--commands", "allow")
+    permissions("--peer", "client", "--commands", "deny")
+    deny("exec", "--pipe", "host", "--", sys.executable, "-c", "print(1)")
+    permissions("--peer", "client", "--inherit")
+    execute()
+    print("PASS: global permissions, device allow/deny, inheritance, command/file denial, live revocation and listener recovery")
 
 
 def check_update(root, call, client):
@@ -1757,6 +1863,7 @@ def main():
     parser.add_argument("--pipe-exec", action="store_true", help="check binary command I/O between two unprivileged gateways")
     parser.add_argument("--file-copy", action="store_true", help="copy files and directories between two isolated gateways")
     parser.add_argument("--forwarding", action="store_true", help="exercise shared forwarding and management from both endpoints")
+    parser.add_argument("--permissions", action="store_true", help="check global and per-device permissions")
     parser.add_argument("--update", action="store_true", help="guard gateway updates during file transfers on Unix sockets")
     parser.add_argument("--lifecycle", action="store_true", help="exercise background launch, restart and stop")
     args = parser.parse_args()
@@ -1998,6 +2105,8 @@ ticket="{ticket}"
             subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 800x600x24 -nolisten tcp -noreset",
                             sys.executable, str(helper), cli, ipc("client"), str(root)], check=True, timeout=90)
             return
+        if args.permissions:
+            return check_permissions(root, call, cli, ipc, wait, rule_state, target.server_address[1])
         if args.session_tools:
             wait("client", lambda s: s["peer_connections"].get("host"))
             return check_session_tools(root, keys, call, cli)

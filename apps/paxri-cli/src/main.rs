@@ -90,6 +90,7 @@ async fn dispatch(command: Command, options: GatewayOptions) -> Result<u32> {
                 | Command::Exec { .. }
                 | Command::Connect { .. }
                 | Command::Pair { .. }
+                | Command::Permissions { .. }
                 | Command::Ticket
                 | Command::Forward { .. }
         );
@@ -148,6 +149,28 @@ async fn run_connected(command: Command, ipc: Endpoint, active: Option<paxri_con
             } else {
                 print!("{}", output::status(&status));
             }
+        }
+        Command::Permissions { peer, commands, port_forwarding, inherit } => {
+            use paxri_config::permissions::{Change, Setting};
+            let mut status = match active {
+                Some(status) => status,
+                None => paxri_control::request(&ipc, paxri_control::Command::Status).await?,
+            };
+            let device = peer.as_deref().map(|p| status.resolve_peer(p).map(|(_, id)| id.to_ascii_lowercase())).transpose()?;
+            anyhow::ensure!(status.permissions.is_some(), "Update the gateway to manage permissions");
+            let setting = commands.map(|v| Setting::Commands(v == "allow"))
+                .or_else(|| port_forwarding.map(|v| Setting::PortForwarding(v == "allow")))
+                .or_else(|| inherit.then_some(Setting::Inherit(true)));
+            if let Some(setting) = setting {
+                let change = Change { device: device.clone(), setting };
+                status = paxri_control::request(&ipc, paxri_control::Command::SetPermission { change }).await?;
+            }
+            let policy = status.permissions.context("Missing permissions in the gateway reply")?;
+            let custom = device.as_ref().and_then(|id| policy.devices.get(id));
+            let selected = custom.unwrap_or(&policy.global);
+            let mode = if device.is_none() { "Global" } else if custom.is_some() { "Custom" } else { "Inherited" };
+            let show = |allowed| if allowed { "allow" } else { "deny" };
+            println!("{mode}\nCommands: {}\nPort forwarding: {}", show(selected.commands), show(selected.port_forwarding));
         }
         Command::Network { action: NetworkAction::Refresh } => {
             let status = paxri_control::request(&ipc, paxri_control::Command::Status).await?;

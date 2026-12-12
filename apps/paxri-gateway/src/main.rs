@@ -60,6 +60,10 @@ struct Options {
     /// Allow this background gateway to be managed by the desktop and CLI
     #[arg(long)]
     user_managed: bool,
+    #[cfg(unix)]
+    /// Non-root UID for shells and commands when running the gateway as root
+    #[arg(long)]
+    shell_uid: Option<u32>,
     /// Disable relay and public address discovery
     #[arg(long)]
     no_relay: bool,
@@ -72,6 +76,7 @@ struct Options {
 enum Listener {
     Local(LocalListener),
     Remote(RemoteForward),
+    Blocked,
     Failed(String),
 }
 
@@ -83,6 +88,10 @@ impl Listener {
                 error: None,
             },
             Self::Remote(r) => r.state(),
+            Self::Blocked => BindingState {
+                address: None,
+                error: Some("Port forwarding denied for this device".into()),
+            },
             Self::Failed(error) => BindingState {
                 address: None,
                 error: Some(error.clone()),
@@ -93,14 +102,14 @@ impl Listener {
         match self {
             Self::Local(l) => l.stop().await,
             Self::Remote(r) => r.stop().await,
-            Self::Failed(_) => {}
+            Self::Failed(_) | Self::Blocked => {}
         }
     }
     fn update_destination(&self, rule: &Forward) {
         match self {
             Self::Local(l) => l.update_destination(rule),
             Self::Remote(r) => r.set_target(rule.target.clone()),
-            Self::Failed(_) => {}
+            Self::Failed(_) | Self::Blocked => {}
         }
     }
 }
@@ -249,6 +258,12 @@ impl Gateway {
         self.transport.update_config(self.config.clone());
     }
 
+    fn check_forward_access(&self, alias: &str, id: &str) -> Result<()> {
+        anyhow::ensure!(self.config.peers.get(alias).is_some_and(|p| p.endpoint_id.eq_ignore_ascii_case(id))
+            && self.config.allows_forwarding(id), "Port forwarding denied for this device");
+        Ok(())
+    }
+
     fn check_forward_peer(&self, name: &str, expected: Option<&str>) -> Result<()> {
         if let Some(peer) = expected {
             anyhow::ensure!(
@@ -296,8 +311,19 @@ impl Gateway {
         name: &str,
         enabled: bool,
         expected_peer: Option<&str>,
+        requester: Option<&str>,
     ) -> Result<()> {
         let _io = lock_config_io(gateway).await;
+        Self::set_forward_locked(gateway, name, enabled, expected_peer, requester).await
+    }
+
+    async fn set_forward_locked(
+        gateway: &Mutex<Self>,
+        name: &str,
+        enabled: bool,
+        expected_peer: Option<&str>,
+        requester: Option<&str>,
+    ) -> Result<()> {
         enum Plan {
             Noop,
             Stop(Listener),
@@ -313,10 +339,17 @@ impl Gateway {
                 .get(name)
                 .with_context(|| format!("unknown forward {name}"))?
                 .clone();
+            if let Some(id) = requester {
+                g.check_forward_access(&rule.peer, id)?;
+            }
             if enabled {
+                if !g.config.allows_forwarding(&g.config.peers[&rule.peer].endpoint_id) {
+                    g.listeners.insert(name.to_owned(), Listener::Blocked);
+                    return Ok(());
+                }
                 if g.listeners
                     .get(name)
-                    .is_some_and(|listener| !matches!(listener, Listener::Failed(_)))
+                    .is_some_and(|listener| !matches!(listener, Listener::Failed(_) | Listener::Blocked))
                 {
                     Plan::Noop
                 } else if rule.direction == Direction::Local {
@@ -343,7 +376,7 @@ impl Gateway {
                     && !g
                         .listeners
                         .get(name)
-                        .is_some_and(|listener| !matches!(listener, Listener::Failed(_)))
+                        .is_some_and(|listener| !matches!(listener, Listener::Failed(_) | Listener::Blocked))
                 {
                     let listener = g.start_listener(socket, &rule);
                     g.listeners.insert(name.to_owned(), listener);
@@ -356,7 +389,7 @@ impl Gateway {
                     && !g
                         .listeners
                         .get(name)
-                        .is_some_and(|listener| !matches!(listener, Listener::Failed(_)))
+                        .is_some_and(|listener| !matches!(listener, Listener::Failed(_) | Listener::Blocked))
                 {
                     let listener = g.remote_listener(&rule);
                     g.listeners.insert(name.to_owned(), listener);
@@ -409,7 +442,7 @@ impl Gateway {
     async fn change_settings_inner(
         gateway: &Mutex<Self>,
         change: Command,
-        creating_peer: Option<&str>,
+        requester: Option<&str>,
     ) -> Result<()> {
         let paused = matches!(change, Command::CreatePausedForward { .. });
         let mut change = match change {
@@ -439,18 +472,23 @@ impl Gateway {
             {
                 g.check_forward_peer(id, expected_peer.as_deref())?;
             }
-            if let Some(endpoint_id) = creating_peer
+            if let Some(id) = requester {
+                let alias = match &change {
+                    Command::SaveForward { rule, .. } => &rule.peer,
+                    Command::RemoveForward { expected_peer: Some(peer), .. } => peer,
+                    _ => anyhow::bail!("Invalid peer request"),
+                };
+                g.check_forward_access(alias, id)?;
+            }
+            if let Some(endpoint_id) = requester
                 && let Command::SaveForward {
                     edit: false,
-                    rule: Forward { peer, .. },
                     ..
                 } = &change
             {
-                let target_peer = g.config.peers.get(peer).context("Peer is not paired")?;
-                anyhow::ensure!(target_peer.endpoint_id.eq_ignore_ascii_case(endpoint_id), "Peer is not paired");
                 let limit = g.config.gateway.limits.effective_max_forwards_per_peer();
                 let count =
-                    forward_management::peer_forward_count(&g.config, &target_peer.endpoint_id);
+                    forward_management::peer_forward_count(&g.config, endpoint_id);
                 anyhow::ensure!(
                     count < limit,
                     "Forwarding rule limit for this device reached ({limit}). Remove an existing rule first."
@@ -470,6 +508,8 @@ impl Gateway {
             let mut bind_plan = None;
             if let Command::SaveForward { id, edit, .. } = &change {
                 let rule = &config.forwards[id];
+                anyhow::ensure!(config.allows_forwarding(&config.peers[&rule.peer].endpoint_id),
+                    "Port forwarding denied for this device");
                 if let Some(error) = g.forward_protocol_error(rule, &config.peers[&rule.peer]) {
                     anyhow::bail!("{error}");
                 }
@@ -480,7 +520,7 @@ impl Gateway {
                 );
                 replace = (!edit && !paused)
                     || g.listeners.get(id).is_some_and(|old| {
-                        if matches!(old, Listener::Failed(_)) {
+                        if matches!(old, Listener::Failed(_) | Listener::Blocked) {
                             return true;
                         }
                         let prior = &g.config.forwards[id];
@@ -588,10 +628,24 @@ impl Gateway {
             }
         };
         let mut retired = Vec::new();
+        let mut blocked = Vec::new();
+        let mut resume = Vec::new();
         let to_stop = {
             let mut g = gateway.lock().await;
             let mut to_stop = None;
             match change {
+                Command::SetPermission { .. } => {
+                    // A peer may have created either kind of saved listener. Keep
+                    // paused rules paused and remember which ones to restore.
+                    for (name, listener) in &mut g.listeners {
+                        let peer = &config.peers[&config.forwards[name].peer];
+                        if !config.allows_forwarding(&peer.endpoint_id) {
+                            blocked.push(std::mem::replace(listener, Listener::Blocked));
+                        } else if matches!(listener, Listener::Blocked) {
+                            resume.push(name.clone());
+                        }
+                    }
+                }
                 Command::SaveForward { id, .. } => {
                     let rule = &config.forwards[&id];
                     if let Some(additions) = additions {
@@ -622,6 +676,14 @@ impl Gateway {
             g.apply_config(config);
             to_stop
         };
+        for listener in blocked {
+            listener.stop().await;
+        }
+        for name in resume {
+            if let Err(err) = Self::set_forward_locked(gateway, &name, true, None, None).await {
+                gateway.lock().await.listeners.insert(name, Listener::Failed(format!("{err:#}")));
+            }
+        }
         forward_listener::stop_tasks(retired).await;
         if let Some(old) = to_stop {
             old.stop().await;
@@ -653,6 +715,7 @@ impl Gateway {
         let native = local.as_ref().map_or(&config.native, |p| &p.native);
         let mut gui = local.as_ref().map_or_else(|| config.gui.clone(), |p| p.gui.clone());
         Status {
+            permissions: Some(config.policy()),
             peer_presence: true,
             desktop_lifetime: self.user_managed,
             udp_forwarding: true,
@@ -1074,7 +1137,7 @@ async fn serve_client(
             enabled,
             expected_peer,
         } => {
-            let result = match Gateway::set_forward(&gateway, &id, enabled, expected_peer.as_deref()).await {
+            let result = match Gateway::set_forward(&gateway, &id, enabled, expected_peer.as_deref(), None).await {
                 Ok(()) => Ok(Gateway::status_snapshot(&gateway).await),
                 Err(e) => Err(e),
             };
@@ -1083,6 +1146,7 @@ async fn serve_client(
         Command::CreatePausedForward { .. }
         | Command::SaveForward { .. }
         | Command::RemoveForward { .. }
+        | Command::SetPermission { .. }
         | Command::SetDeviceName { .. } => {
             let result = match Gateway::change_settings(&gateway, command).await {
                 Ok(()) => Ok(Gateway::status_snapshot(&gateway).await),
@@ -1113,6 +1177,7 @@ async fn serve_client(
                     let caps = state.device_info.borrow().get(&session.peer_id()).map(|info| info.capabilities).unwrap_or_default();
                     let (action, lease) = if let Some(local) = local {
                         anyhow::ensure!(caps.terminal_forwarding, "The peer does not advertise terminal forwarding. Use an updated Unix gateway.");
+                        anyhow::ensure!(state.config.allows_forwarding(&session.peer_id()), "Port forwarding denied for this device");
                         let (forwards, lease) = state.reverse_routes.shell(&session.peer_id(), local)?;
                         let action = match action {
                             Request::Create(key, size) => Request::CreateForwarded(key, size, forwards),
@@ -1284,6 +1349,8 @@ async fn run(
     stop: impl Future<Output = Result<()>>,
     ready: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    #[cfg(unix)]
+    account::unix::configure(&options.config, options.shell_uid)?;
     let private = pipe.is_some();
     let profile = std::path::absolute(&options.config)?;
     let profile_dir = profile.parent().context("Missing profile directory")?;
@@ -1344,7 +1411,7 @@ async fn run(
         gateway.lock().await.pairing.message = Some(format!("Pairing code unavailable: {e:#}"));
     }
     for name in config.forwards.keys() {
-        if let Err(err) = Gateway::set_forward(&gateway, name, true, None).await {
+        if let Err(err) = Gateway::set_forward(&gateway, name, true, None, None).await {
             let message = format!("{err:#}");
             log::warn!("Starting forward {name}: {message}");
             gateway
@@ -1514,6 +1581,11 @@ mod windows;
 mod diagnostics;
 
 fn main() -> std::process::ExitCode {
+    #[cfg(unix)]
+    if let Err(error) = account::unix::launch_if_requested() {
+        eprintln!("paxri: {error:#}");
+        return std::process::ExitCode::FAILURE;
+    }
     match start() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -1537,6 +1609,12 @@ fn start() -> Result<()> {
         };
     }
     let mut options = Options::from_arg_matches_mut(&mut matches)?;
+    #[cfg(windows)]
+    if !options.windows_service && let Some(worker) = account::standard_worker()? {
+        let code = paxri_ipc::windows_account::wait(worker)?;
+        anyhow::ensure!(code == 0, "Standard gateway exited with code {code}");
+        return Ok(());
+    }
     if let Some(path) = options.fifo.take() {
         return paxri_native::gateway::runtime()?.block_on(async {
             let mut pipe = Some(paxri_ipc::fifo::connect(&path).await

@@ -236,12 +236,27 @@ impl Dashboard {
                 });
             },
         );
+        let permissions = status.permissions.as_ref().map(|policy| {
+            let view = cx.weak_entity();
+            paxri_pages::settings::permissions::device_card(
+                ui, policy, id,
+                move |change, _, cx| {
+                    let _ = view.update(cx, |v, cx| v.send(Command::SetPermission { change }, cx));
+                },
+                |w, cx| {
+                    if let Some(workspace) = w.root::<Workspace>().flatten() {
+                        workspace.update(cx, |v, cx| v.show_global_permissions(w, cx));
+                    }
+                },
+            )
+        });
         overview()
             .py_2()
             .child(header)
             .child(devices::device_detail_sections(
                 ui,
                 connection,
+                permissions,
                 counts,
                 show_forwards,
                 cx.listener(move |v, _, _, cx| v.show_sessions(Some(session_peer.clone()), cx)),

@@ -65,7 +65,7 @@ impl Routes {
     ) -> Result<()> {
         let mut id = [0; 16];
         timeout(STREAM_TIMEOUT, stream.read_exact(&mut id)).await??;
-        ensure!(config.borrow().is_paired(peer), "Device is no longer paired");
+        ensure!(config.borrow().allows_forwarding(peer), "Port forwarding denied for this device");
         let target = self
             .0
             .lock()
@@ -77,16 +77,23 @@ impl Routes {
         match (target, kind) {
             (Target::Port(protocol, target), StreamKind::ForwardedTcp) if protocol.sockets().contains(&SocketProtocol::Tcp) => {
                 let address = target.borrow().clone();
-                let mut tcp = paxri_core::connect_tcp(&address).await?;
-                paxri_core::copy_forwarded_tcp(&mut tcp, &mut stream).await?;
-                Ok(())
+                let mut config = config;
+                tokio::select! {
+                    biased;
+                    _ = config.wait_for(|cfg| !cfg.allows_forwarding(peer)) => Ok(()),
+                    result = async {
+                        let mut tcp = paxri_core::connect_tcp(&address).await?;
+                        paxri_core::copy_forwarded_tcp(&mut tcp, &mut stream).await?;
+                        Ok(())
+                    } => result,
+                }
             }
             (Target::Port(protocol, mut target), StreamKind::ForwardedUdp) if protocol.sockets().contains(&SocketProtocol::Udp) => {
                 let address = target.borrow_and_update().clone();
                 let mut config = config;
                 tokio::select! {
                     biased;
-                    _ = config.wait_for(|cfg| !cfg.is_paired(peer)) => Ok(()),
+                    _ = config.wait_for(|cfg| !cfg.allows_forwarding(peer)) => Ok(()),
                     _ = target.changed() => Ok(()),
                     result = async {
                         let socket = paxri_core::udp::connect(&address).await?;
@@ -99,7 +106,7 @@ impl Routes {
                 tokio::select! {
                     biased;
                     _ = ended.changed() => Ok(()),
-                    _ = config.wait_for(|cfg| !cfg.is_paired(peer)) => Ok(()),
+                    _ = config.wait_for(|cfg| !cfg.allows_forwarding(peer)) => Ok(()),
                     result = endpoint.serve(stream) => result,
                 }
             }

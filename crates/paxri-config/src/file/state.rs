@@ -188,6 +188,8 @@ fn separate(doc: &mut DocumentMut, original: &DocumentMut, config: Config) -> Re
     };
     doc.remove("pending_unpairs");
     for (alias, mut record) in config.peers {
+        // Access policy belongs only to the profile, never to learned peer state.
+        record.permissions = None;
         let item = &mut doc["peers"][&alias];
         let peer = item.as_table_like_mut().context("invalid peer table")?;
         let bootstrap = bootstrap_ticket(original, &alias, &record.endpoint_id);

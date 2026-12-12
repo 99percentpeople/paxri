@@ -4,7 +4,7 @@
 
 ## Pairing and revocation
 
-Only approve a trusted device. It can access the gateway account’s shell, files and network. To pair on Android, tap **+** in **Devices**. Choose **Scan QR code**, **Choose QR image** in the scanner, or **Enter pairing code**.
+Only approve a trusted device. By default it can access the host’s shell, files and network. You can restrict [device permissions](#device-permissions) before pairing. To pair on Android, tap **+** in **Devices**. Choose **Scan QR code**, **Choose QR image** in the scanner, or **Enter pairing code**.
 
 | Where | Command | Result |
 | --- | --- | --- |
@@ -31,6 +31,27 @@ To unpair in the desktop app, open **Devices**, select the device, and choose **
 
 The gateway tries to notify the other device in the background for up to two minutes. You can inspect these notifications in the `pairing.pending_unpairs` field of `paxri status --json`. Restarting the gateway preserves the original deadline. At expiry the gateway deletes the notification. A device that stayed offline may still list this device, but its old pairing cannot grant it access here. A restored local pairing takes precedence over an old outgoing notice.
 
+## Device permissions
+
+On the computer you want to protect, open **Settings → Permissions**. Turn off **Command execution** to block interactive shells, remote commands and file transfers. Turn off **Port forwarding** to block TCP and UDP access, reverse listeners and management of forwarding rules. Android only hosts port forwarding.
+
+Devices inherit the global settings by default. Open **Devices** and select a device. When **Custom permissions** is off, the switches below it are read-only and reflect changes to the global settings. The link under the switch label opens **Settings → Permissions**.
+
+Turn on **Custom permissions** to edit the switches for this device. They start with the current global values. Later changes to global settings leave the device’s custom values intact. Turn off **Custom permissions** to remove the overrides and follow global settings again.
+
+For an allowlist, turn a permission off globally and enable it on trusted devices. For a blocklist, leave it on globally and turn it off on the selected devices. These commands allow commands only for `home` on a profile without other exceptions, inspect its settings and then restore inheritance.
+
+```sh
+paxri permissions --commands deny
+paxri permissions --peer home --commands allow
+paxri permissions --peer home
+paxri permissions --peer home --inherit
+```
+
+Use `--port-forwarding allow` or `--port-forwarding deny` for forwarding. Changes apply immediately. Revoking access closes affected streams and hosted shells, including detached sessions. Blocked forwarding rules stay saved. Granting access restores listeners that were active before the change. Paused rules remain paused until resumed or the gateway restarts.
+
+**Command execution grants the shell account’s access.** A program running in that account may reach network services directly or change settings the account can write. Disable both permissions for a paired device that should have neither kind of access. Unpair it to remove its identity and rules.
+
 ## Terminal sessions
 
 The examples use a device named `home`. Substitute the name or short ID printed by `paxri status`.
@@ -45,7 +66,7 @@ paxri cp build.zip home:Downloads/
 paxri cp -rp home:projects/demo ./backups/
 ```
 
-**Terminal.** The gateway starts a native PTY under its own account. Windows prefers PowerShell 7 and falls back to Windows PowerShell 5.1. On Unix it uses the account’s shell. `exec` preserves terminal input, resize events, and the remote exit status. Captured output can contain both output streams and terminal escape sequences. A redirected session starts at 80 columns by 24 rows. An unprivileged gateway can host terminal and file sessions.
+**Terminal.** The gateway starts a native PTY under a regular account. See [gateway startup](installation.md#desktop-and-per-user-gateway) for elevated services. Windows prefers PowerShell 7 and falls back to Windows PowerShell 5.1. On Unix it uses the account’s shell. `exec` preserves terminal input, resize events, and the remote exit status. Captured output can contain both output streams and terminal escape sequences. A redirected session starts at 80 columns by 24 rows. An unprivileged gateway can host terminal and file sessions.
 
 **Resume a shell.** Run `paxri shell home --list` to see shells started from this device, including desktop tabs. Run `paxri shell home --attach 2` to take over shell 2 with its recent output and working directory. Use the full ID from the list if two sessions have the same number. To detach in the CLI, press Enter, then type `~.` at the beginning of the line. Type `~~` to send a literal leading tilde. Running `exit` ends the shell.
 
@@ -86,7 +107,7 @@ Choose forwarding options when creating the shell. Detaching, losing the connect
 
 ### Scripts and binary output
 
-Use `paxri exec --pipe PEER -- PROGRAM [ARG ...]` to run a noninteractive program available to the remote gateway account. It streams stdin, stdout and stderr separately, forwards stdin EOF, and returns the remote exit code. Both gateways must support this mode. Use a binary-safe caller when capturing a file. [Example](installation.md#remote-terminal-tools)
+Use `paxri exec --pipe PEER -- PROGRAM [ARG ...]` to run a noninteractive program available to the remote shell account. It streams stdin, stdout and stderr separately, forwards stdin EOF, and returns the remote exit code. Both gateways must support this mode. Use a binary-safe caller when capturing a file. [Example](installation.md#remote-terminal-tools)
 
 ```sh
 printf 'one\ntwo\n' | paxri exec --pipe home -- gzip -c > lines.gz

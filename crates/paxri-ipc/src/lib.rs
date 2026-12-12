@@ -8,6 +8,8 @@ use paxri_control::{ControlStream, Endpoint, StreamAcceptor, StreamConnector};
 use std::path::{Path, PathBuf};
 
 pub mod fifo;
+#[cfg(windows)]
+pub mod windows_account;
 mod multiplex;
 #[cfg(unix)]
 mod shared_fifo;

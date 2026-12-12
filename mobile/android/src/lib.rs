@@ -201,7 +201,7 @@ struct Mobile {
     drawer: Drawer,
     network_search: paxri_pages::network::NetworkSearch,
     network_drag: Option<navigation::NetworkDrag>,
-    network_return_peer: Option<String>,
+    detail_return_peer: Option<String>,
     connection_history: paxri_pages::connections::ConnectionHistory,
     network_page: paxri_pages::network::NetworkPage,
     modal: Option<Modal>,
@@ -209,6 +209,7 @@ struct Mobile {
     name_input: Entity<paxri_ui::components::input::Input>,
     node_editors: paxri_pages::settings::relays::NodeEditors,
     saved_native: paxri_config::Native,
+    permissions: paxri_config::permissions::Policy,
     gateway_status: GatewayStatus,
     gateway_policy: GatewayPolicy,
     gateway_details: bool,
@@ -401,11 +402,14 @@ impl Mobile {
             Page::SettingsCategory(keybar::SECTION | paxri_pages::settings::catalog::SHORTCUTS) => {
                 Page::SettingsCategory(paxri_pages::settings::catalog::TERMINAL_CONTROLS)
             }
+            Page::SettingsCategory(paxri_pages::settings::catalog::PERMISSIONS) => self.detail_return_peer
+                .as_ref().filter(|id| self.peers.contains_key(*id))
+                .map_or(Page::Settings, |id| Page::Peer(id.clone())),
             Page::SettingsCategory(_) => Page::Settings,
             Page::ForwardEdit { ref scope, .. } => Page::Forwards(scope.clone()),
             Page::Forwards(Some(ref id)) => Page::Peer(id.clone()),
             Page::Sessions(Some(ref peer)) => Page::Peer(peer.clone()),
-            Page::Network => self.network_return_peer.as_ref().filter(|id| self.peers.contains_key(*id))
+            Page::Network => self.detail_return_peer.as_ref().filter(|id| self.peers.contains_key(*id))
                 .map_or(Page::Devices, |id| Page::Peer(id.clone())),
             Page::Terminal(_) => self.terminal_return.clone(),
             _ => Page::Devices,
@@ -655,8 +659,8 @@ impl Mobile {
                 self.network_drag = None;
                 self.network_page.finish_motion();
             }
-            self.network_return_peer = match (&self.page, &page) {
-                (Page::Peer(id), Page::Network) => Some(id.clone()),
+            self.detail_return_peer = match (&self.page, &page) {
+                (Page::Peer(id), Page::Network | Page::SettingsCategory(paxri_pages::settings::catalog::PERMISSIONS)) => Some(id.clone()),
                 _ => None,
             };
             self.keyboard_on_entry = match page {
@@ -789,6 +793,7 @@ impl Mobile {
             Update::Ready(client, peers) => {
                 self.network_page.receive([], true);
                 client.notify_ui_attached();
+                self.permissions = client.policy();
                 self.client = Some(client);
                 self.sync_relay_editor(cx);
                 self.peers = peers;
@@ -895,6 +900,7 @@ impl Mobile {
                 }
                 self.last_session_number
                     .retain(|peer, _| peers.contains_key(peer));
+                self.permissions.devices.retain(|id, _| peers.contains_key(id));
                 self.peers = peers;
                 let mut names_changed = false;
                 for s in self.sessions.values_mut() {
@@ -1384,6 +1390,7 @@ fn android_main(android: AndroidApp) {
     let loaded = disk.as_deref().ok_or_else(|| anyhow::anyhow!("App storage unavailable"))
         .and_then(profile::load)
         .and_then(|config| Ok((profile::SavedDevices::read(&config)?.peers, config)));
+    let permissions = loaded.as_ref().map(|(_, config)| config.policy()).unwrap_or_default();
     let (initial_peers, preferences, gateway_policy, initial_native, settings_error) = match loaded {
         Ok((peers, config)) => {
             DEVICE_NAME.send_modify(|names| names.custom = config.device_name.unwrap_or_default());
@@ -1504,6 +1511,7 @@ fn android_main(android: AndroidApp) {
                     name_input,
                     node_editors,
                     saved_native: initial_native,
+                    permissions,
                     gateway_status: initial_gateway_status,
                     gateway_policy,
                     gateway_details: false,
@@ -1549,7 +1557,7 @@ fn android_main(android: AndroidApp) {
                     drawer: Drawer::default(),
                     network_search,
                     network_drag: None,
-                    network_return_peer: None,
+                    detail_return_peer: None,
                     connection_history: Default::default(),
                     network_page: Default::default(),
                     modal: None,

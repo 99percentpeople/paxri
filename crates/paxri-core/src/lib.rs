@@ -196,11 +196,22 @@ async fn accept_tcp(
 }
 
 pub async fn serve(
-    current_config: impl FnOnce() -> std::sync::Arc<Config>,
+    mut config: tokio::sync::watch::Receiver<std::sync::Arc<Config>>,
     authenticated_id: &str,
     stream: impl AsyncRead + AsyncWrite + StreamPriority + Unpin,
 ) -> Result<()> {
-    serve_services(current_config, authenticated_id, stream, true).await
+    // Even a device denied forwarding can probe the connection. Pin a denial for
+    // that request so a later grant cannot open a flow without a revocation watch.
+    let initial = config.borrow_and_update().clone();
+    let allowed = initial.allows_forwarding(authenticated_id);
+    let current = config.clone();
+    tokio::select! {
+        biased;
+        _ = config.wait_for(|cfg| !cfg.is_paired(authenticated_id)
+            || (allowed && !cfg.allows_forwarding(authenticated_id))) => Ok(()),
+        result = serve_services(|| if allowed { current.borrow().clone() } else { initial },
+            authenticated_id, stream, true) => result,
+    }
 }
 
 /// A client-only endpoint still answers authenticated device probes from older gateways.
@@ -234,7 +245,9 @@ async fn serve_services(
     // Check the current pairing after reading the request. A peer may
     // already have opened a QUIC stream when its access is revoked.
     let config = current_config();
-    if !config.is_paired(authenticated_id) {
+    if !config.is_paired(authenticated_id)
+        || (!matches!(request, Request::DeviceInfo) && !config.allows_forwarding(authenticated_id))
+    {
         write_frame(
             &mut stream,
             &Answer::Error {
@@ -291,6 +304,31 @@ async fn serve_services(
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn forwarding_denial_blocks_tcp_and_udp_but_keeps_device_probes() -> Result<()> {
+        let id = "ab".repeat(32);
+        let config = paxri_config::parse(&format!(
+            "version=1\n[permissions]\nport_forwarding=false\n[peers.office]\nendpoint_id='{id}'\n"
+        )).unwrap();
+        let (_tx, policy) = tokio::sync::watch::channel(std::sync::Arc::new(config));
+        for request in [
+            Request::OpenTcp { target: "127.0.0.1:8080".into() },
+            Request::OpenUdp { target: "127.0.0.1:8080".into() },
+            Request::DeviceInfo,
+        ] {
+            let (mut client, server) = tokio::io::duplex(MAX_FRAME);
+            write_frame(&mut client, &request).await?;
+            serve(policy.clone(), &id, server).await?;
+            let reply: Answer = read_frame(&mut client).await?;
+            if matches!(request, Request::DeviceInfo) {
+                assert!(matches!(reply, Answer::DeviceInfo { .. }));
+            } else {
+                assert!(matches!(reply, Answer::Error { code } if code == "DENIED"));
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn connect_tcp_falls_back_to_ipv6_loopback_for_ipv4_loopback_target() {

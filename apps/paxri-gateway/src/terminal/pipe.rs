@@ -25,6 +25,8 @@ impl Process {
             .split_first()
             .context("missing pipe program")?;
         let mut cmd = Command::new(program);
+        #[cfg(unix)]
+        if !crate::account::is_standard_user()? { cmd.env_clear(); }
         cmd.env_remove("PAXRI_IPC").args(args)
             .envs(builder.iter_full_env_as_str())
             .stdin(Stdio::piped())
@@ -129,7 +131,7 @@ pub(super) async fn serve(
 ) -> Result<()> {
     let started = {
         let cfg = config.borrow_and_update();
-        if cfg.is_paired(peer) {
+        if cfg.allows_commands(peer) {
             builder.and_then(Process::spawn).map_err(|e| {
                 log::warn!("start piped command: {e:#}");
                 wire::UNAVAILABLE
@@ -148,7 +150,7 @@ pub(super) async fn serve(
     };
     tokio::select! {
         biased;
-        _ = config.wait_for(|cfg| !cfg.is_paired(peer)) => Ok(()),
+        _ = config.wait_for(|cfg| !cfg.allows_commands(peer)) => Ok(()),
         result = async {
             let result = process.exchange(&mut recv, &mut send).await;
             if result.is_err() && process.child.id().is_some() {

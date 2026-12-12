@@ -423,6 +423,7 @@ fn detail_nav_row(
 pub fn device_detail_sections(
     ui: Ui,
     connection: Div,
+    permissions: Option<Stateful<Div>>,
     counts: DeviceCounts,
     show_forwards: bool,
     open_sessions: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -454,6 +455,7 @@ pub fn device_detail_sections(
         .flex_col()
         .gap(SPACE_4)
         .child(nav_card)
+        .children(permissions)
         .child(connection)
 }
 

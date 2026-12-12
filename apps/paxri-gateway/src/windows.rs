@@ -60,6 +60,23 @@ fn execute() -> Result<()> {
         })
     };
     report(ServiceState::StartPending, 0)?;
+    if let Some(worker) = super::account::standard_worker()? {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::{WaitForSingleObject, TerminateProcess}};
+        report(ServiceState::Running, 0)?;
+        while unsafe { WaitForSingleObject(worker.as_raw_handle(), 250) } == WAIT_TIMEOUT {
+            if *stop.borrow() {
+                report(ServiceState::StopPending, 0)?;
+                // An external service may disable IPC altogether.
+                if unsafe { TerminateProcess(worker.as_raw_handle(), 0) } == 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                break;
+            }
+        }
+        report(ServiceState::Stopped, paxri_ipc::windows_account::wait(worker)?)?;
+        return Ok(());
+    }
     let result = paxri_native::gateway::runtime()
         .map_err(anyhow::Error::from)
         .and_then(|rt| {

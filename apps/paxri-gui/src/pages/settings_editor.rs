@@ -46,10 +46,10 @@ impl SettingsEditor {
         }
     }
 
-    pub(crate) fn reset(&mut self, cx: &mut App) {
+    pub(crate) fn open_category(&mut self, category: SettingsSection, cx: &mut App) {
         self.search.update(cx, |field, cx| field.set_text("", cx));
         self.query.clear();
-        self.category = GATEWAY.table;
+        self.category = category.table;
         self.search_category = None;
         self.scroll.set_offset(Point::default());
     }

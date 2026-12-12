@@ -51,7 +51,7 @@ async fn apply(
 ) -> Result<forwarding::Rules> {
     let peer = {
         let state = gateway.lock().await;
-        anyhow::ensure!(state.config.is_paired(id), "Peer is not paired");
+        anyhow::ensure!(state.config.allows_forwarding(id), "Port forwarding denied for this device");
         match &action {
             PeerForward::List => return Ok(state.forward_status(Some(id))),
             PeerForward::Create { .. } => state
@@ -78,6 +78,7 @@ async fn apply(
                 .clone(),
         }
     };
+    let requester = id;
     match action {
         PeerForward::Create {
             paused,
@@ -108,7 +109,7 @@ async fn apply(
             direction,
         } => {
             let name = normalize_name(name)?;
-            Gateway::change_settings(
+            Gateway::change_settings_inner(
                 gateway,
                 Command::SaveForward {
                     id,
@@ -123,25 +124,29 @@ async fn apply(
                         protocol,
                     },
                 },
+                Some(requester),
             )
             .await?;
         }
         PeerForward::SetEnabled { id, enabled } => {
-            Gateway::set_forward(gateway, &id, enabled, Some(&peer)).await?
+            Gateway::set_forward(gateway, &id, enabled, Some(&peer), Some(requester)).await?
         }
         PeerForward::Remove { id } => {
-            Gateway::change_settings(
+            Gateway::change_settings_inner(
                 gateway,
                 Command::RemoveForward {
                     id,
                     expected_peer: Some(peer),
                 },
+                Some(requester),
             )
             .await?
         }
         PeerForward::List => unreachable!(),
     }
-    Ok(gateway.lock().await.forward_status(Some(id)))
+    let state = gateway.lock().await;
+    anyhow::ensure!(state.config.allows_forwarding(id), "Port forwarding denied for this device");
+    Ok(state.forward_status(Some(id)))
 }
 
 pub(super) async fn list(gateway: &Mutex<Gateway>) -> Status {

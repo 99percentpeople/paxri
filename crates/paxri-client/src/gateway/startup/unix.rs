@@ -63,6 +63,12 @@ pub(super) fn register(
         "Unsupported control character in startup path"
     );
     if let Err(error) = register_native(id, old, mode, &args) {
+        #[cfg(target_os = "macos")]
+        if error.is::<DaemonAuthorization>() {
+            // The protected file was not changed. Do not prompt again on cancel.
+            if mode == Startup::Login { register_native(id, mode, Startup::Gui, &args)?; }
+            return Err(error);
+        }
         if old != mode {
             register_native(id, mode, old, &args).with_context(|| {
                 format!("{error:#}. Could not restore the previous startup registration")
@@ -141,7 +147,8 @@ fn register_native(id: &str, old: Startup, mode: Startup, args: &[&str]) -> Resu
             .output()
             .is_ok_and(|r| r.status.success() && r.stdout.trim_ascii() == b"yes");
         if !already_enabled {
-            run("loginctl", &["--no-ask-password", "enable-linger", &uid])?;
+            run("loginctl", &["enable-linger", &uid])
+                .context("Authorize boot startup for this user, or ask an administrator to enable lingering")?;
         }
     }
     if old == Startup::Login && mode != old {
@@ -151,6 +158,37 @@ fn register_native(id: &str, old: Startup, mode: Startup, args: &[&str]) -> Resu
         remove(&want)?;
         remove(&unit)?;
     }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct DaemonAuthorization;
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Display for DaemonAuthorization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not authorize the system startup change")
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn launch_daemon(path: &Path, text: Option<&str>) -> Result<()> {
+    // The path is derived solely from task_id. The XML is an argument to printf,
+    // never interpreted by the privileged shell. Create the draft in the protected directory.
+    let script = r#"on run args
+        set destination to quoted form of (item 1 of args)
+        if (count of args) is 1 then
+            set action to "/bin/rm -f " & destination
+        else
+            set content to quoted form of (item 2 of args)
+            set action to "set -eu; draft=$(/usr/bin/mktemp /Library/LaunchDaemons/.paxri.XXXXXXXX); trap '/bin/rm -f \"$draft\"' EXIT; /usr/bin/printf '%s' " & content & " > \"$draft\"; /bin/chmod 644 \"$draft\"; /bin/mv -f \"$draft\" " & destination
+        end if
+        do shell script action with administrator privileges
+    end run"#;
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", script]).arg(path).args(text).output()?;
+    ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr).trim());
     Ok(())
 }
 
@@ -246,10 +284,7 @@ fn register_native(id: &str, old: Startup, mode: Startup, args: &[&str]) -> Resu
     };
     let update = |m, text: Option<&str>| {
         if m == Startup::System {
-            match text {
-                Some(text) => put(&system, text),
-                None => remove(&system),
-            }
+            launch_daemon(&system, text).context(DaemonAuthorization)
         } else {
             launch_agent(&login, text, uid, owner.gid())
         }
@@ -259,10 +294,6 @@ fn register_native(id: &str, old: Startup, mode: Startup, args: &[&str]) -> Resu
             ensure!(
                 uid != 0,
                 "Choose a configuration owned by the gateway's regular user"
-            );
-            ensure!(
-                rustix::process::geteuid().is_root(),
-                "Installing a LaunchDaemon requires administrator permission"
             );
             format!("<key>UserName</key><string>{}</string>", xml(name))
         } else {

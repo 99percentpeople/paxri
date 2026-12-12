@@ -135,11 +135,11 @@ impl Listeners {
         let mut config = self.config.clone();
         let (mut recv, mut send) = tokio::io::split(stream);
         let Listen { listen, id, protocol } = read_frame(&mut recv).await?;
-        let paired = |cfg: &Config| cfg.is_paired(&peer);
+        let allowed = |cfg: &Config| cfg.allows_forwarding(&peer);
         let binding = async {
             ensure!(
-                paired(&config.borrow_and_update()),
-                "DENIED: peer is not paired"
+                allowed(&config.borrow_and_update()),
+                "DENIED: port forwarding is not permitted"
             );
             let slot = self
                 .listeners
@@ -189,7 +189,7 @@ impl Listeners {
                     biased;
                     _ = recv.read_u8() => break,
                     changed = config.changed() => {
-                        if changed.is_err() || !paired(&config.borrow_and_update()) { break; }
+                        if changed.is_err() || !allowed(&config.borrow_and_update()) { break; }
                     }
                     result = &mut udp => { result?; break; }
                     _ = flows.join_next(), if !flows.is_empty() => {}
@@ -215,7 +215,13 @@ impl Listeners {
         drop(listener);
         drop(slot);
         send.shutdown().await?;
-        while flows.join_next().await.is_some() {}
+        while !flows.is_empty() {
+            tokio::select! {
+                biased;
+                _ = config.wait_for(|cfg| !allowed(cfg)) => break,
+                _ = flows.join_next() => {}
+            }
+        }
         Ok(())
     }
 }

@@ -20,11 +20,11 @@ pub async fn open<S: PeerSession>(
         match stream.read_u8().await? {
             wire::READY => Ok(stream),
             wire::DENIED => bail!(
-                "The remote gateway denied the terminal request. Check that the devices are paired."
+                "The remote gateway denied the terminal request. Check pairing and command execution permissions."
             ),
             wire::BUSY => bail!("All native terminal sessions are in use"),
             wire::PRIVILEGED => {
-                bail!("The remote gateway must run as a non-elevated user to host a terminal")
+                bail!("The remote gateway needs a regular user account for commands")
             }
             wire::UNAVAILABLE => {
                 bail!("The remote gateway could not start the requested program")

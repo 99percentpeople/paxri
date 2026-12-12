@@ -3,6 +3,7 @@ pub mod about;
 pub mod updates;
 pub mod catalog;
 pub mod relays;
+pub mod permissions;
 pub mod controls;
 pub mod terminal;
 pub mod shortcuts;
