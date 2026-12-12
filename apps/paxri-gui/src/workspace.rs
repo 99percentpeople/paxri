@@ -1,5 +1,6 @@
 //! A workspace window owns its tabs; detached windows share the same gateway controller.
 use super::*;
+use crate::theme::{TextRole, TypographyExt};
 use crate::components::{
     Icon, Ui,
     dock::{
@@ -15,7 +16,6 @@ mod menu;
 mod rename;
 mod terminals;
 use rename::{EndRename, TabRename};
-use crate::theme::{TextRole, TypographyExt};
 use paxri_control::terminal::managed::Key as SessionKey;
 pub(super) use terminals::PeerSessions;
 
@@ -613,13 +613,18 @@ impl Render for Workspace {
         let ui = Ui::new(window, cx);
         let tabs = self.tab_bar(ui, window, cx);
         let panel = self.active_panel(ui, window, cx);
-        let title = div()
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .text_role(TextRole::Subtitle)
-            .child(ui.app_logo(20.).id("titlebar-logo"))
-            .child("Paxri");
+        let title = if cfg!(any(windows, target_os = "macos")) {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_role(TextRole::Subtitle)
+                .child(ui.app_logo(20.).id("titlebar-logo"))
+                .child("Paxri")
+                .into_any_element()
+        } else {
+            ui.app_logo(24.).id("titlebar-logo").role(Role::Image).aria_label("Paxri").into_any_element()
+        };
         let dock = DockLayout::new(title, tabs, panel, self.titlebar_actions(ui, cx));
         let searches = match self.active {
             Page::Settings => self.dashboard.read(cx).visible_searches(true),
