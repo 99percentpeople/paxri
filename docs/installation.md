@@ -41,7 +41,13 @@ Install `paxri-android-arm64.apk` on an ARM64 device running Android 10 or later
 
 ## Upgrading
 
-Open **Settings → About paxri → View downloads** or check the [release notes](../CHANGELOG.md). Run `paxri --version` to inspect a CLI installation.
+Open **Settings → About paxri → Check for updates**. Choose the offered update to download it. paxri verifies the signed manifest, package size and SHA-256 digest. If the channel has no signed manifest yet, use **View downloads**. You can also review the [release notes](../CHANGELOG.md).
+
+On desktop, finish active sessions and transfers before choosing **Restart to update**. The updater needs a complete installation in a writable directory and the system `tar` utility. It replaces the CLI, gateway and desktop together, including the ConPTY files on Windows or the entire app bundle on macOS. The gateway restarts if it was running. Services managed by an external launcher require a manual upgrade.
+
+On Android, select **Install update**. Grant permission to install from paxri if prompted, then select **Install update** again and follow any system prompts. The APK must match the installed signing certificate.
+
+For a manual upgrade, use **View downloads**. Run `paxri --version` to inspect a CLI installation.
 
 - **Desktop** · End or save active work before stopping the gateway. Close the app and replace all three programs together. Start the gateway from the new directory. Check `paxri gateway status` for a service pointing to an older installation.
 - **Android** · Install over an existing release or fixed-signature rolling build to keep pairings. A development key is different. Uninstalling the old app clears its data and requires pairing again.

@@ -29,6 +29,9 @@ Network settings belong in `[network]` and `[network.turn]`. Existing profiles u
 | `gui.controls.shortcuts.copy` | Custom copy shortcut, for example `"Ctrl+K"` |
 | `gui.controls.remote_clipboard`, `clickable_links`, `terminal_bell` | Allow OSC 52 clipboard writes, open terminal links, and play the terminal bell. All default to `true` |
 | `gui.controls.x11_forwarding`, `gui.controls.ssh_agent_forwarding` | Enable display or SSH agent forwarding when opening a desktop terminal on a capable peer. Both default to `false`. The CLI enables forwarding per invocation with `-X` and `-A`. |
+| `gui.updates.auto_check` | Check GitHub at startup and every 24 hours (default `true`) |
+| `gui.updates.auto_download` | Download available updates in the background (default `false`) |
+| `gui.updates.rolling` | Check the rolling prerelease instead of stable releases (default `false`) |
 | `gui.appearance` | `system` (default), `light`, or `dark` |
 | `gui.tab_placement` | Position of the workspace tab bar in all windows, `top` (default) or `left` |
 | `gui.terminal.scheme` | `follow-app` (default), `light`, `dark`, or `midnight` |

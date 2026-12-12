@@ -35,6 +35,8 @@ import android.widget.Toast;
 import dev.gpui.mobile.GpuiInputActivity;
 
 public final class PaxriActivity extends GpuiInputActivity {
+    public void installUpdate(String path) { UpdateReceiver.install(this, path); }
+
     private static final int SCAN_PAIRING = 71;
     private static native void initVerifier(Context application);
     private static native void initGatewayBridge(Class<?> serviceClass);

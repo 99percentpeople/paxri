@@ -6,6 +6,9 @@ publish.workspace = true
 
 [dependencies]
 gpui.workspace = true
+async-channel = "2"
+tokio = { version = "1", features = ["rt"] }
+paxri-update = { path = "../paxri-update" }
 lyon_path = { version = "1", default-features = false }
 paxri-config = { path = "../paxri-config" }
 paxri-control = { path = "../paxri-control" }

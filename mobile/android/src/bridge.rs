@@ -506,6 +506,7 @@ pub(crate) enum ActivityAction<'a> {
     StopFling(u64),
     ShowTerminalKeyboard(u64),
     OpenUrl(&'a str),
+    InstallUpdate(&'a str),
     TerminalBell,
 }
 
@@ -632,6 +633,11 @@ pub(crate) fn activity_action(app: &AndroidApp, action: ActivityAction<'_>) -> R
                 jni_sig!("(J)V"),
                 &[(id as i64).into()],
             ),
+            ActivityAction::InstallUpdate(path) => {
+                let value = JString::from_str(env, path).map_err(|e| e.to_string())?;
+                env.call_method(activity, jni_str!("installUpdate"),
+                    jni_sig!("(Ljava/lang/String;)V"), &[(&value).into()])
+            }
             ActivityAction::OpenUrl(url) => {
                 let value = JString::from_str(env, url).map_err(|e| e.to_string())?;
                 env.call_method(

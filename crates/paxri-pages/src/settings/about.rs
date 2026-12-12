@@ -1,5 +1,5 @@
 //! The installed application and its release links, independent of gateway settings.
-use super::{RowLayout, SettingsGroup, catalog};
+use super::{RowLayout, SettingsGroup, catalog, updates::{UpdateHost, Updates}};
 use gpui::{prelude::*, *};
 use paxri_ui::components::{
     ButtonVariant::{Ghost, Secondary},
@@ -10,15 +10,15 @@ use std::sync::{Arc, LazyLock};
 const DOWNLOADS: &str = "https://github.com/99percentpeople/paxri/releases/latest";
 const DOWNLOAD_LABEL: &str = "View downloads";
 const FULL_NAME: &str = "Peer Access eXchange & Remote Interconnect";
-const UPDATE_HINT: &str = "Install updates manually from GitHub.";
+const ROLLING: &str = "https://github.com/99percentpeople/paxri/releases/tag/rolling";
 pub const RESET_TITLE: &str = "Reset app settings?";
 pub const RESET_LABEL: &str = "Reset settings";
 
 pub fn reset_body(ui: Ui) -> Div {
     let scope = if cfg!(target_os = "android") {
-        "Restore the default appearance, terminal settings, shortcuts and keyboard toolbar?"
+        "Reset appearance, updates, terminal settings, shortcuts and keyboard toolbar?"
     } else {
-        "Restore the default appearance, tab position, terminal settings and shortcuts?"
+        "Reset appearance, updates, tab position, terminal settings and shortcuts?"
     };
     div().flex().flex_col().gap_2()
         .child(scope)
@@ -43,17 +43,25 @@ fn app_icon() -> AnyElement {
 }
 
 impl SettingsGroup {
-    pub fn about(ui: Ui, open: impl Fn(&'static str, &mut App) + Clone + 'static) -> Self {
+    pub fn about<T: UpdateHost>(
+        ui: Ui,
+        updates: &Updates,
+        cx: &Context<T>,
+        open: impl Fn(&'static str, &mut App) + Clone + 'static,
+    ) -> Self {
         let mut group = Self::new(catalog::ABOUT);
-        let downloads = open.clone();
+        let rolling = paxri_ui::theme::current(cx).updates.rolling;
+        let downloads = if rolling { ROLLING } else { DOWNLOADS };
+        let (label, enabled) = updates.button();
         let action = ui
-            .button(Secondary, "about-latest", DOWNLOAD_LABEL)
-            .on_click(move |_, _, cx| downloads(DOWNLOADS, cx));
+            .button(Secondary, "about-latest", label)
+            .disabled(!enabled)
+            .on_click(cx.listener(|host, _, _, cx| Updates::act(host, cx)));
         group
             .add(
                 "",
                 concat!("Version ", env!("CARGO_PKG_VERSION")),
-                UPDATE_HINT,
+                updates.hint(if rolling { "Rolling updates" } else { "Stable releases" }),
                 &format!("{FULL_NAME} installed version updates latest release {DOWNLOAD_LABEL}"),
                 action,
             )
@@ -65,6 +73,13 @@ impl SettingsGroup {
                 Icon::File,
                 "changelog view changes",
                 "https://github.com/99percentpeople/paxri/blob/main/CHANGELOG.md",
+            ),
+            (
+                "about-downloads",
+                DOWNLOAD_LABEL,
+                Icon::Globe,
+                "manual installation",
+                downloads,
             ),
             (
                 "about-guide",

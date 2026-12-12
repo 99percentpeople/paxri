@@ -456,11 +456,12 @@ impl Mobile {
         } else if selected == Some(catalog::ABOUT) {
             let android = self.android.clone();
             let window = self.window;
-            groups.push(SettingsGroup::about(ui, move |url, cx| {
+            groups.push(SettingsGroup::about(ui, &self.app_updates, cx, move |url, cx| {
                 if let Err(error) = activity_action(&android, ActivityAction::OpenUrl(url)) {
                     Toast::show(error, window, cx);
                 }
             }));
+            groups.push(self.app_updates.preferences(ui, true, cx));
             groups.push(SettingsGroup::reset_app(ui, true,
                 cx.listener(|this, _, _, cx| this.open_modal(Modal::ResetAppSettings, cx)),
             ));
@@ -513,5 +514,45 @@ impl Mobile {
             active,
         )
         .into_any_element()
+    }
+}
+
+impl paxri_pages::settings::updates::UpdateHost for Mobile {
+    fn updates(&mut self) -> &mut paxri_pages::settings::updates::Updates { &mut self.app_updates }
+
+    fn preference(&mut self, change: GuiChange, cx: &mut Context<Self>) {
+        self.change_gui(change, cx);
+    }
+
+    fn announce(&self, message: String, cx: &mut Context<Self>) {
+        Toast::show(message, self.window, cx);
+    }
+
+    fn install(&mut self, package: Arc<paxri_pages::settings::updates::Download>, cx: &mut Context<Self>) {
+        if !self.sessions.is_empty() {
+            self.app_updates.defer("Close terminal tabs before installing.");
+            cx.notify();
+            return;
+        }
+        // Keep the verified file alive while the system copies it into its install session.
+        let android = self.android.clone();
+        self.app_updates.installing_now();
+        cx.notify();
+        let worker = self.rt.spawn_blocking(move || {
+            package.verify().map_err(|e| e.to_string())?;
+            let path = package.path().to_str().ok_or("Invalid APK path")?;
+            activity_action(&android, ActivityAction::InstallUpdate(path))?;
+            Ok::<_, String>(package)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = worker.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update(cx, move |view, cx| {
+                match result {
+                    Ok(package) => view.app_updates.wait_for_android(package),
+                    Err(error) => view.app_updates.failed_install(error),
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 }

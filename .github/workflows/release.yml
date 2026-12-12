@@ -21,6 +21,9 @@ jobs:
   release:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    environment:
+      name: update-signing
+      deployment: false
     defaults:
       run:
         shell: bash
@@ -60,6 +63,8 @@ jobs:
         run: python3 packaging/publish-stable.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Publish the verified build
         if: inputs.publish
+        env:
+          PAXRI_UPDATE_SIGNING_KEY: ${{ secrets.PAXRI_UPDATE_SIGNING_KEY }}
         run: |
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           python3 packaging/publish-stable.py --publish

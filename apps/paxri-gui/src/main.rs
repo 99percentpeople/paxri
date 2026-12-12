@@ -18,6 +18,7 @@ use paxri_pages::directory::{DeviceFilters, SessionFilters};
 mod chrome;
 mod components;
 mod instance;
+mod updates;
 #[cfg(windows)]
 use paxri_ui::ime;
 mod pages;
@@ -34,6 +35,8 @@ use workspace::Workspace;
     about = "Open the paxri desktop app, or run a command in this terminal"
 )]
 struct Options {
+    #[arg(long, hide = true)]
+    after_update: bool,
     #[command(flatten)]
     gateway: paxri_args::GatewayOptions,
     /// Node TOML for the background gateway and offline desktop settings
@@ -78,6 +81,7 @@ enum GatewayOffline {
 }
 
 struct Dashboard {
+    updates: paxri_pages::settings::updates::Updates,
     gateway: DesktopGateway,
     connection_history: paxri_pages::connections::ConnectionHistory,
     network_page: paxri_pages::network::NetworkPage,
@@ -220,6 +224,10 @@ impl Dashboard {
     }
 
     fn request(&mut self, request: GatewayRequest, cx: &mut Context<Self>) {
+        if self.updates.installing() {
+            if let Some(complete) = request.on_complete { complete(Err("Update in progress.".into()), cx); }
+            return;
+        }
         let metrics = matches!(request.command, Operation::Api(Command::PeerStatus { .. }));
         let changing = !metrics && !matches!(request.command, Operation::Api(Command::Status));
         if self.busy {
@@ -506,6 +514,7 @@ impl Dashboard {
                                 view.inspect_startup(cx);
                             }
                         }
+                        status.gui.updates = status.updates.unwrap_or_default();
                         theme::apply(status.gui.clone(), cx);
                         let fallback = if status.computer_name.is_empty() { &status.device_id } else { &status.computer_name };
                         view.sync_device_name(status.device_name.as_deref(), fallback, cx);
@@ -636,6 +645,7 @@ impl Dashboard {
             }).detach();
         }
         let mut view = Self {
+            updates: paxri_pages::settings::updates::Updates::new(runtime.clone(), None, cx),
             node_editors,
             connection_history: Default::default(),
             network_page: Default::default(),
@@ -700,6 +710,7 @@ impl Dashboard {
                 cx.background_executor().timer(PEER_SAMPLE_INTERVAL).await;
                 if this
                     .update(cx, |view, cx| {
+                        if view.updates.installing() { return; }
                         if tick % STATUS_REFRESH_TICKS == 0 {
                             if Workspace::shows_devices(&cx.entity(), cx) {
                                 view.refresh_hosted_sessions(tick == 0, cx);
@@ -755,7 +766,7 @@ fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     release_launch_console();
     let runtime = tokio::runtime::Runtime::new().context("create desktop IPC runtime")?;
-    let Some(listener) = runtime.block_on(instance::start())? else {
+    let Some(listener) = runtime.block_on(instance::start(options.after_update))? else {
         return Ok(());
     };
     let (requests, activations) = async_channel::bounded(8);

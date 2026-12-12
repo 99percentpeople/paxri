@@ -130,9 +130,29 @@ impl Default for TerminalAppearance {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdateSettings {
+    pub auto_check: bool,
+    pub auto_download: bool,
+    pub rolling: bool,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self { auto_check: true, auto_download: false, rolling: false }
+    }
+}
+
+impl UpdateSettings {
+    fn is_default(&self) -> bool { *self == Self::default() }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GuiSettings {
+    #[serde(skip_serializing_if = "UpdateSettings::is_default")]
+    pub updates: UpdateSettings,
     pub appearance: Appearance,
     #[serde(skip_serializing_if = "TabPlacement::is_top")]
     pub tab_placement: TabPlacement,
@@ -157,6 +177,9 @@ impl GuiSettings {
 pub enum GuiChange {
     /// Restore the app preferences without changing the rest of the profile.
     Reset,
+    AutoCheck(bool),
+    AutoDownload(bool),
+    RollingUpdates(bool),
     Appearance(Appearance),
     TabPlacement(TabPlacement),
     Scheme(TerminalScheme),

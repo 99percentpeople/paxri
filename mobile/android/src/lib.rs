@@ -163,6 +163,7 @@ enum Modal {
 }
 
 struct Mobile {
+    app_updates: paxri_pages::settings::updates::Updates,
     android: AndroidApp,
     window: AnyWindowHandle,
     ui_font: Font,
@@ -1499,6 +1500,7 @@ fn android_main(android: AndroidApp) {
                     Mobile::bind_input(&input, keyboard, cx);
                 }
                 Mobile {
+                    app_updates: paxri_pages::settings::updates::Updates::new(handle.clone(), disk.clone(), cx),
                     name_input,
                     node_editors,
                     saved_native: initial_native,

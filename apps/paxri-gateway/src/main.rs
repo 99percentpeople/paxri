@@ -105,6 +105,27 @@ impl Listener {
     }
 }
 
+// Reserve both pools before closing either. A failed attempt leaves admission unchanged.
+fn reserve_idle(outbound: &Semaphore, inbound: &Semaphore, limit: u32) -> bool {
+    let Ok(_outgoing) = outbound.try_acquire_many(limit) else { return false };
+    let Ok(_incoming) = inbound.try_acquire_many(limit) else { return false };
+    outbound.close();
+    inbound.close();
+    true
+}
+
+#[test]
+fn update_waits_for_incoming_and_outgoing_work() {
+    let (a, b) = (Semaphore::new(2), Semaphore::new(2));
+    for active in [&a, &b] {
+        let _stream = active.try_acquire().unwrap();
+        assert!(!reserve_idle(&a, &b, 2));
+        assert!(!a.is_closed() && !b.is_closed());
+    }
+    assert!(reserve_idle(&a, &b, 2));
+    assert!(a.try_acquire().is_err() && b.try_acquire().is_err());
+}
+
 struct Gateway {
     desktops: tokio::sync::watch::Sender<temporary::Lifetime>,
     active_native: paxri_config::Native,
@@ -122,6 +143,8 @@ struct Gateway {
     listeners: BTreeMap<String, Listener>,
     reverse_routes: Routes,
     streams: Arc<Semaphore>,
+    incoming_streams: Arc<Semaphore>,
+    terminal_slots: Arc<Semaphore>,
 }
 
 async fn lock_config_io(gateway: &Mutex<Gateway>) -> tokio::sync::OwnedMutexGuard<()> {
@@ -149,6 +172,8 @@ impl Gateway {
             session_keep_alive: tokio::sync::watch::channel(config.gateway.session_keep_alive).0,
             peer_changes: transport.subscribe_peer_changes(), device_info: transport.subscribe_device_info(),
             transport: Arc::new(transport), listeners: BTreeMap::new(), reverse_routes: Routes::default(),
+            terminal_slots: Arc::new(Semaphore::new(config.gateway.limits.max_terminal_sessions)),
+            incoming_streams: Arc::new(Semaphore::new(config.gateway.limits.max_concurrent_streams)),
             streams: Arc::new(Semaphore::new(config.gateway.limits.max_concurrent_streams)), config,
         }
     }
@@ -606,6 +631,7 @@ impl Gateway {
         let ticket = self.transport.current_ticket().to_string();
         let config = &self.config;
         let native = local.as_ref().map_or(&config.native, |p| &p.native);
+        let mut gui = local.as_ref().map_or_else(|| config.gui.clone(), |p| p.gui.clone());
         Status {
             peer_presence: true,
             desktop_lifetime: self.user_managed,
@@ -641,7 +667,8 @@ impl Gateway {
             ipc_path: None,
             local_endpoint: None,
             config_path: Some(self.file.path.clone()),
-            gui: local.map_or_else(|| config.gui.clone(), |p| p.gui),
+            updates: Some(std::mem::take(&mut gui.updates)),
+            gui,
             gui_reset: true,
             pairing: self.pairing.status(config),
             device_id: self.transport.id(),
@@ -804,8 +831,20 @@ async fn serve_client(
             };
             respond_status(&mut socket, result).await
         }
-        Command::Shutdown => {
+        Command::Shutdown | Command::ShutdownForUpdate => {
             if let Some(sender) = shutdown {
+                if matches!(command, Command::ShutdownForUpdate) {
+                    let state = gateway.lock().await;
+                    // A detached managed shell keeps its terminal slot even without a stream.
+                    if state.terminal_slots.available_permits() != state.config.gateway.limits.max_terminal_sessions
+                        || !reserve_idle(&state.streams, &state.incoming_streams,
+                        state.config.gateway.limits.max_concurrent_streams as u32)
+                    {
+                        drop(state);
+                        return paxri_control::respond::<()>(&mut socket,
+                            Err(anyhow::anyhow!("Finish active sessions and transfers before updating."))).await;
+                    }
+                }
                 sender
                     .send(socket)
                     .await

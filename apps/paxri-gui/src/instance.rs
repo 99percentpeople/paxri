@@ -76,7 +76,7 @@ pub(super) struct Activation {
     complete: oneshot::Sender<bool>,
 }
 
-pub(super) async fn start() -> Result<Option<Box<dyn StreamAcceptor>>> {
+pub(super) async fn start(after_update: bool) -> Result<Option<Box<dyn StreamAcceptor>>> {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let token = match gpui::guess_compositor() {
         "Wayland" => std::env::var("XDG_ACTIVATION_TOKEN").unwrap_or_default(),
@@ -85,7 +85,20 @@ pub(super) async fn start() -> Result<Option<Box<dyn StreamAcceptor>>> {
     };
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     let token = String::new();
-    acquire(&address()?, &token).await
+    let path = address()?;
+    if after_update {
+        // The previous GUI holds its listener until the new gateway has started.
+        return timeout(Duration::from_secs(90), async {
+            loop {
+                match paxri_ipc::bind_shared(&path, IpcTransport::Socket).await {
+                    Ok(listener) => return Ok(Some(listener)),
+                    Err(e) if contested(&e) => sleep(Duration::from_millis(100)).await,
+                    Err(e) => return Err(e),
+                }
+            }
+        }).await.context("Previous desktop did not exit")?;
+    }
+    acquire(&path, &token).await
 }
 
 fn contested(error: &anyhow::Error) -> bool {

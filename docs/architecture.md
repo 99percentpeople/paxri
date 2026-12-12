@@ -15,6 +15,7 @@ CLI or GPUI → local IPC → gateway A ⇄ authenticated peer session ⇄ gatew
 | --- | --- |
 | `apps/paxri-gateway` | Pairing approvals, listeners, access checks, child processes, persistent settings, and IPC |
 | `apps/paxri-cli` | The `paxri` binary, IPC command dispatch, local configuration checks, and terminal I/O |
+| `crates/paxri-update` | Signed release checks, package downloads and transactional desktop replacement |
 | `crates/paxri-ui` | Reusable GPUI controls, theme tokens, terminal emulator, ANSI painting, cursor and key encoding |
 | `crates/paxri-pages` | Shared device, session, forwarding, connection, network status and settings pages plus session lifecycle and title storage |
 | `mobile/android` | Android GPUI host, pairing and transport, touch navigation and system keyboard |
@@ -133,7 +134,7 @@ IME adapters resolve the native event order, then use the shared GPUI input hand
 
 The embedded gateway reads the same `config.toml` schema as the desktop gateway. Android resolves peer aliases to endpoint IDs in memory for sessions and transport. Edits retain the on-disk aliases and use the shared configuration file lock. The activity and background service use the same loader to initialize the terminal keybar and Android’s UPnP default.
 
-The settings editor maps the TOML schema to pages by task. **This device** edits root keys. **Gateway** and **Network** edit their own tables. **Interface** combines appearance with terminal rendering. **Terminal controls** groups features and keyboard shortcuts. **About paxri** has no TOML table. It groups release, guide and project links in one card and the confirmed reset of the `[gui]` preferences in another. Desktop search indexes headings, paths, descriptions and aliases. [Configuration reference](configuration.md)
+The settings editor maps the TOML schema to pages by task. **This device** edits root keys. **Gateway** and **Network** edit their own tables. **Interface** combines appearance with terminal rendering. **Terminal controls** groups features and keyboard shortcuts. **About paxri** groups version and project links, the shared `[gui.updates]` preferences and the confirmed reset of all `[gui]` preferences in separate cards. Desktop search indexes headings, paths, descriptions and aliases. [Configuration reference](configuration.md)
 
 The shared **Network status** page has independent searches, filters and scroll positions for **Nodes** and **Logs**. Desktop subscribes over local IPC. Android reads the embedded gateway’s journal. The native transport keeps the most recent 4,096 events in memory, appends them on a dedicated thread and compacts the file atomically under the profile lock. It assigns new subscription cursors on startup. Each client samples visible device details once per second. History follows a physical connection across path changes and uses its opening time to distinguish reused IDs. [Diagnostics](connectivity.md#network-diagnostics)
 

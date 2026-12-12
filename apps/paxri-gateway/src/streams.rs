@@ -5,7 +5,7 @@ use crate::{
 };
 use std::sync::Arc;
 use tokio::{
-    sync::{Semaphore, mpsc, watch},
+    sync::{mpsc, watch},
     task::JoinSet,
 };
 use paxri_config::Config;
@@ -24,19 +24,20 @@ pub async fn serve<S: PeerSession>(
     gateway: Arc<tokio::sync::Mutex<crate::Gateway>>,
     tools: SessionTools,
 ) {
-    let (transport, keep_alive, limits) = {
+    let (transport, keep_alive, limits, limit, slots) = {
         let state = gateway.lock().await;
         (
             state.transport.clone(),
             state.session_keep_alive.subscribe(),
             state.config.gateway.limits,
+            state.incoming_streams.clone(),
+            state.terminal_slots.clone(),
         )
     };
-    let limit = Arc::new(Semaphore::new(limits.max_concurrent_streams));
     let terminals = Arc::new(Terminals::new(
         config.clone(),
         tools,
-        limits.max_terminal_sessions,
+        slots,
     ));
     let managed = Arc::new(crate::terminal::managed::Registry::new(transport, keep_alive));
     let listeners = Arc::new(Listeners::with_limit(

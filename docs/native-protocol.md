@@ -6,6 +6,8 @@ paxri gateways share an authenticated connection using the iroh QUIC ALPN `paxri
 
 See the [configuration reference](configuration.md) for profile files, settings and migration.
 
+The optional top-level `updates` IPC status field advertises support for the three `[gui.updates]` preferences and `shutdown_for_update`. Keeping preferences outside the IPC `gui` object lets older clients read status. The new shutdown request is limited to user-managed gateways. It reserves both stream pools and rejects shutdown if a terminal or transfer is active. Ordinary shutdown is unchanged.
+
 The local gateway advertises `gui_reset` in its IPC status. Clients treat a missing flag as false. When supported, `set_gui` with `change` set to `"reset"` removes only the `[gui]` table and its subtables in one configuration edit.
 
 ## Pairing and addressing

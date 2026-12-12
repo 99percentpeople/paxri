@@ -1,0 +1,319 @@
+//! Verify a channel-specific release before offering it. Never follow a URL from a manifest.
+use anyhow::{Context, Result, bail, ensure};
+use ed25519_dalek::{Signature, VerifyingKey};
+use reqwest::{Client, StatusCode};
+use semver::Version;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+    time::Duration,
+};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const RELEASES: &str = "https://github.com/99percentpeople/paxri/releases";
+const PUBLIC_KEY: &str = include_str!("../public-key.hex");
+const MAX_MANIFEST: usize = 32 * 1024;
+const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
+
+pub fn package() -> Option<&'static str> {
+    match (
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        cfg!(target_env = "musl"),
+    ) {
+        ("windows", "x86_64", _) => Some("paxri-windows-x64.zip"),
+        ("macos", "x86_64", _) => Some("paxri-macos-amd64.tar.gz"),
+        ("macos", "aarch64", _) => Some("paxri-macos-arm64.tar.gz"),
+        ("linux", "x86_64", false) => Some("paxri-linux-amd64-glibc.tar.gz"),
+        ("linux", "aarch64", false) => Some("paxri-linux-arm64-glibc.tar.gz"),
+        ("linux", "aarch64", true) => Some("paxri-linux-arm64-musl.tar.gz"),
+        ("android", "aarch64", _) => Some("paxri-android-arm64.apk"),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+struct Envelope {
+    signature: String,
+    payload: String,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    schema: u32,
+    channel: String,
+    version: String,
+    build: u64,
+    packages: BTreeMap<String, Package>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Package {
+    sha256: String,
+    size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Release {
+    pub version: String,
+    pub build: u64,
+    pub rolling: bool,
+    asset: Package,
+    name: &'static str,
+}
+
+impl Release {
+    pub fn label(&self) -> String {
+        if self.rolling {
+            format!("rolling #{}", self.build)
+        } else {
+            self.version.clone()
+        }
+    }
+
+    fn url(&self) -> String {
+        let tag = if self.rolling {
+            "rolling".to_owned()
+        } else {
+            format!("v{}", self.version)
+        };
+        format!("{RELEASES}/download/{tag}/{}", self.name)
+    }
+}
+
+fn parse(data: &[u8], rolling: bool, key: &str, installed: &str, build: u64) -> Result<Option<Release>> {
+    ensure!(data.len() <= MAX_MANIFEST, "Oversized update manifest");
+    let envelope: Envelope = serde_json::from_slice(data).context("Invalid update manifest")?;
+    let key = VerifyingKey::from_bytes(
+        &hex::decode(key.trim())?
+            .try_into()
+            .ok()
+            .context("Bad update key")?,
+    )?;
+    let signature = Signature::from_slice(&hex::decode(envelope.signature)?)?;
+    key.verify_strict(envelope.payload.as_bytes(), &signature)
+        .map_err(|_| anyhow::anyhow!("Invalid update signature"))?;
+    let manifest: Manifest = serde_json::from_str(&envelope.payload)?;
+    ensure!(
+        manifest.schema == 1 && manifest.channel == if rolling { "rolling" } else { "stable" },
+        "Unexpected update channel or format"
+    );
+    let version = Version::parse(&manifest.version)?;
+    let installed = Version::parse(installed)?;
+    ensure!(
+        version.pre.is_empty() && version.build.is_empty() && manifest.build > 0,
+        "Invalid release version"
+    );
+    if version < installed || (version == installed && !rolling) || (rolling && manifest.build <= build) {
+        return Ok(None);
+    }
+    let name = package().context("No package for this platform")?;
+    let asset = manifest
+        .packages
+        .get(name)
+        .context("Missing platform package")?
+        .clone();
+    ensure!(
+        (1..=MAX_PACKAGE).contains(&asset.size) && hex::decode(&asset.sha256)?.len() == 32,
+        "Invalid update metadata"
+    );
+    Ok(Some(Release {
+        version: manifest.version,
+        build: manifest.build,
+        rolling,
+        asset,
+        name,
+    }))
+}
+
+fn client() -> Result<Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Ok(Client::builder()
+        .https_only(true)
+        .user_agent(concat!("paxri/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .build()?)
+}
+
+pub async fn check(rolling: bool) -> Result<Option<Release>> {
+    let channel = if rolling {
+        "download/rolling"
+    } else {
+        "latest/download"
+    };
+    let mut response = client()?
+        .get(format!("{RELEASES}/{channel}/update.json"))
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await?;
+    if response.status() == StatusCode::NOT_FOUND {
+        bail!("No signed updates published for this channel yet.");
+    }
+    response.error_for_status_ref()?;
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            data.len() + chunk.len() <= MAX_MANIFEST,
+            "Oversized update manifest"
+        );
+        data.extend_from_slice(&chunk);
+    }
+    let build = option_env!("PAXRI_BUILD_NUMBER").unwrap_or("0").parse()?;
+    parse(&data, rolling, PUBLIC_KEY, VERSION, build)
+}
+
+/// Keep the download private and remove it when the user changes channels or exits.
+#[derive(Debug)]
+pub struct Download {
+    pub release: Release,
+    file: tempfile::NamedTempFile,
+}
+
+impl Download {
+    pub fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        let mut f = File::open(self.path())?;
+        ensure!(
+            f.metadata()?.len() == self.release.asset.size,
+            "Incomplete update"
+        );
+        let mut hash = Sha256::new();
+        let mut buf = [0; 65536];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
+        verify_hash(&self.release.asset, hash)
+    }
+}
+
+fn verify_hash(asset: &Package, hash: Sha256) -> Result<()> {
+    ensure!(
+        hex::encode(hash.finalize()) == asset.sha256,
+        "Update checksum mismatch"
+    );
+    Ok(())
+}
+
+pub async fn download(
+    release: Release,
+    dir: Option<&Path>,
+    mut progress: impl FnMut(u8),
+) -> Result<Download> {
+    let mut response = client()?
+        .get(release.url())
+        .timeout(Duration::from_secs(600))
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut builder = tempfile::Builder::new();
+    builder
+        .prefix(".paxri-download-")
+        .suffix(if cfg!(target_os = "android") {
+            ".apk"
+        } else {
+            ".pkg"
+        });
+    let mut file = match dir {
+        Some(dir) => builder.tempfile_in(dir)?,
+        None => builder.tempfile()?,
+    };
+    let mut hash = Sha256::new();
+    let mut size = 0;
+    let mut last = 0;
+    while let Some(chunk) = response.chunk().await? {
+        size += chunk.len() as u64;
+        ensure!(size <= release.asset.size, "Update larger than expected");
+        file.write_all(&chunk)?;
+        hash.update(&chunk);
+        let percent = (100 * size / release.asset.size) as u8;
+        if percent != last {
+            progress(percent);
+            last = percent;
+        }
+    }
+    ensure!(size == release.asset.size, "Incomplete update");
+    verify_hash(&release.asset, hash)?;
+    file.as_file().sync_all()?;
+    Ok(Download { release, file })
+}
+
+#[cfg(not(target_os = "android"))]
+pub mod desktop;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use serde_json::json;
+
+    fn fixture(channel: &str, version: &str, number: u64) -> (Vec<u8>, String) {
+        // Deliberately unrelated to the production key.
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let payload = json!({
+            "schema": 1, "channel": channel, "build": number, "version": version,
+            "packages": { (package().unwrap()): { "size": 3, "sha256": hex::encode(Sha256::digest(b"abc")) } }
+        })
+        .to_string();
+        let sig: Signature = key.sign(payload.as_bytes());
+        (
+            json!({"payload": payload, "signature": hex::encode(sig.to_bytes())})
+                .to_string()
+                .into_bytes(),
+            hex::encode(key.verifying_key().to_bytes()),
+        )
+    }
+
+    #[test]
+    fn verifies_before_trusting_metadata_and_pins_the_download() {
+        let (data, key) = fixture("stable", "0.10.0", 5);
+        let item = parse(&data, false, &key, "0.9.0", 4).unwrap().unwrap();
+        assert_eq!(
+            item.url(),
+            format!("{RELEASES}/download/v0.10.0/{}", package().unwrap())
+        );
+        assert!(parse(&data, true, &key, "0.9.0", 4).is_err());
+        assert!(parse(&data, false, PUBLIC_KEY, "0.9.0", 4).is_err());
+        let changed = String::from_utf8(data).unwrap().replace("0.10.0", "0.11.0");
+        assert!(parse(changed.as_bytes(), false, &key, "0.9.0", 4).is_err());
+        assert!(parse(&vec![0; MAX_MANIFEST + 1], false, &key, "0.9.0", 4).is_err());
+    }
+
+    #[test]
+    fn stable_and_rolling_never_offer_an_older_build() {
+        let (stable, key) = fixture("stable", "0.1.0", 3);
+        assert!(parse(&stable, false, &key, "0.1.0", 2).unwrap().is_none());
+        let (rolling, _) = fixture("rolling", "0.1.0", 3);
+        assert!(parse(&rolling, true, &key, "0.1.0", 2).unwrap().is_some());
+        assert!(parse(&rolling, true, &key, "0.1.0", 3).unwrap().is_none());
+        assert!(parse(&rolling, true, &key, "0.1.0", 4).unwrap().is_none());
+        assert!(parse(&rolling, true, &key, "0.2.0", 2).unwrap().is_none());
+        let (beta, _) = fixture("stable", "0.2.0-beta", 4);
+        assert!(parse(&beta, false, &key, "0.1.0", 2).is_err());
+    }
+
+    #[test]
+    fn rechecks_the_private_file_before_installing() {
+        let (data, key) = fixture("stable", "0.2.0", 3);
+        let release = parse(&data, false, &key, "0.1.0", 2).unwrap().unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"abc").unwrap();
+        let item = Download { release, file };
+        item.verify().unwrap();
+        std::fs::write(item.path(), b"bad").unwrap();
+        assert!(item.verify().is_err());
+        std::fs::write(item.path(), b"ab").unwrap();
+        assert!(item.verify().is_err());
+    }
+}

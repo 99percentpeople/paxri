@@ -98,3 +98,38 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("make_latest=true", calls[-2])
         for command in calls[-3::2]:
             self.assertEqual(command[-1], f"ghcr.io/owner/project@{self.image}")
+
+
+class UpdateManifestTest(unittest.TestCase):
+    def test_signatures_and_signed_inventory(self):
+        import subprocess
+        from update_manifest import sign
+        with TemporaryDirectory() as temp:
+            dist = Path(temp)
+            key = subprocess.check_output(["openssl", "genpkey", "-algorithm", "Ed25519"])
+            pub = subprocess.check_output(["openssl", "pkey", "-pubout", "-outform", "DER"], input=key)
+            public = dist / "public.hex"
+            public.write_text(pub[-32:].hex())
+            hashes = {}
+            for name in (release.ROOT / "packaging/packages.txt").read_text().splitlines():
+                (dist / name).write_bytes(name.encode())
+                hashes[name] = "sha256:" + release.digest(dist / name)
+            for channel in ("rolling", "stable"):
+                sign(dist, channel, "123", hashes, key.decode(), public)
+                envelope = json.loads((dist / "update.json").read_text())
+                payload = json.loads(envelope["payload"])
+                self.assertEqual((payload["channel"], payload["build"]), (channel, 123))
+                self.assertEqual(set(payload["packages"]), {
+                    name for name in hashes if name.startswith("paxri-") and "docker" not in name
+                })
+                (dist / "signature").write_bytes(bytes.fromhex(envelope["signature"]))
+                (dist / "payload").write_text(envelope["payload"])
+                (dist / "public.der").write_bytes(pub)
+                subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
+                                "-inkey", dist / "public.der", "-sigfile", dist / "signature",
+                                "-in", dist / "payload"], check=True, stdout=subprocess.DEVNULL)
+            with self.assertRaisesRegex(ValueError, "Signing key"):
+                sign(dist, "stable", 123, hashes, key.decode())
+            (dist / "paxri-windows-x64.zip").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                sign(dist, "rolling", 123, hashes, key.decode(), public)

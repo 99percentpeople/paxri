@@ -43,6 +43,8 @@ pub enum Command {
         peer: String,
     },
     Shutdown,
+    /// Stop only if there are no active incoming or outgoing application streams.
+    ShutdownForUpdate,
     RefreshPairingCode,
     PairingInvitation { refresh: bool },
     JoinPairingAndWait { code: String },
@@ -330,6 +332,10 @@ pub struct Status {
     /// The gateway accepts a single atomic reset of the GUI preferences.
     #[serde(default)]
     pub gui_reset: bool,
+    /// Kept outside gui because older readers reject unknown fields there.
+    /// Also advertises support for ShutdownForUpdate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates: Option<paxri_config::gui::UpdateSettings>,
     #[serde(default)]
     pub pairing: PairingStatus,
     pub device_id: String,
@@ -646,6 +652,11 @@ pub async fn request(endpoint: &Endpoint, command: Command) -> Result<Status> {
 }
 
 /// The gateway acknowledges after closing its listeners and transport.
+pub async fn shutdown_for_update(endpoint: &Endpoint) -> Result<()> {
+    begin::<()>(endpoint, Command::ShutdownForUpdate, Duration::from_secs(35)).await?;
+    Ok(())
+}
+
 pub async fn shutdown(endpoint: &Endpoint) -> Result<()> {
     begin::<()>(endpoint, Command::Shutdown, Duration::from_secs(30)).await?;
     Ok(())
@@ -916,6 +927,7 @@ mod tests {
             }}
         }))?;
         assert!(!status.gui_reset);
+        assert_eq!(status.updates, None);
         assert!(!status.gui.controls.remote_clipboard);
         let copy = paxri_config::shortcuts::TerminalAction::Copy;
         assert_eq!(status.gui.controls.shortcut(copy).to_string(), "Ctrl+K");

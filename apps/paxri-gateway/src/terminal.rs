@@ -106,12 +106,12 @@ impl Terminals {
     pub(super) fn new(
         config: watch::Receiver<Arc<Config>>,
         tools: SessionTools,
-        max_sessions: usize,
+        slots: Arc<Semaphore>,
     ) -> Self {
         Self {
             config,
             tools,
-            slots: Arc::new(Semaphore::new(max_sessions.max(1))),
+            slots,
         }
     }
 

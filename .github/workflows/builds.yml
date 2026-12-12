@@ -15,6 +15,7 @@ concurrency:
 
 env:
   RUSTUP_TOOLCHAIN: 1.98.1
+  PAXRI_BUILD_NUMBER: ${{ github.run_id }}
   IMAGE_TAG: sha-${{ github.sha }}
 
 jobs:
@@ -33,6 +34,8 @@ jobs:
         with:
           cache-bin: false
       - run: python3 scripts/check-binary-deps.py
+      - run: cargo test --locked -p paxri-update --lib
+      - run: cargo test --locked -p paxri-config --test gui
       - run: python3 -m unittest discover -s packaging -p 'test_*.py'
       - run: cargo test --locked -p paxri-config -p paxri-control -p paxri-ipc -p paxri-core -p paxri-files -p paxri-native -p paxri-terminal --lib
       - run: cargo build --locked -p paxri-cli -p paxri-gateway
@@ -170,7 +173,7 @@ jobs:
         run: |
           docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src \
             -v "$HOME/.cargo/registry:/usr/local/cargo/registry" -e CARGO_TARGET_DIR \
-            -e CARGO_INCREMENTAL -e GITHUB_SERVER_URL -e GITHUB_REPOSITORY -e GITHUB_SHA \
+            -e CARGO_INCREMENTAL -e PAXRI_BUILD_NUMBER -e GITHUB_SERVER_URL -e GITHUB_REPOSITORY -e GITHUB_SHA \
             "$RUST_IMAGE" sh packaging/linux/build-in-container.sh
       - name: Give the cache action access to container build files
         if: runner.os == 'Linux' && steps.rust-cache.outputs.cache-hit != 'true'
@@ -266,6 +269,9 @@ jobs:
 
   publish:
     name: Publish rolling build
+    environment:
+      name: update-signing
+      deployment: false
     needs: [test, android, native, docker]
     if: github.ref == 'refs/heads/main'
     concurrency:
@@ -304,6 +310,8 @@ jobs:
           fi
       - name: Update the rolling prerelease
         if: steps.order.outputs.publish == 'true'
+        env:
+          PAXRI_UPDATE_SIGNING_KEY: ${{ secrets.PAXRI_UPDATE_SIGNING_KEY }}
         run: python3 packaging/publish-rolling.py
       - name: Point the dev image at the published commit
         if: steps.order.outputs.publish == 'true'

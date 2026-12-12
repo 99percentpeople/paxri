@@ -56,7 +56,7 @@ The CLI and desktop app share a local gateway. Android runs its own embedded gat
 
 ## Documentation
 
-Open **Settings → About paxri** on desktop or Android to find your version, downloads and release notes. **Reset app settings** restores interface and terminal preferences without removing paired devices.
+Open **Settings → About paxri** on desktop or Android to check for updates, download a verified build and install it when ready. Automatic checks use stable releases by default. **Reset app settings** restores interface and terminal preferences without removing paired devices.
 
 | Guide | Topics |
 | --- | --- |

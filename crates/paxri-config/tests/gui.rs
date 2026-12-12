@@ -262,3 +262,18 @@ fn terminal_key_rows_keep_order_and_validate_before_saving() {
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), saved);
 }
+
+#[test]
+fn update_preferences_survive_edits_and_reset_with_the_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "version=1\n[gui.updates]\nauto_check=true # keep\n").unwrap();
+    set_gui(&path, GuiChange::AutoCheck(false), false).unwrap();
+    set_gui(&path, GuiChange::RollingUpdates(true), false).unwrap();
+    set_gui(&path, GuiChange::AutoDownload(true), false).unwrap();
+    assert!(fs::read_to_string(&path).unwrap().contains("false # keep"));
+    let settings = read_gui(&path).unwrap().updates;
+    assert!(!settings.auto_check && settings.auto_download && settings.rolling);
+    let settings = set_gui(&path, GuiChange::Reset, false).unwrap().updates;
+    assert!(settings.auto_check && !settings.auto_download && !settings.rolling);
+}

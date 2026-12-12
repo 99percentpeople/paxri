@@ -69,7 +69,15 @@ A push to `main` updates the rolling prerelease. A stable version uses the [Rele
 3. Run **Release** on `main` with that ID. Leave **Publish** unchecked to preview the notes and verify the packages without creating a release.
 4. Run **Release** with the same ID and **Publish** checked. The selected commit must still be the tip of `main`. Verify the new [latest release](../../../releases/latest), checksums and both Docker architectures.
 
-The workflow checks the nine packages, Compose file, commit and manifest. It uploads a draft and checks every uploaded digest before publishing `vVERSION` as Latest. It promotes the GHCR image by the digest recorded in `build.env` to `VERSION` and `latest`. No signing key is used during promotion. A retry can complete a matching draft. An existing public release or tag stops publication.
+The workflow checks the nine packages, Compose file, commit and manifest. It uploads a draft and checks every uploaded digest before publishing `vVERSION` as Latest. It promotes the GHCR image by the digest recorded in `build.env` to `VERSION` and `latest`. Promotion signs a fresh stable update manifest for the existing packages. The APK is unchanged. A retry can complete a matching draft. An existing public release or tag stops publication.
+
+## Signed application updates
+
+The rolling and stable publication jobs sign `update.json` with the Ed25519 private key in the `update-signing` environment secret `PAXRI_UPDATE_SIGNING_KEY`. Limit that environment to the `main` branch. Store a separate secure backup of the PEM file. Only the [public key](../crates/paxri-update/public-key.hex) belongs in Git. Keep the same key across versions so installed apps can verify subsequent updates.
+
+The [signing script](../packaging/update_manifest.py) checks each application package against the build checksums. Its signature covers the channel, workspace version, Build run ID and each filename, length and digest. The client verifies the exact UTF-8 payload before parsing it. Stable downloads use a versioned tag. Rolling builds use the original Build run ID embedded as `PAXRI_BUILD_NUMBER` to distinguish builds of the same version. A stable update must increase the version. A rolling update must increase the build number without decreasing the version.
+
+Build previews and tests have no access to the production key. The packaging tests use an ephemeral Ed25519 key. Run `python3 -m unittest discover -s packaging -p 'test_*.py'` on Linux with OpenSSL 3 and `cargo test --locked -p paxri-update --lib` to check signing, verification and rollback.
 
 ## Application icon
 

@@ -290,7 +290,12 @@ impl Dashboard {
         ));
         sources.push((
             catalog::ABOUT,
-            Box::new(move || SettingsGroup::about(ui, |url, cx| cx.open_url(url))),
+            Box::new(move || SettingsGroup::about(ui, &self.updates, cx, |url, cx| cx.open_url(url))),
+        ));
+        sources.push((
+            catalog::ABOUT,
+            Box::new(move || self.updates.preferences(ui,
+                self.status.as_ref().is_none_or(|status| status.updates.is_some()), cx)),
         ));
         sources.push((
             catalog::ABOUT,

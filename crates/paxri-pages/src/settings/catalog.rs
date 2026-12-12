@@ -177,3 +177,16 @@ pub const CURSOR_BLINK: SettingSpec = SettingSpec::new(
 );
 
 pub const FONT_SIZE: SettingSpec = SettingSpec::new("font_size", "Font size", "Size of terminal text in pixels.", "text zoom");
+
+pub const AUTO_CHECK: SettingSpec = SettingSpec::new(
+    "auto_check", "Check for updates automatically",
+    "Check GitHub on startup and every 24 hours.", "updates gui.updates.auto_check",
+);
+pub const AUTO_DOWNLOAD: SettingSpec = SettingSpec::new(
+    "auto_download", "Download updates automatically",
+    "Ask before installing an update.", "updates gui.updates.auto_download",
+);
+pub const UPDATE_CHANNEL: SettingSpec = SettingSpec::new(
+    "rolling", "Update channel", "Rolling builds include changes still in testing.",
+    "stable rolling preview gui.updates.rolling",
+);

@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from update_manifest import sign
+
 
 def output(*args):
     return subprocess.check_output(args, text=True).strip()
@@ -46,7 +48,9 @@ def main():
         digest, name = line.split("  ", 1)
         hashes[name] = "sha256:" + digest
     hashes[manifest.name] = "sha256:" + hashlib.sha256(manifest.read_bytes()).hexdigest()
-    files = sorted(dist.iterdir())
+    sign(dist, "rolling", os.environ["GITHUB_RUN_ID"], hashes, os.environ.pop("PAXRI_UPDATE_SIGNING_KEY"))
+    # Switch the signed pointer only after all of its downloads have been replaced.
+    files = sorted(dist.iterdir(), key=lambda p: (p.name == "update.json", p.name))
     if {path.name for path in files} != hashes.keys():
         raise ValueError("Release files do not match SHA256SUMS")
 

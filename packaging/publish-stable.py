@@ -8,6 +8,8 @@ import re
 import subprocess
 import tomllib
 
+from update_manifest import sign
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist/release"
@@ -108,6 +110,7 @@ def main():
     body = notes(version, repo, os.environ["BUILD_ID"])
     print(f"## paxri {version} · {sha[:12]}\n\n{body}")
     if args.publish:
+        sign(DIST, "stable", os.environ["BUILD_ID"], hashes, os.environ.pop("PAXRI_UPDATE_SIGNING_KEY"))
         publish(version, repo, sha, body, image_digest, hashes)
 
 

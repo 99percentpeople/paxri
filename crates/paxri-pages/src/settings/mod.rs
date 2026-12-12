@@ -1,5 +1,6 @@
 //! Configuration sections and rows shared by the desktop and mobile settings screens.
 pub mod about;
+pub mod updates;
 pub mod catalog;
 pub mod relays;
 pub mod controls;
