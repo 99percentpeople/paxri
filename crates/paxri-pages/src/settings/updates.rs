@@ -4,7 +4,7 @@ use super::{
     controls::{setting_choice, setting_toggle},
 };
 use gpui::prelude::*;
-use paxri_config::gui::{GuiChange, UpdateSettings};
+use paxri_config::gui::{GuiChange, UpdateChannel, UpdateSettings};
 use paxri_ui::{components::Ui, theme};
 pub use paxri_update::{self as updater, Download};
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -53,7 +53,7 @@ impl Updates {
         cx.observe_global::<theme::Preferences>(|view, cx| {
             let settings = theme::current(cx).updates;
             let state = view.updates();
-            if state.settings.rolling != settings.rolling && !state.installing() {
+            if state.settings.channel != settings.channel && !state.installing() {
                 if let Some(job) = state.job.take() {
                     job.abort();
                 }
@@ -73,7 +73,10 @@ impl Updates {
                     .update(cx, |view, cx| {
                         let state = view.updates();
                         if state.settings.auto_check
-                            && matches!(state.phase, Phase::Idle | Phase::Current | Phase::Available(_))
+                            && matches!(
+                                state.phase,
+                                Phase::Idle | Phase::Current | Phase::Available(_)
+                            )
                         {
                             state.check(true, cx);
                         }
@@ -104,7 +107,7 @@ impl Updates {
     pub fn install_finished(&mut self, error: Option<String>) {
         self.error = error;
         if let Phase::Installing(item) = &self.phase {
-            if self.settings.rolling == item.release.rolling && item.path().is_file() {
+            if self.settings.channel == item.release.channel && item.path().is_file() {
                 self.phase = Phase::Ready(item.clone());
             } else {
                 self.phase = Phase::Idle;
@@ -168,7 +171,7 @@ impl Updates {
         self.phase = Phase::Checking;
         cx.notify();
         let generation = self.generation;
-        let task = self.runtime.spawn(updater::check(self.settings.rolling));
+        let task = self.runtime.spawn(updater::check(self.settings.channel));
         self.job = Some(task.abort_handle());
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -180,7 +183,9 @@ impl Updates {
                 state.job = None;
                 match result {
                     Ok(Ok(None)) => state.phase = Phase::Current,
-                    Ok(Ok(Some(release))) if state.settings.auto_download => state.download(release, cx),
+                    Ok(Ok(Some(release))) if state.settings.auto_download => {
+                        state.download(release, cx)
+                    }
                     Ok(Ok(Some(release))) => {
                         let label = release.label();
                         state.phase = Phase::Available(release);
@@ -246,7 +251,10 @@ impl Updates {
                 match result {
                     Ok(Ok(item)) => {
                         state.phase = Phase::Ready(Arc::new(item));
-                        host.announce("Update ready. Open Settings → About paxri to install.".into(), cx);
+                        host.announce(
+                            "Update ready. Open Settings → About paxri to install.".into(),
+                            cx,
+                        );
                     }
                     other => {
                         state.phase = Phase::Idle;
@@ -262,23 +270,32 @@ impl Updates {
         .detach();
     }
 
-    pub fn preferences<T: UpdateHost>(&self, ui: Ui, editable: bool, cx: &Context<T>) -> SettingsGroup {
+    pub fn preferences<T: UpdateHost>(
+        &self,
+        ui: Ui,
+        editable: bool,
+        cx: &Context<T>,
+    ) -> SettingsGroup {
         let mut group = SettingsGroup::new(catalog::ABOUT);
         group.id = "app-updates";
         let editable = editable && !self.installing();
         let settings = self.settings;
+        let label = |channel| match channel {
+            UpdateChannel::Stable => "Stable",
+            UpdateChannel::Dev => "Dev",
+        };
         let control = if editable {
             setting_choice(
                 "update-channel",
-                settings.rolling,
-                [false, true],
-                |rolling| if rolling { "Rolling" } else { "Stable" },
-                cx.listener(|host, value: &bool, _, cx| {
-                    host.preference(GuiChange::RollingUpdates(*value), cx)
+                settings.channel,
+                [UpdateChannel::Stable, UpdateChannel::Dev],
+                label,
+                cx.listener(|host, value: &UpdateChannel, _, cx| {
+                    host.preference(GuiChange::UpdateChannel(*value), cx)
                 }),
             )
         } else {
-            ui.muted(if settings.rolling { "Rolling" } else { "Stable" })
+            ui.muted(label(settings.channel))
         };
         group.setting(catalog::UPDATE_CHANNEL, control);
         for (spec, value, change) in [

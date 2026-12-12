@@ -357,7 +357,7 @@ pub fn edit_gui(doc: &mut DocumentMut, change: GuiChange) -> Result<()> {
         }
         GuiChange::AutoCheck(v) => (subtable(gui, "updates")?, "auto_check", Some(v.serialize(ser)?)),
         GuiChange::AutoDownload(v) => (subtable(gui, "updates")?, "auto_download", Some(v.serialize(ser)?)),
-        GuiChange::RollingUpdates(v) => (subtable(gui, "updates")?, "rolling", Some(v.serialize(ser)?)),
+        GuiChange::UpdateChannel(v) => (subtable(gui, "updates")?, "channel", Some(v.serialize(ser)?)),
         GuiChange::Shortcut(action, shortcut) => (
             subtable(subtable(gui, "controls")?, "shortcuts")?,
             action.key(),

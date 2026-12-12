@@ -130,17 +130,25 @@ impl Default for TerminalAppearance {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Dev,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpdateSettings {
     pub auto_check: bool,
     pub auto_download: bool,
-    pub rolling: bool,
+    pub channel: UpdateChannel,
 }
 
 impl Default for UpdateSettings {
     fn default() -> Self {
-        Self { auto_check: true, auto_download: false, rolling: false }
+        Self { auto_check: true, auto_download: false, channel: UpdateChannel::Stable }
     }
 }
 
@@ -179,7 +187,7 @@ pub enum GuiChange {
     Reset,
     AutoCheck(bool),
     AutoDownload(bool),
-    RollingUpdates(bool),
+    UpdateChannel(UpdateChannel),
     Appearance(Appearance),
     TabPlacement(TabPlacement),
     Scheme(TerminalScheme),

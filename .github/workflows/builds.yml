@@ -115,7 +115,7 @@ jobs:
           else
             python3 mobile/android/build.py
           fi
-      - name: Sign the rolling APK and verify its certificate
+      - name: Sign the main APK and verify its certificate
         if: github.ref == 'refs/heads/main'
         shell: bash
         env:
@@ -269,7 +269,7 @@ jobs:
       - uses: ./.github/actions/collect-build
 
   publish:
-    name: Publish rolling build
+    name: Publish dev build
     environment:
       name: update-signing
       deployment: false
@@ -302,18 +302,18 @@ jobs:
       - name: Check publication order
         id: order
         run: |
-          if git show-ref --verify --quiet refs/tags/rolling &&
-             [[ $(git rev-parse refs/tags/rolling^{commit}) != "$GITHUB_SHA" ]] &&
-             git merge-base --is-ancestor "$GITHUB_SHA" refs/tags/rolling; then
+          if git show-ref --verify --quiet refs/tags/dev &&
+             [[ $(git rev-parse refs/tags/dev^{commit}) != "$GITHUB_SHA" ]] &&
+             git merge-base --is-ancestor "$GITHUB_SHA" refs/tags/dev; then
             echo 'A newer commit is already published.' >> "$GITHUB_STEP_SUMMARY"
           elif git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo 'publish=true' >> "$GITHUB_OUTPUT"
           fi
-      - name: Update the rolling prerelease
+      - name: Update the dev prerelease
         if: steps.order.outputs.publish == 'true'
         env:
           PAXRI_UPDATE_SIGNING_KEY: ${{ secrets.PAXRI_UPDATE_SIGNING_KEY }}
-        run: python3 packaging/publish-rolling.py
+        run: python3 packaging/publish-dev.py
       - name: Point the dev image at the published commit
         if: steps.order.outputs.publish == 'true'
         run: docker buildx imagetools create -t "$IMAGE:dev" "$IMAGE:$IMAGE_TAG"

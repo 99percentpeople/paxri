@@ -2,7 +2,7 @@ use std::{fs, sync::Barrier, thread};
 
 use paxri_config::{
     file::{read_gui, save_gateway, set_gui, set_startup},
-    gui::{Appearance, CursorShape, GuiChange, GuiSettings, TabPlacement, TerminalScheme},
+    gui::{Appearance, CursorShape, GuiChange, GuiSettings, TabPlacement, TerminalScheme, UpdateChannel},
     parse,
     shortcuts::{ALT, CTRL, SHIFT, Shortcut, TerminalAction, TerminalControls},
     startup::Startup,
@@ -269,11 +269,16 @@ fn update_preferences_survive_edits_and_reset_with_the_app() {
     let path = dir.path().join("config.toml");
     fs::write(&path, "version=1\n[gui.updates]\nauto_check=true # keep\n").unwrap();
     set_gui(&path, GuiChange::AutoCheck(false), false).unwrap();
-    set_gui(&path, GuiChange::RollingUpdates(true), false).unwrap();
+    set_gui(&path, GuiChange::UpdateChannel(UpdateChannel::Dev), false).unwrap();
     set_gui(&path, GuiChange::AutoDownload(true), false).unwrap();
     assert!(fs::read_to_string(&path).unwrap().contains("false # keep"));
     let settings = read_gui(&path).unwrap().updates;
-    assert!(!settings.auto_check && settings.auto_download && settings.rolling);
+    assert!(!settings.auto_check && settings.auto_download);
+    assert_eq!(settings.channel, UpdateChannel::Dev);
+    assert!(fs::read_to_string(&path).unwrap().contains("channel = \"dev\""));
     let settings = set_gui(&path, GuiChange::Reset, false).unwrap().updates;
-    assert!(settings.auto_check && !settings.auto_download && !settings.rolling);
+    assert!(settings.auto_check && !settings.auto_download);
+    assert_eq!(settings.channel, UpdateChannel::Stable);
+    fs::write(&path, "version=1\n[gui.updates]\nchannel='unknown'\n").unwrap();
+    assert!(read_gui(&path).is_err());
 }

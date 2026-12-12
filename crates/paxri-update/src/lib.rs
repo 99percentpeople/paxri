@@ -1,6 +1,7 @@
 //! Verify a channel-specific release before offering it. Never follow a URL from a manifest.
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signature, VerifyingKey};
+use paxri_config::gui::UpdateChannel;
 use reqwest::{Client, StatusCode};
 use semver::Version;
 use serde::Deserialize;
@@ -45,7 +46,7 @@ struct Envelope {
 #[derive(Deserialize)]
 struct Manifest {
     schema: u32,
-    channel: String,
+    channel: UpdateChannel,
     version: String,
     build: u64,
     packages: BTreeMap<String, Package>,
@@ -61,23 +62,23 @@ struct Package {
 pub struct Release {
     pub version: String,
     pub build: u64,
-    pub rolling: bool,
+    pub channel: UpdateChannel,
     asset: Package,
     name: &'static str,
 }
 
 impl Release {
     pub fn label(&self) -> String {
-        if self.rolling {
-            format!("rolling #{}", self.build)
+        if self.channel == UpdateChannel::Dev {
+            format!("dev #{}", self.build)
         } else {
             self.version.clone()
         }
     }
 
     fn url(&self) -> String {
-        let tag = if self.rolling {
-            "rolling".to_owned()
+        let tag = if self.channel == UpdateChannel::Dev {
+            "dev".to_owned()
         } else {
             format!("v{}", self.version)
         };
@@ -85,7 +86,13 @@ impl Release {
     }
 }
 
-fn parse(data: &[u8], rolling: bool, key: &str, installed: &str, build: u64) -> Result<Option<Release>> {
+fn parse(
+    data: &[u8],
+    channel: UpdateChannel,
+    key: &str,
+    installed: &str,
+    build: u64,
+) -> Result<Option<Release>> {
     ensure!(data.len() <= MAX_MANIFEST, "Oversized update manifest");
     let envelope: Envelope = serde_json::from_slice(data).context("Invalid update manifest")?;
     let key = VerifyingKey::from_bytes(
@@ -99,7 +106,7 @@ fn parse(data: &[u8], rolling: bool, key: &str, installed: &str, build: u64) -> 
         .map_err(|_| anyhow::anyhow!("Invalid update signature"))?;
     let manifest: Manifest = serde_json::from_str(&envelope.payload)?;
     ensure!(
-        manifest.schema == 1 && manifest.channel == if rolling { "rolling" } else { "stable" },
+        manifest.schema == 1 && manifest.channel == channel,
         "Unexpected update channel or format"
     );
     let version = Version::parse(&manifest.version)?;
@@ -108,7 +115,12 @@ fn parse(data: &[u8], rolling: bool, key: &str, installed: &str, build: u64) -> 
         version.pre.is_empty() && version.build.is_empty() && manifest.build > 0,
         "Invalid release version"
     );
-    if version < installed || (version == installed && !rolling) || (rolling && manifest.build <= build) {
+    if version < installed
+        || match channel {
+            UpdateChannel::Stable => version == installed,
+            UpdateChannel::Dev => manifest.build <= build,
+        }
+    {
         return Ok(None);
     }
     let name = package().context("No package for this platform")?;
@@ -124,7 +136,7 @@ fn parse(data: &[u8], rolling: bool, key: &str, installed: &str, build: u64) -> 
     Ok(Some(Release {
         version: manifest.version,
         build: manifest.build,
-        rolling,
+        channel,
         asset,
         name,
     }))
@@ -140,14 +152,13 @@ fn client() -> Result<Client> {
         .build()?)
 }
 
-pub async fn check(rolling: bool) -> Result<Option<Release>> {
-    let channel = if rolling {
-        "download/rolling"
-    } else {
-        "latest/download"
+pub async fn check(channel: UpdateChannel) -> Result<Option<Release>> {
+    let path = match channel {
+        UpdateChannel::Stable => "latest/download",
+        UpdateChannel::Dev => "download/dev",
     };
     let mut response = client()?
-        .get(format!("{RELEASES}/{channel}/update.json"))
+        .get(format!("{RELEASES}/{path}/update.json"))
         .timeout(Duration::from_secs(25))
         .send()
         .await?;
@@ -164,7 +175,7 @@ pub async fn check(rolling: bool) -> Result<Option<Release>> {
         data.extend_from_slice(&chunk);
     }
     let build = option_env!("PAXRI_BUILD_NUMBER").unwrap_or("0").parse()?;
-    parse(&data, rolling, PUBLIC_KEY, VERSION, build)
+    parse(&data, channel, PUBLIC_KEY, VERSION, build)
 }
 
 /// Keep the download private and remove it when the user changes channels or exits.
@@ -255,6 +266,7 @@ pub mod desktop;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use UpdateChannel::{Dev, Stable};
     use ed25519_dalek::{Signer, SigningKey};
     use serde_json::json;
 
@@ -278,35 +290,40 @@ mod tests {
     #[test]
     fn verifies_before_trusting_metadata_and_pins_the_download() {
         let (data, key) = fixture("stable", "0.10.0", 5);
-        let item = parse(&data, false, &key, "0.9.0", 4).unwrap().unwrap();
+        let item = parse(&data, Stable, &key, "0.9.0", 4).unwrap().unwrap();
         assert_eq!(
             item.url(),
             format!("{RELEASES}/download/v0.10.0/{}", package().unwrap())
         );
-        assert!(parse(&data, true, &key, "0.9.0", 4).is_err());
-        assert!(parse(&data, false, PUBLIC_KEY, "0.9.0", 4).is_err());
+        assert!(parse(&data, Dev, &key, "0.9.0", 4).is_err());
+        assert!(parse(&data, Stable, PUBLIC_KEY, "0.9.0", 4).is_err());
         let changed = String::from_utf8(data).unwrap().replace("0.10.0", "0.11.0");
-        assert!(parse(changed.as_bytes(), false, &key, "0.9.0", 4).is_err());
-        assert!(parse(&vec![0; MAX_MANIFEST + 1], false, &key, "0.9.0", 4).is_err());
+        assert!(parse(changed.as_bytes(), Stable, &key, "0.9.0", 4).is_err());
+        assert!(parse(&vec![0; MAX_MANIFEST + 1], Stable, &key, "0.9.0", 4).is_err());
     }
 
     #[test]
-    fn stable_and_rolling_never_offer_an_older_build() {
+    fn stable_and_dev_never_offer_an_older_build() {
         let (stable, key) = fixture("stable", "0.1.0", 3);
-        assert!(parse(&stable, false, &key, "0.1.0", 2).unwrap().is_none());
-        let (rolling, _) = fixture("rolling", "0.1.0", 3);
-        assert!(parse(&rolling, true, &key, "0.1.0", 2).unwrap().is_some());
-        assert!(parse(&rolling, true, &key, "0.1.0", 3).unwrap().is_none());
-        assert!(parse(&rolling, true, &key, "0.1.0", 4).unwrap().is_none());
-        assert!(parse(&rolling, true, &key, "0.2.0", 2).unwrap().is_none());
+        assert!(parse(&stable, Stable, &key, "0.1.0", 2).unwrap().is_none());
+        let (dev, _) = fixture("dev", "0.1.0", 3);
+        assert!(parse(&dev, Stable, &key, "0.0.1", 2).is_err());
+        let item = parse(&dev, Dev, &key, "0.1.0", 2).unwrap().unwrap();
+        assert_eq!(
+            item.url(),
+            format!("{RELEASES}/download/dev/{}", package().unwrap())
+        );
+        assert!(parse(&dev, Dev, &key, "0.1.0", 3).unwrap().is_none());
+        assert!(parse(&dev, Dev, &key, "0.1.0", 4).unwrap().is_none());
+        assert!(parse(&dev, Dev, &key, "0.2.0", 2).unwrap().is_none());
         let (beta, _) = fixture("stable", "0.2.0-beta", 4);
-        assert!(parse(&beta, false, &key, "0.1.0", 2).is_err());
+        assert!(parse(&beta, Stable, &key, "0.1.0", 2).is_err());
     }
 
     #[test]
     fn rechecks_the_private_file_before_installing() {
         let (data, key) = fixture("stable", "0.2.0", 3);
-        let release = parse(&data, false, &key, "0.1.0", 2).unwrap().unwrap();
+        let release = parse(&data, Stable, &key, "0.1.0", 2).unwrap().unwrap();
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(b"abc").unwrap();
         let item = Download { release, file };

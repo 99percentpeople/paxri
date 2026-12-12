@@ -187,6 +187,6 @@ pub const AUTO_DOWNLOAD: SettingSpec = SettingSpec::new(
     "Ask before installing an update.", "updates gui.updates.auto_download",
 );
 pub const UPDATE_CHANNEL: SettingSpec = SettingSpec::new(
-    "rolling", "Update channel", "Rolling builds include changes still in testing.",
-    "stable rolling preview gui.updates.rolling",
+    "channel", "Update channel", "Dev builds include changes still in testing.",
+    "stable dev development preview gui.updates.channel",
 );

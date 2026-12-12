@@ -1,6 +1,6 @@
 # Install paxri
 
-Download your system's package and `SHA256SUMS` from the [latest release](../../../releases/latest). Use the [rolling prerelease](../../../releases/tag/rolling) for development builds. Keep both files in the same directory.
+Download your system's package and `SHA256SUMS` from the [latest release](../../../releases/latest). Use the [dev prerelease](../../../releases/tag/dev) for development builds. Keep both files in the same directory.
 
 On Linux, run `sha256sum -c --ignore-missing SHA256SUMS`. On macOS, compare `shasum -a 256 FILE` with the matching entry. On Windows, use `Get-FileHash -Algorithm SHA256 FILE`.
 
@@ -50,7 +50,7 @@ On Android, select **Install update**. Grant permission to install from paxri if
 For a manual upgrade, use **View downloads**. Run `paxri --version` to inspect a CLI installation.
 
 - **Desktop** · End or save active work before stopping the gateway. Close the app and replace all three programs together. Start the gateway from the new directory. Check `paxri gateway status` for a service pointing to an older installation.
-- **Android** · Install over an existing release or fixed-signature rolling build to keep pairings. A development key is different. Uninstalling the old app clears its data and requires pairing again.
+- **Android** · Install over an existing release or official dev build to keep pairings. Local and preview APKs use a different key. Uninstalling the old app clears its data and requires pairing again.
 - **Docker** · Keep the same Compose project and data volume. See [Docker on Linux](#docker-on-linux).
 
 ## Headless ARM64 musl installation
@@ -162,7 +162,7 @@ docker compose exec gateway paxri pair code
 docker compose logs -f gateway
 ```
 
-Without `build.env`, Compose defaults to the rolling `dev` tag. Set `PAXRI_VERSION=0.1.0` or `PAXRI_VERSION=latest` in the project’s `.env` for a specific release or the latest stable version. To update a running `dev` installation, run `docker compose pull` and `docker compose up -d --wait`. The registry serves AMD64 and ARM64 from the same tag.
+Without `build.env`, Compose defaults to the `dev` tag. Set `PAXRI_VERSION=0.1.0` or `PAXRI_VERSION=latest` in the project’s `.env` for a specific release or the latest stable version. To update a running `dev` installation, run `docker compose pull` and `docker compose up -d --wait`. The registry serves AMD64 and ARM64 from the same tag.
 
 Compose uses the host network and hostname on native Linux. A forward to `127.0.0.1` can reach the host’s loopback services. Remote terminals run the container’s shell as UID/GID `10001:10001`. The named volume at `/var/lib/paxri` holds the identity, peers, and configuration. Reuse the same Compose project name across upgrades. Removing the volume removes that device identity. To bring an existing node, stop its old gateway, mount the whole directory containing both `config.toml` and `device.key`, allow UID 10001 to write the directory, and keep the key private.
 

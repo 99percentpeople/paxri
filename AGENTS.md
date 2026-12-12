@@ -26,7 +26,7 @@ paxri pairs computers and opens shells, copies files, and forwards TCP ports bet
 | `compat/` | Shared Cargo dependency patches, checksummed crate versions and per-package `LOCAL_CHANGES.md` |
 | `mobile/android` | Android client: shared GPUI core, `gpui-mobile` platform host, Java glue, and Android-specific patches in `patches/` |
 | `scripts/` | Integration checks (`check-gateway.py`, `check-nat*.{py,sh}`) and Windows dev sync |
-| `packaging/` | Release archives, Windows portable ZIP, systemd and launchd units, Docker entrypoint, rolling-release publishing |
+| `packaging/` | Release archives, Windows portable ZIP, systemd and launchd units, Docker entrypoint, dev and stable publishing |
 | `docs/` | User and developer documentation |
 | `examples/` | Example `config.toml` files. Validate them with `paxri config check` |
 

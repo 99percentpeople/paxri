@@ -154,7 +154,7 @@ Use **Settings → Gateway → Background service** to keep the embedded gateway
 
 Open **Settings → About paxri** on desktop or Android to see the installed version next to the app icon. Choose **Check for updates** and then **Update to…** to download a new version. After verification choose **Restart to update** on desktop or **Install update** on Android. See [Upgrading](installation.md#upgrading) for permissions and manual installation.
 
-**Update channel** defaults to **Stable**. Choose **Rolling** for development builds. Changing channels discards a pending download. Switching back waits for a newer stable version. Automatic checks run shortly after startup and daily while the app stays open. Turn on **Download updates automatically** to fetch the package in advance. Installation still requires your confirmation.
+**Update channel** defaults to **Stable**. Choose **Dev** for development builds from `main`. Each channel checks only its own signed update list. Changing channels discards a pending download. Switching back waits for a newer stable version. Automatic checks run shortly after startup and daily while the app stays open. Turn on **Download updates automatically** to fetch the package in advance. Installation still requires your confirmation.
 
 ## Reset app settings
 

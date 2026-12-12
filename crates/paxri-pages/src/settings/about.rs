@@ -1,6 +1,7 @@
 //! The installed application and its release links, independent of gateway settings.
 use super::{RowLayout, SettingsGroup, catalog, updates::{UpdateHost, Updates}};
 use gpui::{prelude::*, *};
+use paxri_config::gui::UpdateChannel;
 use paxri_ui::components::{
     ButtonVariant::{Ghost, Secondary},
     Icon, ListItem, Ui, tooltip,
@@ -10,7 +11,7 @@ use std::sync::{Arc, LazyLock};
 const DOWNLOADS: &str = "https://github.com/99percentpeople/paxri/releases/latest";
 const DOWNLOAD_LABEL: &str = "View downloads";
 const FULL_NAME: &str = "Peer Access eXchange & Remote Interconnect";
-const ROLLING: &str = "https://github.com/99percentpeople/paxri/releases/tag/rolling";
+const DEV: &str = "https://github.com/99percentpeople/paxri/releases/tag/dev";
 pub const RESET_TITLE: &str = "Reset app settings?";
 pub const RESET_LABEL: &str = "Reset settings";
 
@@ -50,8 +51,8 @@ impl SettingsGroup {
         open: impl Fn(&'static str, &mut App) + Clone + 'static,
     ) -> Self {
         let mut group = Self::new(catalog::ABOUT);
-        let rolling = paxri_ui::theme::current(cx).updates.rolling;
-        let downloads = if rolling { ROLLING } else { DOWNLOADS };
+        let dev = paxri_ui::theme::current(cx).updates.channel == UpdateChannel::Dev;
+        let downloads = if dev { DEV } else { DOWNLOADS };
         let (label, enabled) = updates.button();
         let action = ui
             .button(Secondary, "about-latest", label)
@@ -61,7 +62,7 @@ impl SettingsGroup {
             .add(
                 "",
                 concat!("Version ", env!("CARGO_PKG_VERSION")),
-                updates.hint(if rolling { "Rolling updates" } else { "Stable releases" }),
+                updates.hint(if dev { "Development builds" } else { "Stable releases" }),
                 &format!("{FULL_NAME} installed version updates latest release {DOWNLOAD_LABEL}"),
                 action,
             )

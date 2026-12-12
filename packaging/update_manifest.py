@@ -12,7 +12,7 @@ PUBLIC_KEY = ROOT / "crates/paxri-update/public-key.hex"
 
 
 def sign(dist, channel, build, hashes, private_key, public_key=PUBLIC_KEY):
-    if channel not in ("stable", "rolling") or int(build) < 1:
+    if channel not in ("stable", "dev") or int(build) < 1:
         raise ValueError("Unknown channel or build")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     packages = {}

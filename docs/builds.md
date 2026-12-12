@@ -47,13 +47,13 @@ Native CI jobs use `target/ci-native/` on every platform, with separate caches p
 
 ## Run the workflow
 
-Every push to `main` runs the native tests and builds the desktop archives, Android APK, and Docker images in one workflow. After all jobs succeed, the `rolling` prerelease publishes the packages, their checksums, and the Compose files for the same commit. Pull requests run the native tests and build the Android APK. [Rolling build](../../../releases/tag/rolling)
+Every push to `main` runs the native tests and builds the desktop archives, Android APK, and Docker images in one workflow. After all jobs succeed, the `dev` prerelease publishes the packages, their checksums, and the Compose files for the same commit. Pull requests run the native tests and build the Android APK. [Dev build](../../../releases/tag/dev)
 
-Different commits can build concurrently. Rebuilds of the same commit on the same ref queue together because they share image tags. Each successful main build publishes a multi-platform image tagged with its commit. Updates to `rolling` and the `dev` image run one at a time. A build that finishes after a newer commit has been published keeps its commit image and skips those updates.
+Different commits can build concurrently. Rebuilds of the same commit on the same ref queue together because they share image tags. Each successful main build publishes a multi-platform image tagged with its commit. Updates to the dev prerelease and its Docker tag run one at a time. A build that finishes after a newer commit has been published keeps its commit image and skips those updates.
 
-The workflow manages all attachments on the `rolling` prerelease. It verifies every current file against its SHA-256 digest, updates the release, then deletes attachments absent from the new build. Retrying a run resumes an interrupted cleanup.
+The workflow manages all attachments on the `dev` prerelease. It verifies every current file against its SHA-256 digest, updates the release, then deletes attachments absent from the new build. Retrying a run resumes an interrupted cleanup.
 
-Pushes to `ci/android-jvm-cache` run all platform builds and upload the packages and checksums as Actions artifacts without updating `rolling` or pushing images to GHCR. You can also start **Build** manually on another branch to produce the same preview artifacts. [Build runs](../../../actions/workflows/builds.yml)
+Pushes to `ci/android-jvm-cache` run all platform builds and upload the packages and checksums as Actions artifacts without updating `dev` or pushing images to GHCR. You can also start **Build** manually on another branch to produce the same preview artifacts. [Build runs](../../../actions/workflows/builds.yml)
 
 Both paths collect the platform artifacts once. Collection checks the filenames before generating checksums. When adding a target, update the build matrix and the sorted [package list](../packaging/packages.txt) together. [Package collection](../.github/actions/collect-build/action.yml)
 
@@ -64,7 +64,7 @@ gh run list --workflow builds.yml --branch main
 
 ## Stable release
 
-A push to `main` updates the rolling prerelease. A stable version uses the [Release workflow](../.github/workflows/release.yml) and the signed files from one successful **Build** run. Pushing a tag alone does not publish packages.
+A push to `main` updates only the [dev prerelease](../../../releases/tag/dev) and the development images. The [dev publisher](../packaging/publish-dev.py) leaves GitHub’s **Latest** marker and the Docker `latest` tag untouched. A stable version uses the [Release workflow](../.github/workflows/release.yml) and the signed files from one successful **Build** run. Pushing a tag alone does not publish packages.
 
 1. Set the workspace version in `Cargo.toml`, update `Cargo.lock`, increment Android’s `versionCode` and add a matching heading such as `## 0.1.0` to [CHANGELOG.md](../CHANGELOG.md). Use a new version for each release.
 2. Let **Build** finish on `main`. Copy its numeric run ID. Check the signed APK and desktop archives before publishing.
@@ -75,9 +75,9 @@ The workflow checks the nine packages, Compose file, commit and manifest. It upl
 
 ## Signed application updates
 
-The rolling and stable publication jobs sign `update.json` with the Ed25519 private key in the `update-signing` environment secret `PAXRI_UPDATE_SIGNING_KEY`. Limit that environment to the `main` branch. Store a separate secure backup of the PEM file. Only the [public key](../crates/paxri-update/public-key.hex) belongs in Git. Keep the same key across versions so installed apps can verify subsequent updates.
+The `dev` and stable publication jobs sign `update.json` with the Ed25519 private key in the `update-signing` environment secret `PAXRI_UPDATE_SIGNING_KEY`. Limit that environment to the `main` branch. Store a separate secure backup of the PEM file. Only the [public key](../crates/paxri-update/public-key.hex) belongs in Git. Keep the same key across versions so installed apps can verify subsequent updates.
 
-The [signing script](../packaging/update_manifest.py) checks each application package against the build checksums. Its signature covers the channel, workspace version, Build run ID and each filename, length and digest. The client verifies the exact UTF-8 payload before parsing it. Stable downloads use a versioned tag. Rolling builds use the original Build run ID embedded as `PAXRI_BUILD_NUMBER` to distinguish builds of the same version. A stable update must increase the version. A rolling update must increase the build number without decreasing the version.
+The [signing script](../packaging/update_manifest.py) checks each application package against the build checksums. Its signature covers the channel, workspace version, Build run ID and each filename, length and digest. The client verifies the exact UTF-8 payload before parsing it. The app reads `latest/download/update.json` for **Stable** and `download/dev/update.json` for **Dev**. It rejects a signed manifest from the other channel. Stable downloads use a versioned tag. Dev builds use the original Build run ID embedded as `PAXRI_BUILD_NUMBER` to distinguish builds of the same version. A stable update must increase the version. A dev update must increase the build number without decreasing the version.
 
 Build previews and tests have no access to the production key. The packaging tests use an ephemeral Ed25519 key. Run `python3 -m unittest discover -s packaging -p 'test_*.py'` on Linux with OpenSSL 3 and `cargo test --locked -p paxri-update --lib` to check signing, verification and rollback.
 
@@ -100,7 +100,7 @@ adb install -r dist/android/paxri-android-arm64.apk
 
 On ARM64 Linux, the SDK tools must also run on the build host. If you already have an NDK cross toolchain, set `CC_aarch64_linux_android`, `CXX_aarch64_linux_android`, and `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` to its compiler drivers. With an explicit linker the packaging script invokes Cargo directly.
 
-Android shares the root `Cargo.lock` with the desktop and headless packages. The APK builder selects `paxri-android` and uses the `android-dev` Cargo profile by default. Rolling APKs use `android-release`, a size-optimized profile for the ARM64 native library.
+Android shares the root `Cargo.lock` with the desktop and headless packages. The APK builder selects `paxri-android` and uses the `android-dev` Cargo profile by default. Published APKs use `android-release`, a size-optimized profile for the ARM64 native library.
 
 Before setting up the toolchain, Android CI restores the AAR and JAR cache, checks the files against the SHA-256 digests in [jvm-dependencies.json](../mobile/android/jvm-dependencies.json), and downloads any missing or invalid files. On a cache miss, CI saves the verified files before building the APK. The cache key uses the manifest, so unrelated code or Cargo dependency changes do not invalidate it. The cache does not include build outputs or signing keys.
 
@@ -118,12 +118,12 @@ The `android-signing` GitHub Actions environment allows only the `main` branch. 
 
 ## Download a build
 
-For a stable build use the [latest release](../../../releases/latest). For a development build use the rolling prerelease or an Actions run. Actions serves the original `.zip`, `.tar.gz`, or `.apk` file directly. The `paxri-build-info` artifact groups `SHA256SUMS`, `compose.yaml`, and the `build.env` file that pins the gateway image to the same commit. Main builds also record the multi-platform image digest there.
+For a stable build use the [latest release](../../../releases/latest). For a development build use the `dev` prerelease or an Actions run. Actions serves the original `.zip`, `.tar.gz`, or `.apk` file directly. The `paxri-build-info` artifact groups `SHA256SUMS`, `compose.yaml`, and the `build.env` file that pins the gateway image to the same commit. Main builds also record the multi-platform image digest there.
 
 For example, to download and verify the current ARM64 musl package from the repository checkout:
 
 ```sh
-gh release download rolling --pattern paxri-linux-arm64-musl.tar.gz --pattern SHA256SUMS --dir download
+gh release download dev --pattern paxri-linux-arm64-musl.tar.gz --pattern SHA256SUMS --dir download
 (cd download && sha256sum -c --ignore-missing SHA256SUMS)
 ```
 

@@ -1,4 +1,4 @@
-"""Publish the completed main build to paxri's rolling GitHub prerelease."""
+"""Publish the completed main build to paxri's dev GitHub prerelease."""
 
 import hashlib
 import json
@@ -36,7 +36,7 @@ def rename(asset, name):
 
 
 def main():
-    tag = "rolling"
+    tag = "dev"
     sha = os.environ["GITHUB_SHA"]
     root = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
     run = f"{root}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
@@ -48,7 +48,7 @@ def main():
         digest, name = line.split("  ", 1)
         hashes[name] = "sha256:" + digest
     hashes[manifest.name] = "sha256:" + hashlib.sha256(manifest.read_bytes()).hexdigest()
-    sign(dist, "rolling", os.environ["GITHUB_RUN_ID"], hashes, os.environ.pop("PAXRI_UPDATE_SIGNING_KEY"))
+    sign(dist, tag, os.environ["GITHUB_RUN_ID"], hashes, os.environ.pop("PAXRI_UPDATE_SIGNING_KEY"))
     # Switch the signed pointer only after all of its downloads have been replaced.
     files = sorted(dist.iterdir(), key=lambda p: (p.name == "update.json", p.name))
     if {path.name for path in files} != hashes.keys():
@@ -58,9 +58,11 @@ def main():
     releases = json.loads(output("gh", "api", "--paginate", "--slurp",
                                  "repos/{owner}/{repo}/releases?per_page=100"))
     release = next((r for page in releases for r in page if r["tag_name"] == tag), None)
+    if release is not None and not release["prerelease"]:
+        raise ValueError("Refusing to overwrite a stable release")
     if release is None:
         release = api("", "POST", tag_name=tag, target_commitish=sha,
-                      name="paxri rolling build", prerelease=True, draft=True)
+                      name="paxri dev build", prerelease=True, draft=True)
     release_path = f"/{release['id']}"
     assets = release_assets(release_path)
     changed = [p for p in files if assets.get(p.name, {}).get("digest") != hashes[p.name]]
@@ -102,7 +104,7 @@ def main():
         if previous != sha:
             output("git", "push", f"--force-with-lease={ref}:{previous}", "origin", f"{sha}:{ref}")
             moved = True
-        api(release_path, "PATCH", name="paxri rolling build", body=notes,
+        api(release_path, "PATCH", name="paxri dev build", body=notes,
             target_commitish=sha, prerelease=True, draft=False, make_latest="false")
     except Exception:
         if moved:
@@ -111,7 +113,7 @@ def main():
             rename(asset, original)
         raise
 
-    # The rolling release contains exactly this build's files after cleanup.
+    # The dev release contains exactly this build's files after cleanup.
     for name, asset in assets.items():
         if name not in hashes:
             api(f"/assets/{asset['id']}", "DELETE")

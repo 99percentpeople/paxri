@@ -10,6 +10,7 @@ from unittest.mock import patch
 from scripts import release_docs
 
 release = import_module("publish-stable")
+dev = import_module("publish-dev")
 
 
 class ReleaseTest(unittest.TestCase):
@@ -53,9 +54,31 @@ class ReleaseTest(unittest.TestCase):
         version = "0.1.0"
         body = release.notes(version, "owner/project", "123")
         self.assertIn(f"/releases/download/v{version}/paxri-android-arm64.apk", body)
-        self.assertNotIn("/tag/rolling", body)
+        self.assertNotIn("/tag/dev", body)
         with self.assertRaises(ValueError):
             release.notes("1.0.0-dev", "owner/project", "123")
+
+    @patch.dict(os.environ, GITHUB_SHA=sha, GITHUB_SERVER_URL="https://github.com",
+                GITHUB_REPOSITORY="owner/project", GITHUB_RUN_ID="123",
+                PAXRI_UPDATE_SIGNING_KEY="test")
+    @patch.object(dev, "sign")
+    @patch.object(dev, "api")
+    @patch.object(dev, "output")
+    def test_dev_publisher_never_promotes_or_edits_stable(self, command, api, sign):
+        _, hashes = release.verify(self.dist, self.sha)
+        assets = {name: {"digest": digest} for name, digest in hashes.items()}
+        stable = {"id": 1, "tag_name": "v0.1.0", "prerelease": False}
+        preview = {"id": 2, "tag_name": "dev", "prerelease": True}
+        command.side_effect = [json.dumps([[stable, preview]]), f"{self.sha} refs/tags/dev"]
+        with patch.object(dev, "Path", return_value=self.dist), \
+             patch.object(dev, "release_assets", return_value=assets):
+            dev.main()
+        self.assertEqual(sign.call_args.args[1], "dev")
+        self.assertEqual(api.call_args.args, ("/2", "PATCH"))
+        self.assertEqual(api.call_count, 1)
+        self.assertTrue(api.call_args.kwargs["prerelease"])
+        self.assertEqual(api.call_args.kwargs["make_latest"], "false")
+        self.assertEqual(command.call_args.args[-1], "refs/tags/dev")
 
     @patch.dict(os.environ, GITHUB_SHA=sha, GITHUB_SERVER_URL="https://github.com",
                 GITHUB_REPOSITORY="owner/project")
@@ -66,6 +89,8 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("](installation.md)", readme)
         self.assertIn("](CHANGELOG.md)", install)
         self.assertIn("](https://github.com/owner/project/releases/latest)", install)
+        for doc in (readme, install):
+            self.assertIn("](https://github.com/owner/project/releases/tag/dev)", doc)
         self.assertIn(f"](https://github.com/owner/project/blob/{self.sha}/docs/usage.md)", readme)
         for name in ("assets/paxri.svg", "assets/desktop.png"):
             self.assertIn(f"]({name})", readme)
@@ -114,7 +139,7 @@ class UpdateManifestTest(unittest.TestCase):
             for name in (release.ROOT / "packaging/packages.txt").read_text().splitlines():
                 (dist / name).write_bytes(name.encode())
                 hashes[name] = "sha256:" + release.digest(dist / name)
-            for channel in ("rolling", "stable"):
+            for channel in ("dev", "stable"):
                 sign(dist, channel, "123", hashes, key.decode(), public)
                 envelope = json.loads((dist / "update.json").read_text())
                 payload = json.loads(envelope["payload"])
@@ -128,8 +153,10 @@ class UpdateManifestTest(unittest.TestCase):
                 subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
                                 "-inkey", dist / "public.der", "-sigfile", dist / "signature",
                                 "-in", dist / "payload"], check=True, stdout=subprocess.DEVNULL)
+            with self.assertRaisesRegex(ValueError, "Unknown channel"):
+                sign(dist, "preview", 123, hashes, key.decode(), public)
             with self.assertRaisesRegex(ValueError, "Signing key"):
                 sign(dist, "stable", 123, hashes, key.decode())
             (dist / "paxri-windows-x64.zip").write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "digest"):
-                sign(dist, "rolling", 123, hashes, key.decode(), public)
+                sign(dist, "dev", 123, hashes, key.decode(), public)
