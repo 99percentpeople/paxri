@@ -488,6 +488,7 @@ pub(crate) enum ActivityAction<'a> {
     HardwareText(u64, &'a str),
     BackEnabled(bool),
     Appearance(bool),
+    AppTheme(theme::Appearance),
     TouchArea(&'a touch::TouchArea),
     Haptic(i32),
     Flush(u64, i64, bool),
@@ -542,6 +543,14 @@ pub(crate) fn load_battery_unrestricted(app: &AndroidApp) -> bool {
     .unwrap_or(false)
 }
 
+// Persist the preference, not the resolved palette. Switching from a fixed
+// theme to System can leave today's colors unchanged but must clear the override.
+pub(crate) fn sync_app_theme(app: &AndroidApp, mode: theme::Appearance) {
+    if let Err(error) = activity_action(app, ActivityAction::AppTheme(mode)) {
+        log::warn!("Syncing Android app theme: {error}");
+    }
+}
+
 pub(crate) fn activity_action(app: &AndroidApp, action: ActivityAction<'_>) -> Result<(), String> {
     gpui_mobile::android::jni::with_env(|env| {
         let raw = app.activity_as_ptr().cast();
@@ -581,6 +590,10 @@ pub(crate) fn activity_action(app: &AndroidApp, action: ActivityAction<'_>) -> R
             ),
             ActivityAction::Appearance(dark_icons) => env.call_method(
                 activity, jni_str!("setChromeAppearance"), jni_sig!("(Z)V"), &[dark_icons.into()],
+            ),
+            ActivityAction::AppTheme(mode) => env.call_method(
+                activity, jni_str!("setAppTheme"), jni_sig!("(ZZ)V"),
+                &[(mode == theme::Appearance::System).into(), (mode == theme::Appearance::Dark).into()],
             ),
             ActivityAction::Haptic(strength) => env.call_method(
                 activity, jni_str!("keyHaptic"), jni_sig!("(I)V"), &[strength.into()],

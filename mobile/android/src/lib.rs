@@ -1376,6 +1376,7 @@ fn android_main(android: AndroidApp) {
     let permissions = loaded.as_ref().map(|(_, config)| config.policy()).unwrap_or_default();
     let (initial_peers, preferences, gateway_policy, initial_native, settings_error) = match loaded {
         Ok((peers, config)) => {
+            sync_app_theme(&android, config.gui.appearance);
             DEVICE_NAME.send_modify(|names| names.custom = config.device_name.unwrap_or_default());
             (peers, config.gui, GatewayPolicy::from(&config.gateway),
                 config.native, None)

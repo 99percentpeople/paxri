@@ -52,12 +52,14 @@ def android():
     <color name="paxri_background">{background.attrib['fill']}</color>
 </resources>
 """)
-    for name, size in [("foreground", 108), ("notification", 24)]:
-        mask = name == "notification"
-        viewport = 64 if mask else 108
+    # The splash uses a larger viewport to keep the unboxed mark compact.
+    for name, size, viewport, fills in [
+        ("foreground", 108, 108, [path.attrib["fill"] for path in paths]),
+        ("notification", 24, 64, ["#FFFFFF"] * len(paths)),
+        ("launch", 96, 192, ["@color/launch_mark", "@color/launch_prompt"]),
+    ]:
         layers = []
-        for path in paths:
-            fill = "#FFFFFF" if mask else path.attrib["fill"]
+        for path, fill in zip(paths, fills, strict=True):
             layers.append(f'        <path android:pathData="{path.attrib["d"]}" android:fillColor="{fill}"/>')
         foreground = "\n".join(layers)
         offset = (viewport - 64) // 2

@@ -1,5 +1,6 @@
 package org.paxri.android;
 
+import android.app.UiModeManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
@@ -20,6 +21,7 @@ import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
 import android.view.WindowInsetsAnimation;
 import android.view.WindowManager;
@@ -65,6 +67,7 @@ public final class PaxriActivity extends GpuiInputActivity {
     private TerminalGestures gestures;
     private Rect touchArea = new Rect();
     private boolean visible;
+    private boolean rendererStarted;
     private static int startedActivities;
     private String scannedCode;
     private Insets previousInsets;
@@ -264,7 +267,21 @@ public final class PaxriActivity extends GpuiInputActivity {
         if (state != null) scannedCode = state.getString("scannedCode");
         super.onCreate(state);
         SystemBars.install(this, this::reportInsets);
+        waitForRenderer();
         if (Build.VERSION.SDK_INT >= 30) followKeyboard();
+    }
+
+    // NativeActivity can report a drawn window before the GPU has any application content.
+    private void waitForRenderer() {
+        View decor = getWindow().getDecorView();
+        long deadline = android.os.SystemClock.uptimeMillis() + 1500;
+        decor.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                if (!rendererStarted && android.os.SystemClock.uptimeMillis() < deadline) return false;
+                decor.getViewTreeObserver().removeOnPreDrawListener(this);
+                return true;
+            }
+        });
     }
 
     // Android reports the final insets before the keyboard moves. Follow its
@@ -330,8 +347,20 @@ public final class PaxriActivity extends GpuiInputActivity {
         }
     }
 
+    public void setAppTheme(boolean followSystem, boolean dark) {
+        if (Build.VERSION.SDK_INT < 31) return;
+        // Android selects the launch resources before the next Activity exists.
+        int mode = followSystem ? UiModeManager.MODE_NIGHT_AUTO
+                : dark ? UiModeManager.MODE_NIGHT_YES : UiModeManager.MODE_NIGHT_NO;
+        getSystemService(UiModeManager.class).setApplicationNightMode(mode);
+    }
+
     public void setChromeAppearance(boolean darkIcons) {
-        runOnUiThread(() -> SystemBars.setDarkIcons(getWindow(), darkIcons));
+        runOnUiThread(() -> {
+            // Mobile.render sends its initial palette on the first GPUI frame.
+            rendererStarted = true;
+            SystemBars.setDarkIcons(getWindow(), darkIcons);
+        });
     }
 
     public void setTerminalTouchArea(long session, int x, int y, int width, int height, boolean touchable) {

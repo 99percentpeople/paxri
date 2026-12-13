@@ -1,0 +1,7 @@
+<resources>
+    <style name="PaxriLaunch" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/launch_canvas</item>
+        <item name="android:windowSplashScreenBackground">@color/launch_canvas</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/paxri_launch</item>
+    </style>
+</resources>

@@ -1,0 +1,5 @@
+<resources>
+    <color name="launch_canvas">#0A0A0A</color>
+    <color name="launch_mark">#FAFAFA</color>
+    <color name="launch_prompt">#5FE3C2</color>
+</resources>

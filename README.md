@@ -8,7 +8,7 @@ Open a shell, copy files and forward TCP or UDP ports between paired devices. Co
 
 ## Get started
 
-Download the archive for Windows x64, macOS (Apple silicon or Intel) or Linux (AMD64 or ARM64). Extract the whole archive and keep the three programs together. Android uses a separate ARM64 APK.
+Download the archive for Windows x64, macOS (Apple silicon or Intel) or Linux (AMD64 or ARM64). Extract the whole archive and keep the three programs together. Android uses a separate ARM64 APK. On Android 12 and later, the startup logo and background follow **Settings → Interface → Theme**. Choose **System** to follow the phone's theme.
 
 1. Open `paxri-gui.exe` on Windows, `paxri.app` on macOS or `bin/paxri-gui` on Linux.
 2. In **Devices**, choose **Pair a device**. Enter the code on the other computer, or tap **+** on Android and choose **Scan QR code**.

@@ -143,10 +143,14 @@ impl Mobile {
 
     pub(super) fn change_gui(&mut self, change: GuiChange, cx: &mut Context<Self>) -> bool {
         let reset = matches!(change, GuiChange::Reset);
+        let sync_theme = reset || matches!(change, GuiChange::Appearance(_));
         match config_path(self.data_dir.as_deref())
             .and_then(|path| file::set_gui(&path, change, true))
         {
             Ok(settings) => {
+                if sync_theme {
+                    sync_app_theme(&self.android, settings.appearance);
+                }
                 if reset {
                     self.terminal_zoom = settings.terminal.zoom.unwrap_or(1.);
                     self.key_editor = None;

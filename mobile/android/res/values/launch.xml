@@ -1,0 +1,8 @@
+<resources>
+    <color name="launch_canvas">#FFFFFF</color>
+    <color name="launch_mark">#171717</color>
+    <color name="launch_prompt">#008573</color>
+    <style name="PaxriLaunch" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/launch_canvas</item>
+    </style>
+</resources>
