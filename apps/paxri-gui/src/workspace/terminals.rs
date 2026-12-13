@@ -37,6 +37,10 @@ impl PeerSessions {
         }
     }
 
+    pub(crate) fn has_active_terminal(&self, cx: &App) -> bool {
+        self.open.values().filter_map(WeakEntity::upgrade).any(|view| view.read(cx).is_running())
+    }
+
     pub(crate) fn has_live_view(&self, key: SessionKey, cx: &App) -> bool {
         self.open.get(&key).and_then(WeakEntity::upgrade).is_some_and(|v| v.read(cx).is_running())
     }
@@ -58,6 +62,8 @@ impl Dashboard {
     }
 
     pub(crate) fn sync_peer_connections(&mut self, status: &paxri_control::Status, cx: &mut App) {
+        // Ignore late status replies while the updater drains terminal streams.
+        if self.updates.installing() { return; }
         self.terminal_sessions.retain(|peer, sessions| {
             if !sessions.belongs_to(status, peer) {
                 for view in sessions.open.values().filter_map(WeakEntity::upgrade) {

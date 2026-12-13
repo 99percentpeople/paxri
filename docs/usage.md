@@ -179,9 +179,9 @@ If Android closes the window while the gateway stays running, reopening Paxri re
 
 When a new version is available, a download icon appears in the desktop title bar or on Android’s main screens. Select it to download, verify and install the update. The desktop app restarts automatically. Android may ask for confirmation.
 
-A ring fills around the arrow as the download progresses. Hover over the ring on desktop or open **Settings → About Paxri** to see the percentage. If a terminal or transfer blocks installation, finish your work and select the circular arrow to retry. The verified package stays available until you change channels or quit.
+A ring fills around the arrow as the download progresses. Hover over the ring on desktop or open **Settings → About Paxri** to see the percentage. With active terminal tabs, select **Close tabs and update** to continue or **Cancel** to keep working. Other gateway sessions and transfers can still block a desktop update. Select the circular arrow to retry. The verified package stays available until you change channels or quit.
 
-For a manual check, open **Settings → About Paxri** and select the circular arrow beside the installed version. The download icon on this page lets you download first and install later. Select the circular arrow once the package is ready to install. See [Upgrading](installation.md#upgrading) for permissions and manual installation.
+For a manual check, open **Settings → About Paxri** and select the circular arrow beside the installed version. Select the download icon on this page to download and install the update. See [Upgrading](installation.md#upgrading) for permissions and manual installation.
 
 **Update channel** defaults to **Stable**. Choose **Dev** for development builds from `main`. Each channel checks only its own signed update list. Changing channels discards a pending download. Switching back waits for a newer stable version. Automatic checks run shortly after startup and daily while the app stays open. Turn on **Download updates automatically** to fetch the package in advance. Background downloads wait for you to select the circular arrow to install.
 

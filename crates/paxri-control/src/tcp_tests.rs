@@ -130,3 +130,25 @@ async fn legacy_connect_receives_a_unit_opening_reply() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn update_retries_only_busy_replies_and_never_forces_shutdown() -> Result<()> {
+    for (busy, final_reply) in [(2, None), (0, Some("externally managed")), (10, Some(UPDATE_BUSY))] {
+        let (send, mut recv) = mpsc::unbounded_channel();
+        let endpoint = Endpoint::new(MemoryConnector(send));
+        let serve = async {
+            for i in 0..=busy {
+                let mut stream = recv.recv().await.unwrap();
+                assert!(matches!(receive(&mut stream).await?, Command::ShutdownForUpdate));
+                let error = if i < busy { Some(UPDATE_BUSY) } else { final_reply };
+                respond(&mut stream, error.map_or(Ok(()), |e| Err(anyhow::Error::msg(e)))).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, served) = tokio::join!(shutdown_for_update(&endpoint), serve);
+        served?;
+        assert_eq!(result.err().map(|e| e.to_string()).as_deref(), final_reply);
+        assert!(recv.try_recv().is_err());
+    }
+    Ok(())
+}

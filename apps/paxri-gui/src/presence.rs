@@ -8,7 +8,7 @@ impl Dashboard {
     }
 
     pub(super) fn can_open_shell(&self, peer: &str) -> bool {
-        self.status.as_ref().is_some_and(|s| s.can_open_shell(peer))
+        !self.updates.installing() && self.status.as_ref().is_some_and(|s| s.can_open_shell(peer))
     }
 
     pub(super) fn sync_network_log(&mut self, cx: &mut Context<Self>) {

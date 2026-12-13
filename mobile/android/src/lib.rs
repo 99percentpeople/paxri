@@ -137,6 +137,7 @@ enum Page {
 }
 
 enum Modal {
+    InstallUpdate(Arc<paxri_pages::settings::updates::Download>),
     ResetAppSettings,
     Unpair {
         id: String,

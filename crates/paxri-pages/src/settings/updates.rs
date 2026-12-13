@@ -17,9 +17,20 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 pub trait UpdateHost: Sized + 'static {
     fn updates(&mut self) -> &mut Updates;
+    fn has_active_sessions(&self, cx: &App) -> bool;
+    fn confirm_install(&mut self, package: Arc<Download>, cx: &mut Context<Self>);
     fn install(&mut self, package: Arc<Download>, cx: &mut Context<Self>);
     fn announce(&self, message: String, cx: &mut Context<Self>);
     fn preference(&mut self, change: GuiChange, cx: &mut Context<Self>);
+}
+
+pub const INSTALL_TITLE: &str = "Close terminal tabs and update?";
+pub const INSTALL_LABEL: &str = "Close tabs and update";
+
+pub fn install_body(ui: Ui, package: &Download) -> Div {
+    div().flex().flex_col().gap_2()
+        .child(format!("Installing Paxri {} will close all terminal tabs on this device.", package.release.label()))
+        .child(ui.muted("Save your work first. You can reopen sessions that are still running on the remote device."))
 }
 
 // Only an explicit update command may continue straight into installation.
@@ -224,11 +235,7 @@ impl Updates {
                     .into_any_element();
             }
             Phase::Available(release) => {
-                let action = match (toolbar, mobile) {
-                    (false, _) => "Download",
-                    (true, true) => "Update",
-                    (true, false) => "Update & restart",
-                };
+                let action = if mobile { "Update" } else { "Update & restart" };
                 (Icon::Download, format!("{action} · {}", release.label()))
             }
             Phase::Downloading { percent, .. } => {
@@ -265,35 +272,35 @@ impl Updates {
         .into_any_element()
     }
 
-    pub fn quick_update<T: UpdateHost>(host: &mut T, cx: &mut Context<T>) {
-        let state = host.updates();
-        match &state.phase {
-            Phase::Available(release) => {
-                state.download(release.clone(), AfterDownload::Install, cx)
-            }
-            Phase::Ready(_) => Self::act(host, cx),
-            _ => {}
-        }
-    }
-
     pub fn act<T: UpdateHost>(host: &mut T, cx: &mut Context<T>) {
         let state = host.updates();
         match &state.phase {
             Phase::Idle | Phase::Current => state.check(false, cx),
-            Phase::Available(release) => state.download(release.clone(), AfterDownload::Wait, cx),
+            Phase::Available(release) => state.download(release.clone(), AfterDownload::Install, cx),
             Phase::Ready(item) => {
                 let item = item.clone();
                 state.error = None;
-                host.install(item, cx);
+                if host.has_active_sessions(cx) {
+                    cx.notify();
+                    host.confirm_install(item, cx);
+                } else {
+                    Self::accept_install(host, item, cx);
+                }
             }
             _ => {}
         }
     }
 
-    pub fn installing_now(&mut self) {
-        if let Phase::Ready(item) = &self.phase {
-            self.phase = Phase::Installing(item.clone());
+    /// A prompt can outlive a channel change or be open in another window.
+    /// Only the exact download the user saw may transition to Installing.
+    pub fn accept_install<T: UpdateHost>(host: &mut T, item: Arc<Download>, cx: &mut Context<T>) {
+        let state = host.updates();
+        if !matches!(&state.phase, Phase::Ready(ready) if Arc::ptr_eq(ready, &item)) {
+            return;
         }
+        state.phase = Phase::Installing(item.clone());
+        cx.notify();
+        host.install(item, cx);
     }
 
     fn check<T: UpdateHost>(&mut self, automatic: bool, cx: &mut Context<T>) {

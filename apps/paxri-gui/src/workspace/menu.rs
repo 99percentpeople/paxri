@@ -200,9 +200,7 @@ impl Workspace {
             .items_center()
             .px_1()
             .children(self.dashboard.read(cx).updates.toolbar(ui, cx.listener(|this, _, _, cx| {
-                // Let the installer inspect terminal tabs in the window handling this click.
-                let dashboard = this.dashboard.clone();
-                cx.defer(move |cx| dashboard.update(cx, Updates::quick_update));
+                this.dashboard.update(cx, Updates::act);
             })))
             .when_some(
                 match &self.active {

@@ -40,6 +40,7 @@ pub(crate) struct Dialog {
     owner: AnyWindowHandle,
     mode: DialogMode,
     focus: FocusHandle,
+    scroll: ScrollHandle,
     content: Box<dyn Fn(Ui, &mut App) -> DialogContent>,
     _owner_lifetime: Subscription,
 }
@@ -118,7 +119,7 @@ impl Dialog {
         cx: &mut App,
         mode: DialogMode,
         title: &'static str,
-        dimensions: Size<Pixels>,
+        initial_size: Size<Pixels>,
         model: Entity<T>,
         initial_focus: Option<FocusHandle>,
         render: impl Fn(&T, Ui, &Context<T>) -> DialogContent + 'static,
@@ -134,11 +135,11 @@ impl Dialog {
             }
             let return_focus = parent.focused(cx);
             let display = parent.display(cx);
-            let mut bounds = Bounds::centered_at(parent.bounds().center(), dimensions);
+            let mut bounds = Bounds::centered_at(parent.bounds().center(), initial_size);
             if let Some(display) = &display {
-                let screen = display.bounds();
+                let screen = display.visible_bounds();
                 bounds.size.width = bounds.size.width.min(screen.size.width);
-                bounds.size.height = bounds.size.height.min(screen.size.height);
+                bounds.size.height = bounds.size.height.min(screen.size.height * 0.9);
                 bounds.origin = bounds.origin.clamp(
                     &screen.origin,
                     &(screen.bottom_right() - point(bounds.size.width, bounds.size.height)),
@@ -158,7 +159,6 @@ impl Dialog {
                 window_decorations: Some(WindowDecorations::Client),
                 is_resizable: false,
                 is_minimizable: false,
-                window_min_size: Some(bounds.size),
                 app_id: Some("paxri".into()),
                 ..Default::default()
             };
@@ -200,6 +200,7 @@ impl Dialog {
                         owner,
                         mode,
                         focus,
+                        scroll: ScrollHandle::new(),
                         content: Box::new(move |ui, cx| {
                             model.update(cx, |model, cx| render(model, ui, cx))
                         }),
@@ -230,6 +231,12 @@ impl Dialog {
     }
 }
 
+// Measure the natural body separately from the viewport. The actual title and
+// footer heights include platform styling and any wrapped action buttons.
+fn dialog_height(chrome: Pixels, body: Pixels, available: Pixels) -> Pixels {
+    (chrome + body).ceil().min(available.floor())
+}
+
 impl Render for Dialog {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = Ui::new(w, cx);
@@ -250,6 +257,11 @@ impl Render for Dialog {
                     .on_click(crate::chrome::close_window),
             )
             .children(parts.actions);
+        let scroll = self.scroll.clone();
+        let body = paxri_ui::components::ScrollArea::new(
+            "dialog-content",
+            div().child(div().w_full().p_4().child(parts.body)),
+        ).with_handle(scroll.clone());
         let content = workspace_keyboard(div())
             .size_full()
             .flex()
@@ -260,9 +272,23 @@ impl Render for Dialog {
             .text_color(rgb(ui.colors.canvas.foreground))
             .child(crate::chrome::dialog_titlebar(self.title, ui))
             .child(div().relative().flex_1().min_h_0().flex().flex_col()
-                .child(paxri_ui::components::ScrollArea::new("dialog-content", div().p_4().child(parts.body)))
+                .child(body)
                 .children(super::Toast::overlay(w, cx)))
             .child(footer)
+            .on_children_prepainted(move |_, w, cx| {
+                let Some(body) = scroll.bounds_for_item(0) else { return };
+                let Some(display) = w.display(cx) else { return };
+                let screen = display.visible_bounds();
+                let viewport = w.viewport_size();
+                // Native resize leaves the top edge in place. Keep the footer on screen.
+                let below = screen.bottom() - w.bounds().top() - px(12.);
+                let available = (screen.size.height * 0.9).min(below.max(viewport.height));
+                let chrome = viewport.height - scroll.bounds().size.height;
+                let height = dialog_height(chrome, body.size.height, available);
+                if (height - viewport.height).abs() >= px(1.) {
+                    w.defer(cx, move |w, _| w.resize(size(viewport.width, height)));
+                }
+            })
             .on_key_down(|e, w, cx| {
                 if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() {
                     cx.stop_propagation();
@@ -380,5 +406,20 @@ fn attach(parent: &Window, child: &Window) {
         unsafe {
             owner.addChildWindow_ordered(&child, NSWindowOrderingMode::Above);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dialog_height, px};
+
+    #[test]
+    fn dialog_fits_content_until_the_visible_height_limit() {
+        let chrome = px(97.);
+        let limit = px(600.);
+        assert_eq!(dialog_height(chrome, px(65.2), limit), px(163.));
+        assert_eq!(dialog_height(chrome, px(503.), limit), limit);
+        assert_eq!(dialog_height(chrome, px(900.), limit), limit);
+        assert_eq!(dialog_height(chrome + px(40.), px(65.), limit), px(202.));
     }
 }

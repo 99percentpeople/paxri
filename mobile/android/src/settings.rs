@@ -3,7 +3,7 @@ use paxri_config::{NativeChange, file, gui::GuiChange, startup::GatewayChange};
 use paxri_pages::settings::{
     SettingsGroup, SettingsLayout, SettingsPage, SettingsSection, catalog,
     controls::{mobile_category_row, setting_field, setting_toggle, theme_cards},
-    network_restart_hint, shortcuts,
+    network_restart_hint, shortcuts, updates::{Download, UpdateHost, Updates},
 };
 use paxri_ui::{
     components::{ButtonVariant, actions},
@@ -518,8 +518,8 @@ impl Mobile {
     }
 }
 
-impl paxri_pages::settings::updates::UpdateHost for Mobile {
-    fn updates(&mut self) -> &mut paxri_pages::settings::updates::Updates { &mut self.app_updates }
+impl UpdateHost for Mobile {
+    fn updates(&mut self) -> &mut Updates { &mut self.app_updates }
 
     fn preference(&mut self, change: GuiChange, cx: &mut Context<Self>) {
         self.change_gui(change, cx);
@@ -529,16 +529,22 @@ impl paxri_pages::settings::updates::UpdateHost for Mobile {
         Toast::show(message, self.window, cx);
     }
 
-    fn install(&mut self, package: Arc<paxri_pages::settings::updates::Download>, cx: &mut Context<Self>) {
-        use paxri_pages::settings::updates::Updates;
-        if !self.sessions.is_empty() {
-            Updates::install_finished(self, Some("Close terminal tabs before installing.".into()), cx);
-            return;
+    fn has_active_sessions(&self, _: &App) -> bool {
+        self.lifecycles.values().any(PeerLifecycle::has_open_sessions)
+    }
+
+    fn confirm_install(&mut self, package: Arc<Download>, cx: &mut Context<Self>) {
+        if self.modal_motion.is_open() {
+            self.announce("Update ready. Tap Install update when you're done.".into(), cx);
+        } else {
+            self.open_modal(Modal::InstallUpdate(package), cx);
         }
-        // Keep the verified file alive while the system copies it into its install session.
+    }
+
+    fn install(&mut self, package: Arc<Download>, cx: &mut Context<Self>) {
+        // Android closes the tabs when it replaces the app. Keep them connected
+        // if the user cancels the system prompt or needs to grant permission.
         let android = self.android.clone();
-        self.app_updates.installing_now();
-        cx.notify();
         let worker = self.rt.spawn_blocking(move || {
             package.verify().map_err(|e| e.to_string())?;
             let path = package.path().to_str().ok_or("Invalid APK path")?;

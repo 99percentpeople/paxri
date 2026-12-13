@@ -289,7 +289,7 @@ impl Mobile {
             )
             .when(back.is_none() && end.is_none(), |bar| {
                 bar.children(self.app_updates.toolbar(ui, cx.listener(|this, _, _, cx| {
-                    Updates::quick_update(this, cx);
+                    Updates::act(this, cx);
                 })))
             })
             .children(end)
@@ -798,6 +798,24 @@ impl Mobile {
         let cancel = cx.listener(|this, _: &(), window, cx| this.dismiss_modal(Some(window), cx));
         let on_cancel = move |window: &mut Window, cx: &mut App| cancel(&(), window, cx);
         let dialog = match modal {
+            Modal::InstallUpdate(package) => {
+                use paxri_pages::settings::updates;
+                let item = package.clone();
+                let confirm = cx.listener(move |this, _: &(), window, cx| {
+                    if !this.modal_motion.is_open() { return; }
+                    this.dismiss_modal(Some(window), cx);
+                    Updates::accept_install(this, item.clone(), cx);
+                });
+                ModalDialog::new(
+                    "install-update-modal",
+                    updates::INSTALL_TITLE,
+                    updates::install_body(ui, package),
+                    updates::INSTALL_LABEL,
+                    move |window, cx| confirm(&(), window, cx),
+                    on_cancel,
+                )
+                .confirm_variant(Destructive)
+            }
             Modal::ResetAppSettings => {
                 use paxri_pages::settings::about;
                 let confirm = cx.listener(|this, _: &(), window, cx| {

@@ -54,13 +54,15 @@ The CLI and desktop app share a local gateway. Android runs its own embedded gat
 
 ## App settings
 
+Desktop dialogs fit their contents. On small displays, the body scrolls while the title and action buttons stay visible.
+
 Use **Settings → Permissions** to control **Command execution** (including shells and file transfers) and **Port forwarding**. Open a device in **Devices** to find the same settings under **Custom permissions**. The switches show the current global values and are read-only until you turn on **Custom permissions**. Turn it off to follow global settings again. Android hosts only port forwarding. [Examples](docs/usage.md#device-permissions)
 
 Choose **Settings → Gateway → Startup behavior → At system startup** to start the gateway before sign-in. Approve the system prompt if asked. [Startup options](docs/installation.md#desktop-and-per-user-gateway)
 
 Open **Settings → Interface** to choose **Light**, **Dark** or **System**. In light mode, the logo has a transparent background. Desktop tabs run across the top by default. Set **Tab bar position** to **Left** to move tabs into the sidebar. The title bar then shows the logo and Paxri name on the left on Windows and in the center on macOS. Linux shows the logo on the left.
 
-Select the download icon in the desktop title bar or Android app bar to update. A ring shows download progress. Open **Settings → About Paxri** for the percentage, manual checks and update preferences. Automatic checks use **Stable** by default. Select **Dev** to follow development builds. **Reset app settings** restores interface and terminal preferences without removing paired devices.
+Select the download icon in the desktop title bar or Android app bar to update. A ring shows download progress. If terminal tabs are active, choose **Close tabs and update** to continue or **Cancel** to keep working and install later. Open **Settings → About Paxri** for the percentage, manual checks and update preferences. Automatic checks use **Stable** by default. Select **Dev** to follow development builds. **Reset app settings** restores interface and terminal preferences without removing paired devices.
 
 ## Documentation
 

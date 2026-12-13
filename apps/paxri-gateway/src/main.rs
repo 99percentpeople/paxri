@@ -925,7 +925,7 @@ async fn serve_client(
                     {
                         drop(state);
                         return paxri_control::respond::<()>(&mut socket,
-                            Err(anyhow::anyhow!("Finish active sessions and transfers before updating."))).await;
+                            Err(anyhow::anyhow!(paxri_control::UPDATE_BUSY))).await;
                     }
                 }
                 sender

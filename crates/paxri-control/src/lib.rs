@@ -654,10 +654,22 @@ pub async fn request(endpoint: &Endpoint, command: Command) -> Result<Status> {
     Ok(status)
 }
 
+pub const UPDATE_BUSY: &str = "Finish active sessions and transfers before updating.";
+
 /// The gateway acknowledges after closing its listeners and transport.
 pub async fn shutdown_for_update(endpoint: &Endpoint) -> Result<()> {
-    begin::<()>(endpoint, Command::ShutdownForUpdate, Duration::from_secs(35)).await?;
-    Ok(())
+    // A just-detached terminal may still hold a stream permit. Retry only an
+    // explicit busy reply, never an ambiguous transport failure or timeout.
+    let mut remaining = 10;
+    loop {
+        match begin::<()>(endpoint, Command::ShutdownForUpdate, Duration::from_secs(35)).await {
+            Err(error) if remaining > 0 && error.to_string() == UPDATE_BUSY => {
+                remaining -= 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result.map(|_| ()),
+        }
+    }
 }
 
 pub async fn shutdown(endpoint: &Endpoint) -> Result<()> {
