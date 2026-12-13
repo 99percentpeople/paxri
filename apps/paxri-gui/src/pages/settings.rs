@@ -6,7 +6,7 @@ use crate::{
         Icon, Select, SettingsGroup, SettingsSection, SettingsTable,
         Ui, actions, setting_field,
     },
-    theme::{self, Appearance, CONTROL_RADIUS, SPACE_2, SPACE_3},
+    theme::{self, Appearance},
 };
 use paxri_pages::settings::{about, controls::{setting_choice, theme_cards}, shortcuts};
 use gpui::{prelude::*, *};
@@ -164,68 +164,38 @@ impl Dashboard {
             ),
         );
 
-        let toggle = ui
-            .button(
-                crate::components::ButtonVariant::Ghost,
-                "gateway-details",
-                if self.gateway_details {
-                    "Hide details"
-                } else {
-                    "Show details"
-                },
-            )
-            .icon(if self.gateway_details {
-                Icon::ChevronDown
-            } else {
-                Icon::ChevronRight
-            })
-            .on_click(cx.listener(|v, _, _, cx| {
-                v.gateway_details = !v.gateway_details;
-                cx.notify();
-            }));
-        let diagnostics = group.add(
-            "",
-            "Gateway details",
+        group.gateway_details(
+            ui,
+            &self.gateway_details,
             "Inspect the executable, startup registration, local IPC and configuration path.",
             "runtime diagnostics task scheduler socket",
-            toggle,
+            cx,
+            || {
+                let mut lines = Vec::new();
+                if let Some(image) = self
+                    .status
+                    .as_ref()
+                    .and_then(paxri_client::gateway::running_image)
+                {
+                    lines.push(image);
+                }
+                #[cfg(windows)]
+                lines.extend(self.startup_report.iter().cloned());
+                #[cfg(unix)]
+                if let Some(kind) = self.status.as_ref().and_then(|s| s.ipc_transport) {
+                    lines.push(format!("Active IPC transport · {}", kind.label()));
+                }
+                lines.push(format!(
+                    "Local IPC · {}",
+                    self.active_address()
+                        .unwrap_or_else(paxri_ipc::default_endpoint)
+                ));
+                if let Some(path) = &self.config_path {
+                    lines.push(format!("Configuration · {}", path.display()));
+                }
+                lines
+            },
         );
-        if self.gateway_details {
-            let mut lines = Vec::new();
-            if let Some(image) = self
-                .status
-                .as_ref()
-                .and_then(paxri_client::gateway::running_image)
-            {
-                lines.push(image);
-            }
-            #[cfg(windows)]
-            lines.extend(self.startup_report.iter().cloned());
-            #[cfg(unix)]
-            if let Some(kind) = self.status.as_ref().and_then(|s| s.ipc_transport) {
-                lines.push(format!("Active IPC transport · {}", kind.label()));
-            }
-            lines.push(format!(
-                "Local IPC · {}",
-                self.active_address()
-                    .unwrap_or_else(paxri_ipc::default_endpoint)
-            ));
-            if let Some(path) = &self.config_path {
-                lines.push(format!("Configuration · {}", path.display()));
-            }
-            diagnostics.details = Some(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(SPACE_2)
-                    .p(SPACE_3)
-                    .rounded(CONTROL_RADIUS)
-                    .bg(rgb(ui.colors.card))
-                    .children(lines.into_iter().map(|line| ui.muted(line)))
-                    .into_any_element(),
-            );
-        }
         if let Some(s) = &self.status {
             let id = s.device_id.clone();
             group.add(

@@ -37,8 +37,7 @@ impl NodeEditors {
         [&self.sources, &self.relays, &self.turn]
     }
     pub fn add_directory_row(&self, group: &mut SettingsGroup) {
-        group.setting(catalog::NODE_DIRECTORIES, div()).details =
-            Some(self.sources.clone().into_any_element());
+        group.setting(catalog::NODE_DIRECTORIES, div()).set_details(self.sources.clone());
     }
 
     pub fn sync(

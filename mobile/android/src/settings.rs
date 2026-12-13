@@ -6,8 +6,8 @@ use paxri_pages::settings::{
     network_restart_hint, shortcuts,
 };
 use paxri_ui::{
-    components::{ButtonVariant, Icon, actions},
-    theme::{self, Appearance, CONTROL_RADIUS, SPACE_2, SPACE_3},
+    components::{ButtonVariant, actions},
+    theme::{self, Appearance},
 };
 use std::path::{Path, PathBuf};
 
@@ -311,68 +311,38 @@ impl Mobile {
             ),
         );
 
-        let toggle = ui
-            .button(
-                ButtonVariant::Ghost,
-                "gateway-details",
-                if self.gateway_details {
-                    "Hide details"
-                } else {
-                    "Show details"
-                },
-            )
-            .icon(if self.gateway_details {
-                Icon::ChevronDown
-            } else {
-                Icon::ChevronRight
-            })
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.gateway_details = !view.gateway_details;
-                cx.notify();
-            }));
-        let diagnostics = group.add(
-            "",
-            "Gateway details",
+        group.gateway_details(
+            ui,
+            &self.gateway_details,
             "Inspect the active relay, connection state, and configuration path.",
             "runtime diagnostics relay config path",
-            toggle,
-        );
-        if self.gateway_details {
-            let mut lines = Vec::new();
-            let active = self.gateway_status.native().unwrap_or(&self.saved_native);
-            let describe = |native: &paxri_config::Native| match native.configured_relays() {
-                None => "Automatic public relays".to_owned(),
-                Some([]) => "Disabled".to_owned(),
-                Some(nodes) => nodes.iter().map(|u| u.as_str()).collect::<Vec<_>>().join(", "),
-            };
-            lines.push(format!("Active relays · {}", describe(active)));
-            if self.saved_native.configured_relays() != active.configured_relays() {
-                lines.push(format!("Pending relays (restart to apply) · {}", describe(&self.saved_native)));
-            }
-            lines.push(format!(
-                "Foreground service · {}",
-                if self.gateway_status.is_running() && self.gateway_policy.background_service {
-                    "Active"
-                } else {
-                    "Inactive"
+            cx,
+            || {
+                let mut lines = Vec::new();
+                let active = self.gateway_status.native().unwrap_or(&self.saved_native);
+                let describe = |native: &paxri_config::Native| match native.configured_relays() {
+                    None => "Automatic public relays".to_owned(),
+                    Some([]) => "Disabled".to_owned(),
+                    Some(nodes) => nodes.iter().map(|u| u.as_str()).collect::<Vec<_>>().join(", "),
+                };
+                lines.push(format!("Active relays · {}", describe(active)));
+                if self.saved_native.configured_relays() != active.configured_relays() {
+                    lines.push(format!("Pending relays (restart to apply) · {}", describe(&self.saved_native)));
                 }
-            ));
-            if let Ok(path) = config_path(self.data_dir.as_deref()) {
-                lines.push(format!("Configuration · {}", path.display()));
-            }
-            diagnostics.details = Some(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(SPACE_2)
-                    .p(SPACE_3)
-                    .rounded(CONTROL_RADIUS)
-                    .bg(rgb(ui.colors.card))
-                    .children(lines.into_iter().map(|line| ui.muted(line)))
-                    .into_any_element(),
-            );
-        }
+                lines.push(format!(
+                    "Foreground service · {}",
+                    if self.gateway_status.is_running() && self.gateway_policy.background_service {
+                        "Active"
+                    } else {
+                        "Inactive"
+                    }
+                ));
+                if let Ok(path) = config_path(self.data_dir.as_deref()) {
+                    lines.push(format!("Configuration · {}", path.display()));
+                }
+                lines
+            },
+        );
 
         if let Some(id) = self.gateway_status.device_id() {
             let full_id = id.to_owned();
@@ -462,7 +432,7 @@ impl Mobile {
             let mut network = SettingsGroup::new(catalog::NETWORK);
             self.node_editors.add_directory_row(&mut network);
             for (spec, editor) in [(catalog::RELAY_NODES, &self.node_editors.relays), (catalog::TURN_NODES, &self.node_editors.turn)] {
-                network.setting(spec, div()).details = Some(editor.clone().into_any_element());
+                network.setting(spec, div()).set_details(editor.clone());
             }
             for (spec, value, change) in [
                 (catalog::PROXY_BYPASS, self.saved_native.allow_proxy_bypass, NativeChange::AllowProxyBypass as fn(bool) -> NativeChange),

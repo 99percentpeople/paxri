@@ -48,7 +48,7 @@ Open `http://127.0.0.1:8080` to reach the service on port 3000 at home.
 - **Terminals** · Reattach to a running shell from **Sessions**. If Android recreates the window while the gateway stays running, Paxri returns to the terminal you were viewing. Customize the Android shortcut bar in **Settings → Terminal controls → Terminal keys**. Use `exec --pipe` for scripts and binary output.
 - **Files** · Copy files and directories in either direction with the CLI.
 - **Port forwarding** · Create local or reverse rules for TCP, UDP or both.
-- **Connections** · Open a device to see live traffic and latency on desktop and Android. Expand **Route details** for addresses and route changes.
+- **Connections** · Open a device to see live traffic and latency on desktop and Android. Expand **Route details** for addresses and route changes. Route details, network nodes and **Gateway details** expand in place. Select the same control again to reverse the animation.
 
 The CLI and desktop app share a local gateway. Android runs its own embedded gateway. For a headless computer, see [Docker](docs/installation.md#docker-on-linux) or [Linux system service](docs/installation.md#linux-system-service).
 

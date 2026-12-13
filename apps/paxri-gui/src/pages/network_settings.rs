@@ -120,7 +120,7 @@ impl Dashboard {
             self.node_editors.add_directory_row(&mut group);
         }
         if self.status.as_ref().is_none_or(|s| s.relays.is_some()) {
-            group.setting(catalog::RELAY_NODES, div()).details = Some(self.node_editors.relays.clone().into_any_element());
+            group.setting(catalog::RELAY_NODES, div()).set_details(self.node_editors.relays.clone());
         } else {
             let control = if legacy.is_some() {
                 let label = settings.relay_url.as_ref().map_or("Automatic public relay", |url| url.as_str());
@@ -131,7 +131,7 @@ impl Dashboard {
             group.setting(catalog::RELAY, control);
         }
         if directories_supported {
-            group.setting(catalog::TURN_NODES, div()).details = Some(self.node_editors.turn.clone().into_any_element());
+            group.setting(catalog::TURN_NODES, div()).set_details(self.node_editors.turn.clone());
         }
         if let Some(enabled) = self.status.as_ref().map_or(Some(settings.turn.enabled),
             |s| s.turn.as_ref().map(|turn| turn.enabled)) {

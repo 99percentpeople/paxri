@@ -7,7 +7,7 @@ use paxri_core::{
     connection::{ConnectionTraffic, PathKind, PeerConnection, format_bytes},
     network_log::ConnectionKey,
 };
-use paxri_ui::components::{Icon, Ui, single_line, tooltip};
+use paxri_ui::components::{Disclosure, Icon, Ui, single_line, tooltip};
 use paxri_ui::theme::{CONTROL_RADIUS, TextRole, TypographyExt};
 use std::{
     collections::{HashMap, VecDeque},
@@ -470,27 +470,20 @@ struct RouteDetails(Vec<Div>);
 impl RenderOnce for RouteDetails {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let ui = Ui::new(window, cx);
-        let expanded = window.use_keyed_state("route-details", cx, |_, _| false);
-        let open = *expanded.read(cx);
+        let details = Disclosure::local("route-details", window, cx);
         let toggle = detail_action(ui, "toggle-route-details", "Route details")
-            .aria_expanded(open)
-            .child(if open { Icon::ChevronDown } else { Icon::ChevronRight }.draw(14.))
-            .child("Route details")
-            .on_click(move |_, _, cx| {
-                expanded.update(cx, |open, cx| {
-                    *open = !*open;
-                    cx.notify();
-                });
-            });
+            .child(details.chevron(14., cx))
+            .child("Route details");
         div()
             .w_full()
             .min_w_0()
             .flex()
             .flex_col()
             .items_start()
-            .gap_2()
-            .child(toggle)
-            .when(open, |row| row.children(self.0))
+            .child(details.trigger(toggle, cx))
+            .children(details.body(cx, || {
+                div().flex().flex_col().items_start().pt_2().gap_2().children(self.0)
+            }))
     }
 }
 

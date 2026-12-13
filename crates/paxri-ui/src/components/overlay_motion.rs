@@ -1,4 +1,4 @@
-//! Reversible visibility transition for transient overlays.
+//! Reversible visibility transition for overlays and inline details.
 use gpui::*;
 use std::time::{Duration, Instant};
 
@@ -64,10 +64,18 @@ impl OverlayMotion {
         phase * (2. - phase)
     }
 
+    pub(super) fn sample(&self, cx: &App) -> Option<f32> {
+        self.progress_at(Instant::now(), cx.reduce_motion())
+    }
+
+    pub(super) fn is_animating(&self, progress: f32) -> bool {
+        progress != u8::from(self.open) as f32
+    }
+
     /// Keep closing content mounted until its last visible frame.
     pub fn progress(&self, window: &Window, cx: &App) -> Option<f32> {
-        let progress = self.progress_at(Instant::now(), cx.reduce_motion());
-        if progress.is_some_and(|value| value != u8::from(self.open) as f32) {
+        let progress = self.sample(cx);
+        if progress.is_some_and(|value| self.is_animating(value)) {
             window.request_animation_frame();
         }
         progress
@@ -91,6 +99,18 @@ mod tests {
         motion.set_open_at(false, close, false);
         assert_eq!(motion.progress_at(close + EXIT / 2, false), Some(0.75));
         assert_eq!(motion.progress_at(close + EXIT, false), None);
+    }
+
+    #[test]
+    fn both_directions_request_frames_even_at_the_starting_endpoint() {
+        let start = Instant::now();
+        let mut motion = OverlayMotion::default();
+        motion.set_open_at(true, start, false);
+        assert!(motion.is_animating(0.));
+        assert!(!motion.is_animating(1.));
+        motion.set_open_at(false, start + ENTER, false);
+        assert!(motion.is_animating(1.));
+        assert!(!motion.is_animating(0.));
     }
 
     #[test]

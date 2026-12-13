@@ -3,6 +3,8 @@ pub mod caret;
 mod controls;
 mod switch;
 pub use switch::Switch;
+mod disclosure;
+pub use disclosure::Disclosure;
 mod dropdown;
 mod filter_toolbar;
 pub use filter_toolbar::FilterToolbar;

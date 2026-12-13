@@ -7,9 +7,9 @@ pub mod permissions;
 pub mod controls;
 pub mod terminal;
 pub mod shortcuts;
-use paxri_ui::components::{Icon, Ui, actions, row};
+use paxri_ui::components::{ButtonVariant, Disclosure, Icon, Ui, actions, row};
 use paxri_ui::theme::{
-    BADGE_RADIUS, PANEL_RADIUS, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TextRole, TypographyExt,
+    BADGE_RADIUS, CONTROL_RADIUS, PANEL_RADIUS, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TextRole, TypographyExt,
 };
 use catalog::page_for;
 use gpui::{prelude::*, *};
@@ -125,7 +125,7 @@ pub struct SettingRow {
     search: String,
     control: AnyElement,
     layout: RowLayout,
-    pub details: Option<AnyElement>,
+    details: Option<AnyElement>,
     subsection: Option<&'static str>,
 }
 
@@ -204,17 +204,20 @@ impl SettingRow {
                 px(14.)
             })
             .child(header)
-            .when_some(self.details, |row, details| {
-                row.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .mt(SPACE_3)
-                        .flex()
-                        .flex_col()
-                        .child(details),
-                )
-            })
+            .children(self.details)
+    }
+
+    pub fn set_details(&mut self, details: impl IntoElement) {
+        self.details = Some(
+            div()
+                .w_full()
+                .min_w_0()
+                .mt(SPACE_3)
+                .flex()
+                .flex_col()
+                .child(details)
+                .into_any_element(),
+        );
     }
 }
 
@@ -269,6 +272,37 @@ impl SettingsGroup {
     /// A form field displayed like a preference, without a configuration path.
     pub fn field(&mut self, title: impl Into<SharedString>, control: impl IntoElement) {
         self.add("", title, "", "", controls::setting_field(control));
+    }
+
+    pub fn gateway_details(
+        &mut self,
+        ui: Ui,
+        details: &Disclosure,
+        description: &'static str,
+        keywords: &str,
+        cx: &App,
+        lines: impl FnOnce() -> Vec<String>,
+    ) {
+        let label = if details.is_open(cx) { "Hide details" } else { "Show details" };
+        let toggle = ui.button(
+            ButtonVariant::Ghost,
+            "gateway-details",
+            div().flex().items_center().gap(SPACE_2).child(details.chevron(16., cx)).child(label),
+        );
+        let row = self.add("", "Gateway details", description, keywords, details.trigger(toggle, cx));
+        row.details = details.body(cx, || {
+            div().pt(SPACE_3).child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(SPACE_2)
+                    .p(SPACE_3)
+                    .rounded(CONTROL_RADIUS)
+                    .bg(rgb(ui.colors.card))
+                    .children(lines().into_iter().map(|line| ui.muted(line))),
+            )
+        }).map(IntoElement::into_any_element);
     }
 
     pub fn add(

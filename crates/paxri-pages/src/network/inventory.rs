@@ -7,7 +7,7 @@ use crate::connections::{
     route::{Route, copy_address},
 };
 use paxri_ui::{
-    components::{Button, Icon, ListState, Ui, card_row_corners},
+    components::{Button, Disclosure, Icon, ListState, Ui, card_row_corners},
     theme::{BADGE_RADIUS, CONTROL_RADIUS, TextRole, TypographyExt},
 };
 use gpui::{prelude::*, *};
@@ -459,12 +459,10 @@ impl RenderOnce for InventoryEntry {
         if self.details.is_empty() {
             return card.child(header);
         }
-        let expanded = window.use_keyed_state(self.id, cx, |_, _| false);
-        let open = *expanded.read(cx);
-        let toggle = card_row_corners(header, true, !open)
+        let details = Disclosure::local(self.id, window, cx);
+        let toggle = card_row_corners(header, true, !details.is_open(cx))
             .id("toggle-node")
             .role(Role::Button)
-            .aria_expanded(open)
             .focusable()
             .tab_stop(true)
             .cursor_pointer()
@@ -474,23 +472,10 @@ impl RenderOnce for InventoryEntry {
                 div()
                     .flex_none()
                     .text_color(rgb(colors.muted_foreground))
-                    .child(
-                        if open {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        }
-                        .draw(15.),
-                    ),
-            )
-            .on_click(move |_, _, cx| {
-                expanded.update(cx, |open, cx| {
-                    *open = !*open;
-                    cx.notify();
-                })
-            });
-        card.child(toggle).when(open, |card| {
-            card.child(ui.separator()).child(
+                    .child(details.chevron(15., cx)),
+            );
+        card.child(details.trigger(toggle, cx)).children(details.body(cx, || {
+            div().flex().flex_col().child(ui.separator()).child(
                 div()
                     .w_full()
                     .min_w_0()
@@ -501,7 +486,7 @@ impl RenderOnce for InventoryEntry {
                     .py(px(12.))
                     .children(self.details),
             )
-        })
+        }))
     }
 }
 
