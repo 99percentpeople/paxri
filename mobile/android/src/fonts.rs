@@ -342,7 +342,7 @@ pub(super) fn init(cx: &mut App) -> GpuiFont {
     );
 
     let make_face = |name: &str| {
-        let mut face = Face::measure(name.to_owned().into(), text);
+        let mut face = Face::new(name.to_owned().into());
         let mut fallbacks = Vec::new();
         // Prefer the bundled monospace terminal symbols ahead of proportional system
         // symbol fonts (e.g. Noto Sans Symbols) and fullwidth CJK fonts so single-cell

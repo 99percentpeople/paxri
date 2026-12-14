@@ -20,7 +20,7 @@ pub(super) fn init(cx: &mut App) {
     if let Err(error) = text.add_fonts(vec![Cow::Borrowed(TERMINAL_SYMBOL_FONT)]) {
         eprintln!("Registering terminal symbol font: {error}");
     }
-    let platform = Face::measure(PLATFORM_FONT.into(), &text);
+    let platform = Face::new(PLATFORM_FONT.into());
     cx.set_global(MonospaceFonts {
         installed: Vec::new(),
         default: platform.clone(),
@@ -41,7 +41,7 @@ pub(super) fn init(cx: &mut App) {
             .collect();
         let mut installed: Vec<_> = names
             .into_iter()
-            .map(|name| Face::measure(name.clone().into(), &text))
+            .map(|name| Face::new(name.clone().into()))
             .collect();
         installed.sort_by_cached_key(|face| face.font.family.to_lowercase());
         let default = installed

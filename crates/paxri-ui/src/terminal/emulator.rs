@@ -3,7 +3,7 @@ use super::selection::Unit;
 use crate::theme::TerminalPalette;
 use alacritty_terminal::{
     Grid, Term,
-    event::{Event, EventListener, WindowSize},
+    event::{Event, EventListener},
     grid::{Dimensions, Scroll},
     index::{Column, Line, Point},
     term::{
@@ -32,10 +32,12 @@ pub struct GridSize {
 
 impl GridSize {
     pub fn from_viewport(viewport: gpui::Size<gpui::Pixels>, cell: CellSize) -> Self {
+        // Allow for f32 multiplication error when a fractional cell fits exactly.
+        let count = |pixels: gpui::Pixels, step: f32| f32::from(pixels) / step * (1. + f32::EPSILON);
         Self {
-            cols: (f32::from(viewport.width) / cell.width)
+            cols: count(viewport.width, cell.width)
                 .clamp(alacritty_terminal::term::MIN_COLUMNS as f32, 500.) as u16,
-            rows: (f32::from(viewport.height) / cell.height).clamp(1., 250.) as u16,
+            rows: count(viewport.height, cell.height).clamp(1., 250.) as u16,
         }
     }
 
@@ -43,8 +45,8 @@ impl GridSize {
         TerminalSize {
             rows: self.rows,
             cols: self.cols,
-            pixel_width: self.cols * cell.width.round() as u16,
-            pixel_height: self.rows * cell.height.round() as u16,
+            pixel_width: (f32::from(self.cols) * cell.width).round() as u16,
+            pixel_height: (f32::from(self.rows) * cell.height).round() as u16,
         }
     }
 }
@@ -364,12 +366,15 @@ impl Emulator {
                     continue;
                 }
                 Event::PtyWrite(text) => text,
-                Event::TextAreaSizeRequest(format) => format(WindowSize {
-                    num_cols: self.term.columns() as u16,
-                    num_lines: self.term.screen_lines() as u16,
-                    cell_width: self.font.cell.width.round() as u16,
-                    cell_height: self.font.cell.height.round() as u16,
-                }),
+                // CSI 14 t needs the total pixel dimensions. Alacritty’s formatter
+                // accepts only integer cell sizes, which would round every column.
+                Event::TextAreaSizeRequest(_) => {
+                    let pixels = GridSize {
+                        cols: self.term.columns() as u16,
+                        rows: self.term.screen_lines() as u16,
+                    }.pty(self.font.cell);
+                    format!("\x1b[4;{};{}t", pixels.pixel_height, pixels.pixel_width)
+                }
                 _ => continue,
             };
             bytes.extend_from_slice(reply.as_bytes());
@@ -592,6 +597,23 @@ impl Emulator {
 mod tests {
     use super::*;
     use alacritty_terminal::vte::ansi::{Color, NamedColor};
+
+    #[test]
+    fn fractional_cells_fill_exact_viewports_and_report_the_total_pixel_size() {
+        let cell = CellSize { width: 12. * 0.6, height: 12. * 1.2 };
+        let viewport = gpui::size(gpui::px(360.), gpui::px(288.));
+        let grid = GridSize::from_viewport(viewport, cell);
+        assert_eq!(grid.pty(cell), TerminalSize {
+            rows: 20, cols: 50, pixel_width: 360, pixel_height: 288,
+        });
+        let mut em = Emulator::new(grid);
+        em.font.cell = cell;
+        em.process(b"\x1b[14t");
+        assert_eq!(em.finish_batch(), b"\x1b[4;288;360t");
+        let smaller = gpui::size(gpui::px(359.9), gpui::px(287.9));
+        let grid = GridSize::from_viewport(smaller, cell);
+        assert_eq!((grid.cols, grid.rows), (49, 19));
+    }
 
     fn grid(rows: u16, cols: u16) -> GridSize {
         GridSize { rows, cols }

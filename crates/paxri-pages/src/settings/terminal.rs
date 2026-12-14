@@ -19,87 +19,74 @@ use std::rc::Rc;
 enum Metric {
     Size,
     Height,
-    Spacing,
+    Width,
 }
 
 impl Metric {
-    fn format(self) -> NumberFormat {
+    fn unit(self) -> &'static str {
         match self {
-            Self::Size => NumberFormat::Decimal,
-            Self::Height => NumberFormat::Integer,
-            Self::Spacing => NumberFormat::SignedInteger,
+            Self::Size => "px",
+            Self::Height | Self::Width => "×",
         }
     }
 
     fn value(self, style: &TerminalAppearance) -> String {
+        let value = match self {
+            Self::Size => style.font_size,
+            Self::Height => style.line_height_ratio,
+            Self::Width => style.cell_width_ratio,
+        };
+        value.map(|v| v.to_string()).unwrap_or_default()
+    }
+
+    fn default_value(self) -> f32 {
         match self {
-            Self::Size => style.font_size.map(|v| v.to_string()).unwrap_or_default(),
-            Self::Height => style.line_height.map(|v| v.to_string()).unwrap_or_default(),
-            Self::Spacing => style.letter_spacing.to_string(),
+            Self::Size => TerminalAppearance::DEFAULT_FONT_SIZE,
+            Self::Height => TerminalAppearance::DEFAULT_LINE_HEIGHT_RATIO,
+            Self::Width => TerminalAppearance::DEFAULT_CELL_WIDTH_RATIO,
         }
     }
 
-    fn placeholder(self, style: &TerminalAppearance) -> String {
+    fn range(self) -> std::ops::RangeInclusive<f32> {
         match self {
-            Self::Size => TerminalAppearance::DEFAULT_FONT_SIZE.to_string(),
-            Self::Height => {
-                let automatic = TerminalAppearance::default().row_height(style.size());
-                format!("{automatic:.1}").trim_end_matches(".0").to_owned()
-            }
-            Self::Spacing => "0".into(),
+            Self::Size => TerminalAppearance::FONT_SIZES,
+            Self::Height => TerminalAppearance::LINE_HEIGHT_RATIOS,
+            Self::Width => TerminalAppearance::CELL_WIDTH_RATIOS,
         }
     }
 
     fn step(self, draft: &str, count: i32, style: &TerminalAppearance) -> String {
-        let (base, min, max) = match self {
-            Self::Size => (
-                style.size(),
-                *TerminalAppearance::FONT_SIZES.start(),
-                *TerminalAppearance::FONT_SIZES.end(),
-            ),
-            Self::Height => (
-                style.row_height(style.size()).round(),
-                f32::from(*TerminalAppearance::LINE_HEIGHTS.start()),
-                f32::from(*TerminalAppearance::LINE_HEIGHTS.end()),
-            ),
-            Self::Spacing => (
-                f32::from(style.letter_spacing),
-                f32::from(*TerminalAppearance::LETTER_SPACINGS.start()),
-                f32::from(*TerminalAppearance::LETTER_SPACINGS.end()),
-            ),
+        let range = self.range();
+        let current = draft.parse::<f32>().ok().filter(|v| range.contains(v))
+            .unwrap_or_else(|| match self {
+                Self::Size => style.size(),
+                Self::Height => style.height_ratio(),
+                Self::Width => style.width_ratio(),
+            });
+        let next = match self {
+            Self::Size => current + count as f32,
+            // Step by five hundredths without displaying binary floating-point noise.
+            Self::Height | Self::Width => ((current * 100.).round() + count as f32 * 5.) / 100.,
         };
-        let current = draft
-            .parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite() && self.change(draft).is_ok())
-            .unwrap_or(base);
-        (current + count as f32).clamp(min, max).to_string()
+        next.clamp(*range.start(), *range.end()).to_string()
     }
 
     fn change(self, value: &str) -> Result<GuiChange, &'static str> {
-        match self {
-            Self::Size if value.is_empty() => Ok(GuiChange::FontSize(None)),
-            Self::Height if value.is_empty() => Ok(GuiChange::LineHeight(None)),
-            Self::Spacing if value.is_empty() => Ok(GuiChange::LetterSpacing(0)),
-            Self::Size => value
-                .parse()
-                .ok()
-                .filter(|v| TerminalAppearance::FONT_SIZES.contains(v))
-                .map(|v| GuiChange::FontSize(Some(v)))
-                .ok_or("Enter a size from 8 to 30 px."),
-            Self::Height => value
-                .parse()
-                .ok()
-                .filter(|v| TerminalAppearance::LINE_HEIGHTS.contains(v))
-                .map(|v| GuiChange::LineHeight(Some(v)))
-                .ok_or("Enter a whole number from 8 to 40 px."),
-            Self::Spacing => value
-                .parse()
-                .ok()
-                .filter(|v| TerminalAppearance::LETTER_SPACINGS.contains(v))
-                .map(GuiChange::LetterSpacing)
-                .ok_or("Enter a whole number from −1 to 4 px."),
-        }
+        let value = if value.is_empty() {
+            None
+        } else {
+            let error = match self {
+                Self::Size => "Enter a size from 8 to 30 px.",
+                Self::Height => "Enter a multiplier from 0.25 to 5.",
+                Self::Width => "Enter a multiplier from 0.4 to 1.5.",
+            };
+            Some(value.parse().ok().filter(|v| self.range().contains(v)).ok_or(error)?)
+        };
+        Ok(match self {
+            Self::Size => GuiChange::FontSize(value),
+            Self::Height => GuiChange::LineHeightRatio(value),
+            Self::Width => GuiChange::CellWidthRatio(value),
+        })
     }
 }
 
@@ -114,7 +101,7 @@ impl EventEmitter<GuiChange> for NumberField {}
 
 impl NumberField {
     fn new(metric: Metric, cx: &mut Context<Self>) -> Self {
-        let input = Input::number(metric.format(), "px", cx);
+        let input = Input::number(NumberFormat::Decimal, metric.unit(), cx);
         let saved = metric.value(&theme::current(cx).terminal);
         input.update(cx, |input, cx| input.set_text(&saved, cx));
         cx.subscribe(&input, |field, _, _: &EditingFinished, cx| field.commit(cx))
@@ -169,7 +156,7 @@ impl Render for NumberField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = theme::current(cx).terminal;
         let saved = self.metric.value(&style);
-        let placeholder = self.metric.placeholder(&style);
+        let placeholder = self.metric.default_value().to_string();
         self.input.update(cx, |input, cx| {
             input.set_placeholder(&placeholder, cx);
             if saved != self.saved
@@ -218,7 +205,7 @@ impl TerminalSettings {
         change: fn(&mut V, GuiChange, &mut Context<V>),
         cx: &mut Context<V>,
     ) -> Self {
-        let numbers = [Metric::Size, Metric::Height, Metric::Spacing].map(|metric| {
+        let numbers = [Metric::Size, Metric::Height, Metric::Width].map(|metric| {
             let field = cx.new(|cx| NumberField::new(metric, cx));
             cx.subscribe(&field, move |view, _, event: &GuiChange, cx| {
                 change(view, event.clone(), cx)
@@ -233,6 +220,7 @@ impl TerminalSettings {
         &self,
         ui: Ui,
         cx: &App,
+        supports_ratios: bool,
         change: impl Fn(GuiChange, &mut Window, &mut App) + 'static,
     ) -> SettingsGroup {
         let change = Rc::new(change);
@@ -269,15 +257,11 @@ impl TerminalSettings {
             });
         }
         group.grouped_setting("Text", catalog::FONT_FAMILY, setting_field(families));
-        for (spec, field) in [
-            catalog::FONT_SIZE,
-            catalog::LINE_HEIGHT,
-            catalog::LETTER_SPACING,
-        ]
-        .into_iter()
-        .zip(&self.numbers)
-        {
-            group.grouped_setting("Text", spec, field.clone());
+        let [size, height, width] = &self.numbers;
+        group.grouped_setting("Text", catalog::FONT_SIZE, size.clone());
+        if supports_ratios {
+            group.grouped_setting("Text", catalog::LINE_HEIGHT, height.clone());
+            group.grouped_setting("Text", catalog::CELL_WIDTH, width.clone());
         }
 
         let on_shape = change.clone();
@@ -319,5 +303,24 @@ impl TerminalSettings {
             ),
         );
         group
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GuiChange, Metric, TerminalAppearance};
+
+    #[test]
+    fn terminal_metrics_step_from_defaults_and_accept_fractional_ratios() {
+        let style = TerminalAppearance::default();
+        assert_eq!(Metric::Size.step("", 1, &style), "16");
+        assert_eq!(Metric::Height.step("", -1, &style), "1.15");
+        assert_eq!(Metric::Width.step("", 1, &style), "0.65");
+        assert_eq!(Metric::Width.step("0.65", -1, &style), "0.6");
+        assert_eq!(Metric::Width.step("0.4", -1, &style), "0.4");
+        assert_eq!(Metric::Height.change("1.35"), Ok(GuiChange::LineHeightRatio(Some(1.35))));
+        assert_eq!(Metric::Width.change(""), Ok(GuiChange::CellWidthRatio(None)));
+        assert!(Metric::Height.change("18").is_err());
+        assert!(Metric::Width.change("-1").is_err());
     }
 }

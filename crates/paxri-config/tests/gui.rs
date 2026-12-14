@@ -132,8 +132,8 @@ fn editing_one_gui_key_preserves_siblings_comments_and_gateway_data() {
         GuiChange::FontFamily("Cascadia Mono".to_owned()),
         GuiChange::FontSize(Some(12.5)),
         GuiChange::Zoom(Some(1.5)),
-        GuiChange::LineHeight(Some(24)),
-        GuiChange::LetterSpacing(-1),
+        GuiChange::LineHeightRatio(Some(1.3)),
+        GuiChange::CellWidthRatio(Some(0.55)),
         GuiChange::BlinkCursor(true),
     ] {
         set_gui(&file, change, false).unwrap();
@@ -150,18 +150,19 @@ fn editing_one_gui_key_preserves_siblings_comments_and_gateway_data() {
     assert_eq!(gui.terminal.font_family, "Cascadia Mono");
     assert_eq!(gui.terminal.font_size, Some(12.5));
     assert_eq!(gui.terminal.zoom, Some(1.5));
-    assert_eq!(gui.terminal.line_height, Some(24));
-    assert_eq!(gui.terminal.letter_spacing, -1);
-    for invalid in [GuiChange::Zoom(Some(0.)), GuiChange::Zoom(Some(f32::NAN)), GuiChange::FontSize(Some(31.)), GuiChange::FontSize(Some(f32::NAN)), GuiChange::LineHeight(Some(0)), GuiChange::LetterSpacing(5)] {
+    assert_eq!(gui.terminal.line_height_ratio, Some(1.3));
+    assert_eq!(gui.terminal.cell_width_ratio, Some(0.55));
+    for invalid in [GuiChange::Zoom(Some(0.)), GuiChange::Zoom(Some(f32::NAN)), GuiChange::FontSize(Some(31.)), GuiChange::FontSize(Some(f32::NAN))] {
         assert!(set_gui(&file, invalid, false).is_err());
     }
     assert_eq!(fs::read_to_string(&file).unwrap(), text);
     assert_eq!(set_gui(&file, GuiChange::Zoom(None), false).unwrap().terminal.zoom, None);
-    let automatic = set_gui(&file, GuiChange::LineHeight(None), false).unwrap();
+    let automatic = set_gui(&file, GuiChange::LineHeightRatio(None), false).unwrap();
     assert!((automatic.terminal.row_height(12.5) - 15.).abs() < 0.001);
     let reset = set_gui(&file, GuiChange::FontSize(None), false).unwrap();
     assert_eq!(reset.terminal.size(), 15.);
-    assert_eq!(reset.terminal.letter_spacing, -1);
+    assert_eq!(reset.terminal.width_ratio(), 0.55);
+    assert!(!fs::read_to_string(&file).unwrap().contains("letter_spacing"));
     assert!(!fs::read_to_string(&file).unwrap().contains("font_size"));
     assert!(parse(&text.replace("midnight", "typo")).is_err());
     assert!(parse(&text.replace("blink_cursor", "blink_curser")).is_err());
@@ -281,4 +282,74 @@ fn update_preferences_survive_edits_and_reset_with_the_app() {
     assert_eq!(settings.channel, UpdateChannel::Stable);
     fs::write(&path, "version=1\n[gui.updates]\nchannel='unknown'\n").unwrap();
     assert!(read_gui(&path).is_err());
+}
+
+#[test]
+fn terminal_ratios_survive_resizing_and_reset_independently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let gui = set_gui(&path, GuiChange::FontSize(Some(20.)), true).unwrap();
+    assert_eq!(gui.terminal.height_ratio(), 1.2);
+    assert_eq!(gui.terminal.width_ratio(), 0.6);
+    set_gui(&path, GuiChange::LineHeightRatio(Some(1.35)), false).unwrap();
+    set_gui(&path, GuiChange::CellWidthRatio(Some(0.65)), false).unwrap();
+    let saved = set_gui(&path, GuiChange::FontSize(Some(12.5)), false).unwrap();
+    assert_eq!(saved, read_gui(&path).unwrap());
+    assert_eq!(saved.terminal.height_ratio(), 1.35);
+    assert_eq!(saved.terminal.width_ratio(), 0.65);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("line_height_ratio = 1.35"));
+    assert!(text.contains("cell_width_ratio = 0.65"));
+    for invalid in [
+        GuiChange::LineHeightRatio(Some(0.)),
+        GuiChange::LineHeightRatio(Some(f32::INFINITY)),
+        GuiChange::CellWidthRatio(Some(2.)),
+        GuiChange::CellWidthRatio(Some(f32::NAN)),
+    ] {
+        assert!(set_gui(&path, invalid, false).is_err());
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    let first = set_gui(&path, GuiChange::LineHeightRatio(None), false).unwrap();
+    assert_eq!(first.terminal.height_ratio(), 1.2);
+    assert_eq!(first.terminal.width_ratio(), 0.65);
+    let second = set_gui(&path, GuiChange::CellWidthRatio(None), false).unwrap();
+    assert_eq!(second.terminal.width_ratio(), 0.6);
+    assert_eq!(second.terminal.size(), 12.5);
+}
+
+#[test]
+fn retired_pixel_settings_are_ignored_even_after_resizing_or_resetting_ratios() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let old = "version=1\n[gui.terminal]\nfont_size=10.0\nline_height=15 # tall\nletter_spacing=1 # wide\n";
+    fs::write(&path, old).unwrap();
+    let style = read_gui(&path).unwrap().terminal;
+    assert_eq!(style.size(), 10.);
+    assert_eq!((style.line_height_ratio, style.cell_width_ratio), (None, None));
+    assert_eq!((style.height_ratio(), style.width_ratio()), (1.2, 0.6));
+    let resized = set_gui(&path, GuiChange::FontSize(Some(20.)), false).unwrap().terminal;
+    assert_eq!((resized.row_height(20.), resized.width_ratio() * 20.), (24., 12.));
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("_ratio"));
+    assert!(text.contains("line_height=15 # tall") && text.contains("letter_spacing=1 # wide"));
+    let height = set_gui(&path, GuiChange::LineHeightRatio(Some(1.4)), false).unwrap().terminal;
+    assert_eq!((height.height_ratio(), height.width_ratio()), (1.4, 0.6));
+    set_gui(&path, GuiChange::CellWidthRatio(Some(0.7)), false).unwrap();
+    let width = set_gui(&path, GuiChange::LineHeightRatio(None), false).unwrap().terminal;
+    assert_eq!((width.height_ratio(), width.width_ratio()), (1.2, 0.7));
+    let reset = set_gui(&path, GuiChange::CellWidthRatio(None), false).unwrap().terminal;
+    assert_eq!(reset, resized);
+}
+
+#[test]
+fn retired_terminal_keys_are_discarded_but_typos_are_rejected() {
+    let text = "version=1\n[gui.terminal]\nline_height='unused'\nletter_spacing=999\n";
+    let gui = parse(text).unwrap().gui;
+    assert_eq!(gui, GuiSettings::default());
+    let saved = toml::to_string(&gui).unwrap();
+    assert!(!saved.contains("line_height") && !saved.contains("letter_spacing"));
+    assert!(parse(&format!("{text}cell_width_rato=0.7\n")).is_err());
+    for old in [r#"{"line_height":18}"#, r#"{"letter_spacing":1}"#] {
+        assert!(serde_json::from_str::<GuiChange>(old).is_err());
+    }
 }

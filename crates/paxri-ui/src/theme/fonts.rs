@@ -1,7 +1,6 @@
 use super::TerminalAppearance;
-use gpui::{Font, FontFeatures, Global, SharedString, TextSystem, font, px};
+use gpui::{Font, FontFeatures, Global, SharedString, font};
 
-pub const FONT_SIZE: f32 = 15.;
 pub const TERMINAL_SYMBOL_FAMILY: &str = "paxri Terminal Symbols";
 pub const TERMINAL_SYMBOL_FONT: &[u8] = include_bytes!("../../fonts/terminal-symbols.ttf");
 
@@ -30,9 +29,10 @@ impl TerminalFont {
 #[cfg(test)]
 impl TerminalFont {
     pub(crate) fn test_font() -> Self {
+        // Fixed padded cells for the cursor and IME geometry fixtures.
         Self {
             face: gpui::font("monospace"),
-            size: FONT_SIZE,
+            size: 15.,
             cell: CellSize {
                 width: 9.,
                 height: 20.,
@@ -44,20 +44,14 @@ impl TerminalFont {
 #[derive(Clone)]
 pub struct Face {
     pub font: Font,
-    advance: f32,
 }
 
 impl Face {
-    pub fn measure(name: SharedString, text: &TextSystem) -> Self {
+    pub fn new(name: SharedString) -> Self {
         let mut font = font(name);
         // Keep operators such as => in separate terminal cells with programming fonts.
         font.features = FontFeatures(vec![("calt".into(), 0), ("liga".into(), 0)].into());
-        let id = text.resolve_font(&font);
-        let advance = text
-            .em_advance(id, px(FONT_SIZE))
-            .map(f32::from)
-            .unwrap_or(9.);
-        Self { font, advance }
+        Self { font }
     }
 }
 
@@ -92,20 +86,13 @@ impl MonospaceFonts {
         let face = self
             .custom_face(&style.font_family)
             .unwrap_or(&self.default);
+        let size = style.size();
         TerminalFont {
             face: face.font.clone(),
-            size: style.size(),
+            size,
             cell: CellSize {
-                width: {
-                    let width = face.advance * style.size() / FONT_SIZE;
-                    let width = if cfg!(target_os = "android") {
-                        width
-                    } else {
-                        width.round()
-                    };
-                    (width + f32::from(style.letter_spacing)).clamp(1., 64.)
-                },
-                height: style.row_height(style.size()),
+                width: size * style.width_ratio(),
+                height: style.row_height(size),
             },
         }
     }
@@ -116,10 +103,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cells_follow_the_font_size_without_rounding_or_font_specific_advances() {
+        let fonts = MonospaceFonts {
+            default: Face::new("System Mono".into()),
+            installed: vec![Face::new("Other Mono".into())],
+        };
+        let mut style = TerminalAppearance::default();
+        let default = fonts.resolve(&style);
+        assert_eq!((default.size, default.cell.width, default.cell.height), (15., 9., 18.));
+        for family in ["", "Other Mono"] {
+            style.font_family = family.into();
+            style.font_size = Some(12.5);
+            let cell = fonts.resolve(&style).cell;
+            assert!((cell.width - 7.5).abs() < 0.0001);
+            assert!((cell.height - 15.).abs() < 0.0001);
+        }
+        style.font_size = Some(20.);
+        style.line_height_ratio = Some(1.25);
+        style.cell_width_ratio = Some(0.65);
+        let zoomed = fonts.resolve(&style).scaled(1.5);
+        assert_eq!((zoomed.size, zoomed.cell.width, zoomed.cell.height), (30., 19.5, 37.5));
+    }
+
+    #[test]
     fn picker_and_terminal_agree_on_the_default_family() {
         let face = |name| Face {
             font: font(name),
-            advance: 9.,
         };
         let fonts = MonospaceFonts {
             default: face("System Mono"),
@@ -138,10 +147,8 @@ mod tests {
             ("Unavailable", "System Mono"),
             ("Other Mono", "Other Mono"),
         ] {
-            let style = TerminalAppearance {
-                font_family: saved.to_owned(),
-                ..Default::default()
-            };
+            let mut style = TerminalAppearance::default();
+            style.font_family = saved.to_owned();
             assert_eq!(fonts.resolve(&style).face.family.as_ref(), expected);
         }
     }

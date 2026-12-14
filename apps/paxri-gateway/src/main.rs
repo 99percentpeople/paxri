@@ -758,6 +758,7 @@ impl Gateway {
             local_endpoint: None,
             config_path: Some(self.file.path.clone()),
             updates: Some(std::mem::take(&mut gui.updates)),
+            terminal_ratios: Some(paxri_control::TerminalRatios::take_from(&mut gui)),
             gui,
             gui_reset: true,
             pairing: self.pairing.status(config),

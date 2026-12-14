@@ -522,8 +522,7 @@ impl Dashboard {
                                 view.inspect_startup(cx);
                             }
                         }
-                        status.gui.updates = status.updates.unwrap_or_default();
-                        theme::apply(status.gui.clone(), cx);
+                        theme::apply(status.gui_settings(), cx);
                         let fallback = if status.computer_name.is_empty() { &status.device_id } else { &status.computer_name };
                         view.sync_device_name(status.device_name.as_deref(), fallback, cx);
                         if joined {

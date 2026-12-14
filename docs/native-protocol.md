@@ -8,6 +8,8 @@ See the [configuration reference](configuration.md) for profile files, settings 
 
 The optional top-level `updates` IPC status field advertises support for the `[gui.updates]` preferences (`auto_check`, `auto_download` and `channel`, either `stable` or `dev`) and `shutdown_for_update`. Keeping preferences outside the IPC `gui` object lets older clients read status. The new shutdown request is limited to user-managed gateways. It reserves both stream pools and rejects shutdown if a terminal or transfer is active. Read-only status and network subscriptions do not block an update. Ordinary shutdown is unchanged.
 
+The optional top-level `terminal_ratios` IPC status field carries `line_height` and `cell_width` outside the strict `gui.terminal` object for older clients. Its presence enables the `line_height_ratio` and `cell_width_ratio` changes in `set_gui`. Each accepts a multiplier or `null` to restore the default. Remote peers still receive terminal dimensions through the existing resize messages.
+
 The local gateway advertises `gui_reset` in its IPC status. Clients treat a missing flag as false. When supported, `set_gui` with `change` set to `"reset"` removes only the `[gui]` table and its subtables in one configuration edit.
 
 Android exposes a subset of the same local IPC protocol to the bundled CLI over `files/cli/gateway.sock`. Peer selectors resolve to the full device ID before opening a stream. The listener shares the embedded transport and terminal registry. It rejects pairing, policy changes, gateway lifecycle commands and local forwarding rule edits. No new network stream type is required.

@@ -169,16 +169,16 @@ pub const FONT_FAMILY: SettingSpec = SettingSpec::new(
     "typeface monospace text",
 );
 pub const LINE_HEIGHT: SettingSpec = SettingSpec::new(
-    "line_height",
+    "line_height_ratio",
     "Line height",
-    "Height of each terminal row in pixels.",
+    "Row height as a multiple of the font size. Default 1.2×.",
     "vertical spacing leading",
 );
-pub const LETTER_SPACING: SettingSpec = SettingSpec::new(
-    "letter_spacing",
-    "Letter spacing",
-    "Adjust the width of each character cell in pixels.",
-    "horizontal spacing tracking",
+pub const CELL_WIDTH: SettingSpec = SettingSpec::new(
+    "cell_width_ratio",
+    "Cell width",
+    "Column width as a multiple of the font size. Default 0.6×.",
+    "horizontal letter spacing tracking",
 );
 pub const CURSOR_SHAPE: SettingSpec = SettingSpec::new(
     "cursor_shape",

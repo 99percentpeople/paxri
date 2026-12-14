@@ -424,7 +424,7 @@ impl Mobile {
                 ),
             );
             let view = cx.entity().downgrade();
-            let terminal = self.terminal_settings.group(ui, cx, move |change, _, cx| {
+            let terminal = self.terminal_settings.group(ui, cx, true, move |change, _, cx| {
                 let _ = view.update(cx, |view, cx| view.change_gui(change, cx));
             });
             groups.extend([appearance, terminal]);

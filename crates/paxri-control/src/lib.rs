@@ -279,6 +279,22 @@ pub struct RelaySettingsStatus {
     pub turn_urls: Option<Vec<paxri_config::Url>>,
 }
 
+/// Older clients reject unknown keys inside gui.terminal.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TerminalRatios {
+    pub line_height: Option<f32>,
+    pub cell_width: Option<f32>,
+}
+
+impl TerminalRatios {
+    pub fn take_from(gui: &mut GuiSettings) -> Self {
+        Self {
+            line_height: gui.terminal.line_height_ratio.take(),
+            cell_width: gui.terminal.cell_width_ratio.take(),
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Status {
     #[serde(default)]
@@ -336,6 +352,9 @@ pub struct Status {
     pub config_path: Option<PathBuf>,
     #[serde(default, deserialize_with = "read_status_gui")]
     pub gui: GuiSettings,
+    /// Presence also advertises support for editing the two multipliers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_ratios: Option<TerminalRatios>,
     /// The gateway accepts a single atomic reset of the GUI preferences.
     #[serde(default)]
     pub gui_reset: bool,
@@ -395,6 +414,16 @@ fn read_status_gui<'de, D: serde::Deserializer<'de>>(
 pub const LOCAL_TERMINAL: &str = "@local";
 
 impl Status {
+    pub fn gui_settings(&self) -> GuiSettings {
+        let mut settings = self.gui.clone();
+        settings.updates = self.updates.unwrap_or_default();
+        if let Some(ratios) = &self.terminal_ratios {
+            settings.terminal.line_height_ratio = ratios.line_height;
+            settings.terminal.cell_width_ratio = ratios.cell_width;
+        }
+        settings
+    }
+
     fn local_terminal(&self) -> Option<Cow<'static, str>> {
         if !self.local_shell { return None; }
         // Aliases are user-defined. Keep an existing "@local" peer addressable.
@@ -1010,6 +1039,22 @@ mod tests {
     }
 
     #[test]
+    fn terminal_ratios_round_trip_outside_the_strict_gui_object() -> Result<()> {
+        let mut status = Status::default();
+        status.gui.terminal.line_height_ratio = Some(1.25);
+        status.gui.terminal.cell_width_ratio = Some(0.65);
+        status.terminal_ratios = Some(TerminalRatios::take_from(&mut status.gui));
+        let wire = serde_json::to_value(status)?;
+        assert!(wire["gui"]["terminal"].get("line_height_ratio").is_none());
+        assert!(wire["gui"]["terminal"].get("cell_width_ratio").is_none());
+        let restored: Status = serde_json::from_value(wire)?;
+        let terminal = restored.gui_settings().terminal;
+        assert_eq!(terminal.line_height_ratio, Some(1.25));
+        assert_eq!(terminal.cell_width_ratio, Some(0.65));
+        Ok(())
+    }
+
+    #[test]
     fn older_gateway_status_preserves_current_terminal_controls() -> Result<()> {
         let status: Status = serde_json::from_value(serde_json::json!({
             "device_id": "desk", "ticket": "addr", "peers": {}, "forwards": {},
@@ -1020,6 +1065,7 @@ mod tests {
             }}
         }))?;
         assert!(!status.gui_reset);
+        assert!(status.terminal_ratios.is_none());
         assert_eq!(status.updates, None);
         assert!(!status.gui.controls.remote_clipboard);
         let copy = paxri_config::shortcuts::TerminalAction::Copy;

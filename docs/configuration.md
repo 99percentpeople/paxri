@@ -35,6 +35,9 @@ Network settings belong in `[network]` and `[network.turn]`. Existing profiles u
 | `gui.appearance` | `system` (default), `light`, or `dark` |
 | `gui.tab_placement` | Position of the workspace tab bar in all windows, `top` (default) or `left` |
 | `gui.terminal.scheme` | `follow-app` (default), `light`, `dark`, or `midnight` |
+| `gui.terminal.font_size` | Base font size on desktop and Android in logical pixels (default `15`, range `8`–`30`) |
+| `gui.terminal.line_height_ratio` | Row height as a multiple of the font size (default `1.2`, range `0.25`–`5`) |
+| `gui.terminal.cell_width_ratio` | Column width as a multiple of the font size (default `0.6`, range `0.4`–`1.5`) |
 | `gui.terminal.zoom` | Initial terminal scale from 0.5 to 2.0 (default 1.0). Android saves pinch and keyboard zoom here |
 | `gui.terminal.cursor_shape`, `blink_cursor` | `underline` (default), `bar`, or `block`. Blinking defaults to false |
 | `network.directory_urls` | Directory source URLs. Omit to use the paxri Worker. An empty array disables fetching. |
@@ -55,6 +58,8 @@ Network settings belong in `[network]` and `[network.turn]`. Existing profiles u
 | `forwards.<id>.peer` | Paired device that owns the other end |
 | `forwards.<id>.protocol` | `tcp` (default), `udp` or `both` |
 | `forwards.<id>.target` | Destination host and port, or a loopback port |
+
+Paxri ignores the retired pixel settings `line_height` and `letter_spacing`. A missing `line_height_ratio` uses 1.2 and a missing `cell_width_ratio` uses 0.6. Changing the font size leaves both ratios unchanged.
 
 ## Device permissions
 

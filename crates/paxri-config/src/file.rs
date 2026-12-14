@@ -393,6 +393,11 @@ pub fn subtable<'a>(table: &'a mut dyn TableLike, key: &str) -> Result<&'a mut d
         .context("expected a settings table")
 }
 
+// TOML floats are f64. Keep the shortest decimal representation of each f32 ratio.
+fn ratio_value(ratio: Option<f32>) -> Result<Option<toml_edit::Value>> {
+    Ok(ratio.map(|v| v.to_string().parse::<f64>().map(toml_edit::Value::from)).transpose()?)
+}
+
 /// Edit GUI keys within a node transaction.
 pub fn edit_gui(doc: &mut DocumentMut, change: GuiChange) -> Result<()> {
     let gui = subtable(doc.as_table_mut(), "gui")?;
@@ -471,8 +476,8 @@ pub fn edit_gui(doc: &mut DocumentMut, change: GuiChange) -> Result<()> {
         GuiChange::FontFamily(v) => (subtable(gui, "terminal")?, "font_family", Some(v.serialize(ser)?)),
         GuiChange::FontSize(v) => (subtable(gui, "terminal")?, "font_size", v.map(|v| v.serialize(ser)).transpose()?),
         GuiChange::Zoom(v) => (subtable(gui, "terminal")?, "zoom", v.map(|v| v.serialize(ser)).transpose()?),
-        GuiChange::LineHeight(v) => (subtable(gui, "terminal")?, "line_height", v.map(|v| v.serialize(ser)).transpose()?),
-        GuiChange::LetterSpacing(v) => (subtable(gui, "terminal")?, "letter_spacing", Some(v.serialize(ser)?)),
+        GuiChange::LineHeightRatio(v) => (subtable(gui, "terminal")?, "line_height_ratio", ratio_value(v)?),
+        GuiChange::CellWidthRatio(v) => (subtable(gui, "terminal")?, "cell_width_ratio", ratio_value(v)?),
         GuiChange::BlinkCursor(v) => (
             subtable(gui, "terminal")?,
             "blink_cursor",

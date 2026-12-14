@@ -9,8 +9,9 @@ scheme = "follow-app"
 cursor_shape = "underline"
 blink_cursor = false
 font_family = "" # Platform default
-line_height = 18
-letter_spacing = 0
+font_size = 15.0
+line_height_ratio = 1.2
+cell_width_ratio = 0.6
 
 # [network]
 # relay_urls = ["https://relay.example.org", "https://backup.example.org"]
