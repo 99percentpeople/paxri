@@ -5777,9 +5777,11 @@ dependencies = [
  "paxri-config",
  "paxri-control",
  "paxri-core",
+ "paxri-embedded",
  "paxri-native",
  "paxri-pages",
  "paxri-terminal",
+ "paxri-terminal-host",
  "paxri-ui",
  "rustls-platform-verifier",
  "serde",
@@ -5881,6 +5883,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "paxri-embedded"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "paxri-config",
+ "paxri-control",
+ "paxri-core",
+ "paxri-ipc",
+ "paxri-native",
+ "paxri-terminal",
+ "paxri-terminal-host",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "paxri-files"
 version = "0.1.0"
 dependencies = [
@@ -5910,6 +5929,7 @@ dependencies = [
  "paxri-ipc",
  "paxri-native",
  "paxri-terminal",
+ "paxri-terminal-host",
  "rustix",
  "subtle",
  "tempfile",
@@ -5917,7 +5937,6 @@ dependencies = [
  "toml_edit 0.25.19+spec-1.1.0",
  "tracing-core",
  "tracing-subscriber",
- "vte",
  "windows-service",
  "windows-sys 0.61.2",
 ]
@@ -6058,6 +6077,22 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "paxri-terminal-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "paxri-config",
+ "paxri-control",
+ "paxri-core",
+ "paxri-native",
+ "paxri-terminal",
+ "tempfile",
+ "tokio",
+ "vte",
 ]
 
 [[package]]

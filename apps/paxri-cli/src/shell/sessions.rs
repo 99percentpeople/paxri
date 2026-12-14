@@ -26,20 +26,24 @@ fn select_key(keys: &[Key], selector: &str) -> Result<Key> {
     Ok(*key)
 }
 
-async fn directory(ipc: &paxri_control::Endpoint, peer: &str) -> Result<(String, Vec<Key>)> {
+async fn directory(ipc: &paxri_control::Endpoint, peer: Option<&str>) -> Result<(Option<String>, Vec<Key>)> {
+    let Some(peer) = peer else {
+        let (_, keys) = paxri_control::local_terminal(ipc, Request::List).await?;
+        return Ok((None, keys));
+    };
     let status = paxri_control::peer_status(ipc, peer, false).await?;
     let id = status.device_id;
     if status.connections.as_ref().is_none_or(Vec::is_empty) {
         paxri_control::peer_status(ipc, &id, true).await?;
     }
     let (_, keys) = paxri_control::managed_terminal(ipc, id.clone(), Request::List).await?;
-    Ok((id, keys))
+    Ok((Some(id), keys))
 }
 
-pub(super) async fn list(ipc: &paxri_control::Endpoint, peer: &str) -> Result<()> {
+pub(super) async fn list(ipc: &paxri_control::Endpoint, peer: Option<&str>) -> Result<()> {
     let (_, keys) = directory(ipc, peer).await?;
     if keys.is_empty() {
-        println!("No sessions on {peer}");
+        println!("No sessions on {}", peer.unwrap_or("this computer"));
     } else {
         println!("SESSION  ID");
         for key in keys {
@@ -52,39 +56,39 @@ pub(super) async fn list(ipc: &paxri_control::Endpoint, peer: &str) -> Result<()
 pub(super) async fn open(
     args: ShellOptions,
     ipc: &paxri_control::Endpoint,
-    peer: &str,
+    peer: Option<&str>,
     size: Size,
 ) -> Result<(ControlStream, Vec<u8>, Option<forwarding::ForwardingLease>)> {
     let forwarded = args.agent || args.x11;
-    if args.attach.is_some() || forwarded {
-        let (id, available) = directory(ipc, peer).await?;
-        let attach = args.attach.is_some();
-        let key = match &args.attach {
-            Some(selector) => select_key(&available, selector)?,
-            None => Key::new(
-                available
-                    .iter()
-                    .map(|k| k.number)
-                    .max()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .context("Session numbers exhausted")?,
-            )?,
-        };
-        let (mut socket, lease) = if forwarded {
-            let (stream, lease) = forwarding::connect(ipc, id, key, size, attach, args.agent, args.x11).await?;
-            (stream, Some(lease))
-        } else {
-            (paxri_control::managed_terminal(ipc, id, Request::Attach(key, size)).await?.0, None)
-        };
-        let replay = managed::read_history(&mut socket).await?;
-        Ok((socket, replay, lease))
-    } else {
-        Ok((
+    ensure!(!forwarded || peer.is_some(), "Terminal forwarding requires a paired device");
+    if let Some(peer) = peer && args.attach.is_none() && !forwarded {
+        return Ok((
             paxri_control::open_terminal(ipc, peer.to_owned(), size).await?,
             Vec::new(), None,
-        ))
+        ));
     }
+    let (id, available) = directory(ipc, peer).await?;
+    let attach = args.attach.is_some();
+    let key = match &args.attach {
+        Some(selector) => select_key(&available, selector)?,
+        None => Key::new(
+            available.iter().map(|k| k.number).max().unwrap_or(0)
+                .checked_add(1).context("Session numbers exhausted")?,
+        )?,
+    };
+    let (mut socket, lease) = match id {
+        None => {
+            let action = if attach { Request::Attach(key, size) } else { Request::Create(key, size) };
+            (paxri_control::local_terminal(ipc, action).await?.0, None)
+        }
+        Some(id) if forwarded => {
+            let (stream, lease) = forwarding::connect(ipc, id, key, size, attach, args.agent, args.x11).await?;
+            (stream, Some(lease))
+        }
+        Some(id) => (paxri_control::managed_terminal(ipc, id, Request::Attach(key, size)).await?.0, None),
+    };
+    let replay = managed::read_history(&mut socket).await?;
+    Ok((socket, replay, lease))
 }
 
 // OpenSSH-style escapes are recognized only at the start of a line in a managed shell.

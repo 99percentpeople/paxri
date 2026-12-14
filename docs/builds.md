@@ -22,6 +22,8 @@ Run the checks that cover the change, for example `cargo test --locked -p paxri-
 
 On Linux, `python3 scripts/check-gateway.py --update` checks that uploads and downloads block an update while read-only subscriptions stay open.
 
+CI runs the shared terminal host tests with `cargo test --locked -p paxri-terminal-host --lib`. On Linux, `python3 scripts/check-gateway.py --native-terminal` covers local and remote shells, reattachment and owner isolation.
+
 On Linux, `python3 scripts/check-gateway.py --terminal-forwarding` tests CLI reattachment, X11 windows and SSH agent signing between two temporary gateways. It uses the debug CLI and gateway, Xvfb, xauth, xdpyinfo, xmessage, xwininfo, xdotool and the OpenSSH client tools.
 
 ## Dependency patches
@@ -101,6 +103,10 @@ cargo install cargo-ndk --locked
 python3 mobile/android/build.py
 adb install -r dist/android/paxri-android-arm64.apk
 ```
+
+After building the native CLI and gateway, run `PAXRI_TEST_CLI="$PWD/target/debug/paxri" cargo test --locked -p paxri-embedded --lib -- --include-ignored` on Linux to test the embedded listener with a paired desktop gateway.
+
+The build compiles both `paxri-android` and `paxri-cli` for ARM64 with 16 KB segment alignment. The APK contains `libpaxri_android.so` and the position-independent executable `libpaxri_cli.so` in `lib/arm64-v8a/`. The installer extracts both into the app’s native library directory.
 
 On ARM64 Linux, the SDK tools must also run on the build host. If you already have an NDK cross toolchain, set `CC_aarch64_linux_android`, `CXX_aarch64_linux_android`, and `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` to its compiler drivers. With an explicit linker the packaging script invokes Cargo directly.
 

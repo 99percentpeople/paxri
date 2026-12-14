@@ -164,7 +164,7 @@ struct Gateway {
     file: SettingsFile,
     direct_only: bool,
     transport: Arc<NativeTransport>,
-    session_keep_alive: tokio::sync::watch::Sender<paxri_config::startup::SessionKeepAlive>,
+    managed: Arc<paxri_terminal_host::Registry>,
     peer_changes: tokio::sync::watch::Receiver<BTreeMap<String, i64>>,
     device_info: tokio::sync::watch::Receiver<paxri_native::gateway::PeerDeviceInfo>,
     listeners: BTreeMap<String, Listener>,
@@ -191,16 +191,22 @@ fn effective_device_name(config: &Config) -> String {
 }
 
 impl Gateway {
-    fn new(transport: NativeTransport, file: SettingsFile, config: Arc<Config>, direct_only: bool, user_managed: bool, ipc_transport: Option<IpcTransport>) -> Self {
+    fn new(transport: NativeTransport, tools: terminal::SessionTools, file: SettingsFile, config: Arc<Config>, direct_only: bool, user_managed: bool, ipc_transport: Option<IpcTransport>) -> Self {
         transport.set_device_name(effective_device_name(&config));
+        let transport = Arc::new(transport);
+        let terminal_slots = Arc::new(Semaphore::new(config.gateway.limits.max_terminal_sessions));
+        let managed = Arc::new(paxri_terminal_host::Registry::new(
+            transport.clone(), terminal_slots.clone(), Config::allows_commands,
+            move |id, forwarding| terminal::managed_shell(tools.clone(), id, forwarding),
+        ));
         Self {
             desktops: tokio::sync::watch::channel(temporary::Lifetime::new(config.gateway.startup)).0,
             active_native: config.native.clone(), ipc_transport, user_managed, pairing: Default::default(),
             config_io: Arc::new(Mutex::new(())), file, direct_only,
-            session_keep_alive: tokio::sync::watch::channel(config.gateway.session_keep_alive).0,
+            managed,
             peer_changes: transport.subscribe_peer_changes(), device_info: transport.subscribe_device_info(),
-            transport: Arc::new(transport), listeners: BTreeMap::new(), reverse_routes: Routes::default(),
-            terminal_slots: Arc::new(Semaphore::new(config.gateway.limits.max_terminal_sessions)),
+            transport, listeners: BTreeMap::new(), reverse_routes: Routes::default(),
+            terminal_slots,
             monitors: Monitors::default(),
             incoming_streams: Arc::new(Semaphore::new(config.gateway.limits.max_concurrent_streams)),
             streams: Arc::new(Semaphore::new(config.gateway.limits.max_concurrent_streams)), config,
@@ -715,6 +721,7 @@ impl Gateway {
         let native = local.as_ref().map_or(&config.native, |p| &p.native);
         let mut gui = local.as_ref().map_or_else(|| config.gui.clone(), |p| p.gui.clone());
         Status {
+            local_shell: self.transport.local_capabilities().shell,
             permissions: Some(config.policy()),
             peer_presence: true,
             desktop_lifetime: self.user_managed,
@@ -742,7 +749,7 @@ impl Gateway {
             ipc_transport: self.ipc_transport,
             configured_ipc_transport: Some(local.as_ref().map_or(config.gateway.ipc_transport, |p| p.gateway.ipc_transport)),
             session_keep_alive: local.as_ref().map_or_else(
-                || *self.session_keep_alive.borrow(),
+                || *self.managed.session_keep_alive.borrow(),
                 |p| p.gateway.session_keep_alive,
             ),
             user_managed: self.user_managed,
@@ -1061,7 +1068,7 @@ async fn serve_client(
                 gateway
                     .lock()
                     .await
-                    .session_keep_alive
+                    .managed.session_keep_alive
                     .send_replace(updated.session_keep_alive);
                 drop(io);
                 Ok(Gateway::status_snapshot(&gateway).await)
@@ -1154,6 +1161,26 @@ async fn serve_client(
             };
             respond_status(&mut socket, result).await
         }
+        Command::LocalTerminal { action } => {
+            use paxri_terminal::managed::Request;
+            let (host, permit) = {
+                let state = gateway.lock().await;
+                (state.managed.clone(), state.streams.clone().try_acquire_owned())
+            };
+            drop(management_slot);
+            let Ok(_permit) = permit else {
+                return paxri_control::respond::<()>(&mut socket, Err(anyhow::anyhow!("gateway stream limit reached"))).await;
+            };
+            let (mut stream, keys) = match host.local(action).await {
+                Ok(pair) => pair,
+                Err(error) => return paxri_control::respond::<()>(&mut socket, Err(error)).await,
+            };
+            paxri_control::respond(&mut socket, Ok(keys)).await?;
+            if matches!(action, Request::Create(..) | Request::Attach(..)) {
+                paxri_control::relay_framed(socket, &mut stream).await?;
+            }
+            Ok(())
+        }
         command @ (Command::ManagedTerminal { .. } | Command::ForwardedTerminal { .. }) => {
             use paxri_core::PeerSession;
             use paxri_terminal::managed::{self, Request};
@@ -1230,12 +1257,7 @@ async fn serve_client(
             };
             paxri_control::respond(&mut socket, Ok(keys)).await?;
             if matches!(action, Request::Create(..) | Request::Attach(..) | Request::CreateForwarded(..) | Request::AttachForwarded(..)) {
-                let (mut read, mut write) = tokio::io::split(&mut stream);
-                let (mut input, mut output) = tokio::io::split(socket);
-                tokio::select! {
-                    r = tokio::io::copy(&mut input, &mut write) => r?,
-                    r = tokio::io::copy(&mut read, &mut output) => r?,
-                };
+                paxri_control::relay_framed(socket, &mut stream).await?;
             }
             Ok(())
         }
@@ -1331,14 +1353,7 @@ async fn serve_client(
                 Err(e) => return paxri_control::respond::<()>(&mut socket, Err(e)).await,
             };
             paxri_control::respond(&mut socket, Ok(())).await?;
-            let (mut recv, mut send) = tokio::io::split(stream);
-            let (mut input, mut output) = tokio::io::split(socket);
-            // Closing either endpoint cancels this framed application stream.
-            tokio::select! {
-                r = tokio::io::copy(&mut input, &mut send) => r?,
-                r = tokio::io::copy(&mut recv, &mut output) => r?,
-            };
-            Ok(())
+            paxri_control::relay_framed(socket, stream).await
         }
     }
 }
@@ -1397,7 +1412,7 @@ async fn run(
     )
     .await?;
     let mut clients = JoinSet::new();
-    let state = Gateway::new(transport, SettingsFile { path: profile.canonicalize()?, text },
+    let state = Gateway::new(transport, tools.clone(), SettingsFile { path: profile.canonicalize()?, text },
         config.clone(), options.no_relay, options.user_managed, (!options.no_ipc).then_some(ipc_transport));
     let routes = state.reverse_routes.clone();
     let stream_config = state.transport.subscribe_config();

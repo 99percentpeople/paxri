@@ -10,7 +10,6 @@ paxri-args = { path = "../../crates/paxri-args" }
 tracing-core = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
-vte = { version = "0.15", default-features = false }
 subtle = "2"
 gethostname = "1"
 getrandom = "0.4"
@@ -24,6 +23,7 @@ paxri-control = { path = "../../crates/paxri-control" }
 paxri-ipc = { path = "../../crates/paxri-ipc" }
 
 paxri-terminal = { path = "../../crates/paxri-terminal" }
+paxri-terminal-host = { path = "../../crates/paxri-terminal-host" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

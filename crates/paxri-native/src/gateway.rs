@@ -230,6 +230,10 @@ impl NativeTransport {
         crate::ticket(&self.endpoint, direct_only).await
     }
 
+    pub fn local_capabilities(&self) -> DeviceCapabilities {
+        self.connections.local_info.borrow().capabilities
+    }
+
     pub fn set_capabilities(&self, mut capabilities: DeviceCapabilities) {
         self.connections.local_info.send_if_modified(|info| {
             capabilities.turn_paths = info.capabilities.turn_paths;

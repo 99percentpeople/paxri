@@ -9,6 +9,7 @@ pub enum ForwardAction {
         #[arg(long)]
         json: bool,
     },
+    #[cfg_attr(target_os = "android", command(hide = true))]
     Add(Rule),
     Edit(Rule),
     Remove {

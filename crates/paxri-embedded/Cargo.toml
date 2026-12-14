@@ -1,0 +1,21 @@
+[package]
+name = "paxri-embedded"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+log = "0.4"
+paxri-config = { path = "../paxri-config" }
+paxri-control = { path = "../paxri-control" }
+paxri-core = { path = "../paxri-core" }
+paxri-ipc = { path = "../paxri-ipc" }
+paxri-native = { path = "../paxri-native" }
+paxri-terminal = { path = "../paxri-terminal" }
+paxri-terminal-host = { path = "../paxri-terminal-host" }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["process"] }

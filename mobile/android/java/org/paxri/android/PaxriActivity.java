@@ -39,7 +39,7 @@ public final class PaxriActivity extends GpuiInputActivity {
 
     private static final int SCAN_PAIRING = 71;
     private static native void initVerifier(Context application);
-    private static native void initGatewayBridge(Class<?> serviceClass);
+    private static native void initGatewayBridge(Class<?> serviceClass, String nativeLibraryDir);
     private static native void activityVisibilityChanged(boolean visible);
     private static native void activityFinishing();
     private static native void batteryStatusChanged(boolean unrestricted);
@@ -261,7 +261,7 @@ public final class PaxriActivity extends GpuiInputActivity {
         reportSystemTextSize();
         ConnectionService.init(getApplicationContext());
         initVerifier(getApplicationContext());
-        initGatewayBridge(ConnectionService.class);
+        initGatewayBridge(ConnectionService.class, getApplicationInfo().nativeLibraryDir);
         publishDeviceName();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (state != null) scannedCode = state.getString("scannedCode");

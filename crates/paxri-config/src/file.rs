@@ -257,6 +257,7 @@ pub fn edit_permission(doc: &mut DocumentMut, config: &crate::Config, change: &c
         table.insert(key, Item::Value(value));
     }
     let edit = |table: &mut dyn TableLike| match change.setting {
+        Setting::AndroidShell(on) => put(table, "android_shell", on),
         Setting::Commands(on) => put(table, "commands", on),
         Setting::PortForwarding(on) => put(table, "port_forwarding", on),
         Setting::Inherit(_) => {}
@@ -276,6 +277,11 @@ pub fn edit_permission(doc: &mut DocumentMut, config: &crate::Config, change: &c
         } else {
             let selected = peer.permissions.unwrap_or_default().resolve(config.permissions);
             let settings = subtable(table, "permissions")?;
+            if (cfg!(target_os = "android") || selected.android_shell)
+                && !settings.contains_key("android_shell")
+            {
+                put(settings, "android_shell", selected.android_shell);
+            }
             if !settings.contains_key("commands") { put(settings, "commands", selected.commands); }
             if !settings.contains_key("port_forwarding") { put(settings, "port_forwarding", selected.port_forwarding); }
             edit(settings);

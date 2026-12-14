@@ -35,6 +35,23 @@ fn main() -> anyhow::Result<()> {
 
 /// Run a command in the calling terminal, forwarding a remote program's exit status.
 fn run(args: Command, options: GatewayOptions) -> Result<()> {
+    if cfg!(target_os = "android") {
+        anyhow::ensure!(!options.oneshot && options.ipc.is_none(),
+            "Android uses the app's embedded gateway");
+        anyhow::ensure!(!matches!(args, Command::Gateway { .. } | Command::Probe { .. }
+            | Command::Pair { .. } | Command::Permissions { .. } | Command::Identity { .. }),
+            "Manage this device in the Paxri app");
+        if let Command::Shell { options, .. } = &args {
+            anyhow::ensure!(!options.agent && !options.x11, "Android does not support terminal forwarding");
+        }
+        if let Command::Forward { action, owner } = &args {
+            anyhow::ensure!(!matches!(action, paxri_args::ForwardAction::Add(_)),
+                "Create forwarding rules in the Paxri app");
+            anyhow::ensure!(owner.is_some() || matches!(action, paxri_args::ForwardAction::List { .. }),
+                "Use --owner DEVICE to manage an existing rule");
+        }
+        anyhow::ensure!(paxri_ipc::ipc_from_env().is_some(), "Run paxri inside a Paxri terminal");
+    }
     if !options.oneshot && matches!(args, Command::Probe { .. }) {
         return paxri_client::run_sibling("paxri-gateway");
     }
@@ -128,7 +145,7 @@ async fn run_connected(command: Command, ipc: Endpoint, active: Option<paxri_con
             if pipe {
                 return shell::pipe(&ipc, peer, command).await;
             }
-            return shell::run(&ipc, peer, Some(command), Default::default()).await;
+            return shell::run(&ipc, Some(peer), Some(command), Default::default()).await;
         }
         Command::Connect { peer, target } => {
             connect_stdio(&ipc, peer, target, false).await?;

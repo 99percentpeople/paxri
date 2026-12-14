@@ -1,5 +1,4 @@
 //! Host paired terminal sessions and piped commands under the gateway account.
-pub(super) mod managed;
 pub(crate) mod forwarding;
 mod pipe;
 mod tools;
@@ -25,22 +24,7 @@ use tokio::{
     time::timeout,
 };
 
-pub use paxri_terminal::open;
-
-/// Create a gateway-managed interactive shell for the local CLI.
-pub(super) async fn open_shell<T: paxri_core::request::QueryTransport>(
-    transport: &T,
-    peer_id: &str,
-    size: Size,
-) -> Result<<T::Session as paxri_core::PeerSession>::Stream> {
-    use wire::managed::{Key, Request, list, read_history, request};
-    let keys = list(transport, peer_id).await?;
-    let number = keys.iter().map(|key| key.number).max().unwrap_or(0).saturating_add(1);
-    let session = transport.online_by_id(peer_id)?;
-    let (mut stream, _) = request(session, Request::Create(Key::new(number)?, size)).await?;
-    read_history(&mut stream).await?;
-    Ok(stream)
-}
+pub use paxri_terminal::{open, open_shell};
 
 pub(super) fn capabilities() -> paxri_config::DeviceCapabilities {
     let exec = crate::account::can_launch();
@@ -59,6 +43,13 @@ pub(super) async fn watch_capabilities(transport: Arc<paxri_native::gateway::Nat
             transport.set_capabilities(available);
         }
     }
+}
+
+pub(super) async fn managed_shell(tools: SessionTools, caller: String, forwards: bool) -> Result<CommandBuilder> {
+    anyhow::ensure!(crate::account::can_launch(), "No regular shell account is configured on this gateway");
+    anyhow::ensure!(!forwards || crate::account::is_standard_user()?,
+        "Desktop socket forwarding requires a regular gateway account");
+    command_for(None, &tools, &caller).await
 }
 
 async fn command_for(

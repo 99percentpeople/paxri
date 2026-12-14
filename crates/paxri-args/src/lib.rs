@@ -1,4 +1,4 @@
-//! Command-line definitions shared by the desktop executables.
+//! Command-line definitions shared by the desktop executables and Android CLI.
 use clap::{Args, Subcommand};
 use paxri_config::startup::Startup;
 use std::path::PathBuf;
@@ -18,12 +18,15 @@ pub enum NetworkAction {
 pub struct GatewayOptions {
     /// Run this gateway operation through a private gateway child and exit
     #[arg(long, global = true, conflicts_with = "ipc")]
+    #[cfg_attr(target_os = "android", arg(hide = true))]
     pub oneshot: bool,
     /// Select the temporary gateway's config.toml (device.key is beside it)
     #[arg(long, global = true, requires = "oneshot", value_name = "FILE")]
+    #[cfg_attr(target_os = "android", arg(hide = true))]
     pub profile: Option<PathBuf>,
     /// Gateway socket or FIFO directory on Unix, or local pipe name on Windows
     #[arg(long, global = true)]
+    #[cfg_attr(target_os = "android", arg(hide = true))]
     pub ipc: Option<PathBuf>,
 }
 
@@ -38,6 +41,7 @@ pub enum Command {
         node_file: PathBuf,
     },
     /// Manage the local background gateway and its startup policy
+    #[cfg_attr(target_os = "android", command(hide = true))]
     Gateway {
         /// Node TOML (defaults to the current user's node)
         #[arg(
@@ -63,6 +67,7 @@ pub enum Command {
         json: bool,
     },
     /// Show or change inbound access. A device inherits global permissions until customized.
+    #[cfg_attr(target_os = "android", command(hide = true))]
     Permissions {
         /// Paired device alias or ID. Omit for global settings.
         #[arg(long)]
@@ -81,6 +86,7 @@ pub enum Command {
         action: NetworkAction,
     },
     /// Pair devices by code and approval for terminal, file and TCP/UDP access
+    #[cfg_attr(target_os = "android", command(hide = true))]
     Pair {
         #[command(subcommand)]
         action: PairAction,
@@ -96,10 +102,10 @@ pub enum Command {
         #[arg(value_parser = paxri_config::tcp_target)]
         target: String,
     },
-    /// Open the paired device's native interactive shell
+    /// Open an interactive shell on this computer or a paired device
     Shell {
-        /// Paired device name, full ID or unique ID prefix
-        peer: String,
+        /// Paired device name, full ID or unique ID prefix. Omit for this computer.
+        peer: Option<String>,
         #[command(flatten)]
         options: ShellOptions,
     },
@@ -126,9 +132,13 @@ pub enum Command {
         argv: Vec<String>,
     },
     /// Manage local and remote TCP and UDP listeners
-    #[command(
+    #[cfg_attr(target_os = "android", command(
+        about = "List or manage rules stored on paired devices",
+        after_help = "Use --owner DEVICE for edits. Create new rules in the Paxri app."
+    ))]
+    #[cfg_attr(not(target_os = "android"), command(
         after_help = "Examples\n  paxri forward add web --peer home --listen 8080 --target 3000\n  paxri forward add dns --protocol both --peer home --listen 1053 --target 53\n  paxri forward add preview --remote --peer home --listen 9000 --target 5000"
-    )]
+    ))]
     Forward {
         /// Manage an existing rule stored on this paired device
         #[arg(long, global = true)]
@@ -142,8 +152,10 @@ pub enum Command {
         command: ConfigCommand,
     },
     /// Print the device public key, creating the private key if needed
+    #[cfg_attr(target_os = "android", command(hide = true))]
     Identity { key: PathBuf },
     /// Test an authenticated native connection
+    #[cfg_attr(target_os = "android", command(hide = true))]
     Probe {
         #[command(subcommand)]
         command: ProbeCommand,
@@ -204,7 +216,7 @@ pub struct CopyArgs {
 
 #[derive(clap::Args, Debug, Default)]
 pub struct ShellOptions {
-    /// List this device's managed shells on the peer
+    /// List local shells or this device's shells on the selected peer
     #[arg(long, conflicts_with_all = ["attach", "x11", "agent"])]
     pub list: bool,
     /// Resume a shell by its session number or full ID
@@ -212,8 +224,10 @@ pub struct ShellOptions {
     pub attach: Option<String>,
     /// Forward this desktop's X11 display with untrusted authorization
     #[arg(short = 'X', long)]
+    #[cfg_attr(target_os = "android", arg(hide = true))]
     pub x11: bool,
     /// Forward this user's SSH agent for listing keys and signing
     #[arg(short = 'A', long)]
+    #[cfg_attr(target_os = "android", arg(hide = true))]
     pub agent: bool,
 }

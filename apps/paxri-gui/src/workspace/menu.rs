@@ -149,18 +149,15 @@ impl Workspace {
         let mut groups = Vec::new();
         let mut has_unlisted_peer = false;
         if let Some(status) = dashboard.status.as_ref() {
-            for (peer, _) in status.peers_by_last_change() {
+            for host in status.terminal_hosts() {
+                let peer = host.as_ref();
                 if !status.can_open_shell(peer) {
                     continue;
                 }
-                let name = status.peer_display_name(peer).to_owned();
-                let platform = status.peer_platform(peer);
-                let peer_key: SharedString = peer.clone().into();
-                if status
-                    .peer_capabilities
-                    .get(peer)
-                    .is_some_and(|c| c.managed_terminals)
-                {
+                let name = status.terminal_name(peer).to_owned();
+                let platform = status.terminal_platform(peer);
+                let peer_key: SharedString = peer.to_owned().into();
+                if status.can_list_sessions(peer) {
                     let listed = dashboard
                         .terminal_sessions
                         .get(&peer_key)

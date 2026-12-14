@@ -35,10 +35,11 @@ jobs:
           cache-bin: false
       - run: python3 scripts/check-binary-deps.py
       - run: cargo test --locked -p paxri-update --lib
-      - run: cargo test --locked -p paxri-config --test gui
+      - run: cargo test --locked -p paxri-config --test gui --test permissions
       - run: python3 -m unittest discover -s packaging -p 'test_*.py'
-      - run: cargo test --locked -p paxri-config -p paxri-control -p paxri-ipc -p paxri-core -p paxri-files -p paxri-native -p paxri-terminal --lib
+      - run: cargo test --locked -p paxri-config -p paxri-control -p paxri-ipc -p paxri-core -p paxri-files -p paxri-native -p paxri-terminal -p paxri-terminal-host --lib
       - run: cargo build --locked -p paxri-cli -p paxri-gateway
+      - run: PAXRI_TEST_CLI="$PWD/target/debug/paxri" cargo test --locked -p paxri-embedded --lib -- --include-ignored
       - run: python3 scripts/check-gateway.py --probe
       - run: python3 scripts/check-gateway.py --file-copy
       - run: python3 scripts/check-gateway.py --update

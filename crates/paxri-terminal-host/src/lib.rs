@@ -1,20 +1,55 @@
 //! A window owns an attachment. The gateway owns the PTY and the pairing lease.
 mod replay;
 
-use super::*;
-use paxri_terminal::managed::{self as protocol, Forwards, Key, Request};
+#[cfg(all(unix, not(target_os = "android")))]
+mod forwarding;
+
+use anyhow::{Result, bail};
+use paxri_config::{Config, startup::SessionKeepAlive};
+use paxri_core::PeerSession;
+use paxri_native::gateway::{NativeSession, NativeTransport};
+use paxri_terminal::{
+    Frame, Size,
+    managed::{self as protocol, Forwards, Key, Request},
+    pty::{CommandBuilder, Output, Session},
+};
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, Weak},
+    pin::Pin,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    sync::mpsc,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    sync::{Semaphore, mpsc, watch},
+    time::timeout,
 };
 
+const STREAM_TIMEOUT: Duration = Duration::from_secs(20);
 const OUTPUT_QUEUE_SIZE: usize = 128;
-type OwnerKey = (String, Key);
+type Shell = Pin<Box<dyn Future<Output = Result<CommandBuilder>> + Send>>;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Owner {
+    Local,
+    Paired(String),
+}
+
+type OwnerKey = (Owner, Key);
+type Permission = fn(&Config, &str) -> bool;
+
+impl Owner {
+    fn allowed(&self, config: &Config, permission: Permission) -> bool {
+        match self {
+            Self::Local => true,
+            Self::Paired(id) => permission(config, id),
+        }
+    }
+
+    fn can_forward(&self, config: &Config) -> bool {
+        matches!(self, Self::Paired(id) if config.allows_forwarding(id))
+    }
+}
 
 #[derive(Default)]
 struct History {
@@ -27,12 +62,12 @@ struct Viewer {
     history: Vec<u8>,
     output: mpsc::Receiver<Vec<u8>>,
     replaced: watch::Receiver<()>,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     connections: Option<forwarding::Connections>,
 }
 
 struct Entry {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     forwarding: Mutex<Option<forwarding::Host>>,
     history: Mutex<History>,
     pty: Weak<Session>,
@@ -71,69 +106,83 @@ async fn disconnected_for<T>(
     }
 }
 
-pub(crate) struct Registry {
+pub struct Registry {
+    slots: Arc<Semaphore>,
+    permission: Permission,
+    shell: Box<dyn Fn(String, bool) -> Shell + Send + Sync>,
     entries: Mutex<BTreeMap<OwnerKey, Arc<Entry>>>,
     creation: tokio::sync::Mutex<()>,
-    transport: Arc<paxri_native::gateway::NativeTransport>,
-    session_keep_alive: watch::Receiver<paxri_config::startup::SessionKeepAlive>,
-    shutdown: watch::Sender<()>,
+    transport: Arc<NativeTransport>,
+    pub session_keep_alive: watch::Sender<SessionKeepAlive>,
+    shutdown: watch::Sender<bool>,
 }
 
 impl Registry {
-    pub(crate) fn new(
-        transport: Arc<paxri_native::gateway::NativeTransport>,
-        session_keep_alive: watch::Receiver<paxri_config::startup::SessionKeepAlive>,
+    pub fn new<F: Future<Output = Result<CommandBuilder>> + Send + 'static>(
+        transport: Arc<NativeTransport>,
+        slots: Arc<Semaphore>,
+        permission: Permission,
+        shell: impl Fn(String, bool) -> F + Send + Sync + 'static,
     ) -> Self {
+        let policy = transport.subscribe_config().borrow().gateway.session_keep_alive;
         Self {
+            slots,
+            permission,
+            shell: Box::new(move |id, forwarding| Box::pin(shell(id, forwarding))),
+            session_keep_alive: watch::channel(policy).0,
             entries: Default::default(),
             creation: Default::default(),
             transport,
-            session_keep_alive,
-            shutdown: watch::channel(()).0,
+            shutdown: watch::channel(false).0,
         }
+    }
+
+    /// Android can stop and restart the gateway while the process remains alive.
+    pub fn shutdown(&self) {
+        self.shutdown.send_replace(true);
     }
 
     async fn create(
         self: &Arc<Self>,
-        host: &Terminals,
         owner: OwnerKey,
         size: Size,
         forwards: Forwards,
     ) -> Result<Arc<Entry>> {
         size.validate()?;
-        anyhow::ensure!(
-            crate::account::can_launch(),
-            "No regular shell account is configured on this gateway"
-        );
-        anyhow::ensure!(!forwards.enabled() || crate::account::is_standard_user()?,
-            "Desktop socket forwarding requires a regular gateway account");
-        let slot = host
+        let slot = self
             .slots
             .clone()
             .try_acquire_owned()
             .map_err(|_| anyhow::anyhow!("All terminal sessions are in use"))?;
         // Serialize create admission so simultaneous retries cannot execute shell startup twice.
         let _creating = self.creation.lock().await;
+        let mut shutdown = self.shutdown.subscribe();
+        anyhow::ensure!(!*shutdown.borrow(), "Gateway is stopping");
         anyhow::ensure!(
             !self.entries.lock().unwrap().contains_key(&owner),
             "Session already exists"
         );
-        let mut config = host.config.clone();
-        let keep_alive = self.session_keep_alive.clone();
-        let cmd = command_for(None, &host.tools, &owner.0).await?;
-        #[cfg(unix)]
+        let mut config = self.transport.subscribe_config();
+        let keep_alive = self.session_keep_alive.subscribe();
+        let caller = match &owner.0 {
+            Owner::Local => self.transport.id(),
+            Owner::Paired(id) => id.clone(),
+        };
+        let permission = self.permission;
+        let cmd = (self.shell)(caller, forwards.enabled()).await?;
+        #[cfg(all(unix, not(target_os = "android")))]
         let (cmd, forwarding) = {
             let mut cmd = cmd;
             let forwarding = if forwards.enabled() { Some(forwarding::Host::prepare(forwards, &mut cmd).await?) } else { None };
             (cmd, forwarding)
         };
-        #[cfg(not(unix))]
+        #[cfg(any(not(unix), target_os = "android"))]
         anyhow::ensure!(!forwards.enabled(), "This gateway does not host terminal forwarding");
         let cfg = config.clone();
         let peer = owner.0.clone();
         let (pty, output) = tokio::task::spawn_blocking(move || {
             let cfg = cfg.borrow();
-            anyhow::ensure!(cfg.allows_commands(&peer) && (!forwards.enabled() || cfg.allows_forwarding(&peer)), "Terminal permission denied");
+            anyhow::ensure!(peer.allowed(&cfg, permission) && (!forwards.enabled() || peer.can_forward(&cfg)), "Terminal permission denied");
             Session::spawn_managed(cmd, size.into())
         })
         .await??;
@@ -142,7 +191,7 @@ impl Registry {
         let (finished, done) = watch::channel(false);
         let entry = Arc::new(Entry {
             history: Mutex::default(),
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "android")))]
             forwarding: Mutex::new(forwarding),
             pty: Arc::downgrade(&pty),
             attachment: watch::channel(()).0,
@@ -155,7 +204,6 @@ impl Registry {
             .insert(owner.clone(), entry.clone());
         let registry = Arc::downgrade(self);
         let transport = self.transport.clone();
-        let mut shutdown = self.shutdown.subscribe();
         let active = entry.clone();
         tokio::spawn(async move {
             let collect = async {
@@ -173,15 +221,21 @@ impl Registry {
             };
             let code = tokio::select! {
                 biased;
-                _ = shutdown.changed() => 1,
+                _ = shutdown.wait_for(|stopped| *stopped) => 1,
                 _ = stopping.changed() => 0,
-                _ = config.wait_for(|cfg| !cfg.allows_commands(&owner.0) || (forwards.enabled() && !cfg.allows_forwarding(&owner.0))) => 1,
-                _ = disconnected_for(
-                    transport.subscribe_peer_changes(),
-                    keep_alive,
-                    || transport.endpoint_online(&owner.0),
-                    |policy| policy.duration(),
-                ) => 1,
+                _ = config.wait_for(|cfg| !owner.0.allowed(cfg, permission) || (forwards.enabled() && !owner.0.can_forward(cfg))) => 1,
+                _ = async {
+                    if let Owner::Paired(id) = &owner.0 {
+                        disconnected_for(
+                            transport.subscribe_peer_changes(),
+                            keep_alive,
+                            || transport.endpoint_online(id),
+                            |policy| policy.duration(),
+                        ).await;
+                    } else {
+                        std::future::pending().await
+                    }
+                } => 1,
                 code = collect => code,
             };
             drop(pty);
@@ -195,14 +249,34 @@ impl Registry {
         Ok(entry)
     }
 
-    pub(crate) async fn serve(
+    /// Only a trusted in-process caller can select the local owner.
+    pub async fn local(self: &Arc<Self>, action: Request) -> Result<(tokio::io::DuplexStream, Vec<Key>)> {
+        anyhow::ensure!(!matches!(action, Request::Forwarding(_) | Request::CreateForwarded(..) | Request::AttachForwarded(..)),
+            "Local shells do not use terminal forwarding");
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let registry = self.clone();
+        tokio::spawn(async move {
+            let _ = registry.serve::<NativeSession>(None, server).await;
+        });
+        timeout(STREAM_TIMEOUT, protocol::exchange(client, action)).await?
+    }
+
+    pub async fn remote(
         self: &Arc<Self>,
-        host: &Terminals,
-        session: impl paxri_core::PeerSession,
-        stream_slots: Arc<Semaphore>,
+        session: impl PeerSession,
+        slots: Arc<Semaphore>,
+        stream: impl AsyncRead + AsyncWrite + Unpin,
+    ) -> Result<()> {
+        self.serve(Some((session, slots)), stream).await
+    }
+
+    async fn serve<S: PeerSession>(
+        self: &Arc<Self>,
+        remote: Option<(S, Arc<Semaphore>)>,
         mut stream: impl AsyncRead + AsyncWrite + Unpin,
     ) -> Result<()> {
-        let peer = session.peer_id();
+        let peer = remote.as_ref().map_or(Owner::Local, |(session, _)| Owner::Paired(session.peer_id()));
+        let config = self.transport.subscribe_config();
         let request: Request = timeout(STREAM_TIMEOUT, protocol::read(&mut stream)).await??;
         let find = |key| {
             self.entries
@@ -212,7 +286,7 @@ impl Registry {
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!(protocol::SESSION_ENDED))
         };
-        if !host.config.borrow().allows_commands(&peer) {
+        if !peer.allowed(&config.borrow(), self.permission) {
             let denied = Err::<(), _>("Command execution denied for this device");
             return timeout(STREAM_TIMEOUT, protocol::write(&mut stream, &denied)).await?;
         }
@@ -246,13 +320,13 @@ impl Registry {
                         Request::CreateForwarded(_, _, forwards) | Request::AttachForwarded(_, _, forwards) => forwards,
                         _ => Forwards::default(),
                     };
-                    anyhow::ensure!(!forwards.enabled() || host.config.borrow().allows_forwarding(&peer), "Port forwarding denied for this device");
+                    anyhow::ensure!(!forwards.enabled() || peer.can_forward(&config.borrow()), "Port forwarding denied for this device");
                     size.validate()?;
                     let replay = matches!(request, Request::Attach(..) | Request::AttachForwarded(..));
                     let entry = if replay {
                         find(key)?
                     } else {
-                        self.create(host, (peer.clone(), key), size, forwards).await?
+                        self.create((peer.clone(), key), size, forwards).await?
                     };
                     let viewer = entry.subscribe(forwards)?;
                     if replay && let Some(pty) = entry.pty.upgrade() {
@@ -266,23 +340,23 @@ impl Registry {
         .await;
         timeout(STREAM_TIMEOUT, protocol::write(&mut stream, &result.map_err(|e| e.to_string()))).await??;
         if let Some((entry, viewer, replay)) = attachment {
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "android")))]
             let (viewer, connections) = {
                 let mut viewer = viewer;
                 let connections = viewer.connections.take();
                 (viewer, connections)
             };
             let side_channels = async {
-                #[cfg(unix)]
-                if let Some(connections) = connections {
+                #[cfg(all(unix, not(target_os = "android")))]
+                if let (Some(connections), Some((session, stream_slots))) = (connections, remote) {
                     let mut done = entry.finished.clone();
                     tokio::select! {
                         _ = connections.serve(session, stream_slots) => {}
                         _ = done.wait_for(|finished| *finished) => {}
                     }
                 }
-                #[cfg(not(unix))]
-                let _ = (session, stream_slots);
+                #[cfg(any(not(unix), target_os = "android"))]
+                let _ = remote;
                 std::future::pending::<Result<()>>().await
             };
             tokio::select! {
@@ -297,9 +371,9 @@ impl Registry {
 
 impl Entry {
     fn forwarding_features(&self) -> protocol::ForwardingFeatures {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "android")))]
         { self.forwarding.lock().unwrap().as_ref().map(forwarding::Host::features).unwrap_or_default() }
-        #[cfg(not(unix))]
+        #[cfg(any(not(unix), target_os = "android"))]
         { Default::default() }
     }
 
@@ -319,7 +393,7 @@ impl Entry {
 
     fn finish(&self, code: u32) {
         let mut h = self.history.lock().unwrap();
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "android")))]
         self.forwarding.lock().unwrap().take();
         h.exit = Some(code);
         h.viewer = None;
@@ -327,13 +401,13 @@ impl Entry {
 
     fn subscribe(&self, forwards: Forwards) -> Result<Viewer> {
         let mut history = self.history.lock().unwrap();
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "android")))]
         let connections = match &*self.forwarding.lock().unwrap() {
             Some(host) => Some(host.attach(forwards)?),
             None if forwards.enabled() => bail!("This shell was created without forwarding. Start a new shell with the requested options."),
             None => None,
         };
-        #[cfg(not(unix))]
+        #[cfg(any(not(unix), target_os = "android"))]
         anyhow::ensure!(!forwards.enabled(), "This gateway does not host terminal forwarding");
         self.attachment.send_replace(());
         let (sender, output) = mpsc::channel(OUTPUT_QUEUE_SIZE);
@@ -342,7 +416,7 @@ impl Entry {
         }
         Ok(Viewer {
             history: history.bytes.snapshot(), output, replaced: self.attachment.subscribe(),
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "android")))]
             connections,
         })
     }
@@ -416,7 +490,7 @@ mod tests {
     fn entry() -> Arc<Entry> {
         Arc::new(Entry {
             history: Mutex::default(),
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "android")))]
             forwarding: Mutex::default(),
             pty: Weak::new(),
             attachment: watch::channel(()).0,
@@ -591,3 +665,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix, not(target_os = "android")))]
+mod access_tests;

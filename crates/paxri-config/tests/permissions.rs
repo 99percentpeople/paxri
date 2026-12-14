@@ -73,3 +73,31 @@ fn partial_device_tables_inherit_missing_fields_and_conflicts_fail_closed() {
         .is_err()
     );
 }
+
+#[test]
+fn android_shell_requires_a_separate_grant_even_with_legacy_custom_permissions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("config.toml");
+    let id = "ab".repeat(32);
+    let other = "cd".repeat(32);
+    fs::write(&file, format!(
+        "version=1\n[peers.phone]\nendpoint_id='{id}'\n[peers.phone.permissions]\ncommands=true # legacy\nport_forwarding=false\n[peers.other]\nendpoint_id='{other}'\n"
+    ))?;
+    let set = |device: Option<&str>, setting| {
+        file::set_permission(&file, &Change { device: device.map(str::to_owned), setting })
+    };
+    let initial = file::read_config(&file)?;
+    assert!(initial.allows_commands(&id));
+    assert!(!initial.allows_android_shell(&id) && !initial.allows_android_shell(&other));
+    let cfg = set(Some(&id), Setting::AndroidShell(true))?;
+    assert!(cfg.allows_android_shell(&id) && !cfg.allows_android_shell(&other));
+    assert!(!cfg.allows_forwarding(&id));
+    set(Some(&id), Setting::AndroidShell(false))?;
+    let cfg = set(None, Setting::AndroidShell(true))?;
+    assert!(!cfg.allows_android_shell(&id) && cfg.allows_android_shell(&other));
+    assert!(!cfg.allows_android_shell("unknown"));
+    assert!(fs::read_to_string(&file)?.contains("commands=true # legacy"));
+    let cfg = set(Some(&id), Setting::Inherit(true))?;
+    assert!(cfg.allows_android_shell(&id));
+    Ok(())
+}

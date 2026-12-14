@@ -33,7 +33,9 @@ The gateway tries to notify the other device in the background for up to two min
 
 ## Device permissions
 
-On the computer you want to protect, open **Settings → Permissions**. Turn off **Command execution** to block interactive shells, remote commands and file transfers. Turn off **Port forwarding** to block TCP and UDP access, reverse listeners and management of forwarding rules. Android only hosts port forwarding.
+On the computer you want to protect, open **Settings → Permissions**. Turn off **Command execution** to block interactive shells, remote commands and file transfers. Turn off **Port forwarding** to block TCP and UDP access, reverse listeners and management of forwarding rules. On Android, **Remote terminal** controls access to the phone’s interactive shell. It is off by default.
+
+To allow one computer to open a terminal on your phone, open **Devices** on the phone, select the paired computer, enable **Custom permissions** and turn on **Remote terminal**. On the computer, select the phone and choose **New session**, or run `paxri shell <phone>` with the phone’s name or ID. Only grant this to a trusted device. The shell can read and change Paxri’s private files, including its configuration and device key. Android does not host `paxri exec`, file transfers, X11 or SSH agent forwarding.
 
 Devices inherit the global settings by default. Open **Devices** and select a device. When **Custom permissions** is off, the switches below it are read-only and reflect changes to the global settings. The link under the switch label opens **Settings → Permissions**.
 
@@ -66,13 +68,17 @@ paxri cp build.zip home:Downloads/
 paxri cp -rp home:projects/demo ./backups/
 ```
 
-**Terminal.** The gateway starts a native PTY under a regular account. See [gateway startup](installation.md#desktop-and-per-user-gateway) for elevated services. Windows prefers PowerShell 7 and falls back to Windows PowerShell 5.1. On Unix it uses the account’s shell. `exec` preserves terminal input, resize events, and the remote exit status. Captured output can contain both output streams and terminal escape sequences. A redirected session starts at 80 columns by 24 rows. An unprivileged gateway can host terminal and file sessions.
+**Local terminal.** Open **Sessions** and select **New session**. Choose **This device** if the menu appears. The desktop tab bar also has a **+** button. No pairing is required. In the CLI, use `paxri shell`, `paxri shell --list` and `paxri shell --attach 1` to start, list and resume local shells. These sessions belong to the local gateway. A remote device has a separate session list.
+
+Android starts `/system/bin/sh` in `files/home` under the app’s Android account. Both local and remote shells have the app’s permissions. They have no root or ADB privileges. The embedded gateway must stay running to keep these shells alive.
+
+**Terminal.** The desktop gateway starts a native PTY under a regular account. See [gateway startup](installation.md#desktop-and-per-user-gateway) for elevated services. Windows prefers PowerShell 7 and falls back to Windows PowerShell 5.1. On Unix it uses the account’s shell. `exec` preserves terminal input, resize events, and the remote exit status. Captured output can contain both output streams and terminal escape sequences. A redirected session starts at 80 columns by 24 rows. An unprivileged gateway can host terminal and file sessions.
 
 **Resume a shell.** Run `paxri shell home --list` to see shells started from this device, including desktop tabs. Run `paxri shell home --attach 2` to take over shell 2 with its recent output and working directory. Use the full ID from the list if two sessions have the same number. To detach in the CLI, press Enter, then type `~.` at the beginning of the line. Type `~~` to send a literal leading tilde. Running `exit` ends the shell.
 
 Open **Sessions** to search by title, device or session number. Closing a terminal tab leaves the shell running. Choose **End session** to stop it. Rename a session to keep a custom title, or clear the name to follow the terminal title again.
 
-After a disconnection, the hosting gateway keeps the shell for five minutes by default. Adjust **Settings → Gateway → Session keep-alive** on the host. Stopping the hosting gateway ends the shell.
+After a peer disconnection, the hosting gateway keeps the shell for five minutes by default. Adjust **Settings → Gateway → Session keep-alive** on the host. Stopping the hosting gateway ends the shell.
 
 ### Keyboard and clipboard
 
@@ -165,6 +171,22 @@ A rule belongs to the gateway that created it. Both devices can edit, pause, res
 
 In **Devices**, select a peer to inspect streams, standby routes and the last minute of upload, download and latency. Choose **Reconnect** to check reachability again. Open **Network status → Nodes** to compare routes or **Logs** to filter recent events by device. See [connectivity](connectivity.md) for network settings and troubleshooting.
 
+## Android CLI
+
+Open **Sessions → New session → This device** on Android. The shell starts in Paxri’s private home directory. The bundled CLI shares the app’s identity, paired devices and live connections. Use the short ID from `paxri status` in place of `abcd1234`.
+
+```sh
+paxri status
+paxri shell abcd1234
+paxri exec abcd1234 -- uname -a
+paxri cp abcd1234:/tmp/report.txt ./
+paxri forward list
+```
+
+Use `paxri shell --list` for the phone’s local sessions. The phone can initiate file transfers, commands and TCP connections to peers that permit them. Use `forward --owner` to manage existing peer-owned rules. Use the app for pairing, permissions and gateway controls. Android does not start a separate gateway or host persistent CLI forwarding rules.
+
+**Remote terminal** grants the same shell access, including use of the phone’s CLI and its paired connections. Each destination applies its permissions for the phone. Enable this only for a device you trust with that access.
+
 ## Android controls
 
 Tap the terminal to open the keyboard. Drag to scroll or pinch to zoom. Hold a modifier or tap it to latch it for the next key. Press Back to return to the session list.
@@ -173,7 +195,7 @@ The terminal toolbar stays below the terminal as you move or resize a floating w
 
 Use **Settings → Gateway → Background service** to keep the embedded gateway running after leaving the app. **Screen-off keep-alive** holds CPU and Wi-Fi locks while running. See [Android configuration](configuration.md#android) for storage and keyboard settings.
 
-If Android closes the window while the gateway stays running, reopening Paxri returns to the active terminal. Paxri waits for the device to reconnect if needed. It can only reattach while the remote host still has that session. It never creates a replacement shell automatically. Leaving the terminal with **Back** clears this shortcut. After a gateway or app process restart, use **Sessions** to resume a shell.
+If Android closes the window while the gateway stays running, reopening Paxri returns to the active terminal. Paxri waits for the device to reconnect if needed. It can only reattach while the remote host still has that session. It never creates a replacement shell automatically. Leaving the terminal with **Back** clears this shortcut. After a gateway or app process restart, use **Sessions** to resume shells still running on another device.
 
 ## Updates
 

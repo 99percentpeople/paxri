@@ -177,6 +177,18 @@ def check_native_terminal(root, keys, call, start, cli, ipc, wait):
             assert time.monotonic() < end, "CLI never entered raw mode"
             time.sleep(.02)
 
+    # Local shells need no approved pairing or network connection.
+    assert not host["peers"] and host["local_shell"]
+    assert call("host", "shell", "--list") == "No sessions on this computer"
+    with session("shell") as (child, fd, slave):
+        ready(slave)
+        os.write(fd, b"""v=kept; printf 'LOCAL[%s]\\n' "$(stty size)"\r""")
+        read_until(fd, rb"LOCAL\[31 89\]")
+        os.write(fd, b"~.")
+        assert child.wait(10) == 0
+    local_key, = local_request(root, "client", "local_terminal", action="List")
+    assert local_key["number"] == 1
+
     call("client", "pair", "join", call("host", "pair", "code"))
     pending = wait("host", lambda s: s["pairing"]["incoming"])
     assert not pending["peers"] and pending["pairing"]["incoming"][0]["device_id"] == keys["client"]
@@ -192,6 +204,16 @@ def check_native_terminal(root, keys, call, start, cli, ipc, wait):
     wait("client", lambda s: s["pairing"]["message"] == "Paired with host.")
     wait("host", lambda s: s["peer_connections"].get("client"))
     assert call("host", "exec", keys["client"][:8].upper(), "--", "printf", "paired") == "paired"
+    # The paired host cannot see or end the client's own shell, even with the exact key.
+    assert local_request(root, "host", "managed_terminal", peer="client", action="List") == []
+    with local_stream(root, "host", "managed_terminal", peer="client", action={"End": local_key}) as result:
+        assert "Session has ended" in result["Err"], result
+    with session("shell", "--attach", "1") as (child, fd, slave):
+        ready(slave)
+        os.write(fd, b"""printf 'RESTORED[%s]\\n' "$v"; exit 19\r""")
+        read_until(fd, rb"RESTORED\[kept\]")
+        assert child.wait(10) == 19
+    assert local_request(root, "client", "local_terminal", action="List") == []
     # Launch the foreground program directly, including an empty argument and a literal shell metacharacter.
     screen = r"""
 import os, sys, time, tty

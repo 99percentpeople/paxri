@@ -18,11 +18,10 @@ pub async fn serve<S: PeerSession>(
     gateway: Arc<tokio::sync::Mutex<crate::Gateway>>,
     tools: SessionTools,
 ) {
-    let (transport, keep_alive, limits, limit, slots) = {
+    let (managed, limits, limit, slots) = {
         let state = gateway.lock().await;
         (
-            state.transport.clone(),
-            state.session_keep_alive.subscribe(),
+            state.managed.clone(),
             state.config.gateway.limits,
             state.incoming_streams.clone(),
             state.terminal_slots.clone(),
@@ -33,7 +32,6 @@ pub async fn serve<S: PeerSession>(
         tools,
         slots,
     ));
-    let managed = Arc::new(crate::terminal::managed::Registry::new(transport, keep_alive));
     let listeners = Arc::new(Listeners::with_limit(
         config.clone(),
         limit.clone(),
@@ -61,7 +59,7 @@ pub async fn serve<S: PeerSession>(
                     }
                     let result = match kind {
                         StreamKind::Services => paxri_core::serve(config, &peer, stream).await,
-                        StreamKind::ManagedTerminal => managed.serve(&terminals, session, stream_slots, stream).await,
+                        StreamKind::ManagedTerminal => managed.remote(session, stream_slots, stream).await,
                         StreamKind::Terminal => Err(anyhow::anyhow!("Interactive shells require managed terminals")),
                         StreamKind::Command | StreamKind::Pipe => terminals.serve(peer.clone(), kind, stream).await,
                         StreamKind::Files => {

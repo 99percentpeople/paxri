@@ -15,6 +15,7 @@ pub(crate) static ACTIVITY_VISIBLE: LazyLock<tokio::sync::watch::Sender<bool>> =
     LazyLock::new(|| tokio::sync::watch::channel(false).0);
 static BACKGROUNDED_AT: LazyLock<Mutex<Option<std::time::Instant>>> =
     LazyLock::new(|| Mutex::new(None));
+pub(crate) static NATIVE_LIB_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 static GATEWAY_JVM: OnceLock<JavaVM> = OnceLock::new();
 static CONNECTION_SERVICE_CLASS: OnceLock<Global<JClass<'static>>> = OnceLock::new();
 
@@ -118,8 +119,10 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_initGatewayBridge(
     mut env: EnvUnowned,
     _class: JClass,
     service_class: JClass,
+    native_dir: JString,
 ) {
     env.with_env(|env| {
+        let _ = NATIVE_LIB_DIR.set(native_dir.to_string().into());
         paxri_native::android_network::set_lookup(network_lookup);
         paxri_native::android_network::set_secondary_interface_demand(set_secondary_network_demand);
         paxri_native::android_network::set_android_proxy_selector(system_proxy);

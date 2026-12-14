@@ -45,8 +45,10 @@ pub(super) fn status(status: &Status) -> String {
     let mut short_ids = status.short_peer_ids();
     for (name, _) in status.peers_by_last_change() {
         let paths = status.connections_for(name);
+        // Android keys its transport by full ID, with a separate display name.
+        let label = if cfg!(target_os = "android") { status.peer_display_name(name) } else { name };
         peers.push([
-            name.clone(),
+            label.to_owned(),
             status.peer_platform(name).label().into(),
             status.peer_state(name).into(),
             short_ids
@@ -55,7 +57,7 @@ pub(super) fn status(status: &Status) -> String {
         ]);
         for link in paths.unwrap_or_default() {
             let [path, address, rtt, streams] = connection_row(link);
-            connections.push([name.clone(), path, address, rtt, streams]);
+            connections.push([label.to_owned(), path, address, rtt, streams]);
         }
     }
     report.table(

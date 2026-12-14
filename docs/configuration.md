@@ -45,9 +45,10 @@ Network settings belong in `[network]` and `[network.turn]`. Existing profiles u
 | `network.allow_multi_interface` | Use a [second network interface](connectivity.md#multiple-network-interfaces) for sustained transfers when both peers enable it. Defaults to false. |
 | `network.turn.urls` | Optional pinned TURN URIs. An empty array disables TURN. Omit to follow the selected directories. |
 | `network.turn.enabled` | Allow TURN candidates from either paired gateway (default `true`). `--no-relay` disables them. |
-| `permissions.commands` | Allow paired devices to open shells, execute commands and transfer files (default `true`) |
+| `permissions.android_shell` | Allow paired devices to open interactive shells on Android (default `false`) |
+| `permissions.commands` | On desktop, allow paired devices to open shells, execute commands and transfer files (default `true`) |
 | `permissions.port_forwarding` | Allow TCP and UDP forwarding, reverse listeners and rule management (default `true`) |
-| `peers.<alias>.permissions` | Device-specific `commands` and `port_forwarding` values. Omitted values inherit the global defaults. |
+| `peers.<alias>.permissions` | Device-specific `commands`, `android_shell` and `port_forwarding` values. Omitted values inherit the global defaults. |
 | `peers.<alias>.endpoint_id`, `ticket` | 64 hex digits identifying the device and an optional user-supplied bootstrap ticket |
 | `forwards.<id>.name` | Optional display label (duplicates allowed; omitted when unnamed) |
 | `forwards.<id>.listen`, `direction` | Listen address and `local` (default) or `remote` |

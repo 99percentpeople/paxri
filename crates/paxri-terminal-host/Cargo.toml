@@ -1,0 +1,22 @@
+[package]
+name = "paxri-terminal-host"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+log = "0.4"
+paxri-config = { path = "../paxri-config" }
+paxri-core = { path = "../paxri-core" }
+paxri-native = { path = "../paxri-native" }
+paxri-terminal = { path = "../paxri-terminal" }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+vte = { version = "0.15", default-features = false }
+
+[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
+paxri-control = { path = "../paxri-control" }
+tempfile = "3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

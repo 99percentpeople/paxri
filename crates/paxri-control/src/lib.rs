@@ -1,5 +1,6 @@
 //! Versioned local management protocol shared by the gateway, CLI and desktop.
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     path::PathBuf,
     time::Duration,
@@ -100,6 +101,7 @@ pub enum Command {
         peer: String,
         download: bool,
     },
+    LocalTerminal { action: terminal::managed::Request },
     ManagedTerminal { peer: String, action: terminal::managed::Request },
     ForwardedTerminal {
         peer: String,
@@ -277,8 +279,10 @@ pub struct RelaySettingsStatus {
     pub turn_urls: Option<Vec<paxri_config::Url>>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Status {
+    #[serde(default)]
+    pub local_shell: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<paxri_config::permissions::Policy>,
     #[serde(default)]
@@ -387,7 +391,50 @@ fn read_status_gui<'de, D: serde::Deserializer<'de>>(
     serde_json::from_value(gui).map_err(serde::de::Error::custom)
 }
 
+/// Directory key only. A local shell has its own IPC command and never enters peer resolution.
+pub const LOCAL_TERMINAL: &str = "@local";
+
 impl Status {
+    fn local_terminal(&self) -> Option<Cow<'static, str>> {
+        if !self.local_shell { return None; }
+        // Aliases are user-defined. Keep an existing "@local" peer addressable.
+        let mut key = Cow::Borrowed(LOCAL_TERMINAL);
+        while self.peers.contains_key(key.as_ref()) {
+            key.to_mut().push('@');
+        }
+        Some(key)
+    }
+
+    pub fn is_local_terminal(&self, peer: &str) -> bool {
+        peer.starts_with(LOCAL_TERMINAL) && self.local_terminal().as_deref() == Some(peer)
+    }
+
+    pub fn terminal_id(&self, peer: &str) -> Option<&String> {
+        if self.is_local_terminal(peer) { Some(&self.device_id) } else { self.peers.get(peer) }
+    }
+
+    pub fn terminal_target(&self, peer: &str) -> Option<String> {
+        if self.is_local_terminal(peer) { Some(LOCAL_TERMINAL.to_owned()) } else { self.peers.get(peer).cloned() }
+    }
+
+    pub fn terminal_hosts(&self) -> impl Iterator<Item = Cow<'_, str>> {
+        let paired = self.peers_by_last_change().into_iter().map(|(name, _)| Cow::Borrowed(name.as_str()));
+        self.local_terminal().into_iter().chain(paired)
+    }
+
+    pub fn terminal_name<'a>(&'a self, peer: &'a str) -> &'a str {
+        if self.is_local_terminal(peer) { "This device" } else { self.peer_display_name(peer) }
+    }
+
+    pub fn terminal_platform(&self, peer: &str) -> DevicePlatform {
+        if self.is_local_terminal(peer) { DevicePlatform::current() } else { self.peer_platform(peer) }
+    }
+
+    pub fn can_list_sessions(&self, peer: &str) -> bool {
+        self.is_local_terminal(peer) ||
+            (self.peer_online(peer) && self.peer_capabilities.get(peer).is_some_and(|c| c.managed_terminals))
+    }
+
     pub fn for_client(mut self, dual_forwarding: bool, temporary_startup: bool) -> Self {
         if self.startup == paxri_config::startup::Startup::Temporary && !temporary_startup {
             self.startup = paxri_config::startup::Startup::Manual;
@@ -469,7 +516,7 @@ impl Status {
     }
 
     pub fn can_open_shell(&self, peer: &str) -> bool {
-        self.peer_online(peer) && self.peer_platform(peer).supports_shell(self.peer_capabilities.get(peer).copied())
+        self.is_local_terminal(peer) || self.peer_online(peer) && self.peer_platform(peer).supports_shell(self.peer_capabilities.get(peer).copied())
     }
 
     pub fn display_name(&self) -> &str {
@@ -495,7 +542,7 @@ impl<T> Reply<T> {
     fn into_result(self, command: &Command) -> Result<T> {
         ensure!(self.version == VERSION, "unsupported management response version");
         self.result.map_err(|message| {
-            let terminal = matches!(command, Command::ManagedTerminal { .. } | Command::ForwardedTerminal { .. });
+            let terminal = matches!(command, Command::LocalTerminal { .. } | Command::ManagedTerminal { .. } | Command::ForwardedTerminal { .. });
             if terminal && (self.terminal_rejected || message == terminal::managed::SESSION_ENDED) {
                 terminal::managed::Rejected::from(message).into()
             } else {
@@ -534,6 +581,17 @@ async fn write_frame(socket: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> Re
 
 async fn write<T: Serialize>(socket: &mut (impl AsyncWrite + Unpin), value: &T) -> Result<()> {
     write_frame(socket, &encode_frame(value)?).await
+}
+
+/// Closing either endpoint cancels a framed CLI application stream.
+pub async fn relay_framed(socket: ControlStream, stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) -> Result<()> {
+    let (mut read, mut write) = tokio::io::split(stream);
+    let (mut input, mut output) = tokio::io::split(socket);
+    tokio::select! {
+        r = tokio::io::copy(&mut input, &mut write) => r?,
+        r = tokio::io::copy(&mut read, &mut output) => r?,
+    };
+    Ok(())
 }
 
 pub async fn receive(socket: &mut (impl AsyncRead + Unpin)) -> Result<Command> {
@@ -754,6 +812,10 @@ pub async fn copy_files(
     files::copy(socket, copy, options, require_directory, report).await
 }
 
+pub async fn local_terminal(endpoint: &Endpoint, action: terminal::managed::Request) -> Result<(ControlStream, Vec<terminal::managed::Key>)> {
+    begin(endpoint, Command::LocalTerminal { action }, Duration::from_secs(25)).await
+}
+
 pub async fn managed_terminal(endpoint: &Endpoint, peer: String, action: terminal::managed::Request) -> Result<(ControlStream, Vec<terminal::managed::Key>)> {
     let deadline = if matches!(action, terminal::managed::Request::List) {
         paxri_core::request::QUERY_TIMEOUT + DEADLINE
@@ -928,6 +990,22 @@ mod tests {
         }))?;
         assert!(!old.temporary_startup);
         assert_eq!(status.for_client(old.dual_forwarding, old.temporary_startup).startup, paxri_config::startup::Startup::Manual);
+        Ok(())
+    }
+
+    #[test]
+    fn local_shell_has_a_separate_target_even_with_a_matching_alias() -> Result<()> {
+        let mut status: Status = serde_json::from_value(serde_json::json!({
+            "device_id": "desk", "ticket": "addr", "peers": {"@local": "phone"}, "forwards": {},
+        }))?;
+        assert_eq!(status.terminal_hosts().collect::<Vec<_>>(), ["@local"]);
+        status.local_shell = true;
+        let hosts = status.terminal_hosts().collect::<Vec<_>>();
+        assert_eq!(hosts, ["@local@", "@local"]);
+        assert!(status.can_open_shell(&hosts[0]));
+        assert_eq!(status.terminal_target(&hosts[0]).as_deref(), Some(LOCAL_TERMINAL));
+        assert_eq!(status.terminal_target(&hosts[1]).as_deref(), Some("phone"));
+        assert!(!status.can_open_shell(&hosts[1]));
         Ok(())
     }
 

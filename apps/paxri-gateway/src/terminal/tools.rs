@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct SessionTools {
     ipc: Option<PathBuf>,
     companion: Option<PathBuf>,

@@ -27,7 +27,7 @@ impl PeerSessions {
     }
 
     fn belongs_to(&self, status: &paxri_control::Status, peer: &str) -> bool {
-        self.ipc == status.local_endpoint && status.peers.get(peer)
+        self.ipc == status.local_endpoint && status.terminal_id(peer)
             .is_some_and(|id| self.title_scope == format!("{}/{id}", status.device_id))
     }
 
@@ -71,6 +71,10 @@ impl Dashboard {
                 }
                 return false;
             }
+            if status.is_local_terminal(peer) {
+                sessions.connection_changed(PeerConnectionState::Connected { connection_id: 1 }, cx);
+                return true;
+            }
             let phase = status.peer_phase(peer);
             let conn_id = status
                 .peer_connection_id(peer)
@@ -101,7 +105,7 @@ impl Dashboard {
             }
             return;
         }
-        let Some(id) = self.status.as_ref().and_then(|s| s.peers.get(peer.as_ref())).cloned() else {
+        let Some(id) = self.status.as_ref().and_then(|s| s.terminal_target(peer)) else {
             return;
         };
         if action != SessionAction::End || !sessions.hosted.contains(&key) || !sessions.ending.insert(key) {
@@ -115,7 +119,7 @@ impl Dashboard {
         let job = self.runtime.spawn({
             let id = id.clone();
             async move {
-                paxri_control::managed_terminal(
+                crate::terminal::request(
                     &path,
                     id,
                     paxri_control::terminal::managed::Request::End(key),
@@ -175,7 +179,7 @@ impl Dashboard {
             let name: SharedString = self
                 .status
                 .as_ref()
-                .map_or(peer.as_ref(), |s| s.peer_display_name(peer))
+                .map_or(peer.as_ref(), |s| s.terminal_name(peer))
                 .to_owned()
                 .into();
             reserved.extend(self.session_titles.reserved_labels(
@@ -216,7 +220,7 @@ impl Dashboard {
         };
         let hosted = sessions.hosted.iter().filter(|_| self.can_open_shell(peer))
             .map(|key| (*key, sessions.ending.contains(key)));
-        let name: SharedString = self.status.as_ref().map_or(peer.as_ref(), |s| s.peer_display_name(peer)).to_owned().into();
+        let name: SharedString = self.status.as_ref().map_or(peer.as_ref(), |s| s.terminal_name(peer)).to_owned().into();
         let local = sessions.open.iter().filter_map(|(&key, weak)| {
             let view = weak.upgrade()?;
             let view = view.read(cx);
@@ -239,7 +243,7 @@ impl Dashboard {
         cx: &mut Context<Self>,
     ) {
         let Some(status) = &self.status else { return };
-        let Some(peer_id) = status.peers.get(peer.as_ref()) else { return };
+        let Some(peer_id) = status.terminal_id(&peer) else { return };
         let sessions = self.terminal_sessions.entry(peer.clone()).or_insert_with(|| PeerSessions::new(status, peer_id));
         let title = view.read(cx).title.clone();
         let bell = view.read(cx).bell.clone();
@@ -324,8 +328,10 @@ impl Workspace {
             .as_ref()
             .and_then(|s| s.peer_connection_id(&peer))
             .unwrap_or(1);
+        let target = dashboard.status.as_ref().and_then(|s| s.terminal_target(&peer))
+            .expect("validated terminal target");
         let view = Terminal::open(
-            &peer,
+            &target,
             key,
             attach,
             supports_forwarding,

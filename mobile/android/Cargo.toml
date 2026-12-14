@@ -25,8 +25,10 @@ ndk = { version = "0.9", features = ["api-level-29"] }
 paxri-config = { path = "../../crates/paxri-config" }
 paxri-control = { path = "../../crates/paxri-control" }
 paxri-core = { path = "../../crates/paxri-core" }
+paxri-embedded = { path = "../../crates/paxri-embedded" }
 paxri-native = { path = "../../crates/paxri-native" }
 paxri-terminal = { path = "../../crates/paxri-terminal" }
+paxri-terminal-host = { path = "../../crates/paxri-terminal-host" }
 rustls-platform-verifier = "=0.7.1"
 serde = "1"
 serde_json = "1"

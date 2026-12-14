@@ -62,7 +62,7 @@ impl Dashboard {
                 .first()
                 .map(|(name, _)| DevicesPane::Peer(name.to_string()));
         }
-        if self.session_filters.scope.device.as_ref().is_some_and(|p| !status.peers.contains_key(p)) {
+        if self.session_filters.scope.device.as_ref().is_some_and(|p| status.terminal_id(p).is_none()) {
             self.session_filters.scope.device = None;
         }
         if self

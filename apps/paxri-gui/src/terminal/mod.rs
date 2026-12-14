@@ -24,6 +24,19 @@ use std::{
     ops::Range,
 };
 
+/// Targets are endpoint IDs, or the local directory key. Peer aliases stay in the UI.
+pub(crate) async fn request(
+    address: &paxri_control::Endpoint,
+    target: String,
+    action: paxri_control::terminal::managed::Request,
+) -> anyhow::Result<(paxri_control::ControlStream, Vec<paxri_control::terminal::managed::Key>)> {
+    if target == paxri_control::LOCAL_TERMINAL {
+        paxri_control::local_terminal(address, action).await
+    } else {
+        paxri_control::managed_terminal(address, target, action).await
+    }
+}
+
 /// Shared by terminal views in this process. Window chrome uses the platform DPI.
 struct TerminalZoom(f32);
 impl Global for TerminalZoom {}
@@ -318,7 +331,7 @@ impl Terminal {
         let peer = self.peer.clone();
         let key = self.key;
         let job = self.runtime.spawn(async move {
-            paxri_control::managed_terminal(
+            crate::terminal::request(
                 &address,
                 peer,
                 paxri_control::terminal::managed::Request::End(key),
@@ -430,6 +443,10 @@ impl Terminal {
             );
         }
         cx.notify();
+    }
+
+    pub(super) fn is_local(&self) -> bool {
+        self.peer == paxri_control::LOCAL_TERMINAL
     }
 
     pub(super) fn is_running(&self) -> bool {

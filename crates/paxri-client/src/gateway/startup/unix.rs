@@ -1,7 +1,10 @@
 use anyhow::{Context, Result, ensure};
-use std::{fs, io::Write, path::Path, process::Command};
+use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{fs, io::Write, process::Command};
 use paxri_config::startup::Startup;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn put(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().context("Missing startup directory")?;
     fs::create_dir_all(dir)?;
@@ -11,6 +14,7 @@ fn put(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

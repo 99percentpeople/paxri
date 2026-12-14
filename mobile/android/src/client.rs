@@ -19,7 +19,9 @@ use paxri_native::{
         pairing::{Decision, Incoming, Invitation, UnpairAck},
     },
 };
-use paxri_terminal::Frame;
+use paxri_control::LOCAL_TERMINAL;
+use paxri_terminal::{Frame, managed::{self, Request}};
+use paxri_terminal_host::Registry;
 use paxri_pages::sessions::lifecycle::PeerConnectionState;
 use crate::profile::{self, SavedDevices};
 pub use crate::profile::{Peer, Peers};
@@ -94,6 +96,7 @@ struct ViewedPage {
 }
 
 pub struct Client {
+    terminals: Arc<Registry>,
     viewed_peer: watch::Sender<ViewedPage>,
     transport: Arc<NativeTransport>,
     device_id: String,
@@ -241,9 +244,14 @@ impl Client {
     }
 
     pub async fn shutdown(&self) {
+        self.terminals.shutdown();
         let handles = std::mem::take(&mut *self.tasks.lock().expect("client tasks"));
-        for handle in handles {
+        for handle in &handles {
             handle.abort();
+        }
+        // Release the CLI listener and address lock before a gateway restart.
+        for handle in handles {
+            let _ = handle.await;
         }
         if let Some(mapping) = self.mapping.lock().await.take() { mapping.stop().await; }
         let _ = timeout(Duration::from_secs(3), self.router.shutdown()).await;
@@ -270,6 +278,9 @@ impl Client {
             Arc::new(profile::for_transport(config)),
             false,
             paxri_config::DeviceCapabilities {
+                shell: true,
+                managed_terminals: true,
+                terminal_heartbeat: true,
                 forward_rules: Some(false),
                 udp_forwarding: true,
                 dual_forwarding: true,
@@ -287,7 +298,37 @@ impl Client {
         let mut info = transport.subscribe_device_info();
         let presence = tokio::spawn(transport.clone().announce_presence());
         let (viewed_peer, viewed) = watch::channel(ViewedPage::default());
+        let tools = crate::bridge::NATIVE_LIB_DIR.get()
+            .context("Missing native library directory")
+            .and_then(|native| paxri_embedded::ShellTools::install(dir, native))
+            .map_err(|e| log::warn!("Installing the terminal CLI: {e:#}")).ok();
+        let socket = tools.as_ref().map(|t| t.socket.clone());
+        let home = dir.join("home");
+        let terminals = Arc::new(Registry::new(
+            transport.clone(),
+            Arc::new(tokio::sync::Semaphore::new(limits.max_terminal_sessions)),
+            Config::allows_android_shell,
+            move |_, forwarding| {
+                let home = home.clone();
+                let tools = tools.clone();
+                async move {
+                    ensure!(!forwarding, "Android does not host terminal forwarding");
+                    std::fs::create_dir_all(&home)?;
+                    let mut command = paxri_terminal::pty::CommandBuilder::new("/system/bin/sh");
+                    command.arg("-i");
+                    command.cwd(&home);
+                    command.env("HOME", &home);
+                    command.env("SHELL", "/system/bin/sh");
+                    command.env("TMPDIR", &home);
+                    if let Some(tools) = tools {
+                        tools.configure(&mut command);
+                    }
+                    Ok(command)
+                }
+            },
+        ));
         let client = Arc::new(Self {
+            terminals,
             viewed_peer,
             transport,
             device_id,
@@ -300,6 +341,13 @@ impl Client {
             limits,
             file,
         });
+        if let Some(path) = socket {
+            match paxri_embedded::listen(&path, client.transport.clone(), client.terminals.clone(),
+                || crate::DEVICE_NAME.borrow().effective()).await {
+                Ok(task) => client.tasks.lock().expect("client tasks").push(task),
+                Err(e) => log::warn!("Starting the terminal CLI socket: {e:#}"),
+            }
+        }
         let watch_task = tokio::spawn(Self::watch_connections(
             Arc::downgrade(&client),
             viewed,
@@ -325,6 +373,7 @@ impl Client {
                 limits.max_concurrent_streams,
             ));
             let Some(client) = weak.upgrade() else { return };
+            let terminals = client.terminals.clone();
             let config = client.transport.subscribe_config();
             let listeners = Arc::new(paxri_core::reverse::Listeners::with_limit(
                 config.clone(),
@@ -359,10 +408,12 @@ impl Client {
                     stream = unsolicited.recv() => {
                         let Some(request) = stream else { break };
                         let id = request.session.peer_id();
-                        if !matches!(request.kind, StreamKind::Services | StreamKind::Listen) || !config.borrow().is_paired(&id) { continue; }
+                        if !matches!(request.kind, StreamKind::Services | StreamKind::Listen | StreamKind::ManagedTerminal) || !config.borrow().is_paired(&id) { continue; }
                         let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
                         let mut cfg = config.clone();
                         let listeners = listeners.clone();
+                        let terminals = terminals.clone();
+                        let stream_slots = slots.clone();
                         flows.spawn(async move {
                             let _permit = permit;
                             let current = cfg.clone();
@@ -371,10 +422,11 @@ impl Client {
                                 _ = cfg.wait_for(|c| !c.is_paired(&id)) => {}
                                 result = async {
                                     match request.kind {
+                                        StreamKind::ManagedTerminal => terminals.remote(request.session, stream_slots, request.stream).await,
                                         StreamKind::Listen => listeners.serve(request.session, request.stream).await,
                                         _ => paxri_core::serve(current, &id, request.stream).await,
                                     }
-                                } => if let Err(error) = result { log::debug!("Forwarding stream: {error:#}"); }
+                                } => if let Err(error) = result { log::debug!("Incoming stream: {error:#}"); }
                             }
                         });
                     }
@@ -485,6 +537,7 @@ impl Client {
     }
 
     pub fn live_connection_id(&self, peer: &str) -> Option<u64> {
+        if peer == LOCAL_TERMINAL { return Some(1); }
         self.transport.online_session(peer).ok().map(|s| s.id() as u64)
     }
 
@@ -685,9 +738,11 @@ impl Client {
             );
         }
         let attempt = uuid::Uuid::new_v4().simple().to_string();
-        let local = self
-            .transport
-            .contact(crate::DEVICE_NAME.borrow().effective());
+        let mut local = self.transport.contact(crate::DEVICE_NAME.borrow().effective());
+        // The per-device capability is published after admission.
+        local.capabilities.shell = false;
+        local.capabilities.managed_terminals = false;
+        local.capabilities.terminal_heartbeat = false;
         self.transport.join_pairing(&invite, &local, &attempt, cancel,
             async |peer| {
                 let (snapshot, ()) = self.update_devices(
@@ -799,6 +854,9 @@ impl Client {
         peer: &str,
         request: paxri_terminal::managed::Request,
     ) -> Result<Vec<paxri_terminal::managed::Key>> {
+        if peer == LOCAL_TERMINAL {
+            return self.terminals.local(request).await.map(|(_, keys)| keys);
+        }
         if matches!(request, paxri_terminal::managed::Request::List) {
             return paxri_terminal::managed::list(self.transport.as_ref(), peer).await;
         }
@@ -832,75 +890,86 @@ impl Client {
         Arc<Notify>,
         tokio::task::JoinHandle<()>,
     ) {
-        use paxri_terminal::managed::{Rejected, Request};
+        use managed::Rejected;
         let (input, keys) = mpsc::unbounded_channel();
         let probe_now = Arc::new(Notify::new());
         let trigger = probe_now.clone();
         let job = rt.spawn(async move {
-            let mut changes = self.transport.subscribe_peer_changes();
-            let connection = match self.transport.online_session(&peer) {
-                Ok(connection) if connection.id() as u64 == expected_connection_id => connection,
-                Ok(_) => {
-                    let _ = out.send(Update::End(id, Err(ConnectionReplaced.into()))).await;
-                    return;
+            let mut result = if peer == LOCAL_TERMINAL {
+                match self.terminals.local(action).await {
+                    Ok(_) if matches!(action, Request::End(_)) => Ok(0),
+                    Ok((stream, _)) => Self::attach(
+                        stream, action, keys, trigger, out.clone(), id, layout, Arc::new(Notify::new()),
+                    ).await,
+                    Err(error) => Err(error),
                 }
-                Err(error) => {
-                    let _ = out.send(Update::End(id, Err(error))).await;
-                    return;
-                }
-            };
-            let run = async {
-                if matches!(action, Request::End(_)) {
-                    paxri_terminal::managed::request_with_timeout(
-                        connection.clone(),
-                        action,
-                        ATTACH_REQUEST_TIMEOUT,
-                    )
-                    .await
-                    .map(|_| 0)
-                } else {
-                    self.terminal(
-                        &peer,
-                        connection.clone(),
-                        action,
-                        keys,
-                        trigger,
-                        out.clone(),
-                        id,
-                        layout,
-                    )
-                    .await
-                }
-            };
-            // A closed or replaced connection invalidates an in-flight attach or history replay immediately.
-            let replaced = async {
-                tokio::select! {
-                    _ = connection.closed() => bail!(ConnectionReplaced),
-                    result = async {
-                        loop {
-                            changes.changed().await?;
-                            if !self.transport.online_session(&peer).is_ok_and(|s| s.same_connection(&connection)) {
-                                bail!(ConnectionReplaced);
+            } else {
+                let mut changes = self.transport.subscribe_peer_changes();
+                let connection = match self.transport.online_session(&peer) {
+                    Ok(connection) if connection.id() as u64 == expected_connection_id => connection,
+                    Ok(_) => {
+                        let _ = out.send(Update::End(id, Err(ConnectionReplaced.into()))).await;
+                        return;
+                    }
+                    Err(error) => {
+                        let _ = out.send(Update::End(id, Err(error))).await;
+                        return;
+                    }
+                };
+                let run = async {
+                    if matches!(action, Request::End(_)) {
+                        paxri_terminal::managed::request_with_timeout(
+                            connection.clone(),
+                            action,
+                            ATTACH_REQUEST_TIMEOUT,
+                        )
+                        .await
+                        .map(|_| 0)
+                    } else {
+                        self.terminal(
+                            &peer,
+                            connection.clone(),
+                            action,
+                            keys,
+                            trigger,
+                            out.clone(),
+                            id,
+                            layout,
+                        )
+                        .await
+                    }
+                };
+                // A closed or replaced connection invalidates an in-flight attach or history replay immediately.
+                let replaced = async {
+                    tokio::select! {
+                        _ = connection.closed() => bail!(ConnectionReplaced),
+                        result = async {
+                            loop {
+                                changes.changed().await?;
+                                if !self.transport.online_session(&peer).is_ok_and(|s| s.same_connection(&connection)) {
+                                    bail!(ConnectionReplaced);
+                                }
                             }
-                        }
-                    } => result,
+                        } => result,
+                    }
+                };
+                let mut result = tokio::select! {
+                    result = run => result,
+                    result = replaced => result,
+                };
+                if result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<tokio::time::error::Elapsed>())
+                {
+                    // A single stalled viewer should not tear down working port forwards.
+                    // Wait for the single-flight connection probe to finish before reporting End
+                    // so the UI never retries against a dead connection that is about to be retired.
+                    if !self.verify_connection(&connection).await {
+                        result = Err(ConnectionReplaced.into());
+                    }
                 }
+                result
             };
-            let mut result = tokio::select! {
-                result = run => result,
-                result = replaced => result,
-            };
-            if result
-                .as_ref()
-                .is_err_and(|e| e.is::<tokio::time::error::Elapsed>())
-            {
-                // A single stalled viewer should not tear down working port forwards.
-                // Wait for the single-flight connection probe to finish before reporting End
-                // so the UI never retries against a dead connection that is about to be retired.
-                if !self.verify_connection(&connection).await {
-                    result = Err(ConnectionReplaced.into());
-                }
-            }
             if matches!(action, Request::Attach(..))
                 && let Err(error) = &result
                 && let Some(rejected) = error.downcast_ref::<Rejected>()
@@ -947,7 +1016,7 @@ impl Client {
                 .is_some_and(Peer::supports_shell),
             "This device does not host an interactive shell"
         );
-        use paxri_terminal::managed::{self, AttachmentEvent, Request};
+
         let ready = Arc::new(Notify::new());
         // If attaching does not reach Ready quickly, start probing the shared connection
         // in parallel so a half-open connection is retired without waiting for serial timeouts.
@@ -968,7 +1037,21 @@ impl Client {
             Request::Create(..) => CREATE_REQUEST_TIMEOUT,
             _ => ATTACH_REQUEST_TIMEOUT,
         };
-        let (mut stream, _) = managed::request_with_timeout(session, action, request_timeout).await?;
+        let (stream, _) = managed::request_with_timeout(session, action, request_timeout).await?;
+        Self::attach(stream, action, input, probe_now, out, attachment_id, layout, ready).await
+    }
+
+    async fn attach(
+        mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        action: Request,
+        input: mpsc::UnboundedReceiver<Frame>,
+        probe_now: Arc<Notify>,
+        out: Sender<Update>,
+        attachment_id: AttachmentId,
+        layout: HistoryLayout,
+        ready: Arc<Notify>,
+    ) -> Result<u32> {
+        use managed::AttachmentEvent;
         if matches!(action, Request::Create(..)) {
             out.send(Update::HostConfirmed(attachment_id)).await?;
         }

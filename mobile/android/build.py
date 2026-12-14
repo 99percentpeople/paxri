@@ -112,12 +112,13 @@ def main():
     # Align the extracted native library for both 4 KB and 16 KB page devices.
     linker_flags = ["--", "-C", "link-arg=-Wl,-z,max-page-size=16384"]
     profile = "android-release" if args.unsigned_release else "android-dev"
-    rustc_args = ["-p", "paxri-android", "--lib", "--locked", "--profile", profile, *linker_flags]
-    if os.environ.get("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"):
-        run("cargo", "--config", override, "rustc", "--target", TARGET, *rustc_args)
-    else:
-        run("cargo", "ndk", "-t", "arm64-v8a", "-P", "29", "rustc", "--config", override, *rustc_args)
-    native = Path(metadata["target_directory"]) / TARGET / profile / "libpaxri_android.so"
+    for target in (["-p", "paxri-android", "--lib"], ["-p", "paxri-cli", "--bin", "paxri"]):
+        rustc_args = [*target, "--locked", "--profile", profile, *linker_flags]
+        if os.environ.get("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"):
+            run("cargo", "--config", override, "rustc", "--target", TARGET, *rustc_args)
+        else:
+            run("cargo", "ndk", "-t", "arm64-v8a", "-P", "29", "rustc", "--config", override, *rustc_args)
+    binaries = Path(metadata["target_directory"]) / TARGET / profile
     host = Path(sources["gpui-mobile"]) / "example/android/gradle/app/src/main"
     with tempfile.TemporaryDirectory(dir=OUT) as tmp:
         tmp = Path(tmp)
@@ -157,7 +158,9 @@ def main():
         with zipfile.ZipFile(package, "a", zipfile.ZIP_DEFLATED) as apk:
             for file in sorted(dex.glob("*.dex")):
                 apk.write(file, file.name)
-            apk.write(native, "lib/arm64-v8a/" + native.name)
+            apk.write(binaries / "libpaxri_android.so", "lib/arm64-v8a/libpaxri_android.so")
+            # Package the PIE in the read-only native library directory alongside the UI.
+            apk.write(binaries / "paxri", "lib/arm64-v8a/libpaxri_cli.so")
             apk.write(APP.parents[1] / "crates/paxri-ui/fonts/OFL.txt", "assets/licenses/terminal-symbols-ofl.txt")
         aligned = tmp / "aligned.apk"
         run(tools / "zipalign", "-f", "4", package, aligned)

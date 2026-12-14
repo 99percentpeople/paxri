@@ -85,10 +85,14 @@ impl Mobile {
     pub(super) fn remember_terminal(&self) {
         let Some(client) = self.client.as_ref() else { return };
         let target = self.resumable_terminal().and_then(|session| {
-            let peer = self.peers.get(&session.peer)?;
-            (!peer.conflicting_generations).then(|| ResumeTerminal {
+            let pairing = if session.peer == LOCAL_TERMINAL {
+                None
+            } else {
+                self.peers.get(&session.peer).filter(|p| !p.conflicting_generations)?.generation.clone()
+            };
+            Some(ResumeTerminal {
                 peer: session.peer.clone(),
-                pairing: peer.generation.clone(),
+                pairing,
                 key: session.key,
                 back: self.terminal_return.clone(),
             })
@@ -104,13 +108,16 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) {
         let ResumeTerminal { peer, pairing, key, back } = target;
-        let Some(saved) = self.peers.get(&peer).filter(|p| {
+        let name = if peer == LOCAL_TERMINAL {
+            "This device".into()
+        } else if let Some(saved) = self.peers.get(&peer).filter(|p| {
             p.supports_shell() && !p.conflicting_generations && p.generation == pairing
-        }) else {
+        }) {
+            saved.name.clone().into()
+        } else {
             GATEWAY.remember_terminal(&self.updates, &client, None);
             return;
         };
-        let name = saved.name.clone().into();
         let connection = client.live_connection_id(&peer);
         self.client = Some(client);
         self.last_session_number.insert(peer.clone(), key.number);
@@ -414,7 +421,7 @@ impl Mobile {
                 let fallback: SharedString = self
                     .peers
                     .get(peer)
-                    .map_or(peer.as_str(), |p| p.name.as_str())
+                    .map_or("This device", |p| p.name.as_str())
                     .to_owned()
                     .into();
                 self.session_names
@@ -437,21 +444,22 @@ impl Mobile {
 
     pub(super) fn refresh_sessions(&mut self) {
         let Some(client) = &self.client else { return };
-        for (peer, saved) in &self.peers {
+        let hosts = std::iter::once(LOCAL_TERMINAL).chain(self.peers.iter()
+            .filter(|(_, saved)| saved.capabilities.is_some_and(|c| c.managed_terminals))
+            .map(|(id, _)| id.as_str()));
+        for peer in hosts {
             match &self.page {
                 Page::Devices | Page::Sessions(_) => {}
                 Page::Peer(selected) if selected == peer => {}
                 _ => continue,
             }
-            if !self.peer_connection(peer).is_connected()
-                || !saved.capabilities.is_some_and(|c| c.managed_terminals)
-            {
+            if !self.peer_connection(peer).is_connected() {
                 continue;
             }
-            let Some(request) = self.listing_peers.entry(peer.clone()).or_default().begin(Vec::new()) else {
+            let Some(request) = self.listing_peers.entry(peer.to_owned()).or_default().begin(Vec::new()) else {
                 continue;
             };
-            let peer = peer.clone();
+            let peer = peer.to_owned();
             let client = client.clone();
             let updates = self.updates.clone();
             self.rt.spawn(async move {
@@ -509,13 +517,16 @@ impl Mobile {
         if self.client.is_none() {
             return;
         }
-        let Some(saved) = self.peers.get(&peer) else {
-            return;
-        };
-        if !saved.supports_shell() || !self.peer_connection(&peer).is_connected() {
+        if !self.peer_connection(&peer).is_connected() {
             return;
         }
-        let name = saved.name.clone().into();
+        let name = if peer == LOCAL_TERMINAL {
+            "This device".into()
+        } else if let Some(saved) = self.peers.get(&peer).filter(|p| p.supports_shell()) {
+            saved.name.clone().into()
+        } else {
+            return;
+        };
         let number = self.last_session_number.entry(peer.clone()).or_default();
         let key = match saved_key {
             Some(key) => key,
@@ -766,8 +777,9 @@ impl Mobile {
             .map(|(id, p)| (id.clone(), p.name.clone(), p.platform))
             .collect();
         devices.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        devices.insert(0, (LOCAL_TERMINAL.to_owned(), "This device".into(), paxri_config::DevicePlatform::Android));
         let directory = filters.scope.collect(&devices, &query, |(peer, name, _)| {
-            let available = self.peer_connection(peer).is_connected() && self.peers[peer].supports_shell();
+            let available = self.peer_connection(peer).is_connected() && (peer == LOCAL_TERMINAL || self.peers[peer].supports_shell());
             let hosted = self
                 .hosted
                 .get(peer)

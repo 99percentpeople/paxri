@@ -21,6 +21,7 @@ use client::{Client, Peers, Presence};
 use gateway::{GATEWAY, GatewayPolicy, GatewayStatus};
 use gpui::{prelude::*, *};
 use navigation::{ControlMotion, Drawer, RouteKind, Router};
+use paxri_control::LOCAL_TERMINAL;
 use paxri_config::keybar::KeybarSettings;
 use paxri_config::shortcuts::{TerminalAction, TerminalControls};
 use paxri_terminal::managed::{Key as SessionKey, Request as TerminalRequest};
@@ -705,7 +706,7 @@ impl Mobile {
             client.watch_peer(
                 match &self.page {
                     Page::Peer(id) => Some(id.as_str()),
-                    Page::Terminal(id) => self.sessions.get(id).map(|s| s.peer.as_str()),
+                    Page::Terminal(id) => self.sessions.get(id).map(|s| s.peer.as_str()).filter(|p| *p != LOCAL_TERMINAL),
                     _ => None,
                 },
                 match self.page {
@@ -805,6 +806,9 @@ impl Mobile {
                 client.notify_ui_attached();
                 self.permissions = client.policy();
                 self.client = Some(client);
+                self.emit_lifecycle(LOCAL_TERMINAL, LifecycleEvent::ConnectionChanged(
+                    PeerConnectionState::Connected { connection_id: 1 },
+                ), cx);
                 self.sync_relay_editor(cx);
                 self.peers = peers;
                 self.watch_current_page();
@@ -854,7 +858,7 @@ impl Mobile {
                     Page::Terminal(id) => self
                         .sessions
                         .get(id)
-                        .is_some_and(|s| !peers.contains_key(&s.peer)),
+                        .is_some_and(|s| s.peer != LOCAL_TERMINAL && !peers.contains_key(&s.peer)),
                     Page::Devices
                     | Page::Network
                     | Page::Settings
@@ -882,10 +886,10 @@ impl Mobile {
                         log::warn!("Removing session titles: {e}");
                     }
                 }
-                self.sessions.retain(|_, s| peers.contains_key(&s.peer));
-                self.hosted.retain(|peer, _| peers.contains_key(peer));
+                self.sessions.retain(|_, s| s.peer == LOCAL_TERMINAL || peers.contains_key(&s.peer));
+                self.hosted.retain(|peer, _| peer == LOCAL_TERMINAL || peers.contains_key(peer));
                 self.session_list_errors
-                    .retain(|peer| peers.contains_key(peer));
+                    .retain(|peer| peer == LOCAL_TERMINAL || peers.contains_key(peer));
                 if self
                     .forward_filters
                     .scope
@@ -900,7 +904,7 @@ impl Mobile {
                     .scope
                     .device
                     .as_ref()
-                    .is_some_and(|id| !peers.contains_key(id))
+                    .is_some_and(|id| id != LOCAL_TERMINAL && !peers.contains_key(id))
                 {
                     self.session_filters.scope.device = None;
                 }
@@ -909,7 +913,7 @@ impl Mobile {
                     self.terminal_return = Page::Sessions(None);
                 }
                 self.last_session_number
-                    .retain(|peer, _| peers.contains_key(peer));
+                    .retain(|peer, _| peer == LOCAL_TERMINAL || peers.contains_key(peer));
                 self.permissions.devices.retain(|id, _| peers.contains_key(id));
                 self.peers = peers;
                 let mut names_changed = false;
@@ -1087,7 +1091,7 @@ impl Mobile {
             }
             Update::EndedHosted(peer, key, result) => {
                 self.ending_hosted.remove(&(peer.clone(), key));
-                if !self.peers.contains_key(&peer) {
+                if peer != LOCAL_TERMINAL && !self.peers.contains_key(&peer) {
                     return;
                 }
                 match result {
@@ -1111,7 +1115,7 @@ impl Mobile {
                     return;
                 };
                 self.listing_peers.remove(&peer);
-                if !self.peers.contains_key(&peer) || !self.peer_connection(&peer).is_connected() {
+                if (peer != LOCAL_TERMINAL && !self.peers.contains_key(&peer)) || !self.peer_connection(&peer).is_connected() {
                     return;
                 }
                 if let Some(mut keys) = keys {
@@ -1266,7 +1270,7 @@ impl Mobile {
             }
             Update::Presence(mut snapshot) => {
                 if let Some(events) = snapshot.network_log.take() { self.network_page.receive(events, false); }
-                self.hosted.retain(|peer, _| snapshot.online(peer));
+                self.hosted.retain(|peer, _| peer == LOCAL_TERMINAL || snapshot.online(peer));
                 self.connection_history.record(
                     snapshot
                         .paths
@@ -1276,6 +1280,7 @@ impl Mobile {
                 let mut peer_ids: BTreeSet<String> = self.peers.keys().cloned().collect();
                 peer_ids.extend(snapshot.states.keys().cloned());
                 peer_ids.extend(self.lifecycles.keys().cloned());
+                peer_ids.remove(LOCAL_TERMINAL);
                 let next_states: Vec<(String, PeerConnectionState)> = peer_ids
                     .into_iter()
                     .map(|peer| {

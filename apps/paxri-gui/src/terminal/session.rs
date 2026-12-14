@@ -88,7 +88,7 @@ impl Session {
                     biased;
                     _ = &mut stop => {
                         if attach {
-                            let _ = paxri_control::managed_terminal(&address, peer, Request::End(key)).await;
+                            let _ = crate::terminal::request(&address, peer, Request::End(key)).await;
                         }
                         return Ok(0);
                     }
@@ -112,7 +112,7 @@ impl Session {
                         ).await?;
                         Ok((stream, Some(lease)))
                     } else {
-                        let (stream, _) = paxri_control::managed_terminal(&address, peer.clone(), request).await?;
+                        let (stream, _) = crate::terminal::request(&address, peer.clone(), request).await?;
                         anyhow::Ok((stream, None))
                     }
                 };
@@ -120,7 +120,7 @@ impl Session {
                     biased;
                     _ = &mut stop => {
                         if attach {
-                            let _ = paxri_control::managed_terminal(&address, peer, Request::End(key)).await;
+                            let _ = crate::terminal::request(&address, peer, Request::End(key)).await;
                         }
                         return Ok(0);
                     }
@@ -130,7 +130,7 @@ impl Session {
                 let history = tokio::select! {
                     biased;
                     _ = &mut stop => {
-                        let _ = paxri_control::managed_terminal(&address, peer, Request::End(key)).await;
+                        let _ = crate::terminal::request(&address, peer, Request::End(key)).await;
                         return Ok(0);
                     }
                     res = wire::managed::read_history(&mut stream) => res?,

@@ -5,6 +5,21 @@ use paxri_core::{PeerSession, StreamKind};
 use std::time::Duration;
 use tokio::{io::AsyncReadExt, time::timeout};
 
+/// Create a gateway-managed interactive shell for the local CLI.
+pub async fn open_shell<T: paxri_core::request::QueryTransport>(
+    transport: &T,
+    peer_id: &str,
+    size: Size,
+) -> Result<<T::Session as paxri_core::PeerSession>::Stream> {
+    use wire::managed::{Key, Request, list, read_history, request};
+    let keys = list(transport, peer_id).await?;
+    let number = keys.iter().map(|key| key.number).max().unwrap_or(0).saturating_add(1);
+    let session = transport.online_by_id(peer_id)?;
+    let (mut stream, _) = request(session, Request::Create(Key::new(number)?, size)).await?;
+    read_history(&mut stream).await?;
+    Ok(stream)
+}
+
 pub async fn open<S: PeerSession>(
     session: S,
     size: Option<Size>,

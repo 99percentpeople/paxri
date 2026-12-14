@@ -45,18 +45,18 @@ paxri forward add web --peer home --listen 8080 --target 3000
 
 Open `http://127.0.0.1:8080` to reach the service on port 3000 at home.
 
-- **Terminals** · Reattach to a running shell from **Sessions**. If Android recreates the window while the gateway stays running, Paxri returns to the terminal you were viewing. Customize the Android shortcut bar in **Settings → Terminal controls → Terminal keys**. Use `exec --pipe` for scripts and binary output.
+- **Terminals** · Open **Sessions → New session** and choose **This device** for a local shell on desktop or Android. The shell opens directly when there is only one target. Run `paxri shell` for a local shell in the CLI. Reattach to a running shell from **Sessions**. If Android recreates the window while the gateway stays running, Paxri returns to the terminal you were viewing. Customize the Android shortcut bar in **Settings → Terminal controls → Terminal keys**. Use `exec --pipe` for scripts and binary output.
 - **Files** · Copy files and directories in either direction with the CLI.
 - **Port forwarding** · Create local or reverse rules for TCP, UDP or both.
 - **Connections** · Open a device to see live traffic and latency on desktop and Android. Expand **Route details** for addresses and route changes. Route details, network nodes and **Gateway details** expand in place. Select the same control again to reverse the animation.
 
-The CLI and desktop app share a local gateway. Android runs its own embedded gateway. For a headless computer, see [Docker](docs/installation.md#docker-on-linux) or [Linux system service](docs/installation.md#linux-system-service).
+The CLI and desktop app share a local gateway. Android bundles the same `paxri` CLI. In a [phone terminal](docs/usage.md#android-cli), run `paxri status` to see the devices paired with the embedded gateway. For a headless computer, see [Docker](docs/installation.md#docker-on-linux) or [Linux system service](docs/installation.md#linux-system-service).
 
 ## App settings
 
 Desktop dialogs fit their contents. On small displays, the body scrolls while the title and action buttons stay visible.
 
-Use **Settings → Permissions** to control **Command execution** (including shells and file transfers) and **Port forwarding**. Open a device in **Devices** to find the same settings under **Custom permissions**. The switches show the current global values and are read-only until you turn on **Custom permissions**. Turn it off to follow global settings again. Android hosts only port forwarding. [Examples](docs/usage.md#device-permissions)
+Use **Settings → Permissions** to control **Command execution** (including shells and file transfers) and **Port forwarding**. Open a device in **Devices** to find the same settings under **Custom permissions**. The switches show the current global values and are read-only until you turn on **Custom permissions**. Turn it off to follow global settings again. On Android, **Remote terminal** is off by default. Enable it for a trusted device to let it open a shell with access to Paxri’s private files, device key and CLI connections to other paired devices. [Examples](docs/usage.md#device-permissions)
 
 Choose **Settings → Gateway → Startup behavior → At system startup** to start the gateway before sign-in. Approve the system prompt if asked. [Startup options](docs/installation.md#desktop-and-per-user-gateway)
 

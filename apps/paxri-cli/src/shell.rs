@@ -46,9 +46,9 @@ pub(super) async fn pipe_io(stream: impl tokio::io::AsyncRead + AsyncWrite + Unp
     .await
 }
 
-pub async fn run(ipc: &paxri_control::Endpoint, peer: String, invocation: Option<Invocation>, options: ShellOptions) -> Result<u32> {
+pub async fn run(ipc: &paxri_control::Endpoint, peer: Option<String>, invocation: Option<Invocation>, options: ShellOptions) -> Result<u32> {
     if options.list {
-        sessions::list(ipc, &peer).await?;
+        sessions::list(ipc, peer.as_deref()).await?;
         return Ok(0);
     }
     let console_output = std::io::stdout().is_terminal();
@@ -64,8 +64,8 @@ pub async fn run(ipc: &paxri_control::Endpoint, peer: String, invocation: Option
     };
     let managed_shell = invocation.is_none();
     let (socket, replay, _forwarding) = match invocation {
-        Some(command) => (paxri_control::open_pty(ipc, peer.clone(), size, Some(command)).await?, Vec::new(), None),
-        None => sessions::open(options, ipc, &peer, size).await?,
+        Some(command) => (paxri_control::open_pty(ipc, peer.clone().context("Missing command target")?, size, Some(command)).await?, Vec::new(), None),
+        None => sessions::open(options, ipc, peer.as_deref(), size).await?,
     };
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -189,7 +189,8 @@ pub async fn run(ipc: &paxri_control::Endpoint, peer: String, invocation: Option
     let result = session.await;
     drop(_mode);
     if detached.get() {
-        eprintln!("Detached. List sessions with paxri shell {peer} --list.");
+        let target = peer.map_or(String::new(), |p| format!(" {p}"));
+        eprintln!("Detached. List sessions with paxri shell{target} --list.");
     }
     result
 }

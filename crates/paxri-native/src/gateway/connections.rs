@@ -940,6 +940,8 @@ impl Connections {
         let slot = slot.clone();
         let conn = conn.clone();
         let local = self.local_info.subscribe();
+        let android_access = (local.borrow().platform == paxri_config::DevicePlatform::Android)
+            .then(|| (self.config.clone(), conn.remote_id().to_string()));
         let peers = self.peer_info.clone();
         let current_info = local.clone();
         let policy = self.policy.clone();
@@ -1034,7 +1036,7 @@ impl Connections {
             tokio::select! {
                 _ = conn.closed() => {}
                 _ = check => {}
-                _ = super::device_info::publish(tx, local, policy.subscribe(), sharing.clone(), topology) => {}
+                _ = super::device_info::publish(tx, local, policy.subscribe(), sharing.clone(), topology, android_access) => {}
                 _ = receive => {}
             }
             policy.finished(conn.stable_id());
@@ -1512,6 +1514,44 @@ mod tests {
             assert_eq!(received.stream.read_u8().await?, 42);
             assert_eq!(session.connection_statuses().len(), 1);
             assert!(pa.live(b.id()).unwrap().same_connection(&session));
+            anyhow::Ok(())
+        }).await??;
+        ra.shutdown().await?;
+        rb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn android_shell_grants_update_the_live_peer_without_reconnecting() -> Result<()> {
+        let a = endpoint().await?;
+        let b = endpoint().await?;
+        let (pa, _at_a, _grants_a) = pool(&a, &b);
+        let (pb, _at_b, grants) = pool(&b, &a);
+        pb.local_info.send_modify(|info| {
+            info.platform = paxri_config::DevicePlatform::Android;
+            info.capabilities.shell = true;
+            info.capabilities.managed_terminals = true;
+            info.capabilities.terminal_heartbeat = true;
+        });
+        let ra = Router::builder(a.clone()).accept(PROTOCOL, pa.clone()).spawn();
+        let rb = Router::builder(b.clone()).accept(PROTOCOL, pb.clone()).spawn();
+        timeout(Duration::from_secs(8), async {
+            let mut remote_info = pa.peer_info.subscribe();
+            let session = pa.get(&a, b.addr()).await?;
+            let id = b.id().to_string();
+            for grant in [false, true, false] {
+                let config = paxri_config::parse(&format!(
+                    "version=1\n[peers.peer]\nendpoint_id='{}'\n[peers.peer.permissions]\nandroid_shell={grant}",
+                    a.id()
+                )).unwrap();
+                grants.send_replace(Arc::new(config));
+                remote_info.wait_for(|all| all.get(&id).is_some_and(|info| {
+                    let caps = info.capabilities;
+                    caps.shell == grant && caps.managed_terminals == grant
+                        && caps.terminal_heartbeat == grant && !caps.exec
+                })).await?;
+                assert!(pa.live(b.id()).unwrap().same_connection(&session));
+            }
             anyhow::Ok(())
         }).await??;
         ra.shutdown().await?;

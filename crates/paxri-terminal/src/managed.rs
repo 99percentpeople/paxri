@@ -159,7 +159,7 @@ pub async fn forwarding_features<T: QueryTransport>(transport: &T, peer_id: &str
     }).await
 }
 
-async fn exchange<S: AsyncRead + AsyncWrite + Unpin, T: DeserializeOwned>(mut stream: S, action: Request) -> Result<(S, T)> {
+pub async fn exchange<S: AsyncRead + AsyncWrite + Unpin, T: DeserializeOwned>(mut stream: S, action: Request) -> Result<(S, T)> {
     write(&mut stream, &action).await?;
     let reply: Result<T, String> = read(&mut stream)
         .await.context("the peer gateway must support managed terminals")?;

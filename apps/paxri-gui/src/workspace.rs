@@ -34,6 +34,7 @@ enum Page {
     Home,
     Settings,
     Terminal {
+        local: bool,
         peer: SharedString,
         key: SessionKey,
         view: Entity<terminal::Terminal>,
@@ -51,6 +52,7 @@ impl Page {
         // The tab strip observes title changes independently of terminal screen updates.
         let title = view.read(cx).title.clone();
         Self::Terminal {
+            local: view.read(cx).is_local(),
             peer,
             key,
             view,
@@ -66,7 +68,10 @@ impl Page {
         match self {
             Self::Home => "Paxri".into(),
             Self::Settings => "Settings — Paxri".into(),
-            Self::Terminal { peer, key, .. } => format!("{peer} — Terminal {}", key.number).into(),
+            Self::Terminal { peer, key, local, .. } => {
+                let name = if *local { "This device" } else { peer.as_ref() };
+                format!("{name} — Terminal {}", key.number).into()
+            }
         }
     }
 

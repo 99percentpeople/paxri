@@ -37,7 +37,7 @@ install -Dm 644 share/icons/hicolor/scalable/apps/paxri.svg ~/.local/share/icons
 
 ## Android
 
-Install `paxri-android-arm64.apk` on an ARM64 device running Android 10 or later with Vulkan support. Open **Devices** and tap **+** to scan a computer’s pairing QR code or enter an invitation. [Android controls](usage.md#android-controls)
+Install `paxri-android-arm64.apk` on an ARM64 device running Android 10 or later with Vulkan support. Open **Devices** and tap **+** to scan a computer’s pairing QR code or enter an invitation. The APK includes the [CLI for Paxri terminals](usage.md#android-cli). [Android controls](usage.md#android-controls)
 
 ## Upgrading
 

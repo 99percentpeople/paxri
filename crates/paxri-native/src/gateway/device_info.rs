@@ -47,9 +47,20 @@ pub(super) async fn publish(
     mut samples: watch::Receiver<Observations>,
     mut sharing: watch::Receiver<bool>,
     mut topology: NetworkWatch,
+    mut android_access: Option<(watch::Receiver<std::sync::Arc<paxri_config::Config>>, String)>,
 ) -> Result<()> {
     loop {
-        let info = local.borrow_and_update().clone();
+        let mut info = local.borrow_and_update().clone();
+        // An Android peer can launch a terminal only after an explicit grant.
+        // Refresh the launcher on a live connection when that grant changes.
+        let allowed = android_access.as_mut().is_none_or(|(config, id)| {
+            config.borrow_and_update().allows_android_shell(id)
+        });
+        if !allowed {
+            info.capabilities.shell = false;
+            info.capabilities.managed_terminals = false;
+            info.capabilities.terminal_heartbeat = false;
+        }
         let enabled = *sharing.borrow_and_update() && info.capabilities.relay_rtts;
         let topology_report = info.capabilities.bulk_paths.then(|| topology.snapshot().report());
         let message = Message {
@@ -68,6 +79,12 @@ pub(super) async fn publish(
         tx.flush().await?;
         tokio::select! {
             res = local.changed() => res?,
+            res = async {
+                let Some((config, id)) = &mut android_access else {
+                    return std::future::pending().await;
+                };
+                config.wait_for(|cfg| cfg.allows_android_shell(id) != allowed).await.map(|_| ())
+            } => res?,
             res = sharing.changed() => res?,
             res = samples.changed(), if enabled => res?,
             res = topology.report_changed(topology_report.unwrap_or_default()), if topology_report.is_some() => res?,

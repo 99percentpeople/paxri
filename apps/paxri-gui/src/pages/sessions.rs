@@ -25,23 +25,19 @@ impl Dashboard {
         let path = self
             .active_address()
             .unwrap_or_else(paxri_ipc::default_endpoint);
-        for (peer, id) in &status.peers {
+        for host in status.terminal_hosts() {
+            let peer = host.as_ref();
             if !all
                 && !matches!(&self.devices_pane, Some(DevicesPane::Peer(selected)) if selected == peer)
             {
                 continue;
             }
-            if !status.peer_online(peer)
-                || !status
-                    .peer_capabilities
-                    .get(peer)
-                    .is_some_and(|c| c.managed_terminals)
-            {
-                continue;
-            }
+            if !status.can_list_sessions(peer) { continue; }
+            let Some(id) = status.terminal_id(peer) else { continue };
+            let Some(target) = status.terminal_target(peer) else { continue };
             let sessions = self
                 .terminal_sessions
-                .entry(peer.clone().into())
+                .entry(peer.to_owned().into())
                 .or_insert_with(|| crate::workspace::PeerSessions::new(status, id));
             let Some(request) = sessions.listing.begin(sessions.list_revision) else {
                 continue;
@@ -49,12 +45,11 @@ impl Dashboard {
             let gateway = status.device_id.clone();
             let ipc = status.local_endpoint.clone();
             let id = id.clone();
-            let peer = peer.clone();
+            let peer = peer.to_owned();
             let job = self.runtime.spawn({
-                let peer = peer.clone();
                 let path = path.clone();
                 async move {
-                    paxri_control::managed_terminal(&path, peer, Request::List)
+                    crate::terminal::request(&path, target, Request::List)
                         .await.ok().map(|(_, keys)| keys)
                 }
             });
@@ -64,7 +59,7 @@ impl Dashboard {
                     if !view.status.as_ref().is_some_and(|s| {
                         s.device_id == gateway
                             && s.local_endpoint == ipc
-                            && s.peers.get(&peer) == Some(&id)
+                            && s.terminal_id(&peer) == Some(&id)
                     }) {
                         return;
                     }
@@ -99,19 +94,18 @@ impl Dashboard {
         let filters = &self.session_filters;
         let query = filters.query(cx);
         let devices: Vec<DeviceOption> = status
-            .peers
-            .keys()
+            .terminal_hosts()
             .map(|name| {
                 (
-                    name.clone(),
-                    status.peer_display_name(name).to_owned(),
-                    status.peer_platform(name),
+                    name.to_string(),
+                    status.terminal_name(&name).to_owned(),
+                    status.terminal_platform(&name),
                 )
             })
             .collect();
         let directory = filters.scope.collect(&devices, &query, |(alias, _, _)| {
             let peer: SharedString = alias.clone().into();
-            let sessions = self.terminal_sessions.get(&peer).filter(|_| status.peer_online(alias));
+            let sessions = self.terminal_sessions.get(&peer).filter(|_| status.can_list_sessions(alias));
             DeviceSessions {
                 can_launch: status.can_open_shell(alias),
                 loading: sessions.is_some_and(|s| s.listing.is_pending() && !s.listed),

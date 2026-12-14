@@ -12,6 +12,11 @@ pub const COMMANDS: SettingSpec = SettingSpec::new(
     "Allow paired devices to open shells, run commands and transfer files on this device.",
     "permissions allow deny terminal exec file copy",
 );
+pub const ANDROID_SHELL: SettingSpec = SettingSpec::new(
+    "android_shell", "Remote terminal",
+    "Allow a shell with access to private files, device keys and other paired devices through the Paxri CLI.",
+    "permissions remote terminal shell android",
+);
 pub const PORT_FORWARDING: SettingSpec = SettingSpec::new(
     "port_forwarding", "Port forwarding",
     "Allow paired devices to access TCP and UDP ports, open listeners and manage forwarding rules.",
