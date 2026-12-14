@@ -10,6 +10,8 @@ pub struct Permissions {
     // Older Android profiles may have copied commands=true while editing forwarding.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub android_shell: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub termux: bool,
     pub port_forwarding: bool,
 }
 
@@ -18,6 +20,7 @@ impl Default for Permissions {
         Self {
             commands: true,
             android_shell: false,
+            termux: false,
             port_forwarding: true,
         }
     }
@@ -28,6 +31,7 @@ impl Default for Permissions {
 pub struct Overrides {
     pub commands: Option<bool>,
     pub android_shell: Option<bool>,
+    pub termux: Option<bool>,
     pub port_forwarding: Option<bool>,
 }
 
@@ -35,6 +39,7 @@ impl Overrides {
     pub fn resolve(self, global: Permissions) -> Permissions {
         Permissions {
             android_shell: self.android_shell.unwrap_or(global.android_shell),
+            termux: self.termux.unwrap_or(global.termux),
             commands: self.commands.unwrap_or(global.commands),
             port_forwarding: self.port_forwarding.unwrap_or(global.port_forwarding),
         }
@@ -60,6 +65,7 @@ pub struct Change {
 pub enum Setting {
     Commands(bool),
     AndroidShell(bool),
+    Termux(bool),
     PortForwarding(bool),
     Inherit(bool),
 }
@@ -95,6 +101,10 @@ impl Config {
 
     pub fn allows_android_shell(&self, id: &str) -> bool {
         self.permissions_for(id).is_some_and(|p| p.android_shell)
+    }
+
+    pub fn allows_termux(&self, id: &str) -> bool {
+        self.permissions_for(id).is_some_and(|p| p.android_shell && p.termux)
     }
 
     pub fn allows_forwarding(&self, id: &str) -> bool {

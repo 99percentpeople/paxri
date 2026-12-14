@@ -56,6 +56,55 @@ impl GatewayHost for AndroidGatewayHost {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TermuxState {
+    Missing,
+    Unsupported,
+    NeedsPermission,
+    Granted,
+}
+
+static TERMUX_STATE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub(crate) fn termux_state() -> TermuxState {
+    match TERMUX_STATE.load(Ordering::Acquire) {
+        0 => TermuxState::Missing,
+        2 => TermuxState::NeedsPermission,
+        3 => TermuxState::Granted,
+        _ => TermuxState::Unsupported,
+    }
+}
+
+fn has_termux() -> bool {
+    matches!(termux_state(), TermuxState::NeedsPermission | TermuxState::Granted)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_paxri_android_PaxriActivity_termuxStateChanged(
+    _env: EnvUnowned, _class: JClass, state: i32,
+) {
+    if TERMUX_STATE.swap(state, Ordering::AcqRel) != state {
+        post(Update::TermuxStateChanged);
+    }
+}
+
+pub(crate) fn launch_termux(port: u16, ticket: &str) -> anyhow::Result<()> {
+    let (Some(vm), Some(service)) = (GATEWAY_JVM.get(), CONNECTION_SERVICE_CLASS.get()) else {
+        anyhow::bail!("Android gateway is not ready");
+    };
+    let code = vm.attach_current_thread(|env: &mut jni::Env| {
+        let secret = env.new_string(ticket)?;
+        env.call_static_method(service, jni_str!("launchTermux"),
+            jni_sig!("(ILjava/lang/String;)I"), &[(port as i32).into(), (&secret).into()])?.i()
+    })?;
+    match code {
+        0 => Ok(()),
+        1 => anyhow::bail!("Install a Termux build that supports RUN_COMMAND and open it once"),
+        2 => anyhow::bail!("Grant Termux access on the phone in Paxri Settings → Terminal"),
+        _ => anyhow::bail!("Android could not start Termux. Open Paxri on the phone and retry."),
+    }
+}
+
 pub(crate) fn monitor_bypass_networks(enabled: bool) {
     let (Some(vm), Some(service)) = (GATEWAY_JVM.get(), CONNECTION_SERVICE_CLASS.get()) else { return };
     if let Err(error) = vm.attach_current_thread(|env: &mut jni::Env| {
@@ -128,6 +177,7 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_initGatewayBridge(
         paxri_native::android_network::set_android_proxy_selector(system_proxy);
         let vm = env.get_java_vm()?;
         let _ = GATEWAY_JVM.set(vm);
+        let _ = paxri_config::shell::TERMUX_INSTALLED.set(has_termux);
         if CONNECTION_SERVICE_CLASS.get().is_none() {
             let global = env.new_global_ref(&service_class)?;
             let _ = CONNECTION_SERVICE_CLASS.set(global);
@@ -167,6 +217,20 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_activityFinishing(
     _class: JClass,
 ) {
     GATEWAY.on_activity_finishing();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_paxri_android_PaxriActivity_termuxCheckResult(
+    _env: EnvUnowned, _class: JClass, id: i64, status: i32,
+) {
+    post(Update::TermuxCheck { id, status });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_paxri_android_PaxriActivity_termuxAccessResult(
+    _env: EnvUnowned, _class: JClass, select: bool, granted: bool,
+) {
+    post(Update::TermuxAccess { select, granted });
 }
 
 #[unsafe(no_mangle)]
@@ -488,6 +552,9 @@ pub(crate) enum ActivityAction<'a> {
     Scan,
     PairingReady,
     OpenBatterySettings,
+    CheckTermux(i64),
+    TermuxAccess(bool),
+    OpenTermux,
     HardwareText(u64, &'a str),
     BackEnabled(bool),
     Appearance(bool),
@@ -561,6 +628,15 @@ pub(crate) fn activity_action(app: &AndroidApp, action: ActivityAction<'_>) -> R
         let activity =
             unsafe { env.as_cast_raw::<Global<JObject>>(&raw) }.map_err(|e| e.to_string())?;
         match action {
+            ActivityAction::OpenTermux => env.call_method(
+                activity, jni_str!("openTermux"), jni_sig!("()V"), &[],
+            ),
+            ActivityAction::CheckTermux(id) => env.call_method(
+                activity, jni_str!("checkTermuxAccess"), jni_sig!("(J)V"), &[id.into()],
+            ),
+            ActivityAction::TermuxAccess(select) => env.call_method(
+                activity, jni_str!("requestTermuxAccess"), jni_sig!("(Z)V"), &[select.into()],
+            ),
             ActivityAction::OpenBatterySettings => env.call_method(
                 activity,
                 jni_str!("openBatterySettings"),

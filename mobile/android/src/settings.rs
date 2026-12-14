@@ -491,15 +491,22 @@ impl Mobile {
             let Some(form) = &self.shell_form else { return div().into_any_element() };
             groups.push(form.read(cx).settings_group(&self.gateway_policy.shell_profiles, ui, cx));
         } else if selected == Some(catalog::TERMINAL) {
-            groups.push(self.terminal_settings.sessions_group(
+            let mut sessions = self.terminal_settings.sessions_group(
                 ui, cx,
                 Some((&self.gateway_policy.shell, Some(&self.gateway_policy.shell_profiles))),
                 self.gateway_policy.session_keep_alive,
                 cx.listener(|view, change: &GatewayChange, _, cx| {
+                    if matches!(change, GatewayChange::Shell(paxri_config::shell::Shell::Termux))
+                        && termux_state() != TermuxState::Granted
+                    {
+                        return view.open_termux_guide(true, cx);
+                    }
                     view.change_gateway(change.clone(), cx);
                 }),
                 cx.listener(Self::open_shell_form),
-            ));
+            );
+            Self::add_termux_guide(&mut sessions, ui, cx);
+            groups.push(sessions);
             groups.push(profiles_group(
                 ui, &self.gateway_policy.shell, &self.gateway_policy.shell_profiles,
                 cx.listener(Self::open_shell_form),

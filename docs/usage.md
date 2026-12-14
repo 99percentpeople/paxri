@@ -209,6 +209,27 @@ Use `paxri shell --list` for the phone’s local sessions. The phone can initiat
 
 **Remote terminal** grants the same shell access, including use of the phone’s CLI and its paired connections. Each destination applies its permissions for the phone. Enable this only for a device you trust with that access.
 
+## Termux on Android
+
+Open **Settings → Terminal**. Paxri checks for the [RUN_COMMAND service](https://github.com/termux/termux-app/wiki/RUN_COMMAND-Intent) when it returns to the foreground.
+
+- **Install** opens a guide with links to [F-Droid](https://f-droid.org/en/packages/com.termux/) and [GitHub releases](https://github.com/termux/termux-app/releases). For GitHub, choose the Android 7+ `arm64-v8a` or universal APK. Open Termux once to initialize it, then return to Paxri.
+- **View versions** appears if the installed app lacks the required service. Back up your Termux files before switching installation sources. Uninstalling Termux removes its private data.
+
+1. Tap **Set up** or select **Termux** as the default shell. Tap **Copy command**, then **Open Termux**. Paste the command and press Enter. It sets `allow-external-apps=true` in `~/.termux/termux.properties` and runs `termux-reload-settings`. This allows apps with the Termux command permission to run programs in your Termux account.
+2. Return to Paxri and tap **Allow access**. Accept the Android permission prompt. If Android stops showing the prompt, check Paxri's permissions in Android settings.
+3. To use Termux for all new sessions, select **Termux** under **Default shell**. To keep **Default (sh)** and try Termux once, run `paxri shell --shell termux` from Paxri's built-in Android shell.
+
+Paxri hides **Set up** once Android grants access. Tap the info icon beside **Sessions** to open **Termux help**. **Android access** shows the system permission. **Termux access** checks whether Termux accepts external commands by running `true` in the background. The check opens no shell session and leaves your settings unchanged.
+
+When both rows show **Granted**, setup is complete. If **Termux access** shows **Disabled**, use **Copy command** and repeat step 1. **Unverified** means the check timed out or failed without a clear reason. Open Termux and return to the dialog to check again.
+
+For a trusted computer, open its **Custom permissions** on the phone. Enable both **Remote terminal** and **Remote Termux sessions**. Run `paxri shell phone --list-shells` and `paxri shell phone --shell termux` on the computer. Replace `phone` with the paired device's name. Without the Termux grant, the gateway hides the preset, rejects explicit Termux requests and uses the Android system shell if the default is Termux.
+
+**Remote terminal** gives a device a shell under Paxri's Android account, including local CLI access and the ability to edit Paxri's files. Only grant it to devices you trust with that account and its permissions. The extra switch controls direct requests from paired devices. It cannot isolate programs that already run inside the same Android account.
+
+Each session runs one copy of the bundled CLI under the Termux account. It uses Termux's home and login environment. It does not install packages, expose the private Paxri IPC socket to Termux or require an SSH server. Detaching keeps the task alive. Use `exit` or **End session** to stop it. Reattach from the device that started the session. Stopping either app can end the session.
+
 ## Android controls
 
 Tap the terminal to open the keyboard. Drag to scroll or pinch to zoom. Hold a modifier or tap it to latch it for the next key. Press Back to return to the session list.

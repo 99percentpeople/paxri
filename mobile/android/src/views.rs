@@ -808,6 +808,7 @@ impl Mobile {
         let cancel = cx.listener(|this, _: &(), window, cx| this.dismiss_modal(Some(window), cx));
         let on_cancel = move |window: &mut Window, cx: &mut App| cancel(&(), window, cx);
         let dialog = match modal {
+            Modal::TermuxGuide { select, access } => self.termux_guide(*select, *access, ui, cx, on_cancel),
             Modal::InstallUpdate(package) => {
                 use paxri_pages::settings::updates;
                 let item = package.clone();

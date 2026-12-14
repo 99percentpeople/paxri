@@ -50,6 +50,8 @@ pub(crate) fn read_profiles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Sh
 pub enum Shell {
     #[default]
     Default,
+    #[cfg(target_os = "android")]
+    Termux,
     Sh,
     Bash,
     Zsh,
@@ -64,6 +66,8 @@ pub enum Shell {
 }
 
 const PRESETS: &[(Shell, &str)] = &[
+    #[cfg(target_os = "android")]
+    (Shell::Termux, "termux"),
     (Shell::Default, "default"), (Shell::Sh, "sh"), (Shell::Bash, "bash"),
     (Shell::Zsh, "zsh"), (Shell::Fish, "fish"), (Shell::Dash, "dash"),
     (Shell::Mksh, "mksh"), (Shell::BusyBox, "busybox"), (Shell::Pwsh, "pwsh"),
@@ -100,6 +104,10 @@ fn executable(path: &Path) -> bool {
     return path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
 }
 
+// The Android host supplies package discovery. The CLI and desktop do not use JNI.
+#[cfg(target_os = "android")]
+pub static TERMUX_INSTALLED: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
 impl Shell {
     pub fn custom(value: String) -> Result<Self, &'static str> {
         if !Path::new(&value).is_absolute() || value.chars().any(char::is_control) {
@@ -117,6 +125,8 @@ impl Shell {
             Self::Default if cfg!(target_os = "android") => "Default (sh)",
             Self::Default if cfg!(windows) => "Default (PowerShell)",
             Self::Default => "System default",
+            #[cfg(target_os = "android")]
+            Self::Termux => "Termux",
             Self::Sh => "sh",
             Self::Bash => "Bash",
             Self::Zsh => "Zsh",
@@ -150,6 +160,10 @@ impl Shell {
 
     pub fn available() -> Vec<Self> {
         let mut choices = vec![Self::Default];
+        #[cfg(target_os = "android")]
+        if Self::Termux.is_available() {
+            choices.push(Self::Termux);
+        }
         let mut paths = Vec::new();
         // Android's default has a fixed path even though Default.program() is None.
         #[cfg(target_os = "android")]
@@ -195,6 +209,10 @@ impl Shell {
     }
 
     pub fn is_available(&self) -> bool {
+        #[cfg(target_os = "android")]
+        if self == &Self::Termux {
+            return TERMUX_INSTALLED.get().is_some_and(|probe| probe());
+        }
         *self == Self::Default || self.program().is_some()
     }
 

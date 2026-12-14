@@ -64,6 +64,12 @@ public final class ConnectionService extends Service {
         }
     }
 
+    public static int launchTermux(int port, String ticket) {
+        Context context;
+        synchronized (LOCK) { context = appContext; }
+        return context == null ? 1 : Termux.launch(context, port, ticket);
+    }
+
     public static void monitorBypassNetworks(boolean enabled) {
         Context context;
         synchronized (LOCK) { context = appContext; }

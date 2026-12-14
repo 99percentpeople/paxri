@@ -191,7 +191,8 @@ mod tests {
         let mut cmd = CommandBuilder::new("sh");
         cmd.args([
             "-c",
-            "stty raw -echo; (trap '' HUP; cat <&0 > \"$1\"; printf ok > \"$2\") & printf READY; exec sleep 60",
+            // Signal readiness after installing the HUP handler, even under parallel PTY load.
+            "stty raw -echo; (trap '' HUP; printf READY; cat > \"$1\"; printf ok > \"$2\") <&0 & exec sleep 60",
             "_",
         ]);
         cmd.arg(&captured);

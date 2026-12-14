@@ -37,6 +37,33 @@ import dev.gpui.mobile.GpuiInputActivity;
 public final class PaxriActivity extends GpuiInputActivity {
     public void installUpdate(String path) { UpdateReceiver.install(this, path); }
 
+    static native void termuxStateChanged(int state);
+    static native void termuxCheckResult(long id, int status);
+
+    public void checkTermuxAccess(long id) {
+        runOnUiThread(() -> TermuxCheck.start(getApplicationContext(), id));
+    }
+
+    public void openTermux() {
+        runOnUiThread(() -> Termux.open(this));
+    }
+
+    static native void termuxAccessResult(boolean select, boolean granted);
+
+    public void requestTermuxAccess(boolean select) {
+        runOnUiThread(() -> Termux.request(this, select));
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == Termux.SELECT || request == Termux.ALLOW) {
+            Termux.refresh(this);
+            termuxAccessResult(request == Termux.SELECT, results.length == 1
+                && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+        }
+    }
+
     private static final int SCAN_PAIRING = 71;
     private static native void initVerifier(Context application);
     private static native void initGatewayBridge(Class<?> serviceClass, String nativeLibraryDir);
@@ -222,6 +249,7 @@ public final class PaxriActivity extends GpuiInputActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        Termux.refresh(this);
         batteryStatusChanged(isBatteryUnrestricted());
     }
 
@@ -260,6 +288,7 @@ public final class PaxriActivity extends GpuiInputActivity {
         System.loadLibrary("paxri_android");
         reportSystemTextSize();
         ConnectionService.init(getApplicationContext());
+        Termux.refresh(this);
         initVerifier(getApplicationContext());
         initGatewayBridge(ConnectionService.class, getApplicationInfo().nativeLibraryDir);
         publishDeviceName();

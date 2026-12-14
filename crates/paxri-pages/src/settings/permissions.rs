@@ -11,6 +11,8 @@ fn options(p: Permissions) -> impl Iterator<Item = (SettingSpec, bool, fn(bool) 
     [
         #[cfg(target_os = "android")]
         (catalog::ANDROID_SHELL, p.android_shell, Setting::AndroidShell as fn(bool) -> Setting),
+        #[cfg(target_os = "android")]
+        (catalog::TERMUX, p.termux, Setting::Termux as fn(bool) -> Setting),
         #[cfg(not(target_os = "android"))]
         (catalog::COMMANDS, p.commands, Setting::Commands as fn(bool) -> Setting),
         (catalog::PORT_FORWARDING, p.port_forwarding, Setting::PortForwarding as fn(bool) -> Setting),

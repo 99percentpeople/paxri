@@ -9,6 +9,7 @@ mod network;
 mod profile;
 mod sessions;
 mod settings;
+mod termux;
 mod touch;
 mod views;
 
@@ -92,6 +93,9 @@ enum Update {
     BackProgressed(f32),
     BackCancelled,
     BatteryStatus(bool),
+    TermuxStateChanged,
+    TermuxCheck { id: i64, status: i32 },
+    TermuxAccess { select: bool, granted: bool },
     Resumed,
     NetworkRefreshed,
     HostConfirmed(AttachmentId),
@@ -138,6 +142,7 @@ enum Page {
 }
 
 enum Modal {
+    TermuxGuide { select: bool, access: termux::Access },
     InstallUpdate(Arc<paxri_pages::settings::updates::Download>),
     ResetAppSettings,
     DeleteShellProfile(paxri_config::shell::ShellProfile),
@@ -1039,6 +1044,21 @@ impl Mobile {
                     s.write_input(bytes);
                 }
             }
+            Update::TermuxStateChanged => self.check_termux_access(),
+            Update::TermuxCheck { id, status } => {
+                if let Some(Modal::TermuxGuide { access, .. }) = &mut self.modal {
+                    access.complete(id, status);
+                }
+            }
+            Update::TermuxAccess { select, granted } => {
+                if !granted {
+                    Toast::show("Allow Termux commands in Android settings for Paxri.", self.window, cx);
+                } else if select {
+                    self.change_gateway(paxri_config::startup::GatewayChange::Shell(
+                        paxri_config::shell::Shell::Termux,
+                    ), cx);
+                }
+            }
             Update::BatteryStatus(unrestricted) => {
                 if self.battery_unrestricted == unrestricted {
                     return;
@@ -1046,6 +1066,7 @@ impl Mobile {
                 self.battery_unrestricted = unrestricted;
             }
             Update::Resumed => {
+                self.check_termux_access();
                 self.battery_unrestricted = load_battery_unrestricted(&self.android);
                 let away = take_background_duration();
                 let should_refresh = away.is_none_or(|elapsed| elapsed >= std::time::Duration::from_secs(2))

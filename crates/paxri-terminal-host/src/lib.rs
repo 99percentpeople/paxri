@@ -113,6 +113,8 @@ pub struct Registry {
     entries: Mutex<BTreeMap<OwnerKey, Arc<Entry>>>,
     creation: tokio::sync::Mutex<()>,
     transport: Arc<NativeTransport>,
+    #[cfg(target_os = "android")]
+    pub termux: Option<paxri_terminal::termux::Launch>,
     pub shells: watch::Sender<(Shell, ShellProfiles)>,
     pub session_keep_alive: watch::Sender<SessionKeepAlive>,
     shutdown: watch::Sender<bool>,
@@ -131,6 +133,8 @@ impl Registry {
             slots,
             permission,
             shell: Box::new(move |id, forwarding, choice| Box::pin(shell(id, forwarding, choice))),
+            #[cfg(target_os = "android")]
+            termux: None,
             shells: watch::channel((gateway.shell.clone(), gateway.shell_profiles.clone())).0,
             session_keep_alive: watch::channel(gateway.session_keep_alive).0,
             entries: Default::default(),
@@ -209,6 +213,8 @@ impl Registry {
             Owner::Paired(id) => id.clone(),
         };
         let permission = self.permission;
+        #[cfg(target_os = "android")]
+        let implicit = selector.is_none();
         let choice = if let Some(selector) = selector {
             let profiles = self.shells.borrow().1.clone();
             tokio::task::spawn_blocking(move || Shell::resolve(&selector, &profiles))
@@ -216,6 +222,43 @@ impl Registry {
         } else {
             self.shells.borrow().0.clone()
         };
+        #[cfg(any(not(unix), target_os = "android"))]
+        anyhow::ensure!(!forwards.enabled(), "This gateway does not host terminal forwarding");
+        #[cfg(target_os = "android")]
+        let choice = if choice == Shell::Termux && implicit
+            && (!owner.0.allowed(&config.borrow(), Config::allows_termux) || !choice.is_available())
+        {
+            // A phone's default must not expand a peer's existing shell grant.
+            Shell::Default
+        } else {
+            choice
+        };
+        #[cfg(target_os = "android")]
+        let permission: Permission = if choice == Shell::Termux { Config::allows_termux } else { permission };
+        let spawn_native = |cmd| {
+            let cfg = config.clone();
+            let peer = owner.0.clone();
+            tokio::task::spawn_blocking(move || {
+                let cfg = cfg.borrow();
+                anyhow::ensure!(peer.allowed(&cfg, permission) && (!forwards.enabled() || peer.can_forward(&cfg)), "Terminal permission denied");
+                Session::spawn_managed(cmd, size.into())
+            })
+        };
+        #[cfg(target_os = "android")]
+        let (pty, output) = if choice == Shell::Termux {
+            anyhow::ensure!(owner.0.allowed(&config.borrow(), permission), "Remote Termux sessions are disabled for this device");
+            let launch = self.termux.ok_or_else(|| anyhow::anyhow!("Termux is unavailable"))?;
+            let mut changing = config.clone();
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => bail!("Gateway is stopping"),
+                _ = changing.wait_for(|cfg| !owner.0.allowed(cfg, permission)) => bail!("Termux permission revoked"),
+                session = paxri_terminal::termux::start(launch, size) => session?,
+            }
+        } else {
+            spawn_native((self.shell)(caller, false, choice).await?).await??
+        };
+        #[cfg(not(target_os = "android"))]
         let cmd = (self.shell)(caller, forwards.enabled(), choice).await?;
         #[cfg(all(unix, not(target_os = "android")))]
         let (cmd, forwarding) = {
@@ -223,16 +266,8 @@ impl Registry {
             let forwarding = if forwards.enabled() { Some(forwarding::Host::prepare(forwards, &mut cmd).await?) } else { None };
             (cmd, forwarding)
         };
-        #[cfg(any(not(unix), target_os = "android"))]
-        anyhow::ensure!(!forwards.enabled(), "This gateway does not host terminal forwarding");
-        let cfg = config.clone();
-        let peer = owner.0.clone();
-        let (pty, output) = tokio::task::spawn_blocking(move || {
-            let cfg = cfg.borrow();
-            anyhow::ensure!(peer.allowed(&cfg, permission) && (!forwards.enabled() || peer.can_forward(&cfg)), "Terminal permission denied");
-            Session::spawn_managed(cmd, size.into())
-        })
-        .await??;
+        #[cfg(not(target_os = "android"))]
+        let (pty, output) = spawn_native(cmd).await??;
         let pty = Arc::new(pty);
         let (stop, mut stopping) = watch::channel(false);
         let (finished, done) = watch::channel(false);
@@ -341,6 +376,18 @@ impl Registry {
         }
         if matches!(request, Request::ListShells) {
             let choices = self.list_shells().await.map_err(|e| e.to_string());
+            #[cfg(target_os = "android")]
+            let choices = choices.map(|mut list| {
+                if !peer.allowed(&config.borrow(), Config::allows_termux) {
+                    list.retain(|s| s.selector != "termux");
+                    if !list.iter().any(|s| s.selected)
+                        && let Some(default) = list.iter_mut().find(|s| s.selector == "default")
+                    {
+                        default.selected = true;
+                    }
+                }
+                list
+            });
             if !peer.allowed(&config.borrow(), self.permission) {
                 bail!("Terminal permission denied");
             }

@@ -340,7 +340,7 @@ impl Client {
             .map_err(|e| log::warn!("Installing the terminal CLI: {e:#}")).ok();
         let socket = tools.as_ref().map(|t| t.socket.clone());
         let home = dir.join("home");
-        let terminals = Arc::new(Registry::new(
+        let mut terminals = Registry::new(
             transport.clone(),
             Arc::new(tokio::sync::Semaphore::new(limits.max_terminal_sessions)),
             Config::allows_android_shell,
@@ -348,9 +348,10 @@ impl Client {
                 let command = android_shell(shell, forwarding, &home, tools.as_ref());
                 async move { command }
             },
-        ));
+        );
+        terminals.termux = Some(crate::bridge::launch_termux);
         let client = Arc::new(Self {
-            terminals,
+            terminals: Arc::new(terminals),
             viewed_peer,
             transport,
             device_id,

@@ -17,7 +17,7 @@ Network settings belong in `[network]` and `[network.turn]`. Existing profiles u
 | `peers.<alias>.pairing_id` | Approval request ID for pairings established by two gateways with unpair support |
 | `gateway.ipc_transport` | Resident Unix IPC transport, `socket` (default) or `fifo`. Takes effect on the next start |
 | `gateway.startup` | `manual`, `gui`, `temporary`, `login`, or `system`. Use the GUI or CLI to also update OS registration |
-| `gateway.shell` | Interactive shell for new local and paired sessions. `default` uses the platform default. Unix supports `sh`, `bash`, `zsh`, `fish`, `dash` and `mksh`. Android uses `default` for system sh and also supports `busybox` for BusyBox sh. Windows supports `pwsh`, `powershell` and `cmd`. You can also set an absolute executable path such as `'/opt/my shell/bin/bash'` or `'C:\Program Files\PowerShell\7\pwsh.exe'`. An unavailable shell falls back to the platform default |
+| `gateway.shell` | Interactive shell for new local and paired sessions. `default` uses the platform default. Unix supports `sh`, `bash`, `zsh`, `fish`, `dash` and `mksh`. Android uses `default` for system sh and also supports `busybox` for BusyBox sh and `termux` for the [Termux login shell](usage.md#termux-on-android). Windows supports `pwsh`, `powershell` and `cmd`. You can also set an absolute executable path such as `'/opt/my shell/bin/bash'` or `'C:\Program Files\PowerShell\7\pwsh.exe'`. An unavailable shell falls back to the platform default |
 | `gateway.shell_profiles` | Table of unique profile names and absolute shell paths. For example, set `Work = '/opt/bin/zsh'` under `[gateway.shell_profiles]`. The active profile has the same path as `gateway.shell` |
 | `gateway.session_keep_alive` | How long hosted terminal sessions survive after their device disconnects: `5m` (default), `30m`, `1h`, `6h`, `24h`, or `forever`. Changes apply to running sessions |
 | `gateway.background_service` | Keep the embedded mobile gateway running in a foreground service when switching apps or closing the window (default `true`) |
@@ -50,10 +50,11 @@ Network settings belong in `[network]` and `[network.turn]`. Existing profiles u
 | `network.allow_multi_interface` | Use a [second network interface](connectivity.md#multiple-network-interfaces) for sustained transfers when both peers enable it. Defaults to false. |
 | `network.turn.urls` | Optional pinned TURN URIs. An empty array disables TURN. Omit to follow the selected directories. |
 | `network.turn.enabled` | Allow TURN candidates from either paired gateway (default `true`). `--no-relay` disables them. |
+| `permissions.termux` | Allow paired devices with `android_shell` to request Termux sessions on Android (default `false`) |
 | `permissions.android_shell` | Allow paired devices to open interactive shells on Android (default `false`) |
 | `permissions.commands` | On desktop, allow paired devices to open shells, execute commands and transfer files (default `true`) |
 | `permissions.port_forwarding` | Allow TCP and UDP forwarding, reverse listeners and rule management (default `true`) |
-| `peers.<alias>.permissions` | Device-specific `commands`, `android_shell` and `port_forwarding` values. Omitted values inherit the global defaults. |
+| `peers.<alias>.permissions` | Device-specific `commands`, `android_shell`, `termux` and `port_forwarding` values. Omitted values inherit the global defaults. |
 | `peers.<alias>.endpoint_id`, `ticket` | 64 hex digits identifying the device and an optional user-supplied bootstrap ticket |
 | `forwards.<id>.name` | Optional display label (duplicates allowed; omitted when unnamed) |
 | `forwards.<id>.listen`, `direction` | Listen address and `local` (default) or `remote` |

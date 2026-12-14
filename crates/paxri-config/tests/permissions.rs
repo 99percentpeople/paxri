@@ -92,10 +92,16 @@ fn android_shell_requires_a_separate_grant_even_with_legacy_custom_permissions()
     let cfg = set(Some(&id), Setting::AndroidShell(true))?;
     assert!(cfg.allows_android_shell(&id) && !cfg.allows_android_shell(&other));
     assert!(!cfg.allows_forwarding(&id));
-    set(Some(&id), Setting::AndroidShell(false))?;
+    assert!(!cfg.allows_termux(&id));
+    assert!(set(Some(&id), Setting::Termux(true))?.allows_termux(&id));
+    assert!(!set(Some(&id), Setting::AndroidShell(false))?.allows_termux(&id));
     let cfg = set(None, Setting::AndroidShell(true))?;
     assert!(!cfg.allows_android_shell(&id) && cfg.allows_android_shell(&other));
     assert!(!cfg.allows_android_shell("unknown"));
+    assert!(!cfg.allows_termux(&other));
+    let cfg = set(None, Setting::Termux(true))?;
+    assert!(cfg.allows_termux(&other) && !cfg.allows_termux(&id));
+    set(None, Setting::Termux(false))?;
     assert!(fs::read_to_string(&file)?.contains("commands=true # legacy"));
     let cfg = set(Some(&id), Setting::Inherit(true))?;
     assert!(cfg.allows_android_shell(&id));
