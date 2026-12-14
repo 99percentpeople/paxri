@@ -14,13 +14,8 @@ pub const COMMANDS: SettingSpec = SettingSpec::new(
 );
 pub const ANDROID_SHELL: SettingSpec = SettingSpec::new(
     "android_shell", "Remote terminal",
-    "Allow a shell with access to private files, device keys and other paired devices through the Paxri CLI.",
-    "permissions remote terminal shell android",
-);
-pub const TERMUX: SettingSpec = SettingSpec::new(
-    "termux", "Remote Termux sessions",
-    "Allow requests to open Termux on this phone. Requires Remote terminal. Only allow devices you trust with your Termux files.",
-    "permissions remote terminal shell termux android",
+    "Allow shells with access to Paxri’s files, device key and paired devices. This includes Termux commands and files when Termux is set up.",
+    "permissions remote terminal shell android termux",
 );
 pub const PORT_FORWARDING: SettingSpec = SettingSpec::new(
     "port_forwarding", "Port forwarding",

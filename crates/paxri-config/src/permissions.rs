@@ -3,6 +3,12 @@ use crate::Config;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+// Older builds wrote a separate Termux grant, including false in custom device tables.
+// Accept that boolean without storing it in the policy or relaxing unknown-key validation.
+fn discard_termux<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    bool::deserialize(d).map(drop)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Permissions {
@@ -10,8 +16,8 @@ pub struct Permissions {
     // Older Android profiles may have copied commands=true while editing forwarding.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub android_shell: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub termux: bool,
+    #[serde(rename = "termux", skip_serializing, deserialize_with = "discard_termux")]
+    _termux: (),
     pub port_forwarding: bool,
 }
 
@@ -20,7 +26,7 @@ impl Default for Permissions {
         Self {
             commands: true,
             android_shell: false,
-            termux: false,
+            _termux: (),
             port_forwarding: true,
         }
     }
@@ -31,7 +37,8 @@ impl Default for Permissions {
 pub struct Overrides {
     pub commands: Option<bool>,
     pub android_shell: Option<bool>,
-    pub termux: Option<bool>,
+    #[serde(rename = "termux", skip_serializing, deserialize_with = "discard_termux")]
+    _termux: (),
     pub port_forwarding: Option<bool>,
 }
 
@@ -39,7 +46,7 @@ impl Overrides {
     pub fn resolve(self, global: Permissions) -> Permissions {
         Permissions {
             android_shell: self.android_shell.unwrap_or(global.android_shell),
-            termux: self.termux.unwrap_or(global.termux),
+            _termux: (),
             commands: self.commands.unwrap_or(global.commands),
             port_forwarding: self.port_forwarding.unwrap_or(global.port_forwarding),
         }
@@ -65,7 +72,6 @@ pub struct Change {
 pub enum Setting {
     Commands(bool),
     AndroidShell(bool),
-    Termux(bool),
     PortForwarding(bool),
     Inherit(bool),
 }
@@ -101,10 +107,6 @@ impl Config {
 
     pub fn allows_android_shell(&self, id: &str) -> bool {
         self.permissions_for(id).is_some_and(|p| p.android_shell)
-    }
-
-    pub fn allows_termux(&self, id: &str) -> bool {
-        self.permissions_for(id).is_some_and(|p| p.android_shell && p.termux)
     }
 
     pub fn allows_forwarding(&self, id: &str) -> bool {

@@ -224,9 +224,11 @@ Paxri hides **Set up** once Android grants access. Tap the info icon beside **Se
 
 When both rows show **Granted**, setup is complete. If **Termux access** shows **Disabled**, use **Copy command** and repeat step 1. **Unverified** means the check timed out or failed without a clear reason. Open Termux and return to the dialog to check again.
 
-For a trusted computer, open its **Custom permissions** on the phone. Enable both **Remote terminal** and **Remote Termux sessions**. Run `paxri shell phone --list-shells` and `paxri shell phone --shell termux` on the computer. Replace `phone` with the paired device's name. Without the Termux grant, the gateway hides the preset, rejects explicit Termux requests and uses the Android system shell if the default is Termux.
+If you see **Start failed** or can only open sessions while Termux is running, tap **System settings** in **Termux help**. On Xiaomi phones, allow background autostart for **Termux**. Other phones may list background restrictions under the app’s battery settings. Return to Paxri to check again. These controls are separate from the permission to run commands.
 
-**Remote terminal** gives a device a shell under Paxri's Android account, including local CLI access and the ability to edit Paxri's files. Only grant it to devices you trust with that account and its permissions. The extra switch controls direct requests from paired devices. It cannot isolate programs that already run inside the same Android account.
+On the phone, open a trusted computer’s **Custom permissions** and enable **Remote terminal**. Run `paxri shell phone --list-shells` and `paxri shell phone --shell termux` on the computer. Replace `phone` with the paired device’s name. If Termux is the default shell, `paxri shell phone` opens it directly.
+
+**Remote terminal** is off by default and covers every shell. Once you connect Termux, devices that already have this permission can run commands and access files in Termux, even if the old **Remote Termux sessions** switch was off. Review your global and per-device permissions before upgrading. Turning off **Remote terminal** for a device ends its active and detached shells on the phone.
 
 Each session runs one copy of the bundled CLI under the Termux account. It uses Termux's home and login environment. It does not install packages, expose the private Paxri IPC socket to Termux or require an SSH server. Detaching keeps the task alive. Use `exit` or **End session** to stop it. Reattach from the device that started the session. Stopping either app can end the session.
 

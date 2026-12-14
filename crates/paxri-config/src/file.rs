@@ -256,12 +256,14 @@ pub fn edit_permission(doc: &mut DocumentMut, config: &crate::Config, change: &c
         }
         table.insert(key, Item::Value(value));
     }
-    let edit = |table: &mut dyn TableLike| match change.setting {
-        Setting::AndroidShell(on) => put(table, "android_shell", on),
-        Setting::Termux(on) => put(table, "termux", on),
-        Setting::Commands(on) => put(table, "commands", on),
-        Setting::PortForwarding(on) => put(table, "port_forwarding", on),
-        Setting::Inherit(_) => {}
+    let edit = |table: &mut dyn TableLike| {
+        table.remove("termux");
+        match change.setting {
+            Setting::AndroidShell(on) => put(table, "android_shell", on),
+            Setting::Commands(on) => put(table, "commands", on),
+            Setting::PortForwarding(on) => put(table, "port_forwarding", on),
+            Setting::Inherit(_) => {}
+        }
     };
     let Some(id) = &change.device else {
         ensure!(!matches!(change.setting, Setting::Inherit(_)), "Only devices can inherit permissions");
@@ -282,11 +284,6 @@ pub fn edit_permission(doc: &mut DocumentMut, config: &crate::Config, change: &c
                 && !settings.contains_key("android_shell")
             {
                 put(settings, "android_shell", selected.android_shell);
-            }
-            if (cfg!(target_os = "android") || selected.termux || config.permissions.termux)
-                && !settings.contains_key("termux")
-            {
-                put(settings, "termux", selected.termux);
             }
             if !settings.contains_key("commands") { put(settings, "commands", selected.commands); }
             if !settings.contains_key("port_forwarding") { put(settings, "port_forwarding", selected.port_forwarding); }

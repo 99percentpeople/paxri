@@ -101,7 +101,7 @@ pub(crate) fn launch_termux(port: u16, ticket: &str) -> anyhow::Result<()> {
         0 => Ok(()),
         1 => anyhow::bail!("Install a Termux build that supports RUN_COMMAND and open it once"),
         2 => anyhow::bail!("Grant Termux access on the phone in Paxri Settings → Terminal"),
-        _ => anyhow::bail!("Android could not start Termux. Open Paxri on the phone and retry."),
+        _ => anyhow::bail!("Android could not start Termux. Allow background autostart for Termux or open it on the phone and retry."),
     }
 }
 
@@ -555,6 +555,7 @@ pub(crate) enum ActivityAction<'a> {
     CheckTermux(i64),
     TermuxAccess(bool),
     OpenTermux,
+    OpenTermuxSettings,
     HardwareText(u64, &'a str),
     BackEnabled(bool),
     Appearance(bool),
@@ -630,6 +631,9 @@ pub(crate) fn activity_action(app: &AndroidApp, action: ActivityAction<'_>) -> R
         match action {
             ActivityAction::OpenTermux => env.call_method(
                 activity, jni_str!("openTermux"), jni_sig!("()V"), &[],
+            ),
+            ActivityAction::OpenTermuxSettings => env.call_method(
+                activity, jni_str!("openTermuxSettings"), jni_sig!("()V"), &[],
             ),
             ActivityAction::CheckTermux(id) => env.call_method(
                 activity, jni_str!("checkTermuxAccess"), jni_sig!("(J)V"), &[id.into()],

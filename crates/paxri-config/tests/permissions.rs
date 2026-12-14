@@ -92,18 +92,45 @@ fn android_shell_requires_a_separate_grant_even_with_legacy_custom_permissions()
     let cfg = set(Some(&id), Setting::AndroidShell(true))?;
     assert!(cfg.allows_android_shell(&id) && !cfg.allows_android_shell(&other));
     assert!(!cfg.allows_forwarding(&id));
-    assert!(!cfg.allows_termux(&id));
-    assert!(set(Some(&id), Setting::Termux(true))?.allows_termux(&id));
-    assert!(!set(Some(&id), Setting::AndroidShell(false))?.allows_termux(&id));
+    set(Some(&id), Setting::AndroidShell(false))?;
     let cfg = set(None, Setting::AndroidShell(true))?;
     assert!(!cfg.allows_android_shell(&id) && cfg.allows_android_shell(&other));
     assert!(!cfg.allows_android_shell("unknown"));
-    assert!(!cfg.allows_termux(&other));
-    let cfg = set(None, Setting::Termux(true))?;
-    assert!(cfg.allows_termux(&other) && !cfg.allows_termux(&id));
-    set(None, Setting::Termux(false))?;
     assert!(fs::read_to_string(&file)?.contains("commands=true # legacy"));
     let cfg = set(Some(&id), Setting::Inherit(true))?;
     assert!(cfg.allows_android_shell(&id));
+    Ok(())
+}
+
+#[test]
+fn retired_termux_grants_cannot_override_remote_terminal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.toml");
+    let id = "ab".repeat(32);
+    let other = "cd".repeat(32);
+    for allowed in [false, true] {
+        let opposite = !allowed;
+        let text = format!(
+            "version=1\n[permissions]\nandroid_shell={allowed}\ntermux={opposite}\n\
+             [peers.lab]\nendpoint_id='{id}'\n[peers.lab.permissions]\n\
+             android_shell={opposite} # keep\ntermux={allowed}\n[peers.other]\nendpoint_id='{other}'\n"
+        );
+        fs::write(&path, &text)?;
+        let cfg = file::read_config(&path)?;
+        assert_eq!(cfg.allows_android_shell(&other), allowed);
+        assert_eq!(cfg.allows_android_shell(&id), opposite);
+        assert!(!serde_json::to_string(&cfg.policy())?.contains("termux"));
+        assert!(parse(&text.replace("termux=", "termux_typo=")).is_err());
+        assert!(parse(&text.replace("termux=", "termux='invalid' #")).is_err());
+
+        for device in [None, Some(id.clone())] {
+            file::set_permission(&path, &Change { device, setting: Setting::AndroidShell(allowed) })?;
+        }
+        let updated = fs::read_to_string(&path)?;
+        assert!(updated.contains("# keep") && !updated.contains("termux"));
+        let cfg = file::read_config(&path)?;
+        assert_eq!(cfg.allows_android_shell(&id), allowed);
+        assert_eq!(cfg.allows_android_shell(&other), allowed);
+    }
     Ok(())
 }

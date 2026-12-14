@@ -225,16 +225,11 @@ impl Registry {
         #[cfg(any(not(unix), target_os = "android"))]
         anyhow::ensure!(!forwards.enabled(), "This gateway does not host terminal forwarding");
         #[cfg(target_os = "android")]
-        let choice = if choice == Shell::Termux && implicit
-            && (!owner.0.allowed(&config.borrow(), Config::allows_termux) || !choice.is_available())
-        {
-            // A phone's default must not expand a peer's existing shell grant.
+        let choice = if choice == Shell::Termux && implicit && !choice.is_available() {
             Shell::Default
         } else {
             choice
         };
-        #[cfg(target_os = "android")]
-        let permission: Permission = if choice == Shell::Termux { Config::allows_termux } else { permission };
         let spawn_native = |cmd| {
             let cfg = config.clone();
             let peer = owner.0.clone();
@@ -246,13 +241,13 @@ impl Registry {
         };
         #[cfg(target_os = "android")]
         let (pty, output) = if choice == Shell::Termux {
-            anyhow::ensure!(owner.0.allowed(&config.borrow(), permission), "Remote Termux sessions are disabled for this device");
+            anyhow::ensure!(owner.0.allowed(&config.borrow(), permission), "Terminal permission denied");
             let launch = self.termux.ok_or_else(|| anyhow::anyhow!("Termux is unavailable"))?;
             let mut changing = config.clone();
             tokio::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => bail!("Gateway is stopping"),
-                _ = changing.wait_for(|cfg| !owner.0.allowed(cfg, permission)) => bail!("Termux permission revoked"),
+                _ = changing.wait_for(|cfg| !owner.0.allowed(cfg, permission)) => bail!("Terminal permission revoked"),
                 session = paxri_terminal::termux::start(launch, size) => session?,
             }
         } else {
@@ -376,18 +371,6 @@ impl Registry {
         }
         if matches!(request, Request::ListShells) {
             let choices = self.list_shells().await.map_err(|e| e.to_string());
-            #[cfg(target_os = "android")]
-            let choices = choices.map(|mut list| {
-                if !peer.allowed(&config.borrow(), Config::allows_termux) {
-                    list.retain(|s| s.selector != "termux");
-                    if !list.iter().any(|s| s.selected)
-                        && let Some(default) = list.iter_mut().find(|s| s.selector == "default")
-                    {
-                        default.selected = true;
-                    }
-                }
-                list
-            });
             if !peer.allowed(&config.borrow(), self.permission) {
                 bail!("Terminal permission denied");
             }

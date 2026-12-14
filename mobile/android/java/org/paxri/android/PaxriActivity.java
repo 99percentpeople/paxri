@@ -44,6 +44,22 @@ public final class PaxriActivity extends GpuiInputActivity {
         runOnUiThread(() -> TermuxCheck.start(getApplicationContext(), id));
     }
 
+    public void openTermuxSettings() {
+        runOnUiThread(() -> {
+            try {
+                startActivity(new Intent("miui.intent.action.OP_AUTO_START")
+                    .setPackage("com.miui.securitycenter"));
+            } catch (android.content.ActivityNotFoundException | SecurityException ignored) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.parse("package:com.termux")));
+                } catch (android.content.ActivityNotFoundException | SecurityException e) {
+                    showToast("Open system settings and allow Termux to start in the background.");
+                }
+            }
+        });
+    }
+
     public void openTermux() {
         runOnUiThread(() -> Termux.open(this));
     }

@@ -13,7 +13,7 @@ import android.os.Looper;
 /** One read-only RUN_COMMAND check while the Termux help dialog is visible. */
 public final class TermuxCheck extends BroadcastReceiver {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final int UNKNOWN = 0, GRANTED = 1, BLOCKED = 2;
+    private static final int UNKNOWN = 0, GRANTED = 1, BLOCKED = 2, START_FAILED = 3;
     // All operations run on the main thread. A late callback must not update a newer check.
     private static PendingIntent pending;
     private static long current;
@@ -25,8 +25,9 @@ public final class TermuxCheck extends BroadcastReceiver {
         int flags = PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_CANCEL_CURRENT;
         if (Build.VERSION.SDK_INT >= 31) flags |= PendingIntent.FLAG_MUTABLE;
         pending = PendingIntent.getBroadcast(context, 0, reply, flags);
-        if (!Termux.check(context, pending)) {
-            finish(id, UNKNOWN);
+        int result = Termux.check(context, pending);
+        if (result != 0) {
+            finish(id, result == Termux.START_FAILED ? START_FAILED : UNKNOWN);
             return;
         }
         MAIN.postDelayed(() -> finish(id, UNKNOWN), 6000);

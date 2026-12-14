@@ -23,6 +23,7 @@ pub(super) enum Access {
     Checking(i64),
     Granted,
     Disabled,
+    StartFailed,
     Unverified,
 }
 
@@ -33,6 +34,7 @@ impl Access {
             *self = match status {
                 1 => Self::Granted,
                 2 => Self::Disabled,
+                3 => Self::StartFailed,
                 _ => Self::Unverified,
             };
         }
@@ -143,6 +145,7 @@ impl Mobile {
                 Access::Checking(_) => ("Checking…", ui.colors.muted_foreground),
                 Access::Granted => ("Granted", ui.colors.success),
                 Access::Disabled => ("Disabled", ui.colors.warning),
+                Access::StartFailed => ("Start failed", ui.colors.warning),
                 Access::Unverified => ("Unverified", ui.colors.warning),
             };
             let body = body
@@ -154,6 +157,15 @@ impl Mobile {
                     "Choose Termux as the default shell or run paxri shell --shell termux for one session.",
                 )),
                 Access::Disabled => body.child(ui.muted(enable_hint)).child(copy),
+                Access::StartFailed => body.child(ui.muted(
+                    "Android couldn’t start Termux. Allow Termux to start in the background, then return here to check again.",
+                )).child(ui.button(Secondary, "termux-settings", "System settings")
+                    .role(Role::Button).aria_label("Termux background start settings")
+                    .on_click(cx.listener(|this: &mut Self, _, _, cx| {
+                        if let Err(e) = activity_action(&this.android, ActivityAction::OpenTermuxSettings) {
+                            Toast::show(e, this.window, cx);
+                        }
+                    }))),
                 Access::Unverified => body.child(ui.muted(
                     "Couldn’t verify external commands. Open Termux and return here to check again.",
                 )),
@@ -163,7 +175,7 @@ impl Mobile {
                 .child(ui.muted(enable_hint))
                 .child(div().flex().flex_wrap().gap_2().child(copy).child(open))
                 .child(div().mt_2().text_role(TextRole::Label).child("2. Allow Paxri access"))
-                .child(ui.muted("Return here and tap Allow access. Paxri will be able to run commands and access files in Termux."))
+                .child(ui.muted("Return here and tap Allow access. Paxri and devices with Remote terminal access can run commands and access files in Termux."))
         };
         let confirm = cx.listener(move |this: &mut Self, _: &(), w, cx| {
             if !this.modal_motion.is_open() { return; }

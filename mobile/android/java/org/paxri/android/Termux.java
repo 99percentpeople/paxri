@@ -73,12 +73,12 @@ final class Termux {
         }
     }
 
-    static boolean check(Context context, PendingIntent reply) {
+    static int check(Context context, PendingIntent reply) {
         Intent intent = new Intent(RUN).setClassName(PACKAGE, SERVICE)
             .putExtra(RUN + "_PATH", "/system/bin/true")
             .putExtra(RUN + "_PENDING_INTENT", reply)
             .putExtra(RUN + "_BACKGROUND", true);
-        return start(context, intent) == 0;
+        return start(context, intent);
     }
 
     static int launch(Context context, int port, String ticket) {
@@ -91,16 +91,22 @@ final class Termux {
         return start(context, intent);
     }
 
+    // Some systems reject background launches by returning null without throwing.
+    // Package discovery has already confirmed the service exists in this case.
+    static final int START_FAILED = 3;
+
     private static int start(Context context, Intent intent) {
         int state = refresh(context);
         if (state < NEEDS_PERMISSION) return 1;
         if (state == NEEDS_PERMISSION) return 2;
         try {
-            return context.startService(intent) == null ? 1 : 0;
+            // A cold Termux process may be idle. RunCommandService promotes itself
+            // to the foreground on creation and on each subsequent command.
+            return context.startForegroundService(intent) == null ? START_FAILED : 0;
         } catch (SecurityException e) {
             return 2;
         } catch (IllegalStateException e) {
-            return 3;
+            return START_FAILED;
         }
     }
 }
