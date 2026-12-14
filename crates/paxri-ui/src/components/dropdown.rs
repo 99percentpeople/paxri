@@ -950,12 +950,12 @@ pub struct ActionsMenu {
     id: ElementId,
     label: SharedString,
     content: DropdownContent,
-    circular: bool,
+    touch_trigger: bool,
 }
 
 impl ActionsMenu {
-    pub fn circular_trigger(mut self) -> Self {
-        self.circular = true;
+    pub fn touch_trigger(mut self) -> Self {
+        self.touch_trigger = true;
         self
     }
 }
@@ -969,8 +969,8 @@ impl RenderOnce for ActionsMenu {
             .icon_button(ButtonVariant::Ghost, self.id, Icon::Ellipsis, self.label.clone())
             .block_mouse_except_scroll()
             .pressed(open);
-        let trigger = if self.circular {
-            trigger.circular()
+        let trigger = if self.touch_trigger {
+            trigger.touch_icon()
         } else {
             trigger
         };
@@ -994,7 +994,7 @@ impl Ui {
             id: id.into(),
             label,
             content,
-            circular: false,
+            touch_trigger: false,
         }
     }
 }

@@ -8,6 +8,7 @@ use paxri_pages::{
     settings::updates::Updates,
 };
 use paxri_ui::components::{
+    Button,
     ButtonVariant::{Destructive, Ghost, Secondary},
     Dropdown, DropdownContent, DropdownState, DropdownTrigger, FLOATING_ACTION_CLEARANCE, Icon, ListState,
     ModalDialog, ScrollArea, ScrollMetrics, ScrollSource, Scrollbar, floating_corner,
@@ -105,6 +106,30 @@ impl Page {
 }
 
 impl Mobile {
+    fn app_bar_icon_button(ui: Ui, id: &'static str, icon: Icon, label: &'static str) -> Button {
+        ui.button(Ghost, id, icon.draw(22.))
+            .touch_icon()
+            .tooltip(paxri_ui::components::tooltip(label.into()))
+            .role(Role::Button)
+            .aria_label(label)
+    }
+
+    pub(super) fn app_bar_save_button(
+        ui: Ui,
+        id: &'static str,
+        label: &'static str,
+        enabled: bool,
+        save: fn(&mut Self, &mut Context<Self>),
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let button = Self::app_bar_icon_button(ui, id, Icon::Check, label);
+        if enabled {
+            button.on_click(cx.listener(move |this, _, _, cx| save(this, cx))).into_any_element()
+        } else {
+            button.disabled(true).into_any_element()
+        }
+    }
+
     fn app_bar(&self, page: &Page, session_subtitle: Option<String>, ui: Ui, window: &Window, cx: &Context<Self>) -> Div {
         let (title, subtitle, back, end) = match page {
             Page::Devices => {
@@ -148,7 +173,7 @@ impl Mobile {
                 .into(),
                 None,
                 Some("Back to forwarding rules"),
-                self.save_rule_button(owner.as_deref(), ui, cx),
+                Some(self.save_rule_button(owner.as_deref(), ui, cx)),
             ),
             Page::Forwards(peer) => (
                 "Port forwarding".into(),
@@ -158,6 +183,12 @@ impl Mobile {
             ),
             Page::Network => (SharedString::from("Network status"), None, None, None),
             Page::Settings => (SharedString::from("Settings"), None, None, None),
+            Page::SettingsCategory(paxri_pages::settings::catalog::SHELL_EDITOR) => (
+                self.shell_form.as_ref().map_or("Shell profile", |form| form.read(cx).title()).into(),
+                None,
+                Some("Back to terminal settings"),
+                self.save_shell_button(ui, cx),
+            ),
             Page::SettingsCategory(section) => (
                 SharedString::from(section.title),
                 section.table.heading_label().map(|label| label.to_string()),
@@ -166,7 +197,7 @@ impl Mobile {
                         *section,
                         keybar::SECTION | paxri_pages::settings::catalog::SHORTCUTS
                     ) {
-                        "Back to terminal controls"
+                        "Back to terminal settings"
                     } else {
                         "Back to settings"
                     },
@@ -192,25 +223,17 @@ impl Mobile {
                         );
                         Some(
                             ui.actions_menu("terminal-actions", "Terminal actions".into(), menu)
-                                .circular_trigger()
+                                .touch_trigger()
                                 .into_any_element(),
                         )
                     }
                     SessionAction::Cancel => Some(
-                        ui.button(Ghost, "cancel-session", Icon::Close.draw(20.))
-                            .circular()
-                            .tooltip(paxri_ui::components::tooltip("Cancel session".into()))
-                            .role(Role::Button)
-                            .aria_label("Cancel session")
+                        Self::app_bar_icon_button(ui, "cancel-session", Icon::Close, "Cancel session")
                             .on_click(cx.listener(move |this, _, _, cx| this.end_session(id, cx)))
                             .into_any_element(),
                     ),
                     SessionAction::Close => Some(
-                        ui.button(Ghost, "close-session", Icon::Close.draw(20.))
-                            .circular()
-                            .tooltip(paxri_ui::components::tooltip("Close session".into()))
-                            .role(Role::Button)
-                            .aria_label("Close session")
+                        Self::app_bar_icon_button(ui, "close-session", Icon::Close, "Close session")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.dismiss_session(id, cx);
                                 cx.notify();
@@ -240,20 +263,12 @@ impl Mobile {
             .border_color(rgb(ui.colors.border))
             .bg(rgb(ui.colors.card))
             .child(match back {
-                Some(label) => ui
-                    .button(Ghost, "back", Icon::ArrowLeft.draw(22.))
-                    .circular()
-                    .role(Role::Button)
-                    .aria_label(label)
+                Some(label) => Self::app_bar_icon_button(ui, "back", Icon::ArrowLeft, label)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.back(cx);
                         cx.notify();
                     })),
-                None => ui
-                    .button(Ghost, "open-navigation", Icon::Menu.draw(22.))
-                    .circular()
-                    .role(Role::Button)
-                    .aria_label("Open navigation menu")
+                None => Self::app_bar_icon_button(ui, "open-navigation", Icon::Menu, "Open navigation menu")
                     .aria_expanded(self.drawer.open)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.dismiss_keyboard(Some(window), cx);
@@ -287,11 +302,6 @@ impl Mobile {
                         labels.child(ui.caption(subtitle).truncate())
                     }),
             )
-            .when(back.is_none() && end.is_none(), |bar| {
-                bar.children(self.app_updates.toolbar(ui, cx.listener(|this, _, _, cx| {
-                    Updates::act(this, cx);
-                })))
-            })
             .children(end)
     }
 
@@ -860,6 +870,26 @@ impl Mobile {
                     "Unpair device?",
                     body,
                     "Unpair device",
+                    move |window, cx| confirm(&(), window, cx),
+                    on_cancel,
+                )
+                .confirm_variant(Destructive)
+            }
+            Modal::DeleteShellProfile(profile) => {
+                let previous = profile.clone();
+                let confirm = cx.listener(move |this, _: &(), window, cx| {
+                    let change = paxri_config::startup::GatewayChange::ShellProfile {
+                        previous: Some(previous.clone()), profile: None, select: false,
+                    };
+                    if this.modal_motion.is_open() && this.change_gateway(change, cx) {
+                        this.dismiss_modal(Some(window), cx);
+                    }
+                });
+                ModalDialog::new(
+                    "delete-shell-profile",
+                    "Delete shell profile?",
+                    paxri_pages::settings::terminal::ShellForm::delete_body(profile, &self.gateway_policy.shell, ui),
+                    "Delete",
                     move |window, cx| confirm(&(), window, cx),
                     on_cancel,
                 )

@@ -77,15 +77,36 @@ impl Key {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellChoice {
+    pub selector: String,
+    pub label: String,
+    pub selected: bool,
+    pub available: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
     List,
+    ListShells,
+    CreateShell(Key, Size, String, Forwards),
     Forwarding(Key),
     Create(Key, Size),
     Attach(Key, Size),
     CreateForwarded(Key, Size, Forwards),
     AttachForwarded(Key, Size, Forwards),
     End(Key),
+}
+
+impl Request {
+    pub fn selects_shell(&self) -> bool {
+        matches!(self, Self::ListShells | Self::CreateShell(..))
+    }
+
+    pub fn attaches(&self) -> bool {
+        matches!(self, Self::Create(..) | Self::CreateShell(..) | Self::Attach(..)
+            | Self::CreateForwarded(..) | Self::AttachForwarded(..))
+    }
 }
 
 /// A definitive response from the gateway, as opposed to a lost stream or timeout.
@@ -110,8 +131,12 @@ impl std::fmt::Display for Rejected {
 impl std::error::Error for Rejected {}
 
 pub async fn write<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), value: &T) -> Result<()> {
+    write_limited(w, value, 4096).await
+}
+
+async fn write_limited<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), value: &T, limit: usize) -> Result<()> {
     let data = serde_json::to_vec(value)?;
-    ensure!(data.len() <= 4096, "terminal management message too large");
+    ensure!(data.len() <= limit, "terminal management message too large");
     w.write_u16(data.len() as u16).await?;
     w.write_all(&data).await?;
     w.flush().await?;
@@ -119,9 +144,13 @@ pub async fn write<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), value: &T) -
 }
 
 pub async fn read<T: DeserializeOwned>(r: &mut (impl AsyncRead + Unpin)) -> Result<T> {
+    read_limited(r, 4096).await
+}
+
+async fn read_limited<T: DeserializeOwned>(r: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<T> {
     let len = usize::from(r.read_u16().await?);
     ensure!(
-        (1..=4096).contains(&len),
+        (1..=limit).contains(&len),
         "invalid terminal management message size"
     );
     let mut buf = vec![0; len];
@@ -150,6 +179,19 @@ pub async fn request_with_timeout<S: PeerSession>(
 pub async fn list<T: QueryTransport>(transport: &T, peer_id: &str) -> Result<Vec<Key>> {
     request::read_only(transport, peer_id, StreamKind::ManagedTerminal, |stream| async {
         exchange(stream, Request::List).await.map(|(_, keys)| keys)
+    }).await
+}
+
+// Only the shell inventory reply may use the full u16 frame. Requests stay capped at 4 KiB.
+pub async fn write_shells(w: &mut (impl AsyncWrite + Unpin), choices: Result<Vec<ShellChoice>, String>) -> Result<()> {
+    write_limited(w, &choices, u16::MAX as usize).await
+}
+
+pub async fn list_shells<T: QueryTransport>(transport: &T, peer_id: &str) -> Result<Vec<ShellChoice>> {
+    request::read_only(transport, peer_id, StreamKind::ManagedTerminal, |mut stream| async move {
+        write(&mut stream, &Request::ListShells).await?;
+        let reply: Result<Vec<ShellChoice>, String> = read_limited(&mut stream, u16::MAX as usize).await?;
+        Ok(reply.map_err(Rejected)?)
     }).await
 }
 

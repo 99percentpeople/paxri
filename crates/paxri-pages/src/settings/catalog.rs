@@ -26,15 +26,25 @@ pub const NETWORK: SettingsSection =
     SettingsSection::new(SettingsTable::Named("network"), "Network", Icon::Globe);
 pub const APPEARANCE: SettingsSection =
     SettingsSection::new(SettingsTable::Named("gui"), "Appearance", Icon::Sun);
-pub const TERMINAL: SettingsSection = SettingsSection::new(
+pub const TERMINAL_APPEARANCE: SettingsSection = SettingsSection::new(
     SettingsTable::Named("gui.terminal"),
-    "Terminal",
+    "Terminal appearance",
     Icon::Terminal,
 );
 pub const INTERFACE: SettingsSection =
     SettingsSection::new(SettingsTable::Named("gui"), "Interface", Icon::Settings);
-pub const TERMINAL_CONTROLS: SettingsSection =
-    SettingsSection::new(SettingsTable::Named("gui.controls"), "Terminal controls", Icon::Terminal);
+pub const TERMINAL: SettingsSection =
+    SettingsSection::new(SettingsTable::Terminal, "Terminal", Icon::Terminal);
+pub const SESSIONS: SettingsSection =
+    SettingsSection::new(GATEWAY.table, "Sessions", Icon::Terminal);
+pub const SHELL_PROFILES: SettingsSection =
+    SettingsSection::new(SettingsTable::Named("gateway.shell_profiles"), "Shell profiles", Icon::Terminal);
+pub const SHELL_EDITOR: SettingsSection =
+    SettingsSection::new(SettingsTable::Terminal, "Shell profile", Icon::Terminal);
+pub const FEATURES: SettingsSection =
+    SettingsSection::new(SettingsTable::Named("gui.controls"), "Features", Icon::Terminal);
+pub const FORWARDING: SettingsSection =
+    SettingsSection::new(FEATURES.table, "Forwarding", Icon::Forward);
 pub const SHORTCUTS: SettingsSection =
     SettingsSection::new(SettingsTable::Named("gui.controls.shortcuts"), "Keyboard shortcuts", Icon::Terminal);
 pub const ABOUT: SettingsSection =
@@ -60,8 +70,8 @@ pub const SSH_AGENT_FORWARDING: SettingSpec = SettingSpec::new(
 );
 
 pub fn page_for(section: SettingsSection) -> SettingsSection {
-    if section == TERMINAL_CONTROLS || section == SHORTCUTS {
-        return TERMINAL_CONTROLS;
+    if [SESSIONS, SHELL_PROFILES, FEATURES, FORWARDING, SHORTCUTS].contains(&section) {
+        return TERMINAL;
     }
     let table = section.table.top_level();
     [DEVICE, GATEWAY, PERMISSIONS, NETWORK, INTERFACE]
@@ -193,6 +203,11 @@ pub const CURSOR_BLINK: SettingSpec = SettingSpec::new(
     "default",
 );
 
+pub const SHELL: SettingSpec = SettingSpec::new(
+    "shell", "Default shell",
+    "Used for new terminals on this device, including those opened by paired devices.",
+    "command prompt powershell bash zsh fish busybox custom path executable",
+);
 pub const FONT_SIZE: SettingSpec = SettingSpec::new("font_size", "Font size", "Size of terminal text in pixels.", "text zoom");
 
 pub const AUTO_CHECK: SettingSpec = SettingSpec::new(

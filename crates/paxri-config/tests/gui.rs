@@ -9,6 +9,130 @@ use paxri_config::{
 };
 
 #[test]
+fn terminal_shell_is_a_host_preference_and_survives_appearance_reset() {
+    use paxri_config::{file::{read_local, set_gateway}, shell::Shell, startup::GatewayChange};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let initial = "version = 1\n[gateway]\nstartup = 'gui' # keep\n";
+    fs::write(&path, initial).unwrap();
+    assert_eq!(read_local(&path).unwrap().gateway.shell, Shell::Default);
+    let choices = Shell::available();
+    assert_eq!(choices.first(), Some(&Shell::Default));
+    for shell in choices {
+        let saved = set_gateway(&path, GatewayChange::Shell(shell.clone()), false).unwrap();
+        assert_eq!(saved.shell, shell);
+        set_gui(&path, GuiChange::Reset, false).unwrap();
+        assert_eq!(read_local(&path).unwrap().gateway.shell, shell);
+    }
+    set_gateway(&path, GatewayChange::Shell(Shell::Default), false).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("# keep"));
+    assert!(saved.contains("shell = \"default\""));
+    let unavailable = if cfg!(windows) { Shell::Sh } else { Shell::Cmd };
+    assert!(set_gateway(&path, GatewayChange::Shell(unavailable), false).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    assert!(parse(&format!("{initial}shell = 'bash -c anything'\n")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_path_is_checked_without_launching_or_splitting_it() {
+    use paxri_config::{file::{read_local, set_gateway}, shell::Shell, startup::GatewayChange};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let exe = dir.path().join("my $shell");
+    let marker = dir.path().join("started");
+    fs::write(&path, "version = 1\n[gateway]\nshell = 'default' # keep\n").unwrap();
+    fs::write(&exe, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    let shell = Shell::custom(exe.to_str().unwrap().to_owned()).unwrap();
+    let profiles = paxri_config::shell::ShellProfiles::from([("default".into(), exe.display().to_string())]);
+    assert_eq!(Shell::resolve("default", &profiles).unwrap(), Shell::Default);
+    assert!(Shell::resolve("profile:default", &profiles).is_err());
+    let save = |value| set_gateway(&path, GatewayChange::Shell(value), false);
+    assert!(save(shell.clone()).is_err());
+    assert!(save(Shell::Custom(dir.path().display().to_string())).is_err());
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(Shell::resolve("profile:default", &profiles).unwrap(), shell);
+    assert_eq!(Shell::resolve(exe.to_str().unwrap(), &profiles).unwrap(), shell);
+    assert!(Shell::resolve(&format!("{} -i", exe.display()), &profiles).is_err());
+    save(shell.clone()).unwrap();
+    assert!(!marker.exists());
+    assert_eq!(read_local(&path).unwrap().gateway.shell, shell);
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("# keep"));
+    assert!(save(Shell::Custom(format!("{} -i", exe.display()))).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    fs::remove_file(exe).unwrap();
+    assert!(Shell::resolve("profile:default", &profiles).is_err());
+    assert_eq!(read_local(&path).unwrap().gateway.shell.program(), None);
+    assert!(save(shell).is_err());
+    assert!(Shell::custom("relative/sh".into()).is_err());
+    assert!(Shell::custom("/bin/sh\n".into()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn named_shell_profiles_track_the_active_path_and_reject_stale_edits() {
+    use paxri_config::{
+        file::{read_local, set_gateway},
+        shell::{Shell, ShellProfile},
+        startup::GatewayChange,
+    };
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let profile = |name: &str, file: &str| ShellProfile {
+        name: name.to_owned(),
+        path: dir.path().join(file).display().to_string(),
+    };
+    let one = profile("Work", "shell one");
+    let two = profile("Home", "shell two");
+    let renamed = profile("Work 2.0", "shell three");
+    for entry in [&one, &two, &renamed] {
+        symlink("/bin/sh", &entry.path).unwrap();
+    }
+    let update = |previous: Option<&ShellProfile>, profile: Option<&ShellProfile>, select| {
+        set_gateway(&config, GatewayChange::ShellProfile {
+            previous: previous.cloned(), profile: profile.cloned(), select,
+        }, true)
+    };
+    let first = update(None, Some(&one), true).unwrap();
+    assert_eq!(first.shell, Shell::Custom(one.path.clone()));
+    let both = update(None, Some(&two), false).unwrap();
+    assert_eq!(both.shell, first.shell);
+    assert_eq!(both.shell_profiles.len(), 2);
+    let saved = fs::read_to_string(&config).unwrap().replace(
+        &format!("Work = \"{}\"", one.path), &format!("Work = \"{}\" # comment", one.path)
+    );
+    fs::write(&config, &saved).unwrap();
+    assert!(update(None, Some(&one), false).is_err());
+    assert!(update(None, Some(&profile("Other", "shell one")), false).is_err());
+    assert!(update(Some(&one), Some(&profile("Home", "shell three")), false).is_err());
+    assert!(update(Some(&one), Some(&profile("New", "missing")), false).is_err());
+    assert_eq!(fs::read_to_string(&config).unwrap(), saved);
+
+    let edited = update(Some(&one), Some(&renamed), false).unwrap();
+    assert_eq!(edited.shell, Shell::Custom(renamed.path.clone()));
+    assert_eq!(edited.shell_profiles[&renamed.name], renamed.path);
+    assert!(!edited.shell_profiles.contains_key("Work"));
+    assert!(fs::read_to_string(&config).unwrap().contains("# comment"));
+    assert!(update(Some(&one), None, false).is_err());
+    set_gui(&config, GuiChange::Reset, false).unwrap();
+    assert_eq!(read_local(&config).unwrap().gateway, edited);
+    let remaining = update(Some(&two), None, false).unwrap();
+    assert_eq!(remaining.shell, edited.shell);
+    fs::remove_file(&renamed.path).unwrap();
+    let empty = update(Some(&renamed), None, false).unwrap();
+    assert_eq!(empty.shell, Shell::Default);
+    assert!(empty.shell_profiles.is_empty());
+    assert!(!fs::read_to_string(&config).unwrap().contains("shell_profiles"));
+}
+
+#[test]
 fn reset_app_settings_only_removes_the_gui_table() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

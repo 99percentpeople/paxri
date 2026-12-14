@@ -35,6 +35,7 @@ pub enum SettingsLayout {
 pub enum SettingsTable {
     Root,
     Named(&'static str),
+    Terminal,
     About,
 }
 
@@ -47,6 +48,7 @@ impl SettingsTable {
         match self {
             Self::Root => "Top level".into(),
             Self::Named(name) => format!("[{name}]").into(),
+            Self::Terminal => "Terminal".into(),
             Self::About => "About".into(),
         }
     }
@@ -65,7 +67,7 @@ impl SettingsTable {
         match self {
             Self::Root => Some(key.to_owned()),
             Self::Named(table) => Some(format!("{table}.{key}")),
-            Self::About => None,
+            Self::Terminal | Self::About => None,
         }
     }
 }
@@ -224,6 +226,7 @@ impl SettingRow {
 pub struct SettingsGroup {
     pub section: SettingsSection,
     id: &'static str,
+    heading_action: Option<(String, AnyElement)>,
     rows: Vec<SettingRow>,
     pub notice: Option<AnyElement>,
     pub footer: Option<AnyElement>,
@@ -240,6 +243,7 @@ impl SettingsGroup {
         Self {
             section,
             id: section.title,
+            heading_action: None,
             rows: Vec::new(),
             notice: None,
             footer: None,
@@ -335,13 +339,20 @@ impl SettingsGroup {
         })
     }
 
+    /// Keep the action searchable even when the list has no entries.
+    pub fn heading_action(&mut self, label: &str, keywords: &str, control: impl IntoElement) {
+        let search = format!("{} {} {label} {keywords}", self.section.title, self.section.table.label());
+        self.heading_action = Some((search.to_lowercase(), control.into_any_element()));
+    }
+
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.rows.len() + usize::from(self.heading_action.is_some())
     }
 
     pub fn filter(&mut self, words: &[&str]) {
-        self.rows
-            .retain(|row| words.iter().all(|word| row.search.contains(*word)));
+        let matches = |search: &str| words.iter().all(|word| search.contains(*word));
+        self.rows.retain(|row| matches(&row.search));
+        self.heading_action = self.heading_action.take().filter(|(search, _)| matches(search));
     }
 
     pub fn render_rows(self, ui: Ui) -> impl IntoElement {
@@ -359,19 +370,23 @@ impl SettingsGroup {
             .flex()
             .flex_col()
             .gap(SPACE_2)
-            .when(section_needs_title, |body| {
-                body.child(
-                    actions()
-                        .px_1()
-                        .child(
-                            div()
-                                .text_role(TextRole::Subtitle)
-                                .child(self.section.title),
-                        )
-                        .when(self.section.table != page.table, |heading| {
-                            heading.child(ui.caption(self.section.table.label()))
-                        }),
-                )
+            .when(section_needs_title || self.heading_action.is_some(), |body| {
+                let heading = actions()
+                    .when(section_needs_title, |heading| {
+                        heading.child(div().text_role(TextRole::Subtitle).child(self.section.title))
+                    })
+                    .when(self.section.table != page.table, |heading| {
+                        heading.child(ui.caption(self.section.table.label()))
+                    });
+                if let Some((_, action)) = self.heading_action {
+                    body.child(
+                        div().w_full().flex().items_center().gap(SPACE_2).px_1()
+                            .child(heading.flex_1().min_w_0())
+                            .child(action),
+                    )
+                } else {
+                    body.child(heading.px_1())
+                }
             })
             .children(self.notice);
         if !self.rows.is_empty() {
@@ -481,6 +496,57 @@ impl SettingsPage {
 #[cfg(test)]
 mod tests {
     use super::{catalog, SettingSpec, SettingsGroup, SettingsTable};
+
+    #[test]
+    fn terminal_groups_follow_their_page_and_keep_their_configuration_paths() {
+        use super::SettingsPage;
+        let mut sessions = SettingsGroup::new(catalog::SESSIONS);
+        sessions.setting(catalog::SHELL, gpui::Empty);
+        let mut profiles = SettingsGroup::new(catalog::SHELL_PROFILES);
+        profiles.add("", "Work", "/opt/tools/zsh", "", gpui::Empty);
+        sessions.setting(catalog::SESSION_KEEP_ALIVE, gpui::Empty);
+        let mut appearance = SettingsGroup::new(catalog::TERMINAL_APPEARANCE);
+        appearance.setting(catalog::FONT_SIZE, gpui::Empty);
+        let mut pages = SettingsPage::collect(vec![
+            SettingsGroup::new(catalog::GATEWAY),
+            appearance,
+            sessions,
+            profiles,
+            SettingsGroup::new(catalog::FEATURES),
+            SettingsGroup::new(catalog::FORWARDING),
+            SettingsGroup::new(catalog::SHORTCUTS),
+        ]);
+        assert_eq!(pages.len(), 3);
+        assert!(pages[0].section == catalog::GATEWAY);
+        assert!(pages[1].section == catalog::INTERFACE);
+        assert!(pages[2].section == catalog::TERMINAL);
+        assert_eq!(pages[2].groups.len(), 5);
+        assert!(pages[2].section.table.heading_label().is_none());
+        pages[1].filter("interface gui.terminal.font_size");
+        assert_eq!(pages[1].count(), 1);
+        pages[2].filter("terminal gateway.");
+        assert_eq!(pages[2].count(), 3);
+        let rows = &pages[2].groups[0].rows;
+        assert_eq!(rows[0].path.as_deref(), Some("gateway.shell"));
+        assert_eq!(rows[1].path.as_deref(), Some("gateway.session_keep_alive"));
+        pages[2].filter("terminal gateway.shell_profiles work zsh");
+        assert_eq!(pages[2].count(), 1);
+        assert!(pages[2].groups[0].section == catalog::SHELL_PROFILES);
+    }
+
+    #[test]
+    fn empty_profile_list_keeps_its_searchable_heading_action() {
+        let mut group = SettingsGroup::new(catalog::SHELL_PROFILES);
+        group.heading_action("Add shell profile", "custom shell executable path", gpui::Empty);
+        let mut pages = super::SettingsPage::collect(vec![group]);
+        let page = &mut pages[0];
+        page.filter("terminal add gateway.shell_profiles");
+        assert_eq!(page.count(), 1);
+        assert!(page.groups[0].rows.is_empty());
+        page.filter("unrelated");
+        assert!(page.groups.is_empty());
+    }
+
     #[test]
     fn about_has_no_configuration_table() {
         assert!(catalog::page_for(catalog::ABOUT) == catalog::ABOUT);

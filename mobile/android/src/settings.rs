@@ -3,7 +3,8 @@ use paxri_config::{NativeChange, file, gui::GuiChange, startup::GatewayChange};
 use paxri_pages::settings::{
     SettingsGroup, SettingsLayout, SettingsPage, SettingsSection, catalog,
     controls::{mobile_category_row, setting_field, setting_toggle, theme_cards},
-    network_restart_hint, shortcuts, updates::{Download, UpdateHost, Updates},
+    terminal::{ShellAction, ShellForm, profiles_group},
+    network_restart_hint, shortcuts, updates::{Download, UpdateHost, UpdateMode, Updates},
 };
 use paxri_ui::{
     components::{ButtonVariant, actions},
@@ -130,7 +131,7 @@ impl Mobile {
         {
             Ok(settings) => {
                 self.gateway_policy = GatewayPolicy::from(&settings);
-                GATEWAY.set_policy(self.gateway_policy);
+                GATEWAY.set_policy(self.gateway_policy.clone());
                 cx.notify();
                 true
             }
@@ -370,6 +371,41 @@ impl Mobile {
         group
     }
 
+    fn open_shell_form(
+        &mut self, action: &ShellAction, _: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if let ShellAction::Delete(profile) = action {
+            self.open_modal(Modal::DeleteShellProfile(profile.clone()), cx);
+            return;
+        }
+        let form = cx.new(|cx| ShellForm::new(action.clone(), cx));
+        for input in [form.read(cx).name.clone(), form.read(cx).input.clone()] {
+            Self::bind_input(&input, gpui_mobile::KeyboardType::Default, cx);
+        }
+        cx.observe(&form, |_, _, cx| cx.notify()).detach();
+        self.shell_form = Some(form);
+        self.navigate(Page::SettingsCategory(catalog::SHELL_EDITOR), cx);
+        cx.notify();
+    }
+
+    pub(super) fn save_shell_button(&self, ui: Ui, cx: &Context<Self>) -> Option<AnyElement> {
+        let form = self.shell_form.as_ref()?.read(cx);
+        Some(Self::app_bar_save_button(
+            ui, "save-shell", "Save shell profile",
+            form.command(Some(&self.gateway_policy.shell_profiles), cx).is_ok(),
+            Self::save_shell, cx,
+        ))
+    }
+
+    fn save_shell(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::SettingsCategory(catalog::SHELL_EDITOR) { return; }
+        let Some(form) = &self.shell_form else { return };
+        let Ok(change) = form.read(cx).command(Some(&self.gateway_policy.shell_profiles), cx) else { return };
+        if self.change_gateway(change, cx) {
+            self.back(cx);
+        }
+    }
+
     pub(super) fn settings(
         &self,
         selected: Option<SettingsSection>,
@@ -424,9 +460,12 @@ impl Mobile {
                 ),
             );
             let view = cx.entity().downgrade();
-            let terminal = self.terminal_settings.group(ui, cx, true, move |change, _, cx| {
-                let _ = view.update(cx, |view, cx| view.change_gui(change, cx));
-            });
+            let terminal = self.terminal_settings.appearance_group(
+                ui, cx, true,
+                move |change, _, cx| {
+                    let _ = view.update(cx, |view, cx| view.change_gui(change, cx));
+                },
+            );
             groups.extend([appearance, terminal]);
         } else if selected == Some(catalog::NETWORK) {
             let mut network = SettingsGroup::new(catalog::NETWORK);
@@ -448,7 +487,23 @@ impl Mobile {
                 network.footer = Some(network_restart_hint(ui, true));
             }
             groups.push(network);
-        } else if selected == Some(catalog::TERMINAL_CONTROLS) {
+        } else if selected == Some(catalog::SHELL_EDITOR) {
+            let Some(form) = &self.shell_form else { return div().into_any_element() };
+            groups.push(form.read(cx).settings_group(&self.gateway_policy.shell_profiles, ui, cx));
+        } else if selected == Some(catalog::TERMINAL) {
+            groups.push(self.terminal_settings.sessions_group(
+                ui, cx,
+                Some((&self.gateway_policy.shell, Some(&self.gateway_policy.shell_profiles))),
+                self.gateway_policy.session_keep_alive,
+                cx.listener(|view, change: &GatewayChange, _, cx| {
+                    view.change_gateway(change.clone(), cx);
+                }),
+                cx.listener(Self::open_shell_form),
+            ));
+            groups.push(profiles_group(
+                ui, &self.gateway_policy.shell, &self.gateway_policy.shell_profiles,
+                cx.listener(Self::open_shell_form),
+            ));
             let view = cx.entity().downgrade();
             let change = move |change, _: &mut Window, cx: &mut App| {
                 let _ = view.update(cx, |view, cx| view.change_gui(change, cx));
@@ -470,7 +525,7 @@ impl Mobile {
         let mut body = Self::settings_column().gap_3();
         if selected.is_none() {
             let categories = [catalog::DEVICE, catalog::GATEWAY, catalog::PERMISSIONS, catalog::NETWORK,
-                catalog::INTERFACE, catalog::TERMINAL_CONTROLS, catalog::ABOUT]
+                catalog::INTERFACE, catalog::TERMINAL, catalog::ABOUT]
                 .into_iter()
                 .map(|section| {
                     mobile_category_row(
@@ -485,7 +540,7 @@ impl Mobile {
             body = body.child(ui.card_list(categories));
         } else if let Some(section) = selected {
             let settings = SettingsPage { section, groups }.render(ui, SettingsLayout::Mobile);
-            if section == catalog::TERMINAL_CONTROLS {
+            if section == catalog::TERMINAL {
                 let keys = mobile_category_row(
                     ui,
                     keybar::SECTION,
@@ -541,7 +596,7 @@ impl UpdateHost for Mobile {
         }
     }
 
-    fn install(&mut self, package: Arc<Download>, cx: &mut Context<Self>) {
+    fn install(&mut self, package: Arc<Download>, _: UpdateMode, cx: &mut Context<Self>) {
         // Android closes the tabs when it replaces the app. Keep them connected
         // if the user cancels the system prompt or needs to grant permission.
         let android = self.android.clone();

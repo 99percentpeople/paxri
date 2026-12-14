@@ -30,8 +30,11 @@ pub(crate) trait GatewayHost: Send + Sync + 'static {
     fn sync_service(&self, state: ServiceState);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GatewayPolicy {
+    pub(crate) shell: paxri_config::shell::Shell,
+    pub(crate) session_keep_alive: paxri_config::startup::SessionKeepAlive,
+    pub(crate) shell_profiles: paxri_config::shell::ShellProfiles,
     pub(crate) background_service: bool,
     pub(crate) screen_off_keep_alive: bool,
 }
@@ -39,6 +42,9 @@ pub(crate) struct GatewayPolicy {
 impl Default for GatewayPolicy {
     fn default() -> Self {
         Self {
+            shell: Default::default(),
+            session_keep_alive: Default::default(),
+            shell_profiles: Default::default(),
             background_service: true,
             screen_off_keep_alive: true,
         }
@@ -48,6 +54,9 @@ impl Default for GatewayPolicy {
 impl From<&paxri_config::startup::GatewaySettings> for GatewayPolicy {
     fn from(settings: &paxri_config::startup::GatewaySettings) -> Self {
         Self {
+            shell: settings.shell.clone(),
+            session_keep_alive: settings.session_keep_alive,
+            shell_profiles: settings.shell_profiles.clone(),
             background_service: settings.background_service,
             screen_off_keep_alive: settings.screen_off_keep_alive,
         }
@@ -162,6 +171,13 @@ impl Default for GatewayInner {
 }
 
 impl GatewayInner {
+    fn apply_policy(&mut self, policy: GatewayPolicy) {
+        if let Some(client) = &self.client {
+            client.set_terminal_policy(&policy);
+        }
+        self.policy = policy;
+    }
+
     fn service_state(&self) -> ServiceState {
         match &self.status {
             GatewayStatus::Running {
@@ -250,7 +266,7 @@ impl MobileGateway {
     pub(crate) fn set_policy(&self, policy: GatewayPolicy) {
         {
             let mut guard = self.inner.lock().unwrap();
-            guard.policy = policy;
+            guard.apply_policy(policy);
         }
         self.sync_host();
     }
@@ -273,7 +289,7 @@ impl MobileGateway {
             if data_dir.is_some() {
                 guard.data_dir = data_dir;
             }
-            guard.policy = policy;
+            guard.apply_policy(policy);
             guard.host = Some(host.clone());
             guard.sink.replace(tx.clone());
             if let Some(client) = guard.client.clone() {
@@ -431,7 +447,11 @@ impl MobileGateway {
                     connected_count: 0,
                     paired_count: peers.len(),
                 };
-                self.inner.lock().unwrap().client = Some(client.clone());
+                {
+                    let mut guard = self.inner.lock().unwrap();
+                    client.set_terminal_policy(&guard.policy);
+                    guard.client = Some(client.clone());
+                }
                 self.publish_status(status);
                 sink.send(Update::Ready(client, peers)).await;
             }

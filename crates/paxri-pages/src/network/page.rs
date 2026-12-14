@@ -631,7 +631,8 @@ impl NetworkPage {
                                 size(right - left, track.size.height),
                             );
                             window.paint_quad(
-                                fill(bounds, rgb(colors.primary.background)).corner_radii(px(1.)),
+                                fill(bounds, rgb(colors.primary.background))
+                                    .corner_radii(track.size.height / 2.),
                             );
                         }
                     },

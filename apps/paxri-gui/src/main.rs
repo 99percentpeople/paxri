@@ -123,6 +123,8 @@ struct Dashboard {
     status: Option<Status>,
     startup: Startup,
     ipc_transport: IpcTransport,
+    default_shell: paxri_config::shell::Shell,
+    shell_profiles: paxri_config::shell::ShellProfiles,
     session_keep_alive: SessionKeepAlive,
     offline: Option<GatewayOffline>,
     busy: bool,
@@ -388,7 +390,7 @@ impl Dashboard {
             }
             let edit = match &command {
                 Command::SetGui { change } => Some(Edit::Appearance(change.clone())),
-                Command::SetGateway { change } => Some(Edit::Gateway(*change)),
+                Command::SetGateway { change } => Some(Edit::Gateway(change.clone())),
                 Command::SetNative { change } => Some(Edit::Network(change.clone())),
                 Command::SetPermission { change } => Some(Edit::Permission(change.clone())),
                 _ => None,
@@ -454,6 +456,8 @@ impl Dashboard {
                         view.sync_device_name(name, &gethostname::gethostname().to_string_lossy(), cx);
                         view.ipc_transport = local.as_ref().map(|s| s.gateway.ipc_transport).unwrap_or_default();
                         view.startup = local.as_ref().map(|s| s.gateway.startup).unwrap_or_default();
+                        view.shell_profiles = local.as_ref().map(|s| s.gateway.shell_profiles.clone()).unwrap_or_default();
+                        view.default_shell = local.as_ref().map(|s| s.gateway.shell.clone()).unwrap_or_default();
                         view.session_keep_alive = local
                             .as_ref()
                             .map(|s| s.gateway.session_keep_alive)
@@ -469,6 +473,8 @@ impl Dashboard {
                         view.network_log_online = false;
                         view.ipc_transport = settings.ipc_transport;
                         view.startup = settings.startup;
+                        view.shell_profiles = settings.shell_profiles;
+                        view.default_shell = settings.shell;
                         view.session_keep_alive = settings.session_keep_alive;
                         view.status = None;
                         view.offline = Some(GatewayOffline::Stopped);
@@ -555,6 +561,8 @@ impl Dashboard {
                             .collect();
                         view.ipc_transport = status.configured_ipc_transport.unwrap_or_default();
                         view.startup = status.startup;
+                        view.shell_profiles = status.shell_profiles.clone().unwrap_or_default();
+                        view.default_shell = status.default_shell.clone().unwrap_or_default();
                         view.session_keep_alive = status.session_keep_alive;
                         view.status = Some(*status);
                         if !renamed_peers.is_empty() {
@@ -700,6 +708,8 @@ impl Dashboard {
             status: None,
             startup: Startup::default(),
             ipc_transport: IpcTransport::default(),
+            default_shell: Default::default(),
+            shell_profiles: Default::default(),
             session_keep_alive: SessionKeepAlive::default(),
             offline: None,
             busy: false,

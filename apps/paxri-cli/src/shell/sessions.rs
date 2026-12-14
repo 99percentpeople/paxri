@@ -26,16 +26,40 @@ fn select_key(keys: &[Key], selector: &str) -> Result<Key> {
     Ok(*key)
 }
 
-async fn directory(ipc: &paxri_control::Endpoint, peer: Option<&str>) -> Result<(Option<String>, Vec<Key>)> {
-    let Some(peer) = peer else {
-        let (_, keys) = paxri_control::local_terminal(ipc, Request::List).await?;
-        return Ok((None, keys));
-    };
+async fn connected_peer(ipc: &paxri_control::Endpoint, peer: &str) -> Result<String> {
     let status = paxri_control::peer_status(ipc, peer, false).await?;
     let id = status.device_id;
     if status.connections.as_ref().is_none_or(Vec::is_empty) {
         paxri_control::peer_status(ipc, &id, true).await?;
     }
+    Ok(id)
+}
+
+pub(super) async fn list_shells(ipc: &paxri_control::Endpoint, peer: Option<&str>) -> Result<()> {
+    let id = match peer {
+        Some(peer) => Some(connected_peer(ipc, peer).await?),
+        None => None,
+    };
+    let choices = paxri_control::list_shells(ipc, id).await?;
+    println!("  {:<20}  DESCRIPTION", "SHELL");
+    for choice in choices {
+        let mark = if choice.selected { "*" } else { " " };
+        let suffix = if choice.available { "" } else { " (unavailable)" };
+        // Treat text from a peer as data even when the output is a terminal.
+        let clean = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
+        let label = if choice.label == choice.selector { String::new() } else { clean(&choice.label) };
+        let row = format!("{mark} {:<20}  {label}{suffix}", clean(&choice.selector));
+        println!("{}", row.trim_end());
+    }
+    Ok(())
+}
+
+async fn directory(ipc: &paxri_control::Endpoint, peer: Option<&str>) -> Result<(Option<String>, Vec<Key>)> {
+    let Some(peer) = peer else {
+        let (_, keys) = paxri_control::local_terminal(ipc, Request::List).await?;
+        return Ok((None, keys));
+    };
+    let id = connected_peer(ipc, peer).await?;
     let (_, keys) = paxri_control::managed_terminal(ipc, id.clone(), Request::List).await?;
     Ok((Some(id), keys))
 }
@@ -61,14 +85,13 @@ pub(super) async fn open(
 ) -> Result<(ControlStream, Vec<u8>, Option<forwarding::ForwardingLease>)> {
     let forwarded = args.agent || args.x11;
     ensure!(!forwarded || peer.is_some(), "Terminal forwarding requires a paired device");
-    if let Some(peer) = peer && args.attach.is_none() && !forwarded {
+    if let Some(peer) = peer && args.attach.is_none() && args.shell.is_none() && !forwarded {
         return Ok((
             paxri_control::open_terminal(ipc, peer.to_owned(), size).await?,
             Vec::new(), None,
         ));
     }
     let (id, available) = directory(ipc, peer).await?;
-    let attach = args.attach.is_some();
     let key = match &args.attach {
         Some(selector) => select_key(&available, selector)?,
         None => Key::new(
@@ -76,16 +99,20 @@ pub(super) async fn open(
                 .checked_add(1).context("Session numbers exhausted")?,
         )?,
     };
+    let action = if args.attach.is_some() {
+        Request::Attach(key, size)
+    } else if let Some(shell) = args.shell {
+        Request::CreateShell(key, size, shell, Default::default())
+    } else {
+        Request::Create(key, size)
+    };
     let (mut socket, lease) = match id {
-        None => {
-            let action = if attach { Request::Attach(key, size) } else { Request::Create(key, size) };
-            (paxri_control::local_terminal(ipc, action).await?.0, None)
-        }
+        None => (paxri_control::local_terminal(ipc, action).await?.0, None),
         Some(id) if forwarded => {
-            let (stream, lease) = forwarding::connect(ipc, id, key, size, attach, args.agent, args.x11).await?;
+            let (stream, lease) = forwarding::connect(ipc, id, action, args.agent, args.x11).await?;
             (stream, Some(lease))
         }
-        Some(id) => (paxri_control::managed_terminal(ipc, id, Request::Attach(key, size)).await?.0, None),
+        Some(id) => (paxri_control::managed_terminal(ipc, id, action).await?.0, None),
     };
     let replay = managed::read_history(&mut socket).await?;
     Ok((socket, replay, lease))

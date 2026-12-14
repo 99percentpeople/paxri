@@ -15,7 +15,7 @@ enum ButtonLayout {
     Label,
     Key,
     Icon,
-    Circular,
+    TouchIcon,
     Floating(f32),
     Row,
     Field,
@@ -145,8 +145,9 @@ impl Button {
         self
     }
 
-    pub fn circular(mut self) -> Self {
-        self.layout = ButtonLayout::Circular;
+    /// Use a larger touch target without changing the standard control corners.
+    pub fn touch_icon(mut self) -> Self {
+        self.layout = ButtonLayout::TouchIcon;
         self
     }
 
@@ -243,7 +244,7 @@ impl RenderOnce for Button {
             ButtonLayout::Label => root.px(SPACE_3),
             ButtonLayout::Key => root.flex_1().min_w_0().px(SPACE_1),
             ButtonLayout::Icon => root.w(BUTTON_HEIGHT),
-            ButtonLayout::Circular => root.size(TOUCH_TARGET).rounded_full(),
+            ButtonLayout::TouchIcon => root.size(TOUCH_TARGET),
             ButtonLayout::Floating(scale) => {
                 let diameter = px(if cfg!(target_os = "android") { 56. } else { 48. });
                 root.size(diameter * scale).m(diameter * ((1. - scale) / 2.)).rounded_full().shadow_md()
@@ -276,7 +277,7 @@ impl RenderOnce for Button {
                 !self.disabled
                     && (list_row
                         || !matches!(self.variant, ButtonVariant::Ghost)
-                        || matches!(self.layout, ButtonLayout::Circular)),
+                        || matches!(self.layout, ButtonLayout::TouchIcon)),
                 |button| button.active(|s| s.bg(rgb(hover))),
             )
             .when(!self.disabled && focus::keyboard_focus_visible(window, cx), |button| {

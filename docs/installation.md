@@ -18,7 +18,7 @@ Each desktop archive includes `README.md`, `CHANGELOG.md` and this guide, `insta
 
 On Windows, extract the whole ZIP into one directory. Keep `conpty.dll` and `OpenConsole.exe` beside the gateway to support mouse input and screen switching in remote terminal applications. Restart the gateway after updating those files.
 
-To show a remote Unix application on a Windows desktop, install VcXsrv for the current user or for all users. Enable **X11 forwarding** in **Settings → Terminal controls → Features**, then open a new terminal on the Unix peer. The CLI accepts `paxri shell -X PEER` from PowerShell or Windows Terminal. [VcXsrv releases](https://github.com/marchaesen/vcxsrv/releases)
+To show a remote Unix application on a Windows desktop, install VcXsrv for the current user or for all users. Enable **X11 forwarding** in **Settings → Terminal → Forwarding**, then open a new terminal on the Unix peer. The CLI accepts `paxri shell -X PEER` from PowerShell or Windows Terminal. [VcXsrv releases](https://github.com/marchaesen/vcxsrv/releases)
 
 For SSH agent forwarding on Windows, start the **OpenSSH Authentication Agent** service or your compatible local agent and check its identities with `ssh-add -l`. Enable **SSH agent forwarding** in the same Features group for desktop terminals, or run `paxri shell -A PEER` for one CLI session. [Windows OpenSSH key management](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_keymanagement)
 
@@ -41,13 +41,13 @@ Install `paxri-android-arm64.apk` on an ARM64 device running Android 10 or later
 
 ## Upgrading
 
-Select the download icon in the desktop title bar, Android app bar or **Settings → About Paxri** to download and install in one step. Background downloads wait for you to select the circular arrow to install. Paxri verifies the signed manifest, package size and SHA-256 digest. If the channel has no signed manifest yet, use **View downloads**. You can also review the [release notes](../CHANGELOG.md).
+Open **Settings → About Paxri** and select the download icon to download and install in one step. On desktop, you can also use the icon beside your device name at the bottom of the **Devices** sidebar. Background downloads wait for you to select the circular arrow to install. Paxri verifies the signed manifest, package size and SHA-256 digest. If the channel has no signed manifest yet, use **View downloads**. You can also review the [release notes](../CHANGELOG.md).
 
-If terminal tabs are active, Paxri asks before installing. Choose **Cancel** to keep the tabs and the verified download. **Close tabs and update** disconnects the local tabs when the app updates. You can reopen remote shells from **Sessions** while the peer gateway keeps them alive.
+Paxri asks before closing active terminal tabs. Desktop also asks if the gateway has active work. Choose **Cancel** to keep working and retain the verified download. On desktop, **Stop and update** ends all sessions hosted on this computer, including detached sessions. It interrupts transfers and disconnects forwarded connections. You can reopen remote shells from **Sessions** while the peer gateway keeps them alive.
 
-On desktop, Paxri restarts after installation. The updater needs a complete installation in a writable directory and the system `tar` utility. It replaces the CLI, gateway and desktop together, including the ConPTY files on Windows or the entire app bundle on macOS. The gateway restarts if it was running. Other gateway activity, including hosted sessions and file transfers, can still block the update. Finish that work and retry without downloading again. Services managed by an external launcher require a manual upgrade.
+On desktop, Paxri restarts after installation. The updater needs a complete installation in a writable directory and the system `tar` utility. It replaces the CLI, gateway and desktop together, including the ConPTY files on Windows or the entire app bundle on macOS. The gateway restarts if it was running. Services managed by an external launcher require a manual upgrade.
 
-On Android, grant permission to install from Paxri if prompted, then tap the circular arrow to retry and follow any system prompts. The APK must match the installed signing certificate. Canceling the Android installation prompt leaves terminal tabs connected.
+On Android, select **Close tabs and update** if terminal tabs are active. Grant permission to install from Paxri if prompted, then tap the circular arrow to retry and follow any system prompts. The APK must match the installed signing certificate. Canceling the Android installation prompt leaves terminal tabs connected.
 
 The CLI has no standalone update command. For a headless installation, download the matching [release archive](../../../releases/latest), stop the gateway and replace the CLI and gateway together. Restart the gateway and run `paxri --version` and `paxri gateway status` to check the installation.
 

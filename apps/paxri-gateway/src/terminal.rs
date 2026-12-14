@@ -10,7 +10,7 @@ pub(crate) use windows::launch_if_requested;
 
 use crate::STREAM_TIMEOUT;
 use anyhow::{Result, bail};
-use paxri_config::Config;
+use paxri_config::{Config, shell::Shell};
 use paxri_core::StreamKind;
 use paxri_terminal::{
     self as wire, Frame, Size,
@@ -33,7 +33,7 @@ pub(super) fn capabilities() -> paxri_config::DeviceCapabilities {
     #[cfg(windows)]
     let shell = exec && windows::has_shell();
     let forwarding = cfg!(unix) && shell && crate::account::is_standard_user().unwrap_or(false);
-    paxri_config::DeviceCapabilities { shell, exec, managed_terminals: shell, terminal_heartbeat: shell, terminal_forwarding: forwarding, terminal_forwarding_info: forwarding, forward_rules: Some(true), create_forward_rules: true, create_paused_forwards: true, udp_forwarding: true, dual_forwarding: true, ..Default::default() }
+    paxri_config::DeviceCapabilities { shell, exec, managed_terminals: shell, shell_selection: shell, terminal_heartbeat: shell, terminal_forwarding: forwarding, terminal_forwarding_info: forwarding, forward_rules: Some(true), create_forward_rules: true, create_paused_forwards: true, udp_forwarding: true, dual_forwarding: true, ..Default::default() }
 }
 
 pub(super) async fn watch_capabilities(transport: Arc<paxri_native::gateway::NativeTransport>) {
@@ -45,21 +45,29 @@ pub(super) async fn watch_capabilities(transport: Arc<paxri_native::gateway::Nat
     }
 }
 
-pub(super) async fn managed_shell(tools: SessionTools, caller: String, forwards: bool) -> Result<CommandBuilder> {
+pub(super) async fn managed_shell(
+    tools: SessionTools,
+    caller: String,
+    forwards: bool,
+    shell: Shell,
+) -> Result<CommandBuilder> {
     anyhow::ensure!(crate::account::can_launch(), "No regular shell account is configured on this gateway");
     anyhow::ensure!(!forwards || crate::account::is_standard_user()?,
         "Desktop socket forwarding requires a regular gateway account");
-    command_for(None, &tools, &caller).await
+    command_for(None, shell, &tools, &caller).await
 }
 
 async fn command_for(
     invocation: Option<Invocation>,
+    choice: Shell,
     tools: &SessionTools,
     caller_id: &str,
 ) -> Result<CommandBuilder> {
     #[cfg(unix)]
+    let selected = choice.program();
+    #[cfg(unix)]
     if !crate::account::is_standard_user()? {
-        return crate::account::unix::command(invocation, caller_id);
+        return crate::account::unix::command(invocation, selected.as_deref(), caller_id);
     }
     let mut builder = match invocation {
         Some(Invocation::Program { program, args }) => {
@@ -68,9 +76,9 @@ async fn command_for(
             builder
         }
         #[cfg(windows)]
-        Some(Invocation::Shell { script }) => windows::shell_command(Some(&script)).await?,
+        Some(Invocation::Shell { script }) => windows::shell_command(Some(&script), Shell::Default).await?,
         #[cfg(windows)]
-        None => windows::shell_command(None).await?,
+        None => windows::shell_command(None, choice).await?,
         #[cfg(unix)]
         default_or_script => {
             let mut shell = CommandBuilder::new_default_prog();
@@ -78,6 +86,8 @@ async fn command_for(
                 shell = CommandBuilder::new(shell.get_shell());
                 shell.arg("-c");
                 shell.arg(script);
+            } else if let Some(path) = &selected {
+                shell.env("SHELL", path);
             }
             shell
         }
@@ -140,7 +150,7 @@ impl Terminals {
             }
         };
         let invocation = timeout(STREAM_TIMEOUT, Invocation::read(&mut recv)).await??;
-        let command = command_for(Some(invocation), &self.tools, &id).await;
+        let command = command_for(Some(invocation), Shell::Default, &self.tools, &id).await;
         let Some(size) = size else {
             return pipe::serve(command, recv, send, config, &id).await;
         };

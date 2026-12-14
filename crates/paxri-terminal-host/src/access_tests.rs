@@ -42,21 +42,39 @@ async fn revoking_android_access_ends_only_the_remote_shell() -> Result<()> {
     ).await?;
     let transport = Arc::new(transport);
     let slots = Arc::new(Semaphore::new(2));
+    let launches = Arc::new(Mutex::new(Vec::new()));
+    let seen = launches.clone();
     let host = Arc::new(Registry::new(
         transport.clone(), slots.clone(), Config::allows_android_shell,
-        |_, _| async { Ok(CommandBuilder::new("/bin/sh")) },
+        move |_, _, shell| {
+            seen.lock().unwrap().push(shell);
+            async { Ok(CommandBuilder::new("/bin/sh")) }
+        },
     ));
     let key = Key::new(1)?;
     let create = Request::Create(key, Size { rows: 24, cols: 80 });
-    let (local, _) = host.local(create).await?;
-    assert!(remote(&host, &peer, create).await.unwrap_err().is::<protocol::Rejected>());
+    let (local, _) = host.local(create.clone()).await?;
+    assert!(remote(&host, &peer, create.clone()).await.unwrap_err().is::<protocol::Rejected>());
+    let selected = Request::CreateShell(key, Size { rows: 24, cols: 80 }, "Work".into(), Forwards::default());
+    for action in [Request::ListShells, selected.clone()] {
+        assert!(remote(&host, &peer, action).await.unwrap_err().is::<protocol::Rejected>());
+    }
+    host.shells.send_modify(|s| {
+        s.0 = Shell::Bash;
+        s.1.insert("Work".into(), "/bin/sh".into());
+    });
     let mut allowed = config()?;
     allowed.permissions.android_shell = true;
     transport.update_config(Arc::new(allowed));
-    let (mut stream, _) = remote(&host, &peer, create).await?;
+    let (mut stream, _) = remote(&host, &peer, selected).await?;
     protocol::read_history(&mut stream).await?;
     assert_eq!(remote(&host, &peer, Request::List).await?.1, [key]);
     drop(stream);
+    assert_eq!(host.shells.borrow().0, Shell::Bash);
+    host.shells.send_modify(|s| s.1.clear());
+    let (reattached, _) = remote(&host, &peer, Request::Attach(key, Size { rows: 25, cols: 80 })).await?;
+    assert_eq!(*launches.lock().unwrap(), [Shell::Default, Shell::Custom("/bin/sh".into())]);
+    drop(reattached);
     assert_eq!(slots.available_permits(), 0);
     transport.update_config(Arc::new(config()?));
     let slot = timeout(Duration::from_secs(3), slots.acquire()).await??;

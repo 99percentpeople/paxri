@@ -132,7 +132,7 @@ async fn legacy_connect_receives_a_unit_opening_reply() -> Result<()> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn update_retries_only_busy_replies_and_never_forces_shutdown() -> Result<()> {
+async fn unconfirmed_update_retries_only_busy_replies_and_never_forces_shutdown() -> Result<()> {
     for (busy, final_reply) in [(2, None), (0, Some("externally managed")), (10, Some(UPDATE_BUSY))] {
         let (send, mut recv) = mpsc::unbounded_channel();
         let endpoint = Endpoint::new(MemoryConnector(send));
@@ -145,9 +145,38 @@ async fn update_retries_only_busy_replies_and_never_forces_shutdown() -> Result<
             }
             Ok::<_, anyhow::Error>(())
         };
-        let (result, served) = tokio::join!(shutdown_for_update(&endpoint), serve);
+        let (result, served) = tokio::join!(shutdown_for_update(&endpoint, UpdateMode::IfIdle), serve);
         served?;
-        assert_eq!(result.err().map(|e| e.to_string()).as_deref(), final_reply);
+        match final_reply {
+            Some(UPDATE_BUSY) => assert_eq!(result?, UpdateShutdown::Busy),
+            Some(error) => assert_eq!(result.unwrap_err().to_string(), error),
+            None => assert_eq!(result?, UpdateShutdown::Stopped),
+        }
+        assert!(recv.try_recv().is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmed_update_requests_shutdown_once_and_requires_acknowledgement() -> Result<()> {
+    for accepted in [true, false] {
+        let (send, mut recv) = mpsc::unbounded_channel();
+        let endpoint = Endpoint::new(MemoryConnector(send));
+        let serve = async {
+            let mut stream = recv.recv().await.unwrap();
+            assert!(matches!(receive(&mut stream).await?, Command::Shutdown));
+            if accepted {
+                respond(&mut stream, Ok(())).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, served) = tokio::join!(shutdown_for_update(&endpoint, UpdateMode::Confirmed), serve);
+        served?;
+        if accepted {
+            assert_eq!(result?, UpdateShutdown::Stopped);
+        } else {
+            assert!(result.is_err());
+        }
         assert!(recv.try_recv().is_err());
     }
     Ok(())

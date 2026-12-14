@@ -5,12 +5,12 @@ mod replay;
 mod forwarding;
 
 use anyhow::{Result, bail};
-use paxri_config::{Config, startup::SessionKeepAlive};
+use paxri_config::{Config, shell::{Shell, ShellProfiles}, startup::SessionKeepAlive};
 use paxri_core::PeerSession;
 use paxri_native::gateway::{NativeSession, NativeTransport};
 use paxri_terminal::{
     Frame, Size,
-    managed::{self as protocol, Forwards, Key, Request},
+    managed::{self as protocol, Forwards, Key, Request, ShellChoice},
     pty::{CommandBuilder, Output, Session},
 };
 use std::{
@@ -27,7 +27,7 @@ use tokio::{
 
 const STREAM_TIMEOUT: Duration = Duration::from_secs(20);
 const OUTPUT_QUEUE_SIZE: usize = 128;
-type Shell = Pin<Box<dyn Future<Output = Result<CommandBuilder>> + Send>>;
+type ShellFuture = Pin<Box<dyn Future<Output = Result<CommandBuilder>> + Send>>;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Owner {
@@ -109,10 +109,11 @@ async fn disconnected_for<T>(
 pub struct Registry {
     slots: Arc<Semaphore>,
     permission: Permission,
-    shell: Box<dyn Fn(String, bool) -> Shell + Send + Sync>,
+    shell: Box<dyn Fn(String, bool, Shell) -> ShellFuture + Send + Sync>,
     entries: Mutex<BTreeMap<OwnerKey, Arc<Entry>>>,
     creation: tokio::sync::Mutex<()>,
     transport: Arc<NativeTransport>,
+    pub shells: watch::Sender<(Shell, ShellProfiles)>,
     pub session_keep_alive: watch::Sender<SessionKeepAlive>,
     shutdown: watch::Sender<bool>,
 }
@@ -122,14 +123,16 @@ impl Registry {
         transport: Arc<NativeTransport>,
         slots: Arc<Semaphore>,
         permission: Permission,
-        shell: impl Fn(String, bool) -> F + Send + Sync + 'static,
+        shell: impl Fn(String, bool, Shell) -> F + Send + Sync + 'static,
     ) -> Self {
-        let policy = transport.subscribe_config().borrow().gateway.session_keep_alive;
+        let config = transport.subscribe_config();
+        let gateway = &config.borrow().gateway;
         Self {
             slots,
             permission,
-            shell: Box::new(move |id, forwarding| Box::pin(shell(id, forwarding))),
-            session_keep_alive: watch::channel(policy).0,
+            shell: Box::new(move |id, forwarding, choice| Box::pin(shell(id, forwarding, choice))),
+            shells: watch::channel((gateway.shell.clone(), gateway.shell_profiles.clone())).0,
+            session_keep_alive: watch::channel(gateway.session_keep_alive).0,
             entries: Default::default(),
             creation: Default::default(),
             transport,
@@ -142,11 +145,48 @@ impl Registry {
         self.shutdown.send_replace(true);
     }
 
+    pub async fn list_shells(&self) -> Result<Vec<ShellChoice>> {
+        let (current, profiles) = self.shells.borrow().clone();
+        tokio::task::spawn_blocking(move || {
+            let mut choices = Shell::available();
+            if !choices.contains(&current) {
+                choices.push(current.clone());
+            }
+            let mut result = Vec::new();
+            for shell in choices {
+                if let Shell::Custom(path) = &shell
+                    && profiles.values().any(|p| p == path)
+                {
+                    continue;
+                }
+                result.push(ShellChoice {
+                    selector: shell.clone().into(),
+                    label: shell.label().to_owned(),
+                    selected: shell == current,
+                    available: shell.is_available(),
+                });
+            }
+            for (name, path) in profiles {
+                let selector = if name.starts_with("profile:") || Shell::try_from(name.clone()).is_ok() {
+                    format!("profile:{name}")
+                } else {
+                    name
+                };
+                let shell = Shell::Custom(path.clone());
+                result.push(ShellChoice {
+                    selector, label: path, selected: shell == current, available: shell.is_available(),
+                });
+            }
+            result
+        }).await.map_err(Into::into)
+    }
+
     async fn create(
         self: &Arc<Self>,
         owner: OwnerKey,
         size: Size,
         forwards: Forwards,
+        selector: Option<String>,
     ) -> Result<Arc<Entry>> {
         size.validate()?;
         let slot = self
@@ -169,7 +209,14 @@ impl Registry {
             Owner::Paired(id) => id.clone(),
         };
         let permission = self.permission;
-        let cmd = (self.shell)(caller, forwards.enabled()).await?;
+        let choice = if let Some(selector) = selector {
+            let profiles = self.shells.borrow().1.clone();
+            tokio::task::spawn_blocking(move || Shell::resolve(&selector, &profiles))
+                .await?.map_err(anyhow::Error::msg)?
+        } else {
+            self.shells.borrow().0.clone()
+        };
+        let cmd = (self.shell)(caller, forwards.enabled(), choice).await?;
         #[cfg(all(unix, not(target_os = "android")))]
         let (cmd, forwarding) = {
             let mut cmd = cmd;
@@ -253,6 +300,8 @@ impl Registry {
     pub async fn local(self: &Arc<Self>, action: Request) -> Result<(tokio::io::DuplexStream, Vec<Key>)> {
         anyhow::ensure!(!matches!(action, Request::Forwarding(_) | Request::CreateForwarded(..) | Request::AttachForwarded(..)),
             "Local shells do not use terminal forwarding");
+        anyhow::ensure!(!matches!(&action, Request::CreateShell(_, _, _, f) if f.enabled()),
+            "Local shells do not use terminal forwarding");
         let (client, server) = tokio::io::duplex(64 * 1024);
         let registry = self.clone();
         tokio::spawn(async move {
@@ -290,6 +339,13 @@ impl Registry {
             let denied = Err::<(), _>("Command execution denied for this device");
             return timeout(STREAM_TIMEOUT, protocol::write(&mut stream, &denied)).await?;
         }
+        if matches!(request, Request::ListShells) {
+            let choices = self.list_shells().await.map_err(|e| e.to_string());
+            if !peer.allowed(&config.borrow(), self.permission) {
+                bail!("Terminal permission denied");
+            }
+            return timeout(STREAM_TIMEOUT, protocol::write_shells(&mut stream, choices)).await?;
+        }
         if let Request::Forwarding(key) = request {
             let features = find(key).map(|entry| entry.forwarding_features()).map_err(|e| e.to_string());
             return timeout(STREAM_TIMEOUT, protocol::write(&mut stream, &features)).await?;
@@ -297,7 +353,7 @@ impl Registry {
         let mut attachment = None;
         let result: Result<Vec<Key>> = async {
             match request {
-                Request::Forwarding(_) => unreachable!(),
+                Request::Forwarding(_) | Request::ListShells => unreachable!(),
                 Request::List => {
                     return Ok(self
                         .entries
@@ -314,19 +370,20 @@ impl Registry {
                     let mut done = entry.finished.clone();
                     done.wait_for(|&finished| finished).await?;
                 }
-                Request::Create(key, size) | Request::CreateForwarded(key, size, _) |
+                Request::Create(key, size) | Request::CreateShell(key, size, ..) | Request::CreateForwarded(key, size, _) |
                 Request::Attach(key, size) | Request::AttachForwarded(key, size, _) => {
-                    let forwards = match request {
-                        Request::CreateForwarded(_, _, forwards) | Request::AttachForwarded(_, _, forwards) => forwards,
-                        _ => Forwards::default(),
+                    let replay = matches!(request, Request::Attach(..) | Request::AttachForwarded(..));
+                    let (forwards, selector) = match request {
+                        Request::CreateShell(_, _, selector, forwards) => (forwards, Some(selector)),
+                        Request::CreateForwarded(_, _, forwards) | Request::AttachForwarded(_, _, forwards) => (forwards, None),
+                        _ => (Forwards::default(), None),
                     };
                     anyhow::ensure!(!forwards.enabled() || peer.can_forward(&config.borrow()), "Port forwarding denied for this device");
                     size.validate()?;
-                    let replay = matches!(request, Request::Attach(..) | Request::AttachForwarded(..));
                     let entry = if replay {
                         find(key)?
                     } else {
-                        self.create((peer.clone(), key), size, forwards).await?
+                        self.create((peer.clone(), key), size, forwards, selector).await?
                     };
                     let viewer = entry.subscribe(forwards)?;
                     if replay && let Some(pty) = entry.pty.upgrade() {

@@ -45,7 +45,7 @@ paxri forward add web --peer home --listen 8080 --target 3000
 
 Open `http://127.0.0.1:8080` to reach the service on port 3000 at home.
 
-- **Terminals** · Open **Sessions → New session** and choose **This device** for a local shell on desktop or Android. The shell opens directly when there is only one target. Run `paxri shell` for a local shell in the CLI. Reattach to a running shell from **Sessions**. If Android recreates the window while the gateway stays running, Paxri returns to the terminal you were viewing. Customize the Android shortcut bar in **Settings → Terminal controls → Terminal keys**. Use `exec --pipe` for scripts and binary output.
+- **Terminals** · Open **Sessions → New session** and choose **This device** for a local shell on desktop or Android. The shell opens directly when there is only one target. Run `paxri shell` for a local shell in the CLI. Reattach to a running shell from **Sessions**. If Android recreates the window while the gateway stays running, Paxri returns to the terminal you were viewing. Customize the Android shortcut bar in **Settings → Terminal → Terminal keys**. Use `exec --pipe` for scripts and binary output.
 - **Files** · Copy files and directories in either direction with the CLI.
 - **Port forwarding** · Create local or reverse rules for TCP, UDP or both.
 - **Connections** · Open a device to see live traffic and latency on desktop and Android. Expand **Route details** for addresses and route changes. Route details, network nodes and **Gateway details** expand in place. Select the same control again to reverse the animation.
@@ -60,11 +60,15 @@ Use **Settings → Permissions** to control **Command execution** (including she
 
 Choose **Settings → Gateway → Startup behavior → At system startup** to start the gateway before sign-in. Approve the system prompt if asked. [Startup options](docs/installation.md#desktop-and-per-user-gateway)
 
-On desktop and Android, **Settings → Interface → Terminal** uses one **Font size** for the text and grid. The default is 15 px. **Line height** defaults to 1.2× the font size and **Cell width** to 0.6×. At 15 px, each cell is 9 px wide and 18 px tall.
+Use `paxri shell --list-shells` locally or `paxri shell home --list-shells` on a paired device. Start one session with `paxri shell home --shell bash`, a saved profile name or an absolute path on that device. The override leaves the host preference unchanged and survives detaching and reattaching.
+
+Choose **Default shell** in **Settings → Terminal → Sessions** on the device that hosts the shell. On Android, **Default (sh)** represents `/system/bin/sh`. Open the menu to refresh detected shells or choose **Custom path…** to enter an executable’s absolute path. If **Shell profiles** shows **No shell profiles yet**, select **+** beside the heading to save your first shell path. Use the pencil beside a profile to edit it. Both actions open a desktop dialog or an Android editor page. On Android, check the path status below the settings card and tap the checkmark in the top bar to save. The choice applies to new local and paired sessions. Existing sessions keep running. **Session keep-alive** controls how long the host keeps a shell after a paired device disconnects.
+
+On desktop and Android, **Settings → Interface → Terminal appearance** uses one **Font size** for the text and grid. The default is 15 px. **Line height** defaults to 1.2× the font size and **Cell width** to 0.6×. At 15 px, each cell is 9 px wide and 18 px tall.
 
 Open **Settings → Interface** to choose **Light**, **Dark** or **System**. In light mode, the logo has a transparent background. Desktop tabs run across the top by default. Set **Tab bar position** to **Left** to move tabs into the sidebar. The title bar then shows the logo and Paxri name on the left on Windows and in the center on macOS. Linux shows the logo on the left.
 
-Select the download icon in the desktop title bar or Android app bar to update. A ring shows download progress. If terminal tabs are active, choose **Close tabs and update** to continue or **Cancel** to keep working and install later. Open **Settings → About Paxri** for the percentage, manual checks and update preferences. Automatic checks use **Stable** by default. Select **Dev** to follow development builds. **Reset app settings** restores interface and terminal preferences without removing paired devices.
+On desktop, the update button appears to the right of your device name at the bottom of the **Devices** sidebar. On Android, open **Settings → About Paxri** to update. A ring shows download progress. If the desktop asks to stop active work, **Stop and update** ends sessions hosted on this device and interrupts transfers and forwarded connections. Choose **Cancel** to keep working and install later. Open **Settings → About Paxri** for the percentage, manual checks and update preferences. Automatic checks use **Stable** by default. Select **Dev** to follow development builds. **Reset app settings** restores interface and terminal preferences without removing paired devices.
 
 ## Documentation
 

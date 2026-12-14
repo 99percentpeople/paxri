@@ -9,6 +9,7 @@ pub mod file;
 pub mod gui;
 pub mod keybar;
 pub mod limits;
+pub mod shell;
 pub mod shortcuts;
 pub mod peer_id;
 pub mod permissions;
@@ -166,6 +167,8 @@ pub enum DevicePlatform {
 pub struct DeviceCapabilities {
     pub shell: bool,
     pub managed_terminals: bool,
+    /// Supports listing host shells and selecting one when creating a managed terminal.
+    pub shell_selection: bool,
     /// The managed terminal stream can acknowledge a probe without writing to the PTY.
     pub terminal_heartbeat: bool,
     /// Supports attachment-scoped X11 and SSH agent forwarding in managed Unix shells.

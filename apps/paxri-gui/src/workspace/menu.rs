@@ -6,7 +6,6 @@ use crate::{
 use paxri_control::DevicePlatform;
 use paxri_pages::{
     devices,
-    settings::updates::Updates,
     sessions::lifecycle::{SessionAction, SessionStatus},
 };
 use paxri_ui::components::{
@@ -196,9 +195,6 @@ impl Workspace {
             .flex_none()
             .items_center()
             .px_1()
-            .children(self.dashboard.read(cx).updates.toolbar(ui, cx.listener(|this, _, _, cx| {
-                this.dashboard.update(cx, Updates::act);
-            })))
             .when_some(
                 match &self.active {
                     Page::Terminal { view, .. } if view.read(cx).is_running() => {

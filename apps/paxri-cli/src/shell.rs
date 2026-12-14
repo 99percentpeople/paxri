@@ -47,6 +47,10 @@ pub(super) async fn pipe_io(stream: impl tokio::io::AsyncRead + AsyncWrite + Unp
 }
 
 pub async fn run(ipc: &paxri_control::Endpoint, peer: Option<String>, invocation: Option<Invocation>, options: ShellOptions) -> Result<u32> {
+    if options.list_shells {
+        sessions::list_shells(ipc, peer.as_deref()).await?;
+        return Ok(0);
+    }
     if options.list {
         sessions::list(ipc, peer.as_deref()).await?;
         return Ok(0);

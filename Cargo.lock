@@ -5846,6 +5846,7 @@ dependencies = [
  "anyhow",
  "dirs",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

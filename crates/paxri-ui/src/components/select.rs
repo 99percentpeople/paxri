@@ -16,6 +16,7 @@ pub struct Select<T: PartialEq + 'static> {
     options: Vec<OptionRow<T>>,
     placeholder: SharedString,
     change: Change<T>,
+    on_open: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
 }
 
 impl<T: PartialEq + 'static> Select<T> {
@@ -30,7 +31,13 @@ impl<T: PartialEq + 'static> Select<T> {
             options: Vec::new(),
             placeholder: "Select…".into(),
             change: Rc::new(change),
+            on_open: None,
         }
+    }
+
+    pub fn on_open(mut self, callback: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_open = Some(Rc::new(callback));
+        self
     }
 
     pub fn option(self, value: T, label: impl Into<SharedString>) -> Self {
@@ -93,7 +100,12 @@ impl<T: PartialEq + 'static> RenderOnce for Select<T> {
             .button(ButtonVariant::Outline, self.id.clone(), label)
             .field()
             .disclosure(state.read(cx).is_open());
+        let on_open = self.on_open.clone();
         let content = self.append_options(DropdownContent::new(), 0);
-        Dropdown::new(&state, DropdownTrigger::new(trigger), content).field()
+        let menu = Dropdown::new(&state, DropdownTrigger::new(trigger), content).field();
+        match on_open {
+            Some(callback) => menu.on_open(move |window, cx| callback(window, cx)),
+            None => menu,
+        }
     }
 }

@@ -3,10 +3,7 @@ use anyhow::{Context, Result, ensure};
 use paxri_control::{
     ControlStream,
     shell_forwarding::{Display, DisplayAddress, LocalForwards},
-    terminal::{
-        Size,
-        managed::{Cookie, Key},
-    },
+    terminal::managed::{Cookie, Request},
 };
 use std::{path::Path, process::Stdio, time::Duration};
 
@@ -22,9 +19,7 @@ pub struct ForwardingLease {
 pub async fn connect(
     ipc: &paxri_control::Endpoint,
     peer: String,
-    key: Key,
-    size: Size,
-    attach: bool,
+    action: Request,
     agent: bool,
     x11: bool,
 ) -> Result<(ControlStream, ForwardingLease)> {
@@ -52,9 +47,7 @@ pub async fn connect(
     let stream = paxri_control::shell_forwarding::open(
         ipc,
         peer,
-        key,
-        size,
-        attach,
+        action,
         LocalForwards { agent, x11 },
     )
     .await?;

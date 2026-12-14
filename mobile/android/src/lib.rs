@@ -140,6 +140,7 @@ enum Page {
 enum Modal {
     InstallUpdate(Arc<paxri_pages::settings::updates::Download>),
     ResetAppSettings,
+    DeleteShellProfile(paxri_config::shell::ShellProfile),
     Unpair {
         id: String,
         generation: Option<String>,
@@ -223,6 +224,7 @@ struct Mobile {
     keybar: Arc<KeybarSettings>,
     key_editor: Option<keybar::Editor>,
     terminal_settings: paxri_pages::settings::terminal::TerminalSettings,
+    shell_form: Option<Entity<paxri_pages::settings::terminal::ShellForm>>,
     drawer_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     bottom_inset: f32,
@@ -397,6 +399,7 @@ impl Mobile {
             Page::Peer(id) => self.peers.contains_key(id),
             Page::Terminal(id) => self.sessions.contains_key(id),
             Page::SettingsCategory(keybar::SECTION) => self.key_editor.is_some(),
+            Page::SettingsCategory(paxri_pages::settings::catalog::SHELL_EDITOR) => self.shell_form.is_some(),
             _ => true,
         }
     }
@@ -404,8 +407,8 @@ impl Mobile {
     fn back_target(&self) -> Option<Page> {
         let target = match self.page {
             Page::Devices => return None,
-            Page::SettingsCategory(keybar::SECTION | paxri_pages::settings::catalog::SHORTCUTS) => {
-                Page::SettingsCategory(paxri_pages::settings::catalog::TERMINAL_CONTROLS)
+            Page::SettingsCategory(keybar::SECTION | paxri_pages::settings::catalog::SHORTCUTS | paxri_pages::settings::catalog::SHELL_EDITOR) => {
+                Page::SettingsCategory(paxri_pages::settings::catalog::TERMINAL)
             }
             Page::SettingsCategory(paxri_pages::settings::catalog::PERMISSIONS) => self.detail_return_peer
                 .as_ref().filter(|id| self.peers.contains_key(*id))
@@ -689,6 +692,10 @@ impl Mobile {
             && !self.route.references(&Page::SettingsCategory(keybar::SECTION))
         {
             self.key_editor = None;
+        }
+        let shell_page = Page::SettingsCategory(paxri_pages::settings::catalog::SHELL_EDITOR);
+        if self.page != shell_page && !self.route.references(&shell_page) {
+            self.shell_form = None;
         }
         if let Some((peer, id, stalled)) = focused_session {
             self.emit_lifecycle(&peer, LifecycleEvent::SessionFocused { id, stalled }, cx);
@@ -1396,7 +1403,7 @@ fn android_main(android: AndroidApp) {
     let cleanup_tx = tx.clone();
     let resume = GATEWAY.attach_ui(
         disk.clone(),
-        gateway_policy,
+        gateway_policy.clone(),
         Arc::new(AndroidGatewayHost),
         tx.clone(),
     );
@@ -1567,6 +1574,7 @@ fn android_main(android: AndroidApp) {
                     keybar: theme::current(cx).keybar.unwrap_or_default(),
                     key_editor: None,
                     terminal_settings,
+                    shell_form: None,
                     generation: 0,
                     pairing: None,
                 };

@@ -52,13 +52,12 @@ pub fn features_group(
     change: impl Fn(GuiChange, &mut Window, &mut App) + 'static,
 ) -> SettingsGroup {
     let controls = theme::terminal_controls(cx);
-    let mut group = SettingsGroup::new(catalog::TERMINAL_CONTROLS);
+    let mut group = SettingsGroup::new(catalog::FEATURES);
     let change = Rc::new(change);
 
     let remote_clipboard = controls.remote_clipboard;
     let on_clipboard = change.clone();
-    group.grouped_setting(
-        "Features",
+    group.setting(
         SettingSpec::new(
             "remote_clipboard",
             "Remote clipboard writes",
@@ -79,8 +78,7 @@ pub fn features_group(
     } else {
         "Open URLs and OSC 8 links in the terminal with Ctrl+Click."
     };
-    group.grouped_setting(
-        "Features",
+    group.setting(
         SettingSpec::new(
             "clickable_links",
             "Clickable links",
@@ -99,8 +97,7 @@ pub fn features_group(
     } else {
         "Play the system alert sound and briefly show a bell icon on the tab."
     };
-    group.grouped_setting(
-        "Features",
+    group.setting(
         SettingSpec::new(
             "terminal_bell",
             "Terminal bell",
@@ -110,23 +107,30 @@ pub fn features_group(
         ui.switch("terminal-bell", terminal_bell, move |on, w, cx| on_bell(GuiChange::TerminalBell(*on), w, cx)),
     );
 
-    #[cfg(not(target_os = "android"))]
-    {
-        let on_x11 = change.clone();
-        group.grouped_setting(
-            "Features",
-            catalog::X11_FORWARDING,
-            ui.switch("terminal-x11-forwarding", controls.x11_forwarding, move |on, w, cx| {
-                on_x11(GuiChange::X11Forwarding(*on), w, cx)
-            }),
-        );
-        group.grouped_setting(
-            "Features",
-            catalog::SSH_AGENT_FORWARDING,
-            ui.switch("terminal-ssh-agent-forwarding", controls.ssh_agent_forwarding, move |on, w, cx| {
-                change(GuiChange::SshAgentForwarding(*on), w, cx)
-            }),
-        );
-    }
+    group
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn forwarding_group(
+    ui: Ui,
+    cx: &App,
+    change: impl Fn(GuiChange, &mut Window, &mut App) + 'static,
+) -> SettingsGroup {
+    let controls = theme::terminal_controls(cx);
+    let mut group = SettingsGroup::new(catalog::FORWARDING);
+    let change = Rc::new(change);
+    let on_x11 = change.clone();
+    group.setting(
+        catalog::X11_FORWARDING,
+        ui.switch("terminal-x11-forwarding", controls.x11_forwarding, move |on, w, cx| {
+            on_x11(GuiChange::X11Forwarding(*on), w, cx)
+        }),
+    );
+    group.setting(
+        catalog::SSH_AGENT_FORWARDING,
+        ui.switch("terminal-ssh-agent-forwarding", controls.ssh_agent_forwarding, move |on, w, cx| {
+            change(GuiChange::SshAgentForwarding(*on), w, cx)
+        }),
+    );
     group
 }

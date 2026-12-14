@@ -74,6 +74,7 @@ fn prepend_tool_path(cmd: &mut CommandBuilder, prefix: &OsStr) {
             // Login profiles can replace PATH entirely (e.g. Debian /etc/profile).
             // Read them first, then exec the interactive shell with its normal RC.
             *cmd = CommandBuilder::new(&shell);
+            cmd.env("SHELL", &shell);
             cmd.args([
                 "-lc",
                 r#"export PATH="$1${PATH:+:$PATH}"; exec "$0" -i"#,

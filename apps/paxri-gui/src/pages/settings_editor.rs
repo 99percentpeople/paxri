@@ -210,7 +210,7 @@ mod tests {
     fn interface_collects_sibling_settings_and_counts_only_matching_rows() {
         let mut appearance = SettingsGroup::new(catalog::APPEARANCE);
         appearance.setting(catalog::THEME, gpui::Empty);
-        let mut terminal = SettingsGroup::new(catalog::TERMINAL);
+        let mut terminal = SettingsGroup::new(catalog::TERMINAL_APPEARANCE);
         terminal.setting(catalog::CURSOR_SHAPE, gpui::Empty);
         let network = SettingsGroup::new(catalog::NETWORK);
         let mut pages = SettingsPage::collect(vec![appearance, network, terminal]);
@@ -220,6 +220,6 @@ mod tests {
         assert_eq!(interface.count(), 2);
         interface.filter("interface gui.terminal.cursor_shape");
         assert_eq!(interface.count(), 1);
-        assert_eq!(interface.groups[0].section.title, "Terminal");
+        assert_eq!(interface.groups[0].section.title, "Terminal appearance");
     }
 }

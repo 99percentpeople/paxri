@@ -59,6 +59,7 @@ pub(super) async fn publish(
         if !allowed {
             info.capabilities.shell = false;
             info.capabilities.managed_terminals = false;
+            info.capabilities.shell_selection = false;
             info.capabilities.terminal_heartbeat = false;
         }
         let enabled = *sharing.borrow_and_update() && info.capabilities.relay_rtts;

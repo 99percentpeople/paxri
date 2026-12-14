@@ -533,7 +533,7 @@ pub fn device_actions(
         .item("unpair-device", Icon::Trash.label("Unpair device"), unpair);
     let menu = ui.actions_menu(id, format!("Actions for {name}").into(), menu);
     #[cfg(target_os = "android")]
-    let menu = menu.circular_trigger();
+    let menu = menu.touch_trigger();
     menu
 }
 

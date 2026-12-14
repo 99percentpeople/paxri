@@ -180,7 +180,8 @@ def check_native_terminal(root, keys, call, start, cli, ipc, wait):
     # Local shells need no approved pairing or network connection.
     assert not host["peers"] and host["local_shell"]
     assert call("host", "shell", "--list") == "No sessions on this computer"
-    with session("shell") as (child, fd, slave):
+    assert "default" in call("client", "shell", "--list-shells")
+    with session("shell", "--shell", "/bin/sh") as (child, fd, slave):
         ready(slave)
         os.write(fd, b"""v=kept; printf 'LOCAL[%s]\\n' "$(stty size)"\r""")
         read_until(fd, rb"LOCAL\[31 89\]")
@@ -290,6 +291,74 @@ sys.exit(37)
     def directory():
         with managed("List") as (_, _, entries):
             return entries
+
+    # The host selects new shells. Scripts keep the gateway's normal shell.
+    if os.access("/bin/bash", os.X_OK):
+        changed = local_request(root, "host", "set_gateway", change={"shell": "bash"})
+        assert changed["default_shell"] == "bash"
+        assert call("client", "exec", "--pipe", "host", "-c", 'printf %s "$SHELL"') == "/bin/sh"
+        with session() as (child, fd, slave):
+            ready(slave)
+            os.write(fd, b"""printf 'HOST[%s,%s]\\n' "$SHELL" "$BASH_VERSION"\r""")
+            read_until(fd, rb"HOST\[/bin/bash,\d+\.")
+            custom = root / "my $shell"
+            custom.symlink_to("/bin/sh")
+            updated = local_request(root, "host", "set_gateway", change={"shell": str(custom)})
+            assert updated["default_shell"] == str(custom)
+            os.write(fd, b"""printf 'STILL[%s]\\n' "$BASH_VERSION"; exit\r""")
+            read_until(fd, rb"STILL\[\d+\.")
+            assert child.wait(10) == 0
+        with session() as (child, fd, slave):
+            ready(slave)
+            os.write(fd, b"""printf 'CUSTOM[%s]\\n' "$SHELL"; exit\r""")
+            read_until(fd, re.escape(f"CUSTOM[{custom}]".encode()))
+            assert child.wait(10) == 0
+        def save_profile(previous=None, profile=None, select=False):
+            change = dict(previous=previous, profile=profile, select=select)
+            return local_request(root, "host", "set_gateway", change={"shell_profile": change})
+
+        work = dict(name="Work", path=str(custom))
+        assert save_profile(profile=work)["shell_profiles"] == {"Work": str(custom)}
+        # Only the host knows this profile. Deleting it cannot change an existing process.
+        inventory = call("client", "shell", "host", "--list-shells")
+        assert "Work" in inventory and str(custom) in inventory and "bash" in inventory, inventory
+        assert "Work" not in call("client", "shell", "--list-shells")
+        with session("shell", "host", "--shell", "not-a-shell") as (child, fd, _):
+            assert child.wait(12) != 0
+            read_until(fd, b"Unknown shell")
+        assert directory() == []
+        with session("shell", "host", "--shell", "bash") as (child, fd, slave):
+            ready(slave)
+            os.write(fd, b"""printf 'ONCE[%s]\\n' "$BASH_VERSION"; exit\r""")
+            read_until(fd, rb"ONCE\[\d+\.")
+            assert child.wait(10) == 0
+        assert json.loads(call("host", "status", "--json"))["default_shell"] == str(custom)
+        with session("shell", "host", "--shell", "Work") as (child, fd, slave):
+            ready(slave)
+            os.write(fd, b"""v=selected; printf 'WORK[%s]\\n' "$SHELL"\r""")
+            read_until(fd, re.escape(f"WORK[{custom}]".encode()))
+            os.write(fd, b"~.")
+            assert child.wait(10) == 0
+        selected, = directory()
+        renamed = dict(name="New name", path="/bin/bash")
+        updated = save_profile(work, renamed)
+        assert updated["shell_profiles"] == {"New name": "/bin/bash"}
+        assert updated["default_shell"] == "/bin/bash"
+        with session("shell", "host", "--attach", str(selected["number"])) as (child, fd, slave):
+            ready(slave)
+            os.write(fd, b"""printf 'RESUME[%s,%s]\\n' "$v" "$SHELL"; exit\r""")
+            read_until(fd, re.escape(f"RESUME[selected,{custom}]".encode()))
+            assert child.wait(10) == 0
+        with session() as (child, fd, slave):
+            ready(slave)
+            os.write(fd, b"""printf 'PROFILE[%s]\\n' "$BASH_VERSION"\r""")
+            read_until(fd, rb"PROFILE\[\d+\.")
+            updated = save_profile(renamed)
+            assert updated["shell_profiles"] == {} and updated["default_shell"] == "default"
+            os.write(fd, b"""printf 'KEPT[%s]\\n' "$BASH_VERSION"; exit\r""")
+            read_until(fd, rb"KEPT\[\d+\.")
+            assert child.wait(10) == 0
+        custom.unlink()
 
     size = dict(rows=31, cols=89)
     with session() as (child, fd, slave):
@@ -1424,7 +1493,7 @@ def check_permissions(root, call, cli, ipc, wait, rule_state, target_port):
     print("PASS: global permissions, device allow/deny, inheritance, command/file denial, live revocation and listener recovery")
 
 
-def check_update(root, call, client):
+def check_update(root, call, client, start, wait, echo_port):
     with contextlib.ExitStack() as monitors:
         # Keep the real GUI subscriptions open throughout the update.
         for watch in ("watch_peer_connections", "watch_network_log"):
@@ -1445,6 +1514,25 @@ def check_update(root, call, client):
             time.sleep(.1)
         assert client.wait(10) == 0
     print("PASS: update waits for uploads and downloads but permits desktop monitors")
+
+    client, _ = start("client")
+    wait("client", lambda s: s["peer_connections"].get("host"))
+    call("client", "forward", "add", "echo", "--peer", "host", "--listen", "0", "--target", str(echo_port))
+    bound = json.loads(call("client", "status", "--json"))["forwards"]["echo"]["bound"]
+    # A detached local shell alone must block an unconfirmed update.
+    key = dict(number=1, nonce=345)
+    local_request(root, "client", "local_terminal", action={"Create": [key, dict(cols=80, rows=24)]})
+    with local_stream(root, "client", "shutdown_for_update") as reply:
+        assert "Finish active sessions" in reply.get("Err", ""), reply
+    assert local_request(root, "client", "local_terminal", action="List") == [key]
+    with socket.create_connection(("127.0.0.1", int(bound.rsplit(":", 1)[1])), timeout=8) as tcp:
+        tcp.sendall(b"x")
+        assert tcp.recv(1) == b"x"
+        local_request(root, "client", "shutdown")
+        assert client.wait(10) == 0
+        assert tcp.recv(1) == b""
+    assert json.loads(call("host", "status", "--json"))["device_id"]
+    print("PASS: confirmed shutdown stops a busy gateway with a detached shell and a live TCP forward")
 
 
 def check_dual_forwards(root, call, rule_state, tcp_target):
@@ -2134,7 +2222,7 @@ ticket="{ticket}"
             return check_session_tools(root, keys, call, cli)
         if args.update:
             wait("client", lambda s: s["peer_connections"].get("host"))
-            return check_update(root, call, direct)
+            return check_update(root, call, direct, start, wait, streaming.server_address[1])
         if args.pipe_exec:
             wait("client", lambda s: s["peer_connections"].get("host"))
             client = [cli, "--ipc", ipc("client")]

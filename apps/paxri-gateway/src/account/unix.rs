@@ -46,7 +46,11 @@ pub(crate) fn can_launch() -> bool {
     SHELL_UID.get().is_some()
 }
 
-pub(crate) fn command(invocation: Option<Invocation>, caller_id: &str) -> Result<CommandBuilder> {
+pub(crate) fn command(
+    invocation: Option<Invocation>,
+    selected: Option<&Path>,
+    caller_id: &str,
+) -> Result<CommandBuilder> {
     let uid = SHELL_UID
         .get()
         .context("Set --shell-uid to a regular account on the gateway")?;
@@ -61,7 +65,12 @@ pub(crate) fn command(invocation: Option<Invocation>, caller_id: &str) -> Result
     cmd.arg(LAUNCH);
     cmd.arg(uid.to_string());
     match invocation {
-        None => cmd.arg("login"),
+        None => {
+            cmd.arg("login");
+            if let Some(path) = selected {
+                cmd.arg(path);
+            }
+        }
         Some(Invocation::Shell { script }) => {
             cmd.arg("shell");
             cmd.arg(script);
@@ -135,7 +144,10 @@ pub(crate) fn launch_if_requested() -> Result<()> {
     } else {
         &shell
     };
-    let mut command = match args.next().as_deref().and_then(OsStr::to_str) {
+    let mode = args.next();
+    let selected = if mode.as_deref() == Some(OsStr::new("login")) { args.next() } else { None };
+    let shell = selected.as_deref().unwrap_or(shell);
+    let mut command = match mode.as_deref().and_then(OsStr::to_str) {
         Some("login") => {
             let mut login = Command::new(shell);
             let mut argv0 = std::ffi::OsString::from("-");

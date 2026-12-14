@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use paxri_config::shell::{Shell, pwsh_candidates};
 use paxri_terminal::pty::CommandBuilder;
 use tokio::{fs, process::Command, time::timeout};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -27,39 +28,8 @@ pub(super) fn pipe_job(child: &tokio::process::Child) -> Result<std::os::windows
     }
 }
 
-fn candidates() -> Vec<PathBuf> {
-    let roots: Vec<_> = ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
-        .into_iter()
-        .filter_map(env::var_os)
-        .map(PathBuf::from)
-        .collect();
-    let path = env::var_os("PATH").unwrap_or_default();
-    let mut result = Vec::<PathBuf>::new();
-    for dir in roots
-        .iter()
-        .map(|p| p.join(r"PowerShell\7"))
-        .chain(env::split_paths(&path))
-        .chain(env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(r"Microsoft\WindowsApps")))
-        .chain(roots.iter().map(|p| p.join(r"PowerShell\7-preview")))
-        .filter(|p| p.is_absolute())
-    {
-        let exe = dir.join("pwsh.exe");
-        if !result
-            .iter()
-            .any(|p| p.as_os_str().eq_ignore_ascii_case(exe.as_os_str()))
-        {
-            result.push(exe);
-        }
-    }
-    result
-}
-
-fn system_powershell() -> Option<PathBuf> {
-    Some(PathBuf::from(env::var_os("SystemRoot")?).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-}
-
 pub(super) fn has_shell() -> bool {
-    system_powershell().is_some_and(|p| p.is_file()) || candidates().iter().any(|p| p.is_file())
+    Shell::PowerShell.is_available() || Shell::Pwsh.is_available()
 }
 
 async fn find_seven(paths: &[PathBuf]) -> Option<&Path> {
@@ -122,18 +92,23 @@ pub(crate) fn launch_if_requested() -> Result<()> {
     std::process::exit(status.code().unwrap_or(1));
 }
 
-pub(super) async fn shell_command(script: Option<&str>) -> Result<CommandBuilder> {
-    let paths = candidates();
+pub(super) async fn shell_command(script: Option<&str>, shell: Shell) -> Result<CommandBuilder> {
+    if matches!(shell, Shell::Cmd | Shell::Custom(_)) && let Some(path) = shell.program() {
+        return Ok(CommandBuilder::new(path));
+    }
+    let paths = pwsh_candidates();
     let mut cmd = CommandBuilder::new(env::current_exe()?);
     cmd.arg(LAUNCH_POWERSHELL);
-    if let Ok(Some(pwsh)) = timeout(Duration::from_secs(9), find_seven(&paths)).await {
+    if !(shell == Shell::PowerShell && shell.is_available())
+        && let Ok(Some(pwsh)) = timeout(Duration::from_secs(9), find_seven(&paths)).await
+    {
         cmd.arg(pwsh);
         if let Some(script) = script {
             cmd.args(["-NoLogo", "-NoProfile", "-Command", script]);
         }
         return Ok(cmd);
     }
-    let exe = system_powershell().context("Windows system directory is unavailable")?;
+    let exe = Shell::PowerShell.program().context("Windows PowerShell is unavailable")?;
     cmd.arg(&exe);
     // Windows PowerShell 5.1 also defaults to ASCII for text piped to native
     // programs. Set that session variable while preserving the script prologue.

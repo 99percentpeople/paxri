@@ -4,7 +4,7 @@ The CLI and desktop app share a profile. See [installation](installation.md#desk
 
 ## Settings
 
-**Settings → About Paxri → Reset…** removes the `[gui]` table and its subtables after confirmation. This includes terminal preferences, shortcuts and Android keyboard settings. All other tables and the device key are preserved.
+**Settings → About Paxri → Reset…** removes the `[gui]` table and its subtables after confirmation. This includes terminal appearance, shortcuts and Android keyboard settings. The default shell in `[gateway]`, other tables and the device key are preserved.
 
 Each computer owns one version 1 TOML file. For a working pair of device configurations, start with [home.toml](../examples/home.toml) and [laptop.toml](../examples/laptop.toml). Replace the example Ed25519 public keys with your devices’ keys or pair interactively. `paxri config check FILE` validates a file locally.
 
@@ -17,6 +17,8 @@ Network settings belong in `[network]` and `[network.turn]`. Existing profiles u
 | `peers.<alias>.pairing_id` | Approval request ID for pairings established by two gateways with unpair support |
 | `gateway.ipc_transport` | Resident Unix IPC transport, `socket` (default) or `fifo`. Takes effect on the next start |
 | `gateway.startup` | `manual`, `gui`, `temporary`, `login`, or `system`. Use the GUI or CLI to also update OS registration |
+| `gateway.shell` | Interactive shell for new local and paired sessions. `default` uses the platform default. Unix supports `sh`, `bash`, `zsh`, `fish`, `dash` and `mksh`. Android uses `default` for system sh and also supports `busybox` for BusyBox sh. Windows supports `pwsh`, `powershell` and `cmd`. You can also set an absolute executable path such as `'/opt/my shell/bin/bash'` or `'C:\Program Files\PowerShell\7\pwsh.exe'`. An unavailable shell falls back to the platform default |
+| `gateway.shell_profiles` | Table of unique profile names and absolute shell paths. For example, set `Work = '/opt/bin/zsh'` under `[gateway.shell_profiles]`. The active profile has the same path as `gateway.shell` |
 | `gateway.session_keep_alive` | How long hosted terminal sessions survive after their device disconnects: `5m` (default), `30m`, `1h`, `6h`, `24h`, or `forever`. Changes apply to running sessions |
 | `gateway.background_service` | Keep the embedded mobile gateway running in a foreground service when switching apps or closing the window (default `true`) |
 | `gateway.screen_off_keep_alive` | Hold CPU and low-latency Wi-Fi locks while the embedded mobile gateway runs so screen-off does not drop connections (default `true`) |
@@ -104,7 +106,7 @@ The local `paxri status --json` response includes `relays.configured` for the sa
 
 Android uses the same `config.toml` format as desktop. Its private `files/config.toml` holds the device name, pairing grants, forwarding rules, network settings and interface preferences. Both clients save learned addresses, device history and pending unpair notifications in a SQLite database named `state.db` alongside the configuration. Reading status or rotating a pairing code leaves the configuration file untouched. On upgrade Android adopts the existing `files/node.toml` and its state. On first install it creates `files/config.toml` with the default settings. Devices paired only in the old `peers.json` must be paired again. The identity key stays in `files/device.key`.
 
-In **Settings → Terminal controls → Terminal keys**, edit each row as a comma-separated list. The preview updates as you type. Add or remove individual keys in the text field. Use **Add row** for a new row or tap the trash icon beside a row to delete it. Use `Comma` for a literal comma. Key vibration, height steps and row removal apply immediately to open sessions. Text fields save when you finish editing or leave the page. **Restore defaults** restores the two default rows at 40 dp, with ↑ above ↓ and PgUp above PgDn. The `gui.keybar.rows` array contains one inner array per row.
+In **Settings → Terminal → Terminal keys**, edit each row as a comma-separated list. The preview updates as you type. Add or remove individual keys in the text field. Use **Add row** for a new row or tap the trash icon beside a row to delete it. Use `Comma` for a literal comma. Key vibration, height steps and row removal apply immediately to open sessions. Text fields save when you finish editing or leave the page. **Restore defaults** restores the two default rows at 40 dp, with ↑ above ↓ and PgUp above PgDn. The `gui.keybar.rows` array contains one inner array per row.
 
 ```toml
 [gui.keybar]

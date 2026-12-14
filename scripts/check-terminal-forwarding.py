@@ -109,7 +109,7 @@ with contextlib.ExitStack() as stack:
     plain_new.send("stty -echo; test -z \"$SSH_AUTH_SOCK\"; printf 'NO_AGENT=%s\\n' \"$?\"; exit")
     plain_new.until(rb"NO_AGENT=0\r?\n")
     assert plain_new.proc.wait(5) == 0
-    agent_only = Terminal(stack, "--agent")
+    agent_only = Terminal(stack, "--agent", "--shell", "/bin/sh")
     agent_only.send(f"stty -echo; ssh-add -T {public} && test -z \"$DISPLAY\"; printf 'AGENT_ONLY=%s\\n' \"$?\"; exit")
     agent_only.until(rb"AGENT_ONLY=0\r?\n")
     assert agent_only.proc.wait(5) == 0

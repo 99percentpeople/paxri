@@ -58,6 +58,7 @@ enum Reply {
     Status(Box<Status>),
     Peer(PeerStatus),
     Terminal(Vec<Key>, Option<ControlStream>),
+    Shells(Vec<managed::ShellChoice>),
     Framed(ControlStream),
     Tcp(<NativeSession as PeerSession>::Stream, Option<bool>),
 }
@@ -147,6 +148,7 @@ impl Gateway {
             Err(error) => respond::<()>(&mut socket, Err(error)).await,
             Ok(Reply::Status(status)) => respond(&mut socket, Ok(status.for_client(request.dual_forwarding, request.temporary_startup))).await,
             Ok(Reply::Peer(peer)) => respond(&mut socket, Ok(peer)).await,
+            Ok(Reply::Shells(choices)) => respond(&mut socket, Ok(choices)).await,
             Ok(Reply::Terminal(keys, stream)) => {
                 respond(&mut socket, Ok(keys)).await?;
                 if let Some(stream) = stream {
@@ -196,20 +198,31 @@ impl Gateway {
                 }));
             }
             Command::LocalTerminal { action } => {
+                if matches!(action, Request::ListShells) {
+                    return Ok(Reply::Shells(self.terminals.list_shells().await?));
+                }
+                let attach = action.attaches();
                 let (stream, keys) = self.terminals.local(action).await?;
-                let attach = matches!(action, Request::Create(..) | Request::Attach(..));
                 return Ok(Reply::Terminal(keys, attach.then(|| Box::new(stream) as ControlStream)));
             }
             Command::ManagedTerminal { peer, action } => {
                 let id = id(&peer)?;
+                if action.selects_shell() {
+                    let supported = transport.subscribe_device_info().borrow().get(&id)
+                        .is_some_and(|info| info.capabilities.shell_selection);
+                    ensure!(supported, "Update the remote gateway to list or select shells");
+                }
+                let attach = action.attaches();
                 match action {
+                    Request::ListShells => return Ok(Reply::Shells(managed::list_shells(transport, &id).await?)),
+                    Request::CreateShell(_, _, _, f) if !f.enabled() => {}
                     Request::List => return Ok(Reply::Terminal(managed::list(transport, &id).await?, None)),
                     Request::Create(..) | Request::Attach(..) | Request::End(_) => {}
                     _ => bail!("Android does not support terminal forwarding"),
                 }
                 let session = transport.online_session(&id)?;
                 let (stream, keys) = managed::request(session, action).await?;
-                return Ok(Reply::Terminal(keys, (!matches!(action, Request::End(_))).then(|| Box::new(stream) as ControlStream)));
+                return Ok(Reply::Terminal(keys, attach.then(|| Box::new(stream) as ControlStream)));
             }
             Command::Connect { peer, target, delivery_ack } => {
                 let stream = paxri_core::open_tcp(transport, &id(&peer)?, &target).await?;

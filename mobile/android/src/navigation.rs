@@ -480,7 +480,7 @@ impl Page {
             | Page::Settings => 0,
             Page::Peer(_) | Page::ForwardEdit { scope: None, .. } => 1,
             Page::SettingsCategory(
-                keybar::SECTION | paxri_pages::settings::catalog::SHORTCUTS,
+                keybar::SECTION | paxri_pages::settings::catalog::SHORTCUTS | paxri_pages::settings::catalog::SHELL_EDITOR,
             ) => 2,
             Page::SettingsCategory(_) => 1,
             Page::Sessions(Some(_)) | Page::Forwards(Some(_)) => 2,

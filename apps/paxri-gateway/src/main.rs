@@ -197,7 +197,7 @@ impl Gateway {
         let terminal_slots = Arc::new(Semaphore::new(config.gateway.limits.max_terminal_sessions));
         let managed = Arc::new(paxri_terminal_host::Registry::new(
             transport.clone(), terminal_slots.clone(), Config::allows_commands,
-            move |id, forwarding| terminal::managed_shell(tools.clone(), id, forwarding),
+            move |id, forwarding, shell| terminal::managed_shell(tools.clone(), id, forwarding, shell),
         ));
         Self {
             desktops: tokio::sync::watch::channel(temporary::Lifetime::new(config.gateway.startup)).0,
@@ -748,6 +748,8 @@ impl Gateway {
                 .map_or(config.gateway.startup, |p| p.gateway.startup),
             ipc_transport: self.ipc_transport,
             configured_ipc_transport: Some(local.as_ref().map_or(config.gateway.ipc_transport, |p| p.gateway.ipc_transport)),
+            default_shell: Some(self.managed.shells.borrow().0.clone()),
+            shell_profiles: Some(local.as_ref().map_or(&config.gateway, |s| &s.gateway).shell_profiles.clone()),
             session_keep_alive: local.as_ref().map_or_else(
                 || *self.managed.session_keep_alive.borrow(),
                 |p| p.gateway.session_keep_alive,
@@ -894,6 +896,7 @@ async fn serve_client(
     | Command::Connect { peer, .. }
     | Command::ManagedTerminal { peer, .. }
     | Command::ForwardedTerminal { peer, .. }
+    | Command::ForwardedShell { peer, .. }
     | Command::OpenTerminal { peer, .. }
     | Command::Exec { peer, .. }
     | Command::ExecPipe { peer, .. }
@@ -1066,11 +1069,11 @@ async fn serve_client(
                 })
                 .await
                 .context("set_gateway task panicked")??;
-                gateway
-                    .lock()
-                    .await
-                    .managed.session_keep_alive
-                    .send_replace(updated.session_keep_alive);
+                {
+                    let gateway = gateway.lock().await;
+                    gateway.managed.session_keep_alive.send_replace(updated.session_keep_alive);
+                    gateway.managed.shells.send_replace((updated.shell, updated.shell_profiles));
+                }
                 drop(io);
                 Ok(Gateway::status_snapshot(&gateway).await)
             }
@@ -1172,24 +1175,32 @@ async fn serve_client(
             let Ok(_permit) = permit else {
                 return paxri_control::respond::<()>(&mut socket, Err(anyhow::anyhow!("gateway stream limit reached"))).await;
             };
+            if matches!(action, Request::ListShells) {
+                return paxri_control::respond(&mut socket, host.list_shells().await).await;
+            }
+            let attach = action.attaches();
             let (mut stream, keys) = match host.local(action).await {
                 Ok(pair) => pair,
                 Err(error) => return paxri_control::respond::<()>(&mut socket, Err(error)).await,
             };
             paxri_control::respond(&mut socket, Ok(keys)).await?;
-            if matches!(action, Request::Create(..) | Request::Attach(..)) {
+            if attach {
                 paxri_control::relay_framed(socket, &mut stream).await?;
             }
             Ok(())
         }
-        command @ (Command::ManagedTerminal { .. } | Command::ForwardedTerminal { .. }) => {
+        command @ (Command::ManagedTerminal { .. } | Command::ForwardedTerminal { .. } | Command::ForwardedShell { .. }) => {
             use paxri_core::PeerSession;
             use paxri_terminal::managed::{self, Request};
             use tokio::io::AsyncReadExt;
             let (peer, action, local) = match command {
                 Command::ManagedTerminal { action: Request::CreateForwarded(..) | Request::AttachForwarded(..), .. } =>
                     return paxri_control::respond::<()>(&mut socket, Err(anyhow::anyhow!("Forwarding requires a local attachment"))).await,
+                Command::ManagedTerminal { action: Request::CreateShell(_, _, _, f), .. } if f.enabled() =>
+                    return paxri_control::respond::<()>(&mut socket, Err(anyhow::anyhow!("Forwarding requires a local attachment"))).await,
                 Command::ManagedTerminal { peer, action } => (peer, action, None),
+                Command::ForwardedShell { peer, key, size, shell, local } =>
+                    (peer, Request::CreateShell(key, size, shell, Default::default()), Some(local)),
                 Command::ForwardedTerminal { peer, key, size, attach, local } =>
                     (peer, if attach { Request::Attach(key, size) } else { Request::Create(key, size) }, Some(local)),
                 _ => unreachable!(),
@@ -1203,12 +1214,15 @@ async fn serve_client(
                     }
                     let permit = state.streams.clone().try_acquire_owned().context("gateway stream limit reached")?;
                     let caps = state.device_info.borrow().get(&session.peer_id()).map(|info| info.capabilities).unwrap_or_default();
+                    anyhow::ensure!(!action.selects_shell() || caps.shell_selection,
+                        "Update the remote gateway to list or select shells");
                     let (action, lease) = if let Some(local) = local {
                         anyhow::ensure!(caps.terminal_forwarding, "The peer does not advertise terminal forwarding. Use an updated Unix gateway.");
                         anyhow::ensure!(state.config.allows_forwarding(&session.peer_id()), "Port forwarding denied for this device");
                         let (forwards, lease) = state.reverse_routes.shell(&session.peer_id(), local)?;
                         let action = match action {
                             Request::Create(key, size) => Request::CreateForwarded(key, size, forwards),
+                            Request::CreateShell(key, size, shell, _) => Request::CreateShell(key, size, shell, forwards),
                             Request::Attach(key, size) => Request::AttachForwarded(key, size, forwards),
                             _ => unreachable!(),
                         };
@@ -1223,6 +1237,14 @@ async fn serve_client(
                 Ok(result) => result,
                 Err(e) => return paxri_control::respond::<()>(&mut socket, Err(e)).await,
             };
+            if matches!(action, Request::ListShells) {
+                let id = session.peer_id();
+                let result = tokio::select! {
+                    shells = managed::list_shells(transport.as_ref(), &id) => shells,
+                    _ = socket.read_u8() => return Ok(()),
+                };
+                return paxri_control::respond(&mut socket, result).await;
+            }
             if matches!(action, Request::List) {
                 let id = session.peer_id();
                 let result = tokio::select! {
@@ -1242,6 +1264,7 @@ async fn serve_client(
                 };
                 return paxri_control::respond(&mut socket, result).await;
             }
+            let attach = action.attaches();
             let opened = tokio::select! {
                 biased;
                 _ = socket.read_u8() => return Ok(()),
@@ -1257,7 +1280,7 @@ async fn serve_client(
                 }
             };
             paxri_control::respond(&mut socket, Ok(keys)).await?;
-            if matches!(action, Request::Create(..) | Request::Attach(..) | Request::CreateForwarded(..) | Request::AttachForwarded(..)) {
+            if attach {
                 paxri_control::relay_framed(socket, &mut stream).await?;
             }
             Ok(())
@@ -1551,7 +1574,11 @@ async fn run(
             _ = clients.join_next(), if !clients.is_empty() => {}
         }
     };
-    let pending_pairing = gateway.lock().await.pairing.finish_on_shutdown();
+    let pending_pairing = {
+        let mut state = gateway.lock().await;
+        state.managed.shutdown();
+        state.pairing.finish_on_shutdown()
+    };
     if let Some(result) = pending_pairing { let _ = result.wait().await; }
     gateway.lock().await.pairing = Default::default();
     drop(pair_requests);

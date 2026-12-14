@@ -144,7 +144,10 @@ impl Dashboard {
                 .pressed(self.devices_pane == Some(DevicesPane::Network))
                 .on_click(cx.listener(|v, _, _, cx| v.show_devices_pane(DevicesPane::Network, cx))))
             .child(ui.separator())
-            .child(devices::local_device_footer(ui, self.local_name.clone(), status.map(|_| "Gateway online")));
+            .child(
+                devices::local_device_footer(ui, self.local_name.clone(), status.map(|_| "Gateway online"))
+                    .children(self.updates.sidebar_action(ui, cx)),
+            );
         DockNavigation::new("Devices", body)
     }
 

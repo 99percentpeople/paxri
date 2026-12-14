@@ -12,7 +12,7 @@ use paxri_pages::settings::{about, controls::{setting_choice, theme_cards}, shor
 use gpui::{prelude::*, *};
 use paxri_config::gui::TabPlacement;
 use paxri_client::gateway::Action;
-use paxri_config::startup::{GatewayChange, SessionKeepAlive, Startup};
+use paxri_config::startup::Startup;
 use paxri_control::{Command, GuiChange};
 
 impl Dashboard {
@@ -138,7 +138,7 @@ impl Dashboard {
         group.setting(catalog::STARTUP, policy);
         #[cfg(unix)]
         if self.status.as_ref().is_none_or(|s| s.configured_ipc_transport.is_some()) {
-            use paxri_config::startup::IpcTransport;
+            use paxri_config::startup::{GatewayChange, IpcTransport};
             group.setting(catalog::IPC_TRANSPORT, setting_choice(
                 "gateway-ipc-transport", self.ipc_transport, IpcTransport::ALL, IpcTransport::label,
                 cx.listener(|view, choice: &IpcTransport, _, cx| {
@@ -146,24 +146,6 @@ impl Dashboard {
                 }),
             ));
         }
-        group.setting(
-            catalog::SESSION_KEEP_ALIVE,
-            setting_choice(
-                "gateway-session-keep-alive",
-                self.session_keep_alive,
-                SessionKeepAlive::ALL,
-                SessionKeepAlive::label,
-                cx.listener(|view, choice: &SessionKeepAlive, _, cx| {
-                    view.send(
-                        Command::SetGateway {
-                            change: GatewayChange::SessionKeepAlive(*choice),
-                        },
-                        cx,
-                    )
-                }),
-            ),
-        );
-
         group.gateway_details(
             ui,
             &self.gateway_details,
@@ -252,17 +234,34 @@ impl Dashboard {
             Box::new(move || self.appearance_settings(ui, cx)),
         ));
         sources.push((
-            catalog::TERMINAL,
-            Box::new(move || self.terminal_settings(ui, cx)),
+            catalog::TERMINAL_APPEARANCE,
+            Box::new(move || self.terminal_appearance(ui, cx)),
         ));
+        sources.push((
+            catalog::SESSIONS,
+            Box::new(move || self.terminal_sessions_settings(ui, cx)),
+        ));
+        if let Some((current, Some(profiles))) = self.shell_settings() {
+            sources.push((
+                catalog::SHELL_PROFILES,
+                Box::new(move || paxri_pages::settings::terminal::profiles_group(
+                    ui, current, profiles, cx.listener(Self::open_shell_form),
+                )),
+            ));
+        }
         let view = cx.entity().downgrade();
         let change = move |change, _: &mut Window, cx: &mut App| {
             let _ = view.update(cx, |view, cx| view.change_terminal_setting(change, cx));
         };
         let feature_change = change.clone();
+        let forwarding_change = change.clone();
         sources.push((
-            catalog::TERMINAL_CONTROLS,
+            catalog::FEATURES,
             Box::new(move || shortcuts::features_group(ui, cx, feature_change)),
+        ));
+        sources.push((
+            catalog::FORWARDING,
+            Box::new(move || shortcuts::forwarding_group(ui, cx, forwarding_change)),
         ));
         sources.push((
             catalog::SHORTCUTS,

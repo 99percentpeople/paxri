@@ -1,8 +1,7 @@
 //! Local IPC only. Display credentials and agent paths belong to the initiating desktop.
 
 use crate::terminal::{
-    Size,
-    managed::{Cookie, Key},
+    managed::{Cookie, Key, Request},
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -46,20 +45,22 @@ pub enum DisplayAddress {
 pub async fn open(
     endpoint: &crate::Endpoint,
     peer: String,
-    key: Key,
-    size: Size,
-    attach: bool,
+    action: Request,
     local: LocalForwards,
 ) -> Result<crate::ControlStream> {
+    // A distinct command keeps older gateways from silently ignoring an override.
+    let command = match action {
+        Request::CreateShell(key, size, shell, _) => crate::Command::ForwardedShell {
+            peer, key, size: size.validate()?, shell, local,
+        },
+        Request::Create(key, size) | Request::Attach(key, size) => crate::Command::ForwardedTerminal {
+            peer, key, size: size.validate()?, attach: matches!(action, Request::Attach(..)), local,
+        },
+        _ => anyhow::bail!("Invalid terminal forwarding action"),
+    };
     let (socket, _) = crate::begin::<Vec<Key>>(
         endpoint,
-        crate::Command::ForwardedTerminal {
-            peer,
-            key,
-            size: size.validate()?,
-            attach,
-            local,
-        },
+        command,
         Duration::from_secs(50),
     )
     .await?;

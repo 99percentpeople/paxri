@@ -103,6 +103,13 @@ pub enum Command {
     },
     LocalTerminal { action: terminal::managed::Request },
     ManagedTerminal { peer: String, action: terminal::managed::Request },
+    ForwardedShell {
+        peer: String,
+        key: terminal::managed::Key,
+        size: terminal::Size,
+        shell: String,
+        local: shell_forwarding::LocalForwards,
+    },
     ForwardedTerminal {
         peer: String,
         key: terminal::managed::Key,
@@ -348,6 +355,12 @@ pub struct Status {
     pub configured_ipc_transport: Option<paxri_config::startup::IpcTransport>,
     #[serde(default)]
     pub session_keep_alive: paxri_config::startup::SessionKeepAlive,
+    /// Absent on gateways that cannot change their interactive shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_shell: Option<paxri_config::shell::Shell>,
+    /// Presence indicates that the host can manage named shell profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_profiles: Option<paxri_config::shell::ShellProfiles>,
     #[serde(default)]
     pub config_path: Option<PathBuf>,
     #[serde(default, deserialize_with = "read_status_gui")]
@@ -571,7 +584,7 @@ impl<T> Reply<T> {
     fn into_result(self, command: &Command) -> Result<T> {
         ensure!(self.version == VERSION, "unsupported management response version");
         self.result.map_err(|message| {
-            let terminal = matches!(command, Command::LocalTerminal { .. } | Command::ManagedTerminal { .. } | Command::ForwardedTerminal { .. });
+            let terminal = matches!(command, Command::LocalTerminal { .. } | Command::ManagedTerminal { .. } | Command::ForwardedTerminal { .. } | Command::ForwardedShell { .. });
             if terminal && (self.terminal_rejected || message == terminal::managed::SESSION_ENDED) {
                 terminal::managed::Rejected::from(message).into()
             } else {
@@ -743,18 +756,37 @@ pub async fn request(endpoint: &Endpoint, command: Command) -> Result<Status> {
 
 pub const UPDATE_BUSY: &str = "Finish active sessions and transfers before updating.";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateMode {
+    IfIdle,
+    Confirmed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum UpdateShutdown {
+    Stopped,
+    Busy,
+}
+
 /// The gateway acknowledges after closing its listeners and transport.
-pub async fn shutdown_for_update(endpoint: &Endpoint) -> Result<()> {
-    // A just-detached terminal may still hold a stream permit. Retry only an
-    // explicit busy reply, never an ambiguous transport failure or timeout.
+pub async fn shutdown_for_update(endpoint: &Endpoint, mode: UpdateMode) -> Result<UpdateShutdown> {
+    if mode == UpdateMode::Confirmed {
+        shutdown(endpoint).await?;
+        return Ok(UpdateShutdown::Stopped);
+    }
+    // A recently closed stream may still hold a permit. Only an explicit
+    // busy reply can trigger a retry or a request for confirmation.
     let mut remaining = 10;
     loop {
         match begin::<()>(endpoint, Command::ShutdownForUpdate, Duration::from_secs(35)).await {
-            Err(error) if remaining > 0 && error.to_string() == UPDATE_BUSY => {
+            Err(error) if error.to_string() == UPDATE_BUSY => {
+                if remaining == 0 {
+                    return Ok(UpdateShutdown::Busy);
+                }
                 remaining -= 1;
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            result => return result.map(|_| ()),
+            result => return result.map(|_| UpdateShutdown::Stopped),
         }
     }
 }
@@ -839,6 +871,16 @@ pub async fn copy_files(
     )
     .await?;
     files::copy(socket, copy, options, require_directory, report).await
+}
+
+pub async fn list_shells(endpoint: &Endpoint, peer: Option<String>) -> Result<Vec<terminal::managed::ShellChoice>> {
+    let action = terminal::managed::Request::ListShells;
+    let command = match peer {
+        Some(peer) => Command::ManagedTerminal { peer, action },
+        None => Command::LocalTerminal { action },
+    };
+    let (_, shells) = begin(endpoint, command, paxri_core::request::QUERY_TIMEOUT + DEADLINE).await?;
+    Ok(shells)
 }
 
 pub async fn local_terminal(endpoint: &Endpoint, action: terminal::managed::Request) -> Result<(ControlStream, Vec<terminal::managed::Key>)> {
@@ -1066,6 +1108,8 @@ mod tests {
         }))?;
         assert!(!status.gui_reset);
         assert!(status.terminal_ratios.is_none());
+        assert!(status.default_shell.is_none());
+        assert!(status.shell_profiles.is_none());
         assert_eq!(status.updates, None);
         assert!(!status.gui.controls.remote_clipboard);
         let copy = paxri_config::shortcuts::TerminalAction::Copy;

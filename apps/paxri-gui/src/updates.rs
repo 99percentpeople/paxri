@@ -4,8 +4,9 @@ use crate::{
     components::{self, ButtonVariant::Destructive, Dialog, DialogContent, DialogMode},
 };
 use anyhow::{Context as _, Result, ensure};
-use gpui::{prelude::*, App, Context, px, size};
-use paxri_pages::settings::updates::{self, Download, UpdateHost, Updates, updater::desktop};
+use gpui::{prelude::*, App, Context, div, px, size};
+use paxri_control::{UpdateMode, UpdateShutdown};
+use paxri_pages::settings::updates::{Download, UpdateHost, Updates, updater::desktop};
 use std::{
     env,
     path::{Path, PathBuf},
@@ -41,24 +42,27 @@ impl UpdateHost for Dashboard {
             };
             let _ = owner.update(cx, |_, window, cx| {
                 Dialog::open(
-                    window, cx, DialogMode::Modal, updates::INSTALL_TITLE,
-                    size(px(460.), px(240.)), dashboard, None,
+                    window, cx, DialogMode::Modal, "Stop sessions and update?",
+                    size(px(460.), px(260.)), dashboard, None,
                     move |view, ui, cx| {
                         let item = package.clone();
-                        let confirm = ui.button(Destructive, "confirm-install", updates::INSTALL_LABEL)
+                        let confirm = ui.button(Destructive, "confirm-install", "Stop and update")
                             .disabled(view.saving || view.gateway_action.is_some() || view.updates.installing())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 window.remove_window();
                                 Updates::accept_install(view, item.clone(), cx);
                             }));
-                        DialogContent::new(updates::install_body(ui, &package), "Cancel").action(confirm)
+                        let body = div().flex().flex_col().gap_2()
+                            .child(format!("Installing Paxri {} will close terminal tabs and end all sessions hosted on this device, including detached sessions.", package.release.label()))
+                            .child(ui.muted("Save your work first. Restarting the gateway disconnects other clients and interrupts transfers and port forwarding."));
+                        DialogContent::new(body, "Cancel").action(confirm)
                     },
                 );
             });
         });
     }
 
-    fn install(&mut self, package: Arc<Download>, cx: &mut Context<Self>) {
+    fn install(&mut self, package: Arc<Download>, mode: UpdateMode, cx: &mut Context<Self>) {
         if self.saving || self.gateway_action.is_some() {
             Updates::install_finished(self, Some("Wait for pending changes to finish.".into()), cx);
             return;
@@ -90,25 +94,33 @@ impl UpdateHost for Dashboard {
         });
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
-            let result: Result<()> = async {
+            let result: Result<UpdateShutdown> = async {
                 let (prepared, mut gateway, endpoint, resident) = prepare.await??;
-                // Detach locally. A failed installation can reconnect these tabs
-                // on the next status refresh without ending remote shells.
-                this.update(cx, |view, cx| view.disconnect_terminal_views(cx))?;
+                // Leave views intact until the user agrees to interrupt them.
+                if mode == UpdateMode::Confirmed {
+                    this.update(cx, |view, cx| view.disconnect_terminal_views(cx))?;
+                } else if this.update(cx, |view, cx| view.has_active_sessions(cx))? {
+                    return Ok(UpdateShutdown::Busy);
+                }
                 // Keep shutdown, replacement and rollback together even if the last window closes.
                 let handle = runtime.clone();
-                runtime.spawn_blocking(move || -> Result<()> {
+                runtime.spawn_blocking(move || -> Result<_> {
                     if let Some(endpoint) = endpoint {
-                        handle.block_on(paxri_control::shutdown_for_update(&endpoint))?;
+                        let shutdown = handle.block_on(paxri_control::shutdown_for_update(&endpoint, mode))?;
+                        if shutdown == UpdateShutdown::Busy {
+                            return Ok(shutdown);
+                        }
                         if resident.is_none() {
                             handle.block_on(gateway.stop_private())?;
                         }
                     }
-                    activate(prepared, resident)
+                    activate(prepared, resident)?;
+                    Ok(UpdateShutdown::Stopped)
                 }).await?
             }.await;
             let _ = this.update(cx, |view, cx| match result {
-                Ok(()) => cx.quit(),
+                Ok(UpdateShutdown::Stopped) => cx.quit(),
+                Ok(UpdateShutdown::Busy) => Updates::request_confirmation(view, cx),
                 Err(error) => {
                     Updates::install_finished(view, Some(format!("{error:#}")), cx);
                     view.send(Command::Status, cx);

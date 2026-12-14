@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
-use paxri_config::{Config, PendingUnpair};
+use paxri_config::{Config, PendingUnpair, shell::Shell};
 use paxri_core::{
     PeerSession, StreamKind,
     connection::{PeerConnection, unix_time_ms},
@@ -134,7 +134,42 @@ impl Peer {
     }
 }
 
+/// Shells that run in Paxri's own sandbox share the private home and CLI.
+fn android_shell(
+    shell: Shell,
+    forwarding: bool,
+    home: &Path,
+    tools: Option<&paxri_embedded::ShellTools>,
+) -> Result<paxri_terminal::pty::CommandBuilder> {
+    ensure!(!forwarding, "Android does not host terminal forwarding");
+    std::fs::create_dir_all(home)?;
+    let system = Path::new(paxri_config::shell::ANDROID_DEFAULT_SHELL);
+    let selected = shell.program();
+    let program = selected.as_deref().unwrap_or(system);
+    let mut command = paxri_terminal::pty::CommandBuilder::new(program);
+    if program.file_name().is_some_and(|name| name == "busybox") {
+        command.arg("sh");
+        // SHELL must work as a standalone program without an applet argument.
+        command.env("SHELL", system);
+    } else {
+        command.env("SHELL", program);
+    }
+    command.arg("-i");
+    command.cwd(home);
+    command.env("HOME", home);
+    command.env("TMPDIR", home);
+    if let Some(tools) = tools {
+        tools.configure(&mut command);
+    }
+    Ok(command)
+}
+
 impl Client {
+    pub(crate) fn set_terminal_policy(&self, policy: &crate::gateway::GatewayPolicy) {
+        self.terminals.shells.send_replace((policy.shell.clone(), policy.shell_profiles.clone()));
+        self.terminals.session_keep_alive.send_replace(policy.session_keep_alive);
+    }
+
     pub fn policy(&self) -> paxri_config::permissions::Policy {
         self.transport.subscribe_config().borrow().policy()
     }
@@ -280,6 +315,7 @@ impl Client {
             paxri_config::DeviceCapabilities {
                 shell: true,
                 managed_terminals: true,
+                shell_selection: true,
                 terminal_heartbeat: true,
                 forward_rules: Some(false),
                 udp_forwarding: true,
@@ -308,23 +344,9 @@ impl Client {
             transport.clone(),
             Arc::new(tokio::sync::Semaphore::new(limits.max_terminal_sessions)),
             Config::allows_android_shell,
-            move |_, forwarding| {
-                let home = home.clone();
-                let tools = tools.clone();
-                async move {
-                    ensure!(!forwarding, "Android does not host terminal forwarding");
-                    std::fs::create_dir_all(&home)?;
-                    let mut command = paxri_terminal::pty::CommandBuilder::new("/system/bin/sh");
-                    command.arg("-i");
-                    command.cwd(&home);
-                    command.env("HOME", &home);
-                    command.env("SHELL", "/system/bin/sh");
-                    command.env("TMPDIR", &home);
-                    if let Some(tools) = tools {
-                        tools.configure(&mut command);
-                    }
-                    Ok(command)
-                }
+            move |_, forwarding, shell| {
+                let command = android_shell(shell, forwarding, &home, tools.as_ref());
+                async move { command }
             },
         ));
         let client = Arc::new(Self {
@@ -742,6 +764,7 @@ impl Client {
         // The per-device capability is published after admission.
         local.capabilities.shell = false;
         local.capabilities.managed_terminals = false;
+        local.capabilities.shell_selection = false;
         local.capabilities.terminal_heartbeat = false;
         self.transport.join_pairing(&invite, &local, &attempt, cancel,
             async |peer| {
@@ -896,10 +919,10 @@ impl Client {
         let trigger = probe_now.clone();
         let job = rt.spawn(async move {
             let mut result = if peer == LOCAL_TERMINAL {
-                match self.terminals.local(action).await {
+                match self.terminals.local(action.clone()).await {
                     Ok(_) if matches!(action, Request::End(_)) => Ok(0),
                     Ok((stream, _)) => Self::attach(
-                        stream, action, keys, trigger, out.clone(), id, layout, Arc::new(Notify::new()),
+                        stream, action.clone(), keys, trigger, out.clone(), id, layout, Arc::new(Notify::new()),
                     ).await,
                     Err(error) => Err(error),
                 }
@@ -920,7 +943,7 @@ impl Client {
                     if matches!(action, Request::End(_)) {
                         paxri_terminal::managed::request_with_timeout(
                             connection.clone(),
-                            action,
+                            action.clone(),
                             ATTACH_REQUEST_TIMEOUT,
                         )
                         .await
@@ -929,7 +952,7 @@ impl Client {
                         self.terminal(
                             &peer,
                             connection.clone(),
-                            action,
+                            action.clone(),
                             keys,
                             trigger,
                             out.clone(),
@@ -1037,7 +1060,7 @@ impl Client {
             Request::Create(..) => CREATE_REQUEST_TIMEOUT,
             _ => ATTACH_REQUEST_TIMEOUT,
         };
-        let (stream, _) = managed::request_with_timeout(session, action, request_timeout).await?;
+        let (stream, _) = managed::request_with_timeout(session, action.clone(), request_timeout).await?;
         Self::attach(stream, action, input, probe_now, out, attachment_id, layout, ready).await
     }
 

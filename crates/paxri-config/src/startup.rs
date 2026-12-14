@@ -10,6 +10,10 @@ fn default_true() -> bool {
 pub struct GatewaySettings {
     pub startup: Startup,
     pub ipc_transport: IpcTransport,
+    #[serde(default)]
+    pub shell: crate::shell::Shell,
+    #[serde(default, deserialize_with = "crate::shell::read_profiles")]
+    pub shell_profiles: crate::shell::ShellProfiles,
     pub session_keep_alive: SessionKeepAlive,
     #[serde(default = "default_true")]
     pub background_service: bool,
@@ -23,6 +27,8 @@ impl Default for GatewaySettings {
         Self {
             startup: Startup::default(),
             ipc_transport: IpcTransport::default(),
+            shell: Default::default(),
+            shell_profiles: Default::default(),
             session_keep_alive: SessionKeepAlive::default(),
             background_service: true,
             screen_off_keep_alive: true,
@@ -31,10 +37,17 @@ impl Default for GatewaySettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GatewayChange {
     IpcTransport(IpcTransport),
+    Shell(crate::shell::Shell),
+    ShellProfile {
+        previous: Option<crate::shell::ShellProfile>,
+        profile: Option<crate::shell::ShellProfile>,
+        #[serde(default)]
+        select: bool,
+    },
     SessionKeepAlive(SessionKeepAlive),
     BackgroundService(bool),
     ScreenOffKeepAlive(bool),

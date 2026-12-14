@@ -1,7 +1,7 @@
 //! Terminal preferences shared by the desktop and Android settings pages.
 use super::{
     SettingsGroup, catalog,
-    controls::{number_field, preview_label, scheme_select, setting_field},
+    controls::{number_field, preview_label, scheme_select, setting_choice, setting_field},
 };
 use paxri_ui::{
     components::{
@@ -12,8 +12,12 @@ use paxri_ui::{
     theme::{self, CursorShape, TerminalAppearance, fonts::MonospaceFonts},
 };
 use gpui::{prelude::*, *};
-use paxri_config::gui::GuiChange;
+use paxri_config::{gui::GuiChange, shell::{Shell, ShellProfiles}, startup::{GatewayChange, SessionKeepAlive}};
 use std::rc::Rc;
+
+mod shell;
+pub use shell::{ShellAction, ShellForm, profiles_group};
+use shell::ShellPicker;
 
 #[derive(Clone, Copy)]
 enum Metric {
@@ -184,6 +188,7 @@ impl Render for NumberField {
 }
 
 pub struct TerminalSettings {
+    shells: Entity<ShellPicker>,
     pub numbers: [Entity<NumberField>; 3],
 }
 
@@ -213,10 +218,39 @@ impl TerminalSettings {
             .detach();
             field
         });
-        Self { numbers }
+        let shells = cx.new(ShellPicker::new);
+        cx.observe(&shells, |_, _, cx| cx.notify()).detach();
+        Self { numbers, shells }
     }
 
-    pub fn group(
+    pub fn sessions_group(
+        &self,
+        ui: Ui,
+        cx: &App,
+        shell: Option<(&Shell, Option<&ShellProfiles>)>,
+        keep_alive: SessionKeepAlive,
+        change: impl Fn(&GatewayChange, &mut Window, &mut App) + 'static,
+        open: impl Fn(&ShellAction, &mut Window, &mut App) + 'static,
+    ) -> SettingsGroup {
+        let mut group = SettingsGroup::new(catalog::SESSIONS);
+        let change = Rc::new(change);
+        if let Some(shell) = shell {
+            ShellPicker::add(&self.shells, &mut group, shell, change.clone(), open, ui, cx);
+        }
+        group.setting(
+            catalog::SESSION_KEEP_ALIVE,
+            setting_choice(
+                "gateway-session-keep-alive",
+                keep_alive,
+                SessionKeepAlive::ALL,
+                SessionKeepAlive::label,
+                move |value, w, cx| change(&GatewayChange::SessionKeepAlive(*value), w, cx),
+            ),
+        );
+        group
+    }
+
+    pub fn appearance_group(
         &self,
         ui: Ui,
         cx: &App,
@@ -226,7 +260,7 @@ impl TerminalSettings {
         let change = Rc::new(change);
         let style = theme::current(cx).terminal;
         let fonts = cx.global::<MonospaceFonts>();
-        let mut group = SettingsGroup::new(catalog::TERMINAL);
+        let mut group = SettingsGroup::new(catalog::TERMINAL_APPEARANCE);
         group.notice =
             Some(TerminalPreview(style.clone(), fonts.resolve(&style)).into_any_element());
 

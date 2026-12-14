@@ -139,7 +139,20 @@ async fn run_connected(command: Command, ipc: Endpoint, active: Option<paxri_con
         Command::BootGateway { .. } => unreachable!(),
         Command::Gateway { .. } => unreachable!(),
         Command::Cp(args) => return copy::run(args, &ipc).await,
-        Command::Shell { peer, options } => return shell::run(&ipc, peer, None, options).await,
+        Command::Shell { peer, options } => {
+            let selection = options.list_shells || options.shell.is_some();
+            let result = shell::run(&ipc, peer, None, options).await;
+            // Older local gateways reject the new IPC variants before dispatch.
+            if selection && let Err(error) = &result {
+                let message = error.to_string();
+                if ["ListShells", "CreateShell", "ForwardedShell"].iter()
+                    .any(|name| message.starts_with(&format!("unknown variant `{name}`")))
+                {
+                    anyhow::bail!("Update the local gateway to list or select shells");
+                }
+            }
+            return result;
+        }
         Command::Exec { peer, script, argv, pipe } => {
             let command = invocation(script, argv)?;
             if pipe {

@@ -354,6 +354,48 @@ pub fn set_startup(path: &Path, mode: crate::startup::Startup) -> Result<()> {
     Ok(())
 }
 
+fn edit_shell_profile(
+    doc: &mut DocumentMut,
+    previous: Option<crate::shell::ShellProfile>,
+    profile: Option<crate::shell::ShellProfile>,
+    select: bool,
+) -> Result<()> {
+    use crate::shell::Shell;
+    let saved = state::parse_settings(&doc.to_string())?.gateway;
+    let gateway = subtable(doc.as_table_mut(), "gateway")?;
+    let profiles = subtable(gateway, "shell_profiles")?;
+    let mut active = false;
+    if let Some(old) = &previous {
+        ensure!(saved.shell_profiles.get(&old.name) == Some(&old.path),
+            "This shell profile changed. Reopen it before editing.");
+        active = saved.shell == Shell::Custom(old.path.clone());
+    }
+    if let Some(new) = profile {
+        new.validate(&saved.shell_profiles, previous.as_ref()).map_err(anyhow::Error::msg)?;
+        let shell = Shell::Custom(new.path.clone());
+        ensure!(shell.is_available(), "{} is unavailable on this device", new.path);
+        let value = Some(toml_edit::Value::from(new.path.as_str()));
+        if let Some(old) = previous.filter(|old| old.name != new.name) {
+            set_renamed_value(profiles, &new.name, &old.name, value);
+        } else {
+            set_value(profiles, &new.name, value);
+        }
+        if active || select {
+            set_value(gateway, "shell", Some(new.path.into()));
+        }
+    } else {
+        let old = previous.context("Missing shell profile to delete")?;
+        profiles.remove(&old.name);
+        if profiles.is_empty() {
+            gateway.remove("shell_profiles");
+        }
+        if active {
+            set_value(gateway, "shell", Some("default".into()));
+        }
+    }
+    Ok(())
+}
+
 pub fn set_gateway(
     path: &Path,
     change: crate::startup::GatewayChange,
@@ -363,6 +405,13 @@ pub fn set_gateway(
         let gateway = subtable(doc.as_table_mut(), "gateway")?;
         let (key, mut value) = match change {
             crate::startup::GatewayChange::IpcTransport(kind) => ("ipc_transport", toml_edit::Value::from(kind.as_str())),
+            crate::startup::GatewayChange::Shell(shell) => {
+                ensure!(shell.is_available(), "{} is unavailable on this device", shell.label());
+                ("shell", shell.serialize(ValueSerializer::new())?)
+            }
+            crate::startup::GatewayChange::ShellProfile { previous, profile, select } => {
+                return edit_shell_profile(doc, previous, profile, select);
+            }
             crate::startup::GatewayChange::SessionKeepAlive(mode) => (
                 "session_keep_alive",
                 toml_edit::Value::from(mode.as_str()),

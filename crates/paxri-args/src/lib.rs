@@ -216,6 +216,12 @@ pub struct CopyArgs {
 
 #[derive(clap::Args, Debug, Default)]
 pub struct ShellOptions {
+    /// Start this session with a host shell, saved profile or absolute executable path
+    #[arg(long, value_name = "NAME_OR_PATH", conflicts_with_all = ["list", "attach", "list_shells"])]
+    pub shell: Option<String>,
+    /// List available shells and saved profiles on the selected host
+    #[arg(long, conflicts_with_all = ["list", "attach", "x11", "agent"])]
+    pub list_shells: bool,
     /// List local shells or this device's shells on the selected peer
     #[arg(long, conflicts_with_all = ["attach", "x11", "agent"])]
     pub list: bool,

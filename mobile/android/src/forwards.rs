@@ -9,7 +9,6 @@ use paxri_pages::{
     settings::{SettingsGroup, SettingsSection, SettingsTable},
 };
 use paxri_ui::components::{
-    ButtonVariant::Ghost,
     FLOATING_ACTION_CLEARANCE, Icon, ListState, ScrollArea,
     input::Input,
 };
@@ -604,18 +603,11 @@ impl Mobile {
         owner: Option<&str>,
         ui: Ui,
         cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        if !self.can_save_rule(owner) || self.rule_form.saving {
-            return None;
-        }
-        Some(
-            ui.button(Ghost, "save-forward", Icon::Check.draw(22.))
-                .circular()
-                .tooltip(paxri_ui::components::tooltip("Save rule".into()))
-                .role(Role::Button)
-                .aria_label("Save rule")
-                .on_click(cx.listener(|this, _, _, cx| this.save_forward(cx)))
-                .into_any_element(),
+    ) -> AnyElement {
+        Self::app_bar_save_button(
+            ui, "save-forward", "Save rule",
+            self.can_save_rule(owner) && !self.rule_form.saving,
+            Self::save_forward, cx,
         )
     }
 

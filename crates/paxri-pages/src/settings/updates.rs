@@ -12,6 +12,7 @@ use paxri_ui::{
     },
     theme,
 };
+pub use paxri_control::UpdateMode;
 pub use paxri_update::{self as updater, Download};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -19,7 +20,7 @@ pub trait UpdateHost: Sized + 'static {
     fn updates(&mut self) -> &mut Updates;
     fn has_active_sessions(&self, cx: &App) -> bool;
     fn confirm_install(&mut self, package: Arc<Download>, cx: &mut Context<Self>);
-    fn install(&mut self, package: Arc<Download>, cx: &mut Context<Self>);
+    fn install(&mut self, package: Arc<Download>, mode: UpdateMode, cx: &mut Context<Self>);
     fn announce(&self, message: String, cx: &mut Context<Self>);
     fn preference(&mut self, change: GuiChange, cx: &mut Context<Self>);
 }
@@ -171,28 +172,19 @@ impl Updates {
     }
 
     pub(super) fn about_action<T: UpdateHost>(&self, ui: Ui, cx: &Context<T>) -> AnyElement {
-        self.control(ui, false, cx.listener(|host, _, _, cx| Self::act(host, cx)))
+        self.control(ui, false, cx)
     }
 
-    /// Keep the app bar quiet until there is an update to act on.
-    pub fn toolbar(
-        &self,
-        ui: Ui,
-        click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Option<AnyElement> {
+    /// Only show the desktop shortcut when an update is available or in progress.
+    pub fn sidebar_action<T: UpdateHost>(&self, ui: Ui, cx: &Context<T>) -> Option<AnyElement> {
         match self.phase {
             Phase::Idle | Phase::Current | Phase::Checking => None,
-            _ => Some(self.control(ui, true, click)),
+            _ => Some(self.control(ui, true, cx)),
         }
     }
 
-    fn control(
-        &self,
-        ui: Ui,
-        toolbar: bool,
-        click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> AnyElement {
-        let id = if toolbar {
+    fn control<T: UpdateHost>(&self, ui: Ui, sidebar: bool, cx: &Context<T>) -> AnyElement {
+        let id = if sidebar {
             "app-update"
         } else {
             "about-latest"
@@ -224,8 +216,8 @@ impl Updates {
                 return status()
                     .child(Icon::Refresh.draw(glyph))
                     .with_animation(
-                        if toolbar {
-                            "toolbar-installing"
+                        if sidebar {
+                            "sidebar-installing"
                         } else {
                             "about-busy"
                         },
@@ -259,20 +251,20 @@ impl Updates {
         };
         let glyph = div().flex().text_color(color).child(icon.draw(glyph));
         let button = ui
-            .button(if toolbar { Ghost } else { Secondary }, id, glyph)
+            .button(if sidebar { Ghost } else { Secondary }, id, glyph)
             .role(Role::Button)
             .aria_label(label.clone())
             .tooltip(tooltip(label.into()))
-            .on_click(click);
+            .on_click(cx.listener(|host, _, _, cx| Self::act(host, cx)));
         if mobile {
-            button.circular()
+            button.touch_icon()
         } else {
             button.icon_only()
         }
         .into_any_element()
     }
 
-    pub fn act<T: UpdateHost>(host: &mut T, cx: &mut Context<T>) {
+    fn act<T: UpdateHost>(host: &mut T, cx: &mut Context<T>) {
         let state = host.updates();
         match &state.phase {
             Phase::Idle | Phase::Current => state.check(false, cx),
@@ -284,23 +276,38 @@ impl Updates {
                     cx.notify();
                     host.confirm_install(item, cx);
                 } else {
-                    Self::accept_install(host, item, cx);
+                    Self::begin_install(host, item, UpdateMode::IfIdle, cx);
                 }
             }
             _ => {}
         }
     }
 
+    /// Only the confirmation button authorizes interrupting gateway activity.
+    pub fn accept_install<T: UpdateHost>(host: &mut T, item: Arc<Download>, cx: &mut Context<T>) {
+        Self::begin_install(host, item, UpdateMode::Confirmed, cx);
+    }
+
+    pub fn request_confirmation<T: UpdateHost>(host: &mut T, cx: &mut Context<T>) {
+        Self::install_finished(host, None, cx);
+        if let Phase::Ready(item) = &host.updates().phase {
+            let item = item.clone();
+            host.confirm_install(item, cx);
+        }
+    }
+
     /// A prompt can outlive a channel change or be open in another window.
     /// Only the exact download the user saw may transition to Installing.
-    pub fn accept_install<T: UpdateHost>(host: &mut T, item: Arc<Download>, cx: &mut Context<T>) {
+    fn begin_install<T: UpdateHost>(
+        host: &mut T, item: Arc<Download>, mode: UpdateMode, cx: &mut Context<T>,
+    ) {
         let state = host.updates();
         if !matches!(&state.phase, Phase::Ready(ready) if Arc::ptr_eq(ready, &item)) {
             return;
         }
         state.phase = Phase::Installing(item.clone());
         cx.notify();
-        host.install(item, cx);
+        host.install(item, mode, cx);
     }
 
     fn check<T: UpdateHost>(&mut self, automatic: bool, cx: &mut Context<T>) {

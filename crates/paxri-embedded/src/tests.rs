@@ -63,7 +63,7 @@ async fn private_socket_shares_identity_and_terminal_registry() -> Result<()> {
     let socket = tools.socket.clone();
     let registry = Arc::new(Registry::new(
         transport.clone(), Arc::new(Semaphore::new(2)), Config::allows_android_shell,
-        move |_, _| {
+        move |_, _, _| {
             let mut cmd = CommandBuilder::new("/bin/sh");
             tools.configure(&mut cmd);
             async move { Ok(cmd) }
@@ -80,7 +80,10 @@ async fn private_socket_shares_identity_and_terminal_registry() -> Result<()> {
     assert!(paxri_control::request(&ipc, Command::ListForwards).await?.peer_forwards.is_some());
     let key = Key::new(1)?;
     let size = Size { rows: 24, cols: 80 };
-    let (mut stream, _) = paxri_control::local_terminal(&ipc, Request::Create(key, size)).await?;
+    let inventory = paxri_control::list_shells(&ipc, None).await?;
+    assert!(inventory.iter().any(|s| s.selector == "default" && s.selected));
+    let action = Request::CreateShell(key, size, "/bin/sh".into(), Default::default());
+    let (mut stream, _) = paxri_control::local_terminal(&ipc, action).await?;
     managed::read_history(&mut stream).await?;
     let (_, keys) = registry.local(Request::List).await?;
     assert_eq!(keys, [key]);
@@ -139,7 +142,7 @@ async fn paired_cli() -> Result<()> {
     let socket = tools.socket.clone();
     let registry = Arc::new(Registry::new(
         transport.clone(), Arc::new(Semaphore::new(4)), Config::allows_android_shell,
-        move |_, _| {
+        move |_, _, _| {
             let mut cmd = CommandBuilder::new("/bin/sh");
             tools.configure(&mut cmd);
             async move { Ok(cmd) }
@@ -173,6 +176,8 @@ async fn paired_cli() -> Result<()> {
     run(&["status", "desk", "--check"]).await?;
     run(&["forward", "list"]).await?;
     run(&["shell", "--list", "desk"]).await?;
+    let inventory = run(&["shell", "desk", "--list-shells"]).await?;
+    assert!(String::from_utf8(inventory)?.contains("default"));
     assert_eq!(run(&["exec", "--pipe", "desk", "--", "printf", "ok"]).await?, b"ok");
     assert_eq!(run(&["exec", &desktop_id[..8], "--", "printf", "pty-ok"]).await?, b"pty-ok");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -193,7 +198,9 @@ async fn paired_cli() -> Result<()> {
     assert_eq!(fs::read(files.join("download"))?, bytes);
     let size = Size { rows: 24, cols: 80 };
     let ipc = paxri_ipc::shared_endpoint(&socket);
-    let shell = paxri_control::open_terminal(&ipc, "desk".into(), size).await?;
+    let action = Request::CreateShell(Key::new(1)?, size, "sh".into(), Default::default());
+    let (mut shell, _) = paxri_control::managed_terminal(&ipc, desktop_id.clone(), action).await?;
+    managed::read_history(&mut shell).await?;
     let (_, sessions) = paxri_control::managed_terminal(&ipc, "desk".into(), Request::List).await?;
     assert_eq!(sessions.len(), 1);
     drop(shell);
@@ -206,6 +213,10 @@ async fn paired_cli() -> Result<()> {
     let mut allowed = paxri_config::file::read_config(&profile)?;
     allowed.permissions.android_shell = true;
     transport.update_config(Arc::new(allowed));
+    // This peer advertises ordinary managed shells but no per-session selection.
+    assert!(paxri_control::list_shells(&desktop_ipc, Some("phone".into())).await.is_err());
+    let action = Request::CreateShell(Key::new(1)?, size, "sh".into(), Default::default());
+    assert!(paxri_control::managed_terminal(&desktop_ipc, "phone".into(), action).await.is_err());
     let mut shell = paxri_control::open_terminal(&desktop_ipc, "phone".into(), size).await?;
     assert!(execute(&mut shell, "paxri status --json").await?.contains(&phone_id));
     server.abort();

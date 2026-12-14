@@ -70,15 +70,35 @@ paxri cp -rp home:projects/demo ./backups/
 
 **Local terminal.** Open **Sessions** and select **New session**. Choose **This device** if the menu appears. The desktop tab bar also has a **+** button. No pairing is required. In the CLI, use `paxri shell`, `paxri shell --list` and `paxri shell --attach 1` to start, list and resume local shells. These sessions belong to the local gateway. A remote device has a separate session list.
 
-Android starts `/system/bin/sh` in `files/home` under the app’s Android account. Both local and remote shells have the app’s permissions. They have no root or ADB privileges. The embedded gateway must stay running to keep these shells alive.
+**Choose a shell for one session.** Run `paxri shell --list-shells` to see the local choices. Add a peer name to query that device. The first column gives the value for `--shell`. An asterisk marks the host preference. The same commands work in the Android app’s terminal.
 
-**Terminal.** The desktop gateway starts a native PTY under a regular account. See [gateway startup](installation.md#desktop-and-per-user-gateway) for elevated services. Windows prefers PowerShell 7 and falls back to Windows PowerShell 5.1. On Unix it uses the account’s shell. `exec` preserves terminal input, resize events, and the remote exit status. Captured output can contain both output streams and terminal escape sequences. A redirected session starts at 80 columns by 24 rows. An unprivileged gateway can host terminal and file sessions.
+```sh
+paxri shell --shell /bin/bash
+paxri shell home --list-shells
+paxri shell home --shell Work
+paxri shell home --shell "/opt/my shell/bin/zsh"
+paxri shell laptop --shell pwsh
+```
+
+The host resolves the selector and checks the executable. Built-in names such as `bash` take precedence over profile names. Use `profile:bash` for a profile named `bash`. Use `--shell default` for the platform default or omit `--shell` for the configured preference. On Android, `sh` also selects the system shell. An unknown or unavailable selection fails before a session starts. Both gateways need shell selection support for remote requests.
+
+An override applies only to the new session. Resume it with `--attach` and its session ID. Use `--list` for sessions and `--list-shells` for shell choices. Neither listing starts a session.
+
+**Default shell.** On the host, open **Settings → Terminal → Sessions → Default shell**. Choose an installed shell for new local and paired sessions. The host falls back to its default if the selected shell is removed. Reconnecting keeps the original process. The selection does not affect `paxri exec`.
+
+Opening the menu refreshes the list. Paxri checks common install locations and looks for known shells on `PATH`. Unix also checks `SHELL` and desktop Unix checks `/etc/shells`. Select **Custom path…** to enter the absolute path to a trusted executable. Include spaces as written and omit quotes and arguments. Windows requires an `.exe` file. Paxri checks the file without running it. Select **Save** on desktop or tap the checkmark in the top bar on Android to add the path to **Shell profiles** and select it. Choose **Cancel** on desktop or go back on Android to keep the previous setting.
+
+**Shell profiles.** Open **Settings → Terminal → Shell profiles**. Select **+** next to the **Shell profiles** heading to save a shell without switching to it. An empty list shows **No shell profiles yet** inside a dashed outline. The **+** button stays beside the heading. Add and edit actions open a dialog on desktop and a separate page on Android. Enter a name and an absolute path. On desktop, select **Save**. On Android, **Profile name** and **Shell path** appear in separate rows. Check the validation message below the card and tap the checkmark in the top bar to save. A blank name uses the file name. Each name and path must be unique. Use the pencil to rename a profile or change its path. A **Default** label marks the active profile. Editing its path also changes the default for new sessions. Select the trash icon and confirm **Delete** to remove a profile. Removing the active profile restores the system default. Deleting a profile leaves the executable on disk and keeps existing sessions running. Automatically detected shells can still appear in the menu.
+
+On Android, **Default (sh)** uses `/system/bin/sh`. Automatic discovery skips that path. A profile you name for the same path remains selectable. It starts the selected shell in `files/home` under the app’s Android account. Both local and remote shells have the app’s permissions. They have no root or ADB privileges. Entering a path in another app’s private storage cannot grant access to that app’s shell. The embedded gateway must stay running to keep these shells alive.
+
+**Terminal.** The desktop gateway starts a native PTY under a regular account. See [gateway startup](installation.md#desktop-and-per-user-gateway) for elevated services. On Windows, **Default (PowerShell)** prefers PowerShell 7 and falls back to Windows PowerShell 5.1. Unix defaults to the account’s shell. `exec` preserves terminal input, resize events, and the remote exit status. Captured output can contain both output streams and terminal escape sequences. A redirected session starts at 80 columns by 24 rows. An unprivileged gateway can host terminal and file sessions.
 
 **Resume a shell.** Run `paxri shell home --list` to see shells started from this device, including desktop tabs. Run `paxri shell home --attach 2` to take over shell 2 with its recent output and working directory. Use the full ID from the list if two sessions have the same number. To detach in the CLI, press Enter, then type `~.` at the beginning of the line. Type `~~` to send a literal leading tilde. Running `exit` ends the shell.
 
 Open **Sessions** to search by title, device or session number. Closing a terminal tab leaves the shell running. Choose **End session** to stop it. Rename a session to keep a custom title, or clear the name to follow the terminal title again.
 
-After a peer disconnection, the hosting gateway keeps the shell for five minutes by default. Adjust **Settings → Gateway → Session keep-alive** on the host. Stopping the hosting gateway ends the shell.
+After a peer disconnection, the hosting gateway keeps the shell for five minutes by default. Adjust **Settings → Terminal → Sessions → Session keep-alive** on the host. Stopping the hosting gateway ends the shell.
 
 ### Keyboard and clipboard
 
@@ -86,19 +106,19 @@ In a desktop terminal, right-click to copy a local selection and clear it. With 
 
 Terminal programs can copy text to the desktop or Android clipboard using OSC 52. The client applies clipboard writes from the active terminal’s live output. Clipboard reads and clipboard writes in replayed session history are ignored.
 
-In **Settings → Terminal controls**, **Features** includes **Remote clipboard writes**, which lets programs in the active terminal copy text to this device. Scroll to **Keyboard shortcuts** on desktop or tap it on Android to change the hardware shortcuts for copy, paste, zoom in, zoom out, and reset zoom. Select the current binding and press the desired keys together to save it. Esc cancels recording. The menu beside each binding can restore its platform default or disable the shortcut. **Copy** copies the local selection. With no selection, the key follows normal terminal input handling. On Android, **Choose keys on screen** in the binding menu lets you select modifiers and a key by touch. **Terminal keys** opens the on-screen key editor.
+In **Settings → Terminal**, **Features** includes **Remote clipboard writes**, which lets programs in the active terminal copy text to this device. Scroll to **Keyboard shortcuts** on desktop or tap it on Android to change the hardware shortcuts for copy, paste, zoom in, zoom out, and reset zoom. Select the current binding and press the desired keys together to save it. Esc cancels recording. The menu beside each binding can restore its platform default or disable the shortcut. **Copy** copies the local selection. With no selection, the key follows normal terminal input handling. On Android, **Choose keys on screen** in the binding menu lets you select modifiers and a key by touch. **Terminal keys** opens the on-screen key editor.
 
-In **Settings → Interface → Terminal**, change **Font size** to resize both text and cells. For example, at 20 px the default grid is 12 px wide and 24 px tall per cell. Adjust **Line height** and **Cell width** in steps of 0.05× or enter a decimal. Clear a field to restore its default.
+In **Settings → Interface → Terminal appearance**, change **Font size** to resize both text and cells. For example, at 20 px the default grid is 12 px wide and 24 px tall per cell. Adjust **Line height** and **Cell width** in steps of 0.05× or enter a decimal. Clear a field to restore its default.
 
 With the terminal focused, the default zoom shortcuts are **Ctrl++** or **Ctrl+=** to zoom in, **Ctrl+-** to zoom out, and **Ctrl+0** to return to the configured size. On macOS, Command also works. Pinch with two fingers on a touchscreen to zoom the terminal. Text, column width, and line height scale together, including custom ratios. Bold text uses the same column spacing as regular text, so shell completion lists stay aligned. The remote shell receives the new row and column counts. Window titles, tabs and the rest of the interface use the system display scale. Android also respects the system text size.
 
-**Links and bell.** Hold Ctrl (Command on macOS) and click a URL or OSC 8 hyperlink in a desktop terminal to open it. On Android, tap a link to open or copy it. Only `http`, `https` and `mailto` links open. When a program rings the terminal bell, the desktop plays the system alert sound and briefly shows a bell icon on the tab. Android plays the notification sound. Turn either feature off with **Clickable links** or **Terminal bell** in **Settings → Terminal controls** (`clickable_links` and `terminal_bell` in `[gui.controls]`).
+**Links and bell.** Hold Ctrl (Command on macOS) and click a URL or OSC 8 hyperlink in a desktop terminal to open it. On Android, tap a link to open or copy it. Only `http`, `https` and `mailto` links open. When a program rings the terminal bell, the desktop plays the system alert sound and briefly shows a bell icon on the tab. Android plays the notification sound. Turn either feature off with **Clickable links** or **Terminal bell** in **Settings → Terminal** (`clickable_links` and `terminal_bell` in `[gui.controls]`).
 
 Inside a terminal hosted by a gateway with shared IPC, `paxri status` queries that gateway. From the initiating computer, `paxri exec home -- paxri status` does the same. Keep the CLI beside the gateway executable. To add commands for this device, put executables in `tools/bin/` beside its `config.toml`. [Session tools and examples](installation.md#remote-terminal-tools)
 
 ### X11 and SSH agent forwarding
 
-**Forward a display or SSH agent.** On Windows, Linux or macOS, open **Settings → Terminal controls → Features** and enable **X11 forwarding**, **SSH agent forwarding**, or both. Both switches default to off. Open a new terminal on a connected Unix peer to use the selected features. Run `xmessage -center "Hello from paxri"` to open a window on your desktop, or `ssh-add -l` to list keys from your local agent. CLI sessions select forwarding per invocation with `-X` and `-A` (`--agent`).
+**Forward a display or SSH agent.** On Windows, Linux or macOS, open **Settings → Terminal → Forwarding** and enable **X11 forwarding**, **SSH agent forwarding**, or both. Both switches default to off. Open a new terminal on a connected Unix peer to use the selected features. Run `xmessage -center "Hello from paxri"` to open a window on your desktop, or `ssh-add -l` to list keys from your local agent. CLI sessions select forwarding per invocation with `-X` and `-A` (`--agent`).
 
 ```sh
 paxri shell -AX home
@@ -155,7 +175,7 @@ paxri cp -n photo.jpg home:Pictures/
 
 ## Port forwarding
 
-In **Devices → Port forwarding**, choose **Add rule**, select a paired device, choose **TCP**, **UDP** or **TCP + UDP** under **Protocol**, and enter the listening port and target. The rule name is optional. Bare ports use IPv4 loopback. TCP targets also try IPv6 loopback if IPv4 refuses the connection. **Forward** opens a new listening port on this computer to reach an existing service on the peer. **Reverse** opens a new listening port on the peer to reach an existing service on this computer.
+In **Devices → Port forwarding**, choose **Add rule**, select a paired device, choose **TCP**, **UDP** or **TCP + UDP** under **Protocol**, and enter the listening port and target. The rule name is optional. On Android, tap the checkmark in the top bar to save. It stays dimmed until you select an available device. Bare ports use IPv4 loopback. TCP targets also try IPv6 loopback if IPv4 refuses the connection. **Forward** opens a new listening port on this computer to reach an existing service on the peer. **Reverse** opens a new listening port on the peer to reach an existing service on this computer.
 
 ```sh
 paxri forward add web --peer home --listen 8080 --target 3000
@@ -193,7 +213,7 @@ Use `paxri shell --list` for the phone’s local sessions. The phone can initiat
 
 Tap the terminal to open the keyboard. Drag to scroll or pinch to zoom. Hold a modifier or tap it to latch it for the next key. Press Back to return to the session list.
 
-The terminal toolbar stays below the terminal as you move or resize a floating window. If the keys do not fit when the keyboard opens, scroll the toolbar vertically. The toolbar slides down when you leave the terminal. Preview and customize the same keys in **Settings → Terminal controls → Terminal keys**.
+The terminal toolbar stays below the terminal as you move or resize a floating window. If the keys do not fit when the keyboard opens, scroll the toolbar vertically. The toolbar slides down when you leave the terminal. Preview and customize the same keys in **Settings → Terminal → Terminal keys**.
 
 Use **Settings → Gateway → Background service** to keep the embedded gateway running after leaving the app. **Screen-off keep-alive** holds CPU and Wi-Fi locks while running. See [Android configuration](configuration.md#android) for storage and keyboard settings.
 
@@ -201,9 +221,13 @@ If Android closes the window while the gateway stays running, reopening Paxri re
 
 ## Updates
 
-When a new version is available, a download icon appears in the desktop title bar or on Android’s main screens. Select it to download, verify and install the update. The desktop app restarts automatically. Android may ask for confirmation.
+When a new version is available, the desktop shows a download icon beside your device name at the bottom of the **Devices** sidebar. On Android, the update button appears only in **Settings → About Paxri**. Select the download icon to download, verify and install the update. The desktop app restarts automatically. Android may ask for confirmation.
 
-A ring fills around the arrow as the download progresses. Hover over the ring on desktop or open **Settings → About Paxri** to see the percentage. With active terminal tabs, select **Close tabs and update** to continue or **Cancel** to keep working. Other gateway sessions and transfers can still block a desktop update. Select the circular arrow to retry. The verified package stays available until you change channels or quit.
+A ring fills around the arrow as the download progresses. Hover over the ring on desktop or open **Settings → About Paxri** to see the percentage.
+
+On desktop, Paxri asks before interrupting active terminal tabs or gateway activity, even if no tabs are open. **Stop and update** closes the tabs, ends all sessions hosted on this computer and interrupts file transfers and forwarded connections. This includes detached sessions and work started from another device. Save your work before confirming.
+
+On Android, select **Close tabs and update** to continue with active terminal tabs. On either platform, **Cancel** keeps your work and the verified download. Select the circular arrow to retry before changing channels or quitting.
 
 For a manual check, open **Settings → About Paxri** and select the circular arrow beside the installed version. Select the download icon on this page to download and install the update. See [Upgrading](installation.md#upgrading) for permissions and manual installation.
 
