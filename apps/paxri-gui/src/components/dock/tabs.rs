@@ -75,6 +75,10 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
             if self.floating.is_none() && layout.motion.floating().is_some() {
                 layout.motion = Default::default();
             }
+            // Update first so preview, hit testing and drop all use the same offset.
+            let cursor = self.drag.as_ref().map(|drag| drag.cursor).filter(|p| layout.zone.contains(p));
+            let axis = state::tab_axis(layout.placement());
+            layout.drag_scroll.update(&layout.scroll, axis, cursor, w);
             let animate = layout.motion.begin_frame(dragging, cx.reduce_motion());
             let indent = if cx.reduce_motion() { self.indent } else { layout.motion.indent(self.indent, now) };
             (animate, indent)
@@ -148,7 +152,8 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
                             }
                         }
                     }
-                    if let Some(key) = layout.pending_reveal.take()
+                    if !dragging
+                        && let Some(key) = layout.pending_reveal.take()
                         && let Some(index) = keys.iter().position(|tab| tab == &key)
                     {
                         scroll.scroll_to_item(index);

@@ -408,7 +408,8 @@ pub fn paint(
                     s.contains(coord(start)) || (wide && s.contains(coord(col - 1)))
                 });
                 let linked = hovered_link.is_some_and(|link| {
-                    link.contains(coord(start)) || (wide && link.contains(coord(col - 1)))
+                    (link.explicit || !c.c.is_whitespace())
+                        && (link.contains(coord(start)) || (wide && link.contains(coord(col - 1))))
                 });
                 let block_here = block.is_some_and(|c| c.covers(coord(start)));
                 let paint = CellPaint {

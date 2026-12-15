@@ -5,6 +5,8 @@ mod switch;
 pub use switch::Switch;
 mod disclosure;
 pub use disclosure::Disclosure;
+mod drag_scroll;
+pub use drag_scroll::DragScroll;
 mod dropdown;
 mod filter_toolbar;
 pub use filter_toolbar::FilterToolbar;

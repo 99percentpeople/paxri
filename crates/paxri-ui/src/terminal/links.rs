@@ -3,7 +3,7 @@ use alacritty_terminal::{
     Grid,
     grid::Dimensions,
     index::{Column, Line, Point as GridPoint},
-    term::cell::{Cell, Flags, Hyperlink},
+    term::cell::{Cell, Flags, Hyperlink, LineLength},
 };
 use url::Url;
 
@@ -273,6 +273,60 @@ fn find_url_at_byte(text: &str, target_byte: usize) -> Option<(usize, usize, Str
     None
 }
 
+fn breaks_token(cell: &Cell) -> bool {
+    !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        && (cell.flags.contains(Flags::HIDDEN) || is_url_stopper(cell.c))
+}
+
+// Programs that draw each row separately lose WRAPLINE. Only skip padding
+// at a likely wrap. Return the end (exclusive) and start columns at the seam.
+fn row_join(grid: &Grid<Cell>, line: Line) -> Option<(usize, usize)> {
+    let upper = &grid[line];
+    let lower = &grid[line + 1i32];
+    if upper[grid.last_column()].flags.contains(Flags::WRAPLINE) {
+        return Some((grid.columns(), 0));
+    }
+
+    let end = upper.line_length().0;
+    let last = &upper[Column(end.checked_sub(1)?)];
+    let start = lower[..].iter().position(|cell| cell.c != ' ')?;
+    let tail = &lower[Column(start)..];
+    let first = &tail[0];
+    if breaks_token(last) || breaks_token(first)
+        || last.hyperlink().is_some() || first.hyperlink().is_some()
+    {
+        return None;
+    }
+
+    let word = &tail[..tail.iter().position(breaks_token).unwrap_or(tail.len())];
+    let another_link = PREFIXES.iter().any(|prefix| {
+        word.windows(prefix.len()).any(|cells| {
+            cells.iter().zip(prefix.chars()).all(|(cell, ch)| cell.c.eq_ignore_ascii_case(&ch))
+        })
+    });
+    if another_link || word.iter().any(|cell| cell.c == '@')
+        || matches!(last.c, ',' | ';' | '!' | ')' | ']' | '}')
+        || matches!(word.last()?.c, '$' | '%' | '#' | ':')
+        || matches!(first.c, '$' | '|')
+    {
+        return None;
+    }
+
+    // A full row can break inside any token. Away from the right margin
+    // require a path, query or fragment rather than joining ordinary words.
+    let near_margin = grid.columns() - end <= 2;
+    let url_syntax = word.iter().any(|cell| matches!(cell.c, '/' | '?' | '&' | '=' | '#'));
+    let more_words = tail[word.len()..].iter().any(|cell| !cell.c.is_whitespace());
+    let open_segment = matches!(last.c, '/' | '?' | '&' | '=' | '%' | '-' | '_');
+    if (!near_margin && last.c == '.') || (more_words && !url_syntax) {
+        return None;
+    }
+    if !near_margin && !open_segment && !url_syntax {
+        return None;
+    }
+    Some((end, start))
+}
+
 impl Emulator {
     /// Detect an explicit OSC 8 hyperlink or plain-text URL at viewport `(row, col_x)`.
     pub fn link_at(&self, row: usize, col_x: f32) -> Option<TerminalLink> {
@@ -299,34 +353,46 @@ impl Emulator {
         }
 
         let last_col = grid.last_column();
-        let mut start_line = line;
-        for _ in 0..MAX_WRAP_LINES {
-            if start_line <= grid.topmost_line()
-                || !grid[start_line - 1i32][last_col]
-                    .flags
-                    .contains(Flags::WRAPLINE)
-            {
-                break;
-            }
-            start_line -= 1;
+        if is_url_stopper(grid[point].c) || flags.contains(Flags::HIDDEN) {
+            return None;
         }
-        let mut end_line = line;
-        for _ in 0..MAX_WRAP_LINES {
-            if end_line >= grid.bottommost_line()
-                || !grid[end_line][last_col].flags.contains(Flags::WRAPLINE)
-            {
+        // Bound the work in cells rather than rows so long tokens still work
+        // in narrow phone terminals. Only follow the token under the pointer.
+        let cols = grid.columns();
+        let max_rows = (16 * 1024 / cols).max(1);
+        let mut rows = vec![(line, 0..cols)];
+        let mut top = line;
+        while top > grid.topmost_line() && rows.len() < max_rows {
+            let Some((end, start)) = row_join(grid, top - 1i32) else { break };
+            let row = &mut rows.last_mut()?.1;
+            let to = if top == line { point.column.0 } else { row.end };
+            if start > to || grid[top][Column(start)..Column(to)].iter().any(breaks_token) {
                 break;
             }
-            end_line += 1;
+            row.start = start;
+            top -= 1;
+            rows.push((top, 0..end));
+        }
+        rows.reverse();
+        let mut bottom = line;
+        while bottom < grid.bottommost_line() && rows.len() < max_rows {
+            let Some((end, start)) = row_join(grid, bottom) else { break };
+            let row = &mut rows.last_mut()?.1;
+            let from = if bottom == line { point.column.0 } else { row.start };
+            if end <= from || grid[bottom][Column(from)..Column(end)].iter().any(breaks_token) {
+                break;
+            }
+            row.end = end;
+            bottom += 1;
+            rows.push((bottom, start..cols));
         }
 
-        let cols = grid.columns();
         let mut text = String::new();
         let mut cells: Vec<(usize, usize, GridPoint, bool)> = Vec::new();
         let mut target_byte = None;
-        for r in start_line.0..=end_line.0 {
-            for c in 0..cols {
-                let p = GridPoint::new(Line(r), Column(c));
+        for (line, columns) in rows {
+            for c in columns {
+                let p = GridPoint::new(line, Column(c));
                 let cell = &grid[p];
                 if cell
                     .flags
@@ -434,6 +500,43 @@ mod tests {
         assert_eq!(on_first_row.start, GridPoint::new(Line(0), Column(3)));
         assert_eq!(on_first_row.end, GridPoint::new(Line(2), Column(9)));
         assert!(em.link_at(2, 12.).is_none());
+    }
+
+    #[test]
+    fn joins_redrawn_rows_and_indented_query_continuations_from_either_side() {
+        let em = term(5, 30, b"go https://example.com/abcdefg\r\n  hijk?token=\r\n  1234&lang=en. done\r\n$ echo");
+        let link = em.link_at(0, 4.).unwrap();
+        assert_eq!(link.uri, "https://example.com/abcdefghijk?token=1234&lang=en");
+        assert_eq!(link.start, GridPoint::new(Line(0), Column(3)));
+        assert_eq!(link.end, GridPoint::new(Line(2), Column(13)));
+        assert_eq!(em.link_at(1, 7.).as_ref(), Some(&link));
+        assert_eq!(em.link_at(2, 2.).as_ref(), Some(&link));
+        for (row, col) in [(1, 0.), (1, 23.), (2, 1.), (2, 14.), (2, 16.), (3, 1.)] {
+            assert!(em.link_at(row, col).is_none());
+        }
+    }
+
+    #[test]
+    fn follows_long_soft_wraps_in_history_and_wide_characters_at_the_margin() {
+        let uri = format!("https://example.org/{}", "ab".repeat(120));
+        let em = term(4, 10, uri.as_bytes());
+        assert_eq!(em.link_at(3, 2.).unwrap().uri, uri);
+        let em = term(4, 12, "https://ab/中文test".as_bytes());
+        for (row, col) in [(0, 1.), (1, 1.), (1, 5.)] {
+            assert_eq!(em.link_at(row, col).unwrap().uri, "https://ab/中文test");
+        }
+    }
+
+    #[test]
+    fn hard_breaks_separate_prompts_prose_and_independent_links() {
+        for next in ["$ ls", "user@host:~$ ls", "Next line", "https://other.org", "www.other.org", "", "@other.org"] {
+            let em = term(4, 20, format!("https://example.org/\r\n{next}").as_bytes());
+            assert_eq!(em.link_at(0, 5.).unwrap().uri, "https://example.org/", "{next}");
+        }
+        let em = term(4, 80, b"https://example.org\r\nDone\r\nhttps://other.org/path");
+        assert_eq!(em.link_at(0, 1.).unwrap().uri, "https://example.org");
+        assert!(em.link_at(1, 1.).is_none());
+        assert_eq!(em.link_at(2, 1.).unwrap().uri, "https://other.org/path");
     }
 
     #[test]

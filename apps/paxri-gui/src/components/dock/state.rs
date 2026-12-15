@@ -1,6 +1,7 @@
 //! Measured geometry shared by the tab strip, drag preview and docking hit tests.
 use super::{DockSettings, sidebar::SidebarResize, tabs::ScrollArrows};
 use gpui::{prelude::*, *};
+use paxri_ui::components::DragScroll;
 
 const DETACH_DISTANCE: Pixels = px(24.);
 
@@ -20,6 +21,7 @@ pub struct DockState<K> {
     pub(super) actions_right: Pixels,
     pub(super) scroll: ScrollHandle,
     pub(super) scroll_arrows: ScrollArrows,
+    pub(super) drag_scroll: DragScroll,
     pub(super) pending_reveal: Option<K>,
     pub(super) motion: super::motion::Motion<K>,
     // Resting slots in content coordinates, before the strip's own scroll offset.
@@ -46,6 +48,7 @@ impl<K: Clone + PartialEq + 'static> DockState<K> {
                 actions_right: px(0.),
                 scroll: ScrollHandle::new(),
                 scroll_arrows: Default::default(),
+                drag_scroll: Default::default(),
                 pending_reveal: None,
                 motion: Default::default(),
                 tabs: Vec::new(),
@@ -72,6 +75,7 @@ impl<K: Clone + PartialEq + 'static> DockState<K> {
             self.actions_right = px(0.);
             self.scroll = ScrollHandle::new();
             self.scroll_arrows = Default::default();
+            self.drag_scroll = DragScroll::default();
             self.tabs.clear();
             self.motion = Default::default();
             cx.notify();
@@ -273,6 +277,7 @@ mod tests {
             settings: DockSettings::default(),
             resizing: None,
             scroll_arrows: Default::default(),
+            drag_scroll: Default::default(),
             pending_reveal: None,
             motion: Default::default(),
             scroll: Default::default(),
@@ -302,6 +307,7 @@ mod tests {
             settings: DockSettings::default(),
             resizing: None,
             scroll_arrows: Default::default(),
+            drag_scroll: Default::default(),
             pending_reveal: None,
             motion: Default::default(),
             scroll: Default::default(),
@@ -354,6 +360,7 @@ mod tests {
             settings: DockSettings::default(),
             resizing: None,
             scroll_arrows: Default::default(),
+            drag_scroll: Default::default(),
             pending_reveal: None,
             motion: Default::default(),
             scroll: Default::default(),
@@ -415,6 +422,7 @@ mod tests {
             settings: DockSettings::default().with_placement(DockPlacement::Left),
             resizing: None,
             scroll_arrows: Default::default(),
+            drag_scroll: Default::default(),
             pending_reveal: None,
             motion: Default::default(),
             scroll: Default::default(),
@@ -472,6 +480,7 @@ mod tests {
             settings: DockSettings::default(),
             resizing: None,
             scroll_arrows: Default::default(),
+            drag_scroll: Default::default(),
             pending_reveal: None,
             motion: Default::default(),
             scroll: Default::default(),

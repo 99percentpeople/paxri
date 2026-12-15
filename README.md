@@ -45,7 +45,7 @@ paxri forward add web --peer home --listen 8080 --target 3000
 
 Open `http://127.0.0.1:8080` to reach the service on port 3000 at home.
 
-- **Terminals** · Open **Sessions → New session** and choose **This device** for a local shell on desktop or Android. The shell opens directly when there is only one target. Run `paxri shell` for a local shell in the CLI. Reattach to a running shell from **Sessions**. If Android recreates the window while the gateway stays running, Paxri returns to the terminal you were viewing. Customize the Android shortcut bar in **Settings → Terminal → Terminal keys**. Use `exec --pipe` for scripts and binary output.
+- **Terminals** · Open **Sessions → New session** and choose **This device** for a local shell on desktop or Android. The shell opens directly when there is only one target. Run `paxri shell` for a local shell in the CLI. Reattach to a running shell from **Sessions**. If Android recreates the window while the gateway stays running, Paxri returns to the terminal you were viewing. Customize the Android shortcut bar in **Settings → Terminal → Terminal keys**. Open wrapped terminal links from any line. Use `exec --pipe` for scripts and binary output.
 - **Files** · Copy files and directories in either direction with the CLI.
 - **Port forwarding** · Create local or reverse rules for TCP, UDP or both.
 - **Connections** · Open a device to see live traffic and latency on desktop and Android. Expand **Route details** for addresses and route changes. Route details, network nodes and **Gateway details** expand in place. Select the same control again to reverse the animation.
@@ -72,7 +72,7 @@ On desktop and Android, **Settings → Interface → Terminal appearance** uses 
 
 Open **Settings → Interface** to choose **Light**, **Dark** or **System**. In light mode, the logo has a transparent background. Desktop tabs run across the top by default. Set **Tab bar position** to **Left** to move tabs into the sidebar. The title bar then shows the logo and Paxri name on the left on Windows and in the center on macOS. Linux shows the logo on the left.
 
-Drag a tab to reorder it. Nearby tabs slide aside and the dragged tab settles into place on release. Press **Esc** during the drag to return it to its original position.
+Drag a tab to reorder it. Hold it near either end of an overflowing tab list to scroll. Move closer to the edge to scroll faster. Nearby tabs slide aside and the dragged tab settles into place on release. Press **Esc** during the drag to return it to its original position.
 
 On desktop, the update button appears to the right of your device name at the bottom of the **Devices** sidebar. On Android, open **Settings → About Paxri** to update. A ring shows download progress. If the desktop asks to stop active work, **Stop and update** ends sessions hosted on this device and interrupts transfers and forwarded connections. Choose **Cancel** to keep working and install later. Open **Settings → About Paxri** for the percentage, manual checks and update preferences. Automatic checks use **Stable** by default. Select **Dev** to follow development builds. **Reset app settings** restores interface and terminal preferences without removing paired devices.
 
