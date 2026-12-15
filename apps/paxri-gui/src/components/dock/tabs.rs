@@ -3,6 +3,7 @@ use crate::{
     components::{Button, ButtonVariant, Icon},
     theme::CONTROL_RADIUS,
 };
+use std::time::Instant;
 
 /// Only tabs participate in scrolling, measurement and reordering.
 #[derive(IntoElement)]
@@ -14,6 +15,7 @@ pub struct DockTabs<K: Clone + PartialEq + 'static> {
     trailing: Option<AnyElement>,
     sidebar_content: Option<AnyElement>,
     pub(super) drag: Option<DockDrag<K>>,
+    pub(super) floating: Option<K>,
     indent: Pixels,
 }
 
@@ -27,6 +29,7 @@ impl<K: Clone + PartialEq + 'static> DockTabs<K> {
             trailing: None,
             sidebar_content: None,
             drag: None,
+            floating: None,
             indent: px(0.),
         }
     }
@@ -66,6 +69,19 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
         let ui = Ui::new(w, cx);
         let mut items = self.items;
+        let dragging = self.drag.is_some();
+        let now = Instant::now();
+        let (animate, indent) = self.state.update(cx, |layout, cx| {
+            if self.floating.is_none() && layout.motion.floating().is_some() {
+                layout.motion = Default::default();
+            }
+            let animate = layout.motion.begin_frame(dragging, cx.reduce_motion());
+            let indent = if cx.reduce_motion() { self.indent } else { layout.motion.indent(self.indent, now) };
+            (animate, indent)
+        });
+        if indent != self.indent {
+            w.request_animation_frame();
+        }
         let layout = self.state.read(cx);
         let placement = layout.placement();
         let arrows = layout.scroll_arrows;
@@ -81,20 +97,30 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
         let mut strip = div();
         let mut keys = Vec::with_capacity(items.len());
         for (key, tab) in items {
-            let moving = self.drag.as_ref().is_some_and(|drag| drag.page == key);
+            let moving = self.floating.as_ref() == Some(&key);
+            let tab = tab.cursor_pointer()
+                .on_mouse_down(MouseButton::Left, {
+                    let scroll = scroll.clone();
+                    move |_, _, _| scroll.cancel_scroll_animation()
+                })
+                .when(moving, |t| t.opacity(0.))
+                .when(indent > px(0.), |t| match placement {
+                    DockPlacement::Top => t.ml(indent),
+                    DockPlacement::Left => t.mt(indent),
+                });
+            strip = if animate && !moving {
+                strip.child(motion::SlidingTab {
+                    state: self.state.clone(),
+                    key: key.clone(),
+                    index: keys.len(),
+                    child: tab.into_any_element(),
+                    dragging,
+                    now,
+                })
+            } else {
+                strip.child(tab)
+            };
             keys.push(key);
-            strip = strip.child(
-                tab.cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, {
-                        let scroll = scroll.clone();
-                        move |_, _, _| scroll.cancel_scroll_animation()
-                    })
-                    .when(moving, |t| t.opacity(0.))
-                    .when(self.indent > px(0.), |t| match placement {
-                        DockPlacement::Top => t.ml(self.indent),
-                        DockPlacement::Left => t.mt(self.indent),
-                    }),
-            );
         }
         let viewport = scroll.clone();
         let button_height = top_tab_height(w);
@@ -246,15 +272,31 @@ fn scroll_button(ui: Ui, viewport: &ScrollHandle, side: ScrollDirection, enabled
 
 pub(super) fn preview<K: Clone + PartialEq + 'static>(
     state: Entity<DockState<K>>,
-    drag: DockDrag<K>,
+    page: K,
+    drag: Option<DockDrag<K>>,
     tab: Div,
 ) -> impl IntoElement {
     canvas(
         move |_, w, cx| {
             // Sample after the strip and the caption have prepainted, including on the first frame after docking.
-            let layout = state.read(cx);
-            let zone = layout.zone;
-            let bounds = drag.projected(layout.bounds(&drag.page)?, layout);
+            let (zone, bounds, lift) = state.update(cx, |layout, cx| {
+                let slot = layout.bounds(&page)?;
+                let mut bounds = drag.as_ref().map_or(slot, |d| d.projected(slot, layout));
+                let axis = state::tab_axis(layout.placement());
+                let scroll = layout.scroll.offset().along(axis);
+                let mut lift = 0.;
+                if !cx.reduce_motion() {
+                    let (position, progress, animate) = layout.motion.preview(
+                        page, bounds.origin.along(axis) - scroll, drag.is_some(), Instant::now(),
+                    );
+                    bounds.origin = bounds.origin.apply_along(axis, |_| w.pixel_snap(position + scroll));
+                    lift = progress;
+                    if animate {
+                        w.request_animation_frame();
+                    }
+                }
+                Some((layout.zone, bounds, lift))
+            })?;
             let mut preview = div()
                 .size_full()
                 .overflow_hidden()
@@ -268,11 +310,12 @@ pub(super) fn preview<K: Clone + PartialEq + 'static>(
                 )
                 .into_any_element();
             preview.prepaint_as_root(zone.origin, zone.size.into(), w, cx);
-            Some(preview)
+            Some((preview, bounds.center(), lift))
         },
         |_, preview, w, cx| {
-            if let Some(mut preview) = preview {
-                preview.paint(w, cx);
+            if let Some((mut preview, center, lift)) = preview {
+                let scale = 1. + 0.035 * lift;
+                w.with_paint_scale(center, size(scale, scale), |w| preview.paint(w, cx));
             }
         },
     )

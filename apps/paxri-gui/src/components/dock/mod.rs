@@ -1,4 +1,5 @@
 //! A native window with a tab strip in its caption or to the left of its active panel.
+mod motion;
 mod navigation;
 mod sidebar;
 mod state;
@@ -117,12 +118,17 @@ impl<K: Clone + PartialEq + 'static> DockLayout<K> {
     }
 
     /// Paint a proxy above the strip while its resting slot keeps its measured size.
-    pub fn dragging(mut self, drag: DockDrag<K>, tab: Div) -> Self {
-        if self.tabs.len() > 1 {
-            self.preview =
-                Some(tabs::preview(self.tabs.state.clone(), drag.clone(), tab).into_any_element());
+    pub fn tab_drag(mut self, drag: Option<&DockDrag<K>>, face: impl FnOnce(&K) -> Div, cx: &App) -> Self {
+        let landing = self.tabs.state.read(cx).motion.floating().filter(|_| !cx.reduce_motion());
+        if self.tabs.len() > 1
+            && let Some(page) = drag.map(|drag| &drag.page).or(landing)
+        {
+            self.preview = Some(tabs::preview(
+                self.tabs.state.clone(), page.clone(), drag.cloned(), face(page),
+            ).into_any_element());
+            self.tabs.floating = Some(page.clone());
+            self.tabs.drag = drag.cloned();
         }
-        self.tabs.drag = Some(drag);
         self
     }
 }

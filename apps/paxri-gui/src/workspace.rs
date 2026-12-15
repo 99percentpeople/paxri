@@ -668,19 +668,9 @@ impl Render for Workspace {
                     cx.stop_propagation();
                 })
             })
-            .when_some(self.dragged_tab.as_ref(), |dock, drag| {
-                dock.dragging(
-                    drag.clone(),
-                    drag.page.tab(
-                        ui,
-                        self.dock.read(cx).settings(),
-                        true,
-                        tab_close(ui),
-                        drag.page.label(cx),
-                        cx,
-                    ),
-                )
-            })
+            .tab_drag(self.dragged_tab.as_ref(), |page| {
+                page.tab(ui, self.dock.read(cx).settings(), true, tab_close(ui), page.label(cx), cx)
+            }, cx)
             .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" && v.cancel_tab_drag(w, cx) {
                     w.prevent_default();

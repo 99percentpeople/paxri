@@ -72,6 +72,8 @@ On desktop and Android, **Settings → Interface → Terminal appearance** uses 
 
 Open **Settings → Interface** to choose **Light**, **Dark** or **System**. In light mode, the logo has a transparent background. Desktop tabs run across the top by default. Set **Tab bar position** to **Left** to move tabs into the sidebar. The title bar then shows the logo and Paxri name on the left on Windows and in the center on macOS. Linux shows the logo on the left.
 
+Drag a tab to reorder it. Nearby tabs slide aside and the dragged tab settles into place on release. Press **Esc** during the drag to return it to its original position.
+
 On desktop, the update button appears to the right of your device name at the bottom of the **Devices** sidebar. On Android, open **Settings → About Paxri** to update. A ring shows download progress. If the desktop asks to stop active work, **Stop and update** ends sessions hosted on this device and interrupts transfers and forwarded connections. Choose **Cancel** to keep working and install later. Open **Settings → About Paxri** for the percentage, manual checks and update preferences. Automatic checks use **Stable** by default. Select **Dev** to follow development builds. **Reset app settings** restores interface and terminal preferences without removing paired devices.
 
 ## Documentation

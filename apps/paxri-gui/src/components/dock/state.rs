@@ -6,7 +6,7 @@ const DETACH_DISTANCE: Pixels = px(24.);
 
 pub use paxri_config::gui::TabPlacement as DockPlacement;
 
-fn tab_axis(placement: DockPlacement) -> Axis {
+pub(super) fn tab_axis(placement: DockPlacement) -> Axis {
     match placement {
         DockPlacement::Top => Axis::Horizontal,
         DockPlacement::Left => Axis::Vertical,
@@ -21,6 +21,7 @@ pub struct DockState<K> {
     pub(super) scroll: ScrollHandle,
     pub(super) scroll_arrows: ScrollArrows,
     pub(super) pending_reveal: Option<K>,
+    pub(super) motion: super::motion::Motion<K>,
     // Resting slots in content coordinates, before the strip's own scroll offset.
     pub(super) tabs: Vec<(K, Bounds<Pixels>)>,
 }
@@ -46,6 +47,7 @@ impl<K: Clone + PartialEq + 'static> DockState<K> {
                 scroll: ScrollHandle::new(),
                 scroll_arrows: Default::default(),
                 pending_reveal: None,
+                motion: Default::default(),
                 tabs: Vec::new(),
             }
         });
@@ -71,11 +73,13 @@ impl<K: Clone + PartialEq + 'static> DockState<K> {
             self.scroll = ScrollHandle::new();
             self.scroll_arrows = Default::default();
             self.tabs.clear();
+            self.motion = Default::default();
             cx.notify();
         }
     }
 
     pub fn forget(&mut self, key: &K) {
+        self.motion.forget(key);
         self.tabs.retain(|(id, _)| id != key);
     }
 
@@ -270,6 +274,7 @@ mod tests {
             resizing: None,
             scroll_arrows: Default::default(),
             pending_reveal: None,
+            motion: Default::default(),
             scroll: Default::default(),
             zone: rect(0., 0., 370., 40.),
             actions_right: px(0.),
@@ -298,6 +303,7 @@ mod tests {
             resizing: None,
             scroll_arrows: Default::default(),
             pending_reveal: None,
+            motion: Default::default(),
             scroll: Default::default(),
             zone: rect(0., 0., 400., 40.),
             actions_right: px(0.),
@@ -349,6 +355,7 @@ mod tests {
             resizing: None,
             scroll_arrows: Default::default(),
             pending_reveal: None,
+            motion: Default::default(),
             scroll: Default::default(),
             zone: Bounds::new(point(px(0.), px(0.)), size(px(500.), px(40.))),
             actions_right: px(0.),
@@ -409,6 +416,7 @@ mod tests {
             resizing: None,
             scroll_arrows: Default::default(),
             pending_reveal: None,
+            motion: Default::default(),
             scroll: Default::default(),
             zone: Bounds::new(point(px(0.), px(40.)), size(px(142.), px(480.))),
             actions_right: px(0.),
@@ -465,6 +473,7 @@ mod tests {
             resizing: None,
             scroll_arrows: Default::default(),
             pending_reveal: None,
+            motion: Default::default(),
             scroll: Default::default(),
             zone: rect(0., 152.),
             actions_right: px(0.),
