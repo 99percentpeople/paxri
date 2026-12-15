@@ -175,6 +175,35 @@ fn concurrent_creators_leave_one_live_credential() -> Result<()> {
 
 #[cfg(windows)]
 #[test]
+fn blocked_replacement_preserves_seed_and_cleans_up_staged_credential() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let dir = tempdir()?;
+    let path = dir.path().join("device.key");
+    let key = SecretKey::generate();
+    fs::write(&path, key.to_bytes())?;
+    let store: Arc<CredentialStore> = mock::Store::new()?;
+    let lookup = mock_lookup(&store);
+    // Simulate a reader that disallows deletion, unlike the gateway's own lock.
+    let reader = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)?;
+    let error = initialize(&path, &lookup)
+        .err()
+        .expect("replacement should fail");
+    assert_eq!(error.to_string(), "replace device key");
+    assert_eq!(fs::read(&path)?, key.to_bytes());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    assert_eq!(count_keys(&store), 0);
+    drop(reader);
+    assert_eq!(initialize(&path, &lookup)?.public(), key.public());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
 fn credential_manager_round_trip_is_local_to_this_machine() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("device.key");

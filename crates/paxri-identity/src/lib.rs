@@ -177,6 +177,9 @@ fn initialize(path: &Path, lookup: &Lookup<'_>) -> Result<SecretKey> {
             current.as_slice() == &seed[..],
             "device key changed during migration"
         );
+        #[cfg(windows)]
+        windows::replace_locked(file, path).context("replace device key")?;
+        #[cfg(not(windows))]
         file.persist(path)
             .map_err(|e| e.error)
             .context("replace device key")?;
