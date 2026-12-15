@@ -25,6 +25,8 @@ pub enum Target {
     },
     #[cfg(target_os = "android")]
     Termux {
+        pool: Arc<paxri_ipc::termux::CommandPool>,
+        shutdown: watch::Receiver<bool>,
         launch: paxri_ipc::termux::Launch,
         cli: Option<paxri_ipc::termux::Handler>,
         invocation: Invocation,
@@ -94,13 +96,21 @@ impl Host<'_> {
                 }
                 #[cfg(target_os = "android")]
                 Target::Termux {
+                    pool,
+                    mut shutdown,
                     launch,
                     cli,
                     invocation,
                 } => {
-                    let host =
-                        paxri_ipc::termux::start_command(launch, size, invocation, cli.is_some())
-                            .await;
+                    let id = peer.to_owned();
+                    let mut settings = latest;
+                    let revoked = async move {
+                        tokio::select! {
+                            _ = settings.wait_for(|cfg| !allowed(cfg, &id)) => {}
+                            _ = shutdown.wait_for(|stopped| *stopped) => {}
+                        }
+                    };
+                    let host = pool.start(peer, launch, revoked, size, invocation, cli.is_some()).await;
                     match host {
                         Ok(host) => host.relay(stream, cli).await,
                         Err(e) => {
@@ -143,6 +153,8 @@ impl crate::Registry {
                     .ok_or_else(|| anyhow::anyhow!("Termux unavailable"))?;
                 let cli = self.termux_cli.lock().expect("Termux handler").clone();
                 return Ok(Target::Termux {
+                    pool: self.termux_commands.clone(),
+                    shutdown: self.shutdown.subscribe(),
                     launch,
                     cli,
                     invocation,

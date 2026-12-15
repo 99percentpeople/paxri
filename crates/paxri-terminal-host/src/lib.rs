@@ -118,6 +118,8 @@ pub struct Registry {
     pub termux: Option<paxri_ipc::termux::Launch>,
     #[cfg(target_os = "android")]
     pub termux_cli: Mutex<Option<paxri_ipc::termux::Handler>>,
+    #[cfg(target_os = "android")]
+    termux_commands: Arc<paxri_ipc::termux::CommandPool>,
     pub shells: watch::Sender<(Shell, ShellProfiles)>,
     pub session_keep_alive: watch::Sender<SessionKeepAlive>,
     shutdown: watch::Sender<bool>,
@@ -140,6 +142,8 @@ impl Registry {
             termux: None,
             #[cfg(target_os = "android")]
             termux_cli: Default::default(),
+            #[cfg(target_os = "android")]
+            termux_commands: Default::default(),
             shells: watch::channel((gateway.shell.clone(), gateway.shell_profiles.clone())).0,
             session_keep_alive: watch::channel(gateway.session_keep_alive).0,
             entries: Default::default(),

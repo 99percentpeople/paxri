@@ -22,38 +22,49 @@ pub async fn open_shell<T: paxri_core::request::QueryTransport>(
 
 pub async fn open<S: PeerSession>(
     session: S,
-    size: Option<Size>,
+    size: Size,
     invocation: Invocation,
 ) -> Result<S::Stream> {
-    let kind = if size.is_some() { StreamKind::Command } else { StreamKind::Pipe };
     timeout(Duration::from_secs(20), async {
-        let mut stream = session.open(kind).await?;
-        if let Some(size) = size {
-            size.write(&mut stream).await?;
-        }
+        let mut stream = session.open(StreamKind::Command).await?;
+        size.write(&mut stream).await?;
         invocation.write(&mut stream).await?;
-        match stream.read_u8().await? {
-            wire::READY => Ok(stream),
-            wire::DENIED => bail!(
-                "The remote gateway denied the terminal request. Check pairing and command execution permissions."
-            ),
-            wire::BUSY => bail!("All native terminal sessions are in use"),
-            wire::PRIVILEGED => {
-                bail!("The remote gateway needs a regular user account for commands")
-            }
-            wire::UNAVAILABLE => {
-                bail!("The remote gateway could not start the requested program")
-            }
-            _ => bail!("Invalid terminal handshake"),
-        }
+        ready(&mut stream).await?;
+        anyhow::Ok(stream)
     })
     .await
     .context("opening native terminal timed out")?
-    .with_context(|| {
-        if kind == StreamKind::Pipe {
-            "Opening piped command (the remote gateway must support --pipe)"
-        } else {
-            "Opening native terminal"
-        }
+    .context("Opening native terminal")
+}
+
+/// Leave the launch reply on the stream so the CLI can send stdin immediately.
+pub async fn start_pipe<S: PeerSession>(
+    session: S,
+    invocation: Invocation,
+) -> Result<S::Stream> {
+    timeout(Duration::from_secs(20), async {
+        let mut stream = session.open(StreamKind::Pipe).await?;
+        invocation.write(&mut stream).await?;
+        anyhow::Ok(stream)
     })
+    .await
+    .context("opening piped command timed out")?
+    .context("Opening piped command")
+}
+
+pub(crate) async fn ready(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<()> {
+    match stream.read_u8().await? {
+        wire::READY => Ok(()),
+        wire::DENIED => bail!(
+            "The remote gateway denied the terminal request. Check pairing and command execution permissions."
+        ),
+        wire::BUSY => bail!("All native terminal sessions are in use"),
+        wire::PRIVILEGED => {
+            bail!("The remote gateway needs a regular user account for commands")
+        }
+        wire::UNAVAILABLE => {
+            bail!("The remote gateway could not start the requested program")
+        }
+        _ => bail!("Invalid terminal handshake"),
+    }
 }

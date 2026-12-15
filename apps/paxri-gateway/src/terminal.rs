@@ -15,7 +15,7 @@ use paxri_terminal_host::command::{Host, Target};
 use std::sync::Arc;
 use tokio::sync::{Semaphore, watch};
 
-pub use paxri_terminal::{open, open_shell};
+pub use paxri_terminal::{open, open_shell, start_pipe};
 
 pub(super) fn capabilities() -> paxri_config::DeviceCapabilities {
     let exec = crate::account::can_launch();

@@ -151,13 +151,14 @@ impl Gateway {
         };
         let _slot = match &request.command {
             Command::OpenTerminal { .. } | Command::ManagedTerminal { .. } | Command::LocalTerminal { .. }
-            | Command::Exec { .. } | Command::ExecPipe { .. } | Command::OpenFiles { .. }
+            | Command::Exec { .. } | Command::StartPipe { .. } | Command::OpenFiles { .. }
             | Command::Connect { .. } => match self.slots.try_acquire() {
                 Ok(slot) => Some(slot),
                 Err(_) => return respond::<()>(&mut socket, Err(anyhow::anyhow!("gateway stream limit reached"))).await,
             },
             _ => None,
         };
+        let pipe = matches!(request.command, Command::StartPipe { .. });
         let reply = tokio::select! {
             _ = socket.read_u8() => return Ok(()),
             result = self.dispatch(request.command, access) => result,
@@ -176,7 +177,11 @@ impl Gateway {
             }
             Ok(Reply::Framed(stream)) => {
                 respond(&mut socket, Ok(())).await?;
-                paxri_control::relay_framed(socket, stream).await
+                if pipe {
+                    paxri_control::relay_pipe(socket, stream).await
+                } else {
+                    paxri_control::relay_framed(socket, stream).await
+                }
             }
             Ok(Reply::Tcp(mut stream, ack)) => {
                 let confirm = paxri_control::accept_tcp(&mut socket, ack, false).await?;
@@ -197,7 +202,7 @@ impl Gateway {
             match &command {
                 Command::Status | Command::PeerStatus { .. } | Command::ListForwards
                 | Command::OpenTerminal { .. } | Command::ManagedTerminal { .. }
-                | Command::Connect { .. } | Command::Exec { .. } | Command::ExecPipe { .. }
+                | Command::Connect { .. } | Command::Exec { .. } | Command::StartPipe { .. }
                 | Command::OpenFiles { .. } => {}
                 Command::ManagePeerForward {
                     action: PeerForward::List | PeerForward::Edit { .. }
@@ -263,7 +268,7 @@ impl Gateway {
                 return Ok(Reply::Tcp(stream, delivery_ack));
             }
             Command::OpenTerminal { ref peer, .. } | Command::Exec { ref peer, .. }
-            | Command::ExecPipe { ref peer, .. } | Command::OpenFiles { ref peer, .. } => {
+            | Command::StartPipe { ref peer, .. } | Command::OpenFiles { ref peer, .. } => {
                 let id = id(peer)?;
                 let session = transport.session(&id).await?;
                 let caps = transport.subscribe_device_info().borrow().get(&id).map(|p| p.capabilities);
@@ -275,11 +280,11 @@ impl Gateway {
                     Command::OpenFiles { download, .. } => paxri_control::file_stream(&session, download).await,
                     Command::Exec { size, invocation, .. } => {
                         ensure!(caps.is_none_or(|c| c.exec), "Device does not host command execution");
-                        paxri_terminal::open(session.clone(), Some(size), invocation).await
+                        paxri_terminal::open(session.clone(), size, invocation).await
                     }
-                    Command::ExecPipe { invocation, .. } => {
+                    Command::StartPipe { invocation, .. } => {
                         ensure!(caps.is_none_or(|c| c.exec), "Device does not support piped commands");
-                        paxri_terminal::open(session.clone(), None, invocation).await
+                        paxri_terminal::start_pipe(session.clone(), invocation).await
                     }
                     _ => unreachable!(),
                 };

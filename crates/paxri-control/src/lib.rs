@@ -126,7 +126,7 @@ pub enum Command {
         size: terminal::Size,
         invocation: terminal::exec::Invocation,
     },
-    ExecPipe {
+    StartPipe {
         peer: String,
         invocation: terminal::exec::Invocation,
     },
@@ -625,6 +625,36 @@ async fn write<T: Serialize>(socket: &mut (impl AsyncWrite + Unpin), value: &T) 
     write_frame(socket, &encode_frame(value)?).await
 }
 
+/// A pipe can stop accepting input before its launch reply or exit frame
+/// reaches the CLI. Only a local disconnect cancels the response immediately.
+pub async fn relay_pipe(
+    socket: ControlStream,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+) -> Result<()> {
+    let (mut read, mut write) = tokio::io::split(stream);
+    let (mut input, mut output) = tokio::io::split(socket);
+    let upload = async {
+        let mut buf = vec![0; terminal::MAX_DATA];
+        loop {
+            let n = input.read(&mut buf).await?;
+            if n == 0 {
+                return anyhow::Ok(());
+            }
+            if write_frame(&mut write, &buf[..n]).await.is_err() {
+                // The remote process has closed stdin. Bound the wait for its
+                // final frames even if the transport never delivers EOF.
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                anyhow::bail!("Piped command did not finish after closing its input");
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        result = tokio::io::copy(&mut read, &mut output) => { result?; Ok(()) }
+        result = upload => result,
+    }
+}
+
 /// Closing either endpoint cancels a framed CLI application stream.
 pub async fn relay_framed(socket: ControlStream, stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) -> Result<()> {
     let (mut read, mut write) = tokio::io::split(stream);
@@ -933,7 +963,7 @@ pub async fn open_pipe(
 ) -> Result<ControlStream> {
     let (socket, ()) = begin(
         endpoint,
-        Command::ExecPipe { peer, invocation },
+        Command::StartPipe { peer, invocation },
         Duration::from_secs(50),
     )
     .await?;
@@ -1000,6 +1030,26 @@ async fn receive_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pipe_preserves_late_response_after_host_stops_reading() -> Result<()> {
+        use tokio::io::{duplex, join};
+        let (mut cli, socket) = duplex(64);
+        let (mut host, response) = duplex(64);
+        let (upload, closed) = duplex(64);
+        drop(closed);
+        cli.write_all(&[0, 0]).await?;
+        let relay = tokio::spawn(relay_pipe(Box::new(socket), join(response, upload)));
+        tokio::task::yield_now().await;
+        let frames = [terminal::READY, terminal::pipe::EXIT, 0, 0, 0, 7];
+        host.write_all(&frames).await?;
+        host.shutdown().await?;
+        let mut received = Vec::new();
+        cli.read_to_end(&mut received).await?;
+        relay.await??;
+        assert_eq!(received, frames);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn large_network_replay_and_empty_snapshot_fit_management_frames() -> Result<()> {

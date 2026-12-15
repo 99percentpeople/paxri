@@ -9,7 +9,7 @@ mod open;
 pub mod pipe;
 pub mod pty;
 
-pub use open::{open, open_shell};
+pub use open::{open, open_shell, start_pipe};
 
 /// Bytes read at a time from a local terminal or redirected input.
 pub const TERMINAL_READ_BYTES: usize = 8 * 1024;

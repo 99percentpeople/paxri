@@ -641,6 +641,12 @@ exit 23"""
             23, ("ok" + text).encode(), "中文".encode()), result
     script = ("[Console]::Out.Write('out'); [Console]::Error.Write('err'); exit 7"
               if os.name == "nt" else "printf out; printf err >&2; exit 7")
+    # A host can finish or reject the command while stdin is still in flight.
+    result = subprocess.run([*cmd, "-c", script], input=payload, capture_output=True, timeout=20)
+    assert (result.returncode, result.stdout, result.stderr) == (7, b"out", b"err"), result
+    result = subprocess.run([*cmd, "--", "paxri-test-absent-program"], input=payload,
+                            capture_output=True, timeout=20)
+    assert result.returncode and b"could not start" in result.stderr, result
     # A program which ignores stdin must finish even while the calling pipe is open.
     with subprocess.Popen([*cmd, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as child:

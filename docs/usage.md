@@ -135,7 +135,7 @@ Choose forwarding options when creating the shell. Detaching, losing the connect
 
 ### Scripts and binary output
 
-Use `paxri exec --pipe PEER -- PROGRAM [ARG ...]` to run a noninteractive program available to the remote shell account. It streams stdin, stdout and stderr separately, forwards stdin EOF, and returns the remote exit code. Both gateways must support this mode. Use a binary-safe caller when capturing a file. [Example](installation.md#remote-terminal-tools)
+Use `paxri exec --pipe PEER -- PROGRAM [ARG ...]` to run a noninteractive program available to the remote shell account. It streams stdin, stdout and stderr separately, forwards stdin EOF, and returns the remote exit code. Update the CLI and its local gateway together. The CLI can send up to 32 KiB of stdin and an early EOF while the remote program starts. A failed launch can therefore consume some input. Use a binary-safe caller when capturing a file. [Example](installation.md#remote-terminal-tools)
 
 ```sh
 printf 'one\ntwo\n' | paxri exec --pipe home -- gzip -c > lines.gz
@@ -241,6 +241,8 @@ paxri exec phone -- uname -a
 paxri exec phone -c 'printf "%s\n" "$HOME"'
 printf 'hello\n' | paxri exec --pipe phone -- cat
 ```
+
+The first command starts a helper in Termux. Commands from the same paired device reuse the helper until it has been idle for 60 seconds. Each command runs in a separate process with its own temporary CLI endpoint. Commands can run concurrently. Revoking **Remote terminal** also stops that device’s helper.
 
 Each command starts in the Termux home directory with the background task’s environment. Login scripts and interactive aliases do not run. Use `-c` for shell syntax. A Termux startup failure returns an error. Choose **Default (sh)** to run commands in Paxri’s private home instead. A command ends on disconnect and cannot be reattached.
 

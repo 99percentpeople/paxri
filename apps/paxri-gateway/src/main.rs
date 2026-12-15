@@ -899,7 +899,7 @@ async fn serve_client(
     | Command::ForwardedShell { peer, .. }
     | Command::OpenTerminal { peer, .. }
     | Command::Exec { peer, .. }
-    | Command::ExecPipe { peer, .. }
+    | Command::StartPipe { peer, .. }
     | Command::OpenFiles { peer, .. } = &mut command
     {
         let result = gateway.lock().await.canonicalize_peer(peer);
@@ -1288,13 +1288,13 @@ async fn serve_client(
         open @ (Command::Connect { .. }
         | Command::OpenTerminal { .. }
         | Command::Exec { .. }
-        | Command::ExecPipe { .. }
+        | Command::StartPipe { .. }
         | Command::OpenFiles { .. }) => {
             let (transport, permit) = {
                 let gateway = gateway.lock().await;
                 let required = match &open {
                     Command::OpenTerminal { peer, .. } => Some((peer, true)),
-                    Command::Exec { peer, .. } | Command::ExecPipe { peer, .. } => Some((peer, false)),
+                    Command::Exec { peer, .. } | Command::StartPipe { peer, .. } => Some((peer, false)),
                     _ => None,
                 };
                 if let Some((name, shell)) = required
@@ -1333,12 +1333,13 @@ async fn serve_client(
                 }
                 return Ok(());
             }
+            let pipe = matches!(open, Command::StartPipe { .. });
             let opened = async {
                 use paxri_core::{PeerSession, Transport};
                 let peer = match &open {
                     Command::OpenTerminal { peer, .. }
                     | Command::Exec { peer, .. }
-                    | Command::ExecPipe { peer, .. }
+                    | Command::StartPipe { peer, .. }
                     | Command::OpenFiles { peer, .. } => peer.clone(),
                     _ => unreachable!(),
                 };
@@ -1351,9 +1352,9 @@ async fn serve_client(
                     }
                     Command::Exec {
                         size, invocation, ..
-                    } => terminal::open(session.clone(), Some(size), invocation).await,
-                    Command::ExecPipe { invocation, .. } => {
-                        terminal::open(session.clone(), None, invocation).await
+                    } => terminal::open(session.clone(), size, invocation).await,
+                    Command::StartPipe { invocation, .. } => {
+                        terminal::start_pipe(session.clone(), invocation).await
                     }
                     Command::OpenFiles { download, .. } => {
                         paxri_control::file_stream(&session, download).await
@@ -1377,7 +1378,11 @@ async fn serve_client(
                 Err(e) => return paxri_control::respond::<()>(&mut socket, Err(e)).await,
             };
             paxri_control::respond(&mut socket, Ok(())).await?;
-            paxri_control::relay_framed(socket, stream).await
+            if pipe {
+                paxri_control::relay_pipe(socket, stream).await
+            } else {
+                paxri_control::relay_framed(socket, stream).await
+            }
         }
     }
 }
