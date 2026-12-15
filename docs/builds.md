@@ -22,6 +22,8 @@ Run the checks that cover the change, for example `cargo test --locked -p paxri-
 
 On Linux, `python3 scripts/check-gateway.py --update` checks that uploads and downloads block an update while read-only subscriptions stay open.
 
+Run `cargo test --locked -p paxri-identity --lib` to check device key migration, concurrent creation and recovery from storage errors. The Windows build also runs the suite with a local Windows Credential Manager round trip.
+
 CI runs the shared terminal host tests with `cargo test --locked -p paxri-terminal-host --lib`. On Linux, `python3 scripts/check-gateway.py --native-terminal` covers local and remote shells, reattachment and owner isolation.
 
 On Linux, `python3 scripts/check-gateway.py --terminal-forwarding` tests CLI reattachment, X11 windows and SSH agent signing between two temporary gateways. It uses the debug CLI and gateway, Xvfb, xauth, xdpyinfo, xmessage, xwininfo, xdotool and the OpenSSH client tools.

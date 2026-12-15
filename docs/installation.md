@@ -80,6 +80,16 @@ The CLI and GUI share `config.toml` and a sibling `device.key`. The default dire
 
 On upgrade, paxri renames the old default `node.toml` to `config.toml` and its active journal to `log.jsonl`. The migration carries over the associated SQLite rows, directory cache and IPC hint. Previously registered startup commands can still refer to the old filename. If both TOML files exist, each remains a separate profile. Run `paxri config init ./config.toml` to initialize a fresh profile or migrate a stopped installation before starting its service. Stop the gateways using the directory before copying the profiles and `state.db` together. Keep the TOML filenames to retain learned peer addresses and pending unpair deliveries.
 
+### Device key storage
+
+Paxri stores the private key in macOS Keychain, Linux Secret Service or Windows Credential Manager under the gateway account. Windows credentials stay on the local computer. Android uses a credential store backed by Android Keystore and encrypted app preferences. With these stores, `device.key` holds only a reference and the full public device ID. Copying this file alone cannot restore the private key.
+
+Linux needs a session bus and an unlocked, persistent default collection. A new Unix identity without a platform store uses an owner-only file (`0600`). This includes headless Linux without Secret Service and Unix gateways running as root. A locked store or a missing entry for an existing reference stops startup. Restore access and retry. If the credential is permanently lost, revoke the old device on its peers and pair a fresh profile.
+
+The Android app, a user-managed desktop gateway and `paxri identity FILE` can upgrade an existing 32-byte key in place. Paxri verifies the full device ID before replacing the file. Pairings stay valid. Older binaries cannot open the new format. Stop other gateways before upgrading. Read-only files, symbolic links and hard links are left in place. A standalone gateway with an explicit `--key` only reads the file.
+
+### Gateway startup
+
 To inspect or change startup policy use **Settings → Gateway → Startup behavior** or the CLI:
 
 ```sh
@@ -104,6 +114,8 @@ For a script, run `paxri --oneshot exec --pipe PEER -- PROGRAM` or `paxri --ones
 In desktop settings, switches and selections save as soon as you change them. The device name saves when you press Enter or leave the field. Network server selections save when you toggle a suggestion, remove a tag or add a custom URL. You can rename the device while its gateway is stopped. The gateway uses the saved name the next time it starts. Clear the device name to use the computer name. Choose **Reset** in the relay dropdown to restore automatic selection.
 
 In **Settings → Network**, node directory changes take effect immediately. Changes to UPnP, proxy and VPN bypass, relay selection and TURN settings take effect at the next gateway start. Restarting disconnects active sessions. **Open config file** opens the selected node’s TOML with the system default application for that file type, including when its gateway is stopped.
+
+A gateway configured for system startup preserves the format of its existing key. Login keyrings and user credentials may be unavailable before sign-in. For an already protected profile, use login startup if the service cannot unlock the key. Changing the startup mode never exports a stored credential to disk.
 
 Choose **At system startup** or run `paxri gateway startup system` from your regular account. Approve the operating system prompt when requested. Canceling authorization keeps the previous startup setting. Changing or removing a protected startup entry can also require approval.
 
@@ -174,7 +186,7 @@ docker compose logs -f gateway
 
 Without `build.env`, Compose defaults to the `dev` tag. Set `PAXRI_VERSION=0.1.0` or `PAXRI_VERSION=latest` in the project’s `.env` for a specific release or the latest stable version. To update a running `dev` installation, run `docker compose pull` and `docker compose up -d --wait`. The registry serves AMD64 and ARM64 from the same tag.
 
-Compose uses the host network and hostname on native Linux. A forward to `127.0.0.1` can reach the host’s loopback services. Remote terminals run the container’s shell as UID/GID `10001:10001`. The named volume at `/var/lib/paxri` holds the identity, peers, and configuration. Reuse the same Compose project name across upgrades. Removing the volume removes that device identity. To bring an existing node, stop its old gateway, mount the whole directory containing both `config.toml` and `device.key`, allow UID 10001 to write the directory, and keep the key private.
+Compose uses the host network and hostname on native Linux. A forward to `127.0.0.1` can reach the host’s loopback services. Remote terminals run the container’s shell as UID/GID `10001:10001`. The named volume at `/var/lib/paxri` holds the identity, peers, and configuration. Reuse the same Compose project name across upgrades. Removing the volume removes that device identity. A container cannot open a key bound to a desktop credential store. For a portable file-based identity, stop its old gateway, mount the whole directory containing both `config.toml` and `device.key`, allow UID 10001 to write the directory, and keep the key private.
 
 ### Offline or local image
 

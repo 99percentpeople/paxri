@@ -58,7 +58,9 @@ Desktop dialogs fit their contents. On small displays, the body scrolls while th
 
 On desktop, **Settings → This device → App privileges** shows whether the app is running as an administrator. The gateway can run under a different account.
 
-Use **Settings → Permissions** to control **Command execution** (including shells and file transfers) and **Port forwarding**. Open a device in **Devices** to find the same settings under **Custom permissions**. The switches show the current global values and are read-only until you turn on **Custom permissions**. Turn it off to follow global settings again. On Android, **Remote terminal** is off by default. Enable it for a trusted device to let it open shells and run commands with access to Paxri’s private files, device key and CLI connections to other paired devices. [Examples](docs/usage.md#device-permissions)
+Use **Settings → Permissions** to control **Command execution** (including shells and file transfers) and **Port forwarding**. Open a device in **Devices** to find the same settings under **Custom permissions**. The switches show the current global values and are read-only until you turn on **Custom permissions**. Turn it off to follow global settings again. On Android, **Remote terminal** is off by default. Enable it for a trusted device to let it open shells and run commands with access to Paxri’s private files and CLI connections to other paired devices. [Examples](docs/usage.md#device-permissions)
+
+Paxri stores device identities in the system credential store when available. In that case, `device.key` holds only a reference and the public device ID. Read [Device key storage](docs/installation.md#device-key-storage) before moving a profile or enabling startup before sign-in.
 
 Choose **Settings → Gateway → Startup behavior → At system startup** to start the gateway before sign-in. Approve the system prompt if asked. [Startup options](docs/installation.md#desktop-and-per-user-gateway)
 

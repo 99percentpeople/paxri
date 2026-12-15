@@ -18,10 +18,10 @@ fn lock_identity(key: &Path) -> Result<(File, Option<File>)> {
             Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx},
             System::IO::OVERLAPPED,
         };
-        // A Windows lock also blocks reads. Lock one byte beyond the 32-byte key
+        // A Windows lock also blocks reads. Lock one byte beyond the key file
         // so identity inspection keeps working. Closing the handle releases it.
         let mut range = OVERLAPPED::default();
-        range.Anonymous.Anonymous.Offset = 32;
+        range.Anonymous.Anonymous.Offset = file.metadata()?.len().try_into().context("device key too large")?;
         let flags = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
         if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut range) } == 0 {
             return Err(std::io::Error::last_os_error()).context(BUSY_KEY);

@@ -37,7 +37,7 @@ jobs:
       - run: cargo test --locked -p paxri-update --lib
       - run: cargo test --locked -p paxri-config --test gui --test permissions
       - run: python3 -m unittest discover -s packaging -p 'test_*.py'
-      - run: cargo test --locked -p paxri-config -p paxri-control -p paxri-ipc -p paxri-core -p paxri-files -p paxri-native -p paxri-terminal -p paxri-terminal-host --lib
+      - run: cargo test --locked -p paxri-config -p paxri-control -p paxri-ipc -p paxri-core -p paxri-files -p paxri-identity -p paxri-native -p paxri-terminal -p paxri-terminal-host --lib
       - run: cargo build --locked -p paxri-cli -p paxri-gateway
       - run: PAXRI_TEST_CLI="$PWD/target/debug/paxri" cargo test --locked -p paxri-embedded --lib -- --include-ignored
       - run: python3 scripts/check-gateway.py --probe
@@ -187,6 +187,9 @@ jobs:
         env:
           CARGO_BUILD_JOBS: ${{ matrix.cargo_jobs }}
         run: bash packaging/build-unix-release.sh
+      - name: Test device key migration and Windows Credential Manager
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p paxri-identity --lib
       - if: runner.os == 'Windows'
         run: python packaging/windows/build-portable.py
       - name: Extract the Windows ZIP and run the packaged CLI

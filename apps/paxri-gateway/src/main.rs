@@ -1400,7 +1400,15 @@ async fn run(
     let profile_dir = profile.parent().context("Missing profile directory")?;
     let key = if options.user_managed {
         std::fs::create_dir_all(profile_dir)?;
-        paxri_native::identity::init(&options.key)?
+        // A login keyring may be unavailable before the first interactive login.
+        // Leave existing boot identities in their current format.
+        if options.key.try_exists()?
+            && paxri_config::file::startup(&profile)? == paxri_config::startup::Startup::System
+        {
+            paxri_native::identity::load(&options.key)?
+        } else {
+            paxri_native::identity::init(&options.key)?
+        }
     } else {
         paxri_native::identity::load(&options.key)?
     };
