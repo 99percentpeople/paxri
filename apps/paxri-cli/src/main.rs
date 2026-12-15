@@ -32,7 +32,7 @@ fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "android")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--termux-pty")) {
         let port = std::env::args().nth(2).context("Missing Termux port")?.parse()?;
-        return paxri_control::terminal::termux::run(port);
+        return paxri_ipc::termux::run(port);
     }
     let cli = Cli::parse();
     run(cli.command, cli.gateway)

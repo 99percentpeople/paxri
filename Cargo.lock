@@ -5993,6 +5993,7 @@ name = "paxri-ipc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "async-trait",
  "futures-util",
  "getrandom 0.4.3",
@@ -6089,6 +6090,7 @@ dependencies = [
  "paxri-config",
  "paxri-control",
  "paxri-core",
+ "paxri-ipc",
  "paxri-native",
  "paxri-terminal",
  "tempfile",

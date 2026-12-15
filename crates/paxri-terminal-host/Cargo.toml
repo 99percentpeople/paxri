@@ -18,5 +18,8 @@ vte = { version = "0.15", default-features = false }
 paxri-control = { path = "../paxri-control" }
 tempfile = "3"
 
+[target.'cfg(target_os = "android")'.dependencies]
+paxri-ipc = { path = "../paxri-ipc" }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

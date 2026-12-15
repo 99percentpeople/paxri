@@ -96,6 +96,26 @@ fn current_token(access: u32) -> io::Result<OwnedHandle> {
     }
 }
 
+fn token_elevated(token: &OwnedHandle) -> io::Result<bool> {
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut length = 0;
+    // The token and fixed-size output buffer stay valid for the duration of the query.
+    unsafe {
+        checked(GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut length,
+        ))?;
+    }
+    Ok(elevation.TokenIsElevated != 0)
+}
+
+pub(super) fn process_elevated() -> io::Result<bool> {
+    token_elevated(&current_token(TOKEN_QUERY)?)
+}
+
 pub enum Account {
     Standard,
     Restricted(OwnedHandle),
@@ -128,15 +148,7 @@ pub fn account() -> Result<Account> {
             // A restricted SYSTEM token would still have SYSTEM's user SID.
             return Ok(Account::System);
         }
-        let mut elevation = TOKEN_ELEVATION::default();
-        checked(GetTokenInformation(
-            current.as_raw_handle(),
-            TokenElevation,
-            (&raw mut elevation).cast(),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut length,
-        ))?;
-        if elevation.TokenIsElevated == 0 {
+        if !token_elevated(&current)? {
             use windows_sys::Win32::{
                 Security::{GetSidSubAuthority, GetSidSubAuthorityCount},
                 System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID,
@@ -196,16 +208,8 @@ pub fn account() -> Result<Account> {
             size_of::<TOKEN_MANDATORY_LABEL>() as u32 + size,
         ))
         .context("Set medium integrity for the boot token")?;
-        let mut elevation = TOKEN_ELEVATION::default();
-        checked(GetTokenInformation(
-            token.as_raw_handle(),
-            TokenElevation,
-            (&raw mut elevation).cast(),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut size,
-        ))?;
         ensure!(
-            elevation.TokenIsElevated == 0,
+            !token_elevated(&token)?,
             "Windows did not provide a standard-user boot token"
         );
         set_user_default_dacl(&token)

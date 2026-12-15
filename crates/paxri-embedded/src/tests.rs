@@ -75,6 +75,28 @@ async fn private_socket_shares_identity_and_terminal_registry() -> Result<()> {
     assert_eq!(status.device_id, id);
     assert_eq!(status.display_name(), "phone");
     assert!(status.local_shell);
+    // A Termux connection shares the phone identity, but cannot enumerate,
+    // open or attach to processes running under the private Android UID.
+    let gateway = Gateway {
+        transport: transport.clone(), terminals: registry.clone(),
+        name: || "phone".into(), slots: Arc::new(Semaphore::new(2)),
+    };
+    let (mut client, host) = tokio::io::duplex(1024);
+    let (reply, result) = tokio::join!(
+        paxri_control::handshake::<Status>(&mut client, Command::Status),
+        gateway.serve(Box::new(host), Access::Termux),
+    );
+    result?;
+    let reply = reply?;
+    assert_eq!(reply.device_id, id);
+    assert!(!reply.local_shell);
+    let (mut client, host) = tokio::io::duplex(1024);
+    let (reply, result) = tokio::join!(
+        paxri_control::handshake::<Vec<Key>>(&mut client, Command::LocalTerminal { action: Request::List }),
+        gateway.serve(Box::new(host), Access::Termux),
+    );
+    result?;
+    assert!(reply.unwrap_err().to_string().contains("paxri shell DEVICE"));
     assert!(paxri_control::shutdown(&ipc).await.is_err());
     assert!(paxri_control::peer_status(&ipc, "unpaired", false).await.is_err());
     assert!(paxri_control::request(&ipc, Command::ListForwards).await?.peer_forwards.is_some());

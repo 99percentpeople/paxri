@@ -85,7 +85,7 @@ public final class PaxriActivity extends GpuiInputActivity {
     private static native void initGatewayBridge(Class<?> serviceClass, String nativeLibraryDir);
     private static native void activityVisibilityChanged(boolean visible);
     private static native void activityFinishing();
-    private static native void batteryStatusChanged(boolean unrestricted);
+    private static native void platformPermissionsChanged(boolean unrestricted, boolean resumed);
     private static native void deviceNameChanged(String systemName);
     private static native void submitCode(String code);
     private static native void systemTextSizeChanged(float size);
@@ -266,7 +266,7 @@ public final class PaxriActivity extends GpuiInputActivity {
     protected void onResume() {
         super.onResume();
         Termux.refresh(this);
-        batteryStatusChanged(isBatteryUnrestricted());
+        platformPermissionsChanged(isBatteryUnrestricted(), true);
     }
 
     @Override
@@ -276,7 +276,7 @@ public final class PaxriActivity extends GpuiInputActivity {
             // A replacement window can first inherit the outgoing terminal's IME insets.
             previousInsets = null;
             getWindow().getDecorView().requestApplyInsets();
-            batteryStatusChanged(isBatteryUnrestricted());
+            platformPermissionsChanged(isBatteryUnrestricted(), false);
         }
     }
 

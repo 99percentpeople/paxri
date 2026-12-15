@@ -7,8 +7,6 @@ pub mod managed;
 mod open;
 pub mod pipe;
 pub mod pty;
-#[cfg(any(target_os = "android", all(test, unix)))]
-pub mod termux;
 
 pub use open::{open, open_shell};
 

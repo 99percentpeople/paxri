@@ -10,7 +10,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 
-/** One read-only RUN_COMMAND check while the Termux help dialog is visible. */
+/** One read-only RUN_COMMAND check for the current application permission state. */
 public final class TermuxCheck extends BroadcastReceiver {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final int UNKNOWN = 0, GRANTED = 1, BLOCKED = 2, START_FAILED = 3;

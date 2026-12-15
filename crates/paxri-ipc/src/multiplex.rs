@@ -89,7 +89,12 @@ pub fn pipe_server(io: impl ControlIo + 'static) -> impl StreamAcceptor {
     tokio::spawn(async move {
         let mut session =
             yamux::Connection::new(io.compat(), Default::default(), yamux::Mode::Server);
-        while let Some(Ok(stream)) = poll_fn(|cx| session.poll_next_inbound(cx)).await {
+        loop {
+            let next = tokio::select! {
+                _ = incoming.closed() => break,
+                next = poll_fn(|cx| session.poll_next_inbound(cx)) => next,
+            };
+            let Some(Ok(stream)) = next else { break };
             // A saturated management queue must not stall existing streams.
             if let Err(mpsc::error::TrySendError::Closed(_)) =
                 incoming.try_send(Box::new(stream.compat()))

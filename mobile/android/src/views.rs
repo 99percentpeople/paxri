@@ -92,6 +92,7 @@ impl Page {
             Self::Devices => "devices-page".into(),
             Self::Network => "network-status-page".into(),
             Self::Settings => "settings-page".into(),
+            Self::TermuxGuide { .. } => "termux-guide-page".into(),
             Self::SettingsCategory(section) => (ElementId::from("settings-page"), section.title).into(),
             Self::Terminal(id) => ("terminal-page", *id).into(),
             Self::Peer(peer) => (ElementId::from("peer-page"), peer.clone()).into(),
@@ -183,6 +184,9 @@ impl Mobile {
             ),
             Page::Network => (SharedString::from("Network status"), None, None, None),
             Page::Settings => (SharedString::from("Settings"), None, None, None),
+            Page::TermuxGuide { .. } => (
+                "Termux".into(), None, Some("Back to terminal settings"), None,
+            ),
             Page::SettingsCategory(paxri_pages::settings::catalog::SHELL_EDITOR) => (
                 self.shell_form.as_ref().map_or("Shell profile", |form| form.read(cx).title()).into(),
                 None,
@@ -808,7 +812,6 @@ impl Mobile {
         let cancel = cx.listener(|this, _: &(), window, cx| this.dismiss_modal(Some(window), cx));
         let on_cancel = move |window: &mut Window, cx: &mut App| cancel(&(), window, cx);
         let dialog = match modal {
-            Modal::TermuxGuide { select, access } => self.termux_guide(*select, *access, ui, cx, on_cancel),
             Modal::InstallUpdate(package) => {
                 use paxri_pages::settings::updates;
                 let item = package.clone();
@@ -1063,6 +1066,7 @@ impl Render for Mobile {
                 Page::Network => this.network_status(ui, window, cx),
                 Page::Settings => (this.settings(None, active, ui, cx), None),
                 Page::SettingsCategory(section) => (this.settings(Some(section), active, ui, cx), None),
+                Page::TermuxGuide { select } => (this.termux_guide(select, active, ui, cx), None),
                 Page::ForwardEdit { owner, .. } => {
                     (this.rule_editor(owner.as_deref(), active, ui, cx).into_any_element(), None)
                 }

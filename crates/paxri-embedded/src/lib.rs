@@ -27,6 +27,18 @@ pub async fn listen(
     let mut listener = paxri_ipc::bind_shared(path, IpcTransport::Socket).await?;
     let max = transport.subscribe_config().borrow().gateway.limits.max_concurrent_streams;
     let gateway = Arc::new(Gateway { transport, terminals, name, slots: Arc::new(Semaphore::new(max)) });
+    #[cfg(target_os = "android")]
+    {
+        // A registry outlives individual PTYs. Do not keep the gateway alive through it.
+        let weak = Arc::downgrade(&gateway);
+        *gateway.terminals.termux_cli.lock().expect("Termux handler") = Some(Arc::new(move |stream| {
+            let gateway = weak.upgrade();
+            Box::pin(async move {
+                let gateway = gateway.context("Android gateway stopped")?;
+                gateway.serve(stream, Access::Termux).await
+            })
+        }));
+    }
     Ok(tokio::spawn(async move {
         let mut tasks = JoinSet::new();
         loop {
@@ -37,7 +49,7 @@ pub async fn listen(
                         Ok(Some(socket)) => {
                             let gateway = gateway.clone();
                             tasks.spawn(async move {
-                                if let Err(e) = gateway.serve(socket).await {
+                                if let Err(e) = gateway.serve(socket, Access::Private).await {
                                     log::debug!("Embedded CLI connection: {e:#}");
                                 }
                             });
@@ -52,6 +64,12 @@ pub async fn listen(
             }
         }
     }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Private,
+    Termux,
 }
 
 enum Reply {
@@ -80,12 +98,12 @@ impl Gateway {
         self.transport.subscribe_config().borrow().clone()
     }
 
-    fn status(&self) -> Status {
+    fn status(&self, access: Access) -> Status {
         let transport = &self.transport;
         let config = self.config();
         let native = &config.native;
         let mut status = Status {
-            local_shell: true,
+            local_shell: access == Access::Private,
             peer_presence: true,
             udp_forwarding: true,
             dual_forwarding: true,
@@ -126,7 +144,7 @@ impl Gateway {
         status
     }
 
-    async fn serve(&self, mut socket: ControlStream) -> Result<()> {
+    async fn serve(&self, mut socket: ControlStream, access: Access) -> Result<()> {
         let request = match paxri_control::receive_request(&mut socket).await {
             Ok(req) => req,
             Err(e) => return respond::<()>(&mut socket, Err(e)).await,
@@ -142,7 +160,7 @@ impl Gateway {
         };
         let reply = tokio::select! {
             _ = socket.read_u8() => return Ok(()),
-            result = self.dispatch(request.command) => result,
+            result = self.dispatch(request.command, access) => result,
         };
         match reply {
             Err(error) => respond::<()>(&mut socket, Err(error)).await,
@@ -172,7 +190,23 @@ impl Gateway {
         }
     }
 
-    async fn dispatch(&self, command: Command) -> Result<Reply> {
+    async fn dispatch(&self, command: Command, access: Access) -> Result<Reply> {
+        // Termux runs under a separate Android UID. Allow peer operations
+        // explicitly so new private gateway commands stay private by default.
+        if access == Access::Termux {
+            match &command {
+                Command::Status | Command::PeerStatus { .. } | Command::ListForwards
+                | Command::OpenTerminal { .. } | Command::ManagedTerminal { .. }
+                | Command::Connect { .. } | Command::Exec { .. } | Command::ExecPipe { .. }
+                | Command::OpenFiles { .. } => {}
+                Command::ManagePeerForward {
+                    action: PeerForward::List | PeerForward::Edit { .. }
+                        | PeerForward::SetEnabled { .. } | PeerForward::Remove { .. }, ..
+                } => {}
+                Command::LocalTerminal { .. } => bail!("Use paxri shell DEVICE from Termux. Manage local sessions in Paxri."),
+                _ => bail!("Manage this device in the Paxri app"),
+            }
+        }
         let transport = self.transport.as_ref();
         let config = self.config();
         let id = |peer: &str| resolve(&config, peer);
@@ -184,7 +218,7 @@ impl Gateway {
                 if check {
                     tokio::time::timeout(Duration::from_secs(25), paxri_core::peer_platform(transport, &id)).await??;
                 }
-                let status = self.status();
+                let status = self.status(access);
                 ensure!(status.peers.contains_key(&id), "Device is no longer paired");
                 let phase = status.peer_phase(&id);
                 return Ok(Reply::Peer(PeerStatus {
@@ -255,7 +289,7 @@ impl Gateway {
                 return Ok(Reply::Framed(Box::new(result?)));
             }
             Command::ListForwards => {
-                let mut status = self.status();
+                let mut status = self.status(access);
                 let mut tasks = JoinSet::new();
                 for peer in status.peers.keys().filter(|id| status.peer_online(id) && status.peer_supports_forward_rules(id)) {
                     let Ok(session) = transport.online_session(peer) else { continue };
@@ -290,7 +324,7 @@ impl Gateway {
             }
             _ => bail!("Unsupported Android gateway operation. Use the Paxri app to manage this device."),
         }
-        Ok(Reply::Status(Box::new(self.status())))
+        Ok(Reply::Status(Box::new(self.status(access))))
     }
 }
 

@@ -820,6 +820,9 @@ fn main() -> anyhow::Result<()> {
             let reduced = motion.await;
             cx.update(|cx| cx.set_reduce_motion(reduced));
         }).detach();
+        cx.set_global(paxri_pages::platform_permissions::PlatformPermissions {
+            administrator: paxri_ipc::process_elevated().ok(),
+        });
         theme::init(config.as_deref(), cx);
         let dashboard = cx.new(|cx| Dashboard::new(owner, ipc, options.config, config, handle, cx));
         Workspace::open_home(dashboard, cx).expect("open gateway window");

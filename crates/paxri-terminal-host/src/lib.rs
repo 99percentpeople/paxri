@@ -114,7 +114,9 @@ pub struct Registry {
     creation: tokio::sync::Mutex<()>,
     transport: Arc<NativeTransport>,
     #[cfg(target_os = "android")]
-    pub termux: Option<paxri_terminal::termux::Launch>,
+    pub termux: Option<paxri_ipc::termux::Launch>,
+    #[cfg(target_os = "android")]
+    pub termux_cli: Mutex<Option<paxri_ipc::termux::Handler>>,
     pub shells: watch::Sender<(Shell, ShellProfiles)>,
     pub session_keep_alive: watch::Sender<SessionKeepAlive>,
     shutdown: watch::Sender<bool>,
@@ -135,6 +137,8 @@ impl Registry {
             shell: Box::new(move |id, forwarding, choice| Box::pin(shell(id, forwarding, choice))),
             #[cfg(target_os = "android")]
             termux: None,
+            #[cfg(target_os = "android")]
+            termux_cli: Default::default(),
             shells: watch::channel((gateway.shell.clone(), gateway.shell_profiles.clone())).0,
             session_keep_alive: watch::channel(gateway.session_keep_alive).0,
             entries: Default::default(),
@@ -244,11 +248,12 @@ impl Registry {
             anyhow::ensure!(owner.0.allowed(&config.borrow(), permission), "Terminal permission denied");
             let launch = self.termux.ok_or_else(|| anyhow::anyhow!("Termux is unavailable"))?;
             let mut changing = config.clone();
+            let cli = self.termux_cli.lock().expect("Termux handler").clone();
             tokio::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => bail!("Gateway is stopping"),
                 _ = changing.wait_for(|cfg| !owner.0.allowed(cfg, permission)) => bail!("Terminal permission revoked"),
-                session = paxri_terminal::termux::start(launch, size) => session?,
+                session = paxri_ipc::termux::start(launch, size, cli) => session?,
             }
         } else {
             spawn_native((self.shell)(caller, false, choice).await?).await??

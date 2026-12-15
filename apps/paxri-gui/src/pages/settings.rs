@@ -210,7 +210,7 @@ impl Dashboard {
     ) -> (Option<SettingsTable>, Vec<SettingsGroup>) {
         type Builder<'a> = Box<dyn FnOnce() -> SettingsGroup + 'a>;
         let mut sources: Vec<(SettingsSection, Builder<'_>)> = Vec::new();
-        sources.push((catalog::DEVICE, Box::new(move || self.device_settings(ui))));
+        sources.push((catalog::DEVICE, Box::new(move || self.device_settings(ui, cx))));
         sources.push((
             catalog::GATEWAY,
             Box::new(move || self.gateway_settings(ui, cx)),
@@ -336,13 +336,27 @@ impl Dashboard {
         }
     }
 
-    fn device_settings(&self, ui: Ui) -> SettingsGroup {
+    fn device_settings(&self, ui: Ui, cx: &App) -> SettingsGroup {
         let field = if self.status.is_some() || self.config_path.is_some() {
             self.name_field.render()
         } else {
             ui.muted("Connect to the gateway or select its node TOML with --config.")
                 .text_right()
         };
-        SettingsGroup::device(field)
+        let mut group = SettingsGroup::device(field);
+        let permissions = cx.global::<paxri_pages::platform_permissions::PlatformPermissions>();
+        let (label, color) = match permissions.administrator {
+            Some(true) => ("Administrator", ui.colors.warning),
+            Some(false) => ("Standard user", ui.colors.success),
+            None => ("Unknown", ui.colors.muted_foreground),
+        };
+        group.add(
+            "",
+            "App privileges",
+            "The desktop app and gateway can run with different privileges.",
+            "administrator elevation root standard user",
+            actions().justify_end().child(ui.status_badge(label, color)),
+        );
+        group
     }
 }

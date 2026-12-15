@@ -8,6 +8,8 @@ use paxri_control::{ControlStream, Endpoint, StreamAcceptor, StreamConnector};
 use std::path::{Path, PathBuf};
 
 pub mod fifo;
+#[cfg(any(target_os = "android", all(test, unix)))]
+pub mod termux;
 #[cfg(windows)]
 pub mod windows_account;
 mod multiplex;
@@ -15,6 +17,14 @@ mod multiplex;
 mod shared_fifo;
 pub mod ssh_agent;
 pub use multiplex::{pipe_client, pipe_server};
+
+/// Report only the calling process's privileges. The gateway may use a different account.
+pub fn process_elevated() -> std::io::Result<bool> {
+    #[cfg(windows)]
+    return windows_account::process_elevated();
+    #[cfg(unix)]
+    return Ok(rustix::process::geteuid().is_root());
+}
 
 pub fn ipc_from_env() -> Option<PathBuf> {
     std::env::var_os("PAXRI_IPC").map(PathBuf::from)

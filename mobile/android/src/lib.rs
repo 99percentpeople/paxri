@@ -31,6 +31,7 @@ use paxri_pages::{
     connections::{DIRECTORY_REFRESH_TICKS, PEER_SAMPLE_INTERVAL, STATUS_REFRESH_TICKS},
     directory::{DeviceFilters, SessionFilters, SessionListRequest},
     forwarding::ForwardFilters,
+    platform_permissions::{PlatformPermissions, TermuxState},
     sessions::title::TabTitle,
 };
 use paxri_ui::{
@@ -92,8 +93,8 @@ enum Update {
     BackStarted,
     BackProgressed(f32),
     BackCancelled,
-    BatteryStatus(bool),
-    TermuxStateChanged,
+    PlatformPermissions { unrestricted: bool, resumed: bool },
+    TermuxStateChanged(TermuxState),
     TermuxCheck { id: i64, status: i32 },
     TermuxAccess { select: bool, granted: bool },
     Resumed,
@@ -137,12 +138,12 @@ enum Page {
         scope: Option<String>,
     },
     SettingsCategory(paxri_pages::settings::SettingsSection),
+    TermuxGuide { select: bool },
     Peer(String),
     Terminal(u64),
 }
 
 enum Modal {
-    TermuxGuide { select: bool, access: termux::Access },
     InstallUpdate(Arc<paxri_pages::settings::updates::Download>),
     ResetAppSettings,
     DeleteShellProfile(paxri_config::shell::ShellProfile),
@@ -225,7 +226,6 @@ struct Mobile {
     gateway_policy: GatewayPolicy,
     gateway_details: paxri_ui::components::Disclosure,
     data_dir: Option<std::path::PathBuf>,
-    battery_unrestricted: bool,
     keybar: Arc<KeybarSettings>,
     key_editor: Option<keybar::Editor>,
     terminal_settings: paxri_pages::settings::terminal::TerminalSettings,
@@ -412,7 +412,8 @@ impl Mobile {
     fn back_target(&self) -> Option<Page> {
         let target = match self.page {
             Page::Devices => return None,
-            Page::SettingsCategory(keybar::SECTION | paxri_pages::settings::catalog::SHORTCUTS | paxri_pages::settings::catalog::SHELL_EDITOR) => {
+            Page::TermuxGuide { .. }
+            | Page::SettingsCategory(keybar::SECTION | paxri_pages::settings::catalog::SHORTCUTS | paxri_pages::settings::catalog::SHELL_EDITOR) => {
                 Page::SettingsCategory(paxri_pages::settings::catalog::TERMINAL)
             }
             Page::SettingsCategory(paxri_pages::settings::catalog::PERMISSIONS) => self.detail_return_peer
@@ -875,6 +876,7 @@ impl Mobile {
                     | Page::Network
                     | Page::Settings
                     | Page::SettingsCategory(_)
+                    | Page::TermuxGuide { .. }
                     | Page::Sessions(None)
                     | Page::Forwards(None) => false,
                 };
@@ -1044,11 +1046,13 @@ impl Mobile {
                     s.write_input(bytes);
                 }
             }
-            Update::TermuxStateChanged => self.check_termux_access(),
-            Update::TermuxCheck { id, status } => {
-                if let Some(Modal::TermuxGuide { access, .. }) = &mut self.modal {
-                    access.complete(id, status);
+            Update::TermuxStateChanged(state) => {
+                if cx.global::<PlatformPermissions>().termux != state {
+                    refresh_termux(&self.android, state, cx);
                 }
+            }
+            Update::TermuxCheck { id, status } => {
+                cx.global_mut::<PlatformPermissions>().complete_termux(id, status);
             }
             Update::TermuxAccess { select, granted } => {
                 if !granted {
@@ -1059,15 +1063,15 @@ impl Mobile {
                     ), cx);
                 }
             }
-            Update::BatteryStatus(unrestricted) => {
-                if self.battery_unrestricted == unrestricted {
-                    return;
+            Update::PlatformPermissions { unrestricted, resumed } => {
+                if cx.global::<PlatformPermissions>().battery_unrestricted != unrestricted {
+                    cx.global_mut::<PlatformPermissions>().battery_unrestricted = unrestricted;
                 }
-                self.battery_unrestricted = unrestricted;
+                if resumed {
+                    refresh_termux(&self.android, termux_state(), cx);
+                }
             }
             Update::Resumed => {
-                self.check_termux_access();
-                self.battery_unrestricted = load_battery_unrestricted(&self.android);
                 let away = take_background_duration();
                 let should_refresh = away.is_none_or(|elapsed| elapsed >= std::time::Duration::from_secs(2))
                     || self.sessions.values().any(|s| !self.peer_connection(&s.peer).is_connected());
@@ -1387,6 +1391,14 @@ impl Mobile {
     }
 }
 
+fn refresh_termux(android: &AndroidApp, state: TermuxState, cx: &mut App) {
+    if let Some(id) = cx.global_mut::<PlatformPermissions>().refresh_termux(state)
+        && activity_action(android, ActivityAction::CheckTermux(id)).is_err()
+    {
+        cx.global_mut::<PlatformPermissions>().complete_termux(id, 0);
+    }
+}
+
 #[unsafe(no_mangle)]
 fn android_main(android: AndroidApp) {
     let disk = android.internal_data_path();
@@ -1436,6 +1448,12 @@ fn android_main(android: AndroidApp) {
     CAN_GO_BACK.store(false, Ordering::Release);
     Application::with_platform(platform.into_rc()).run(move |cx| {
         theme::install(preferences, cx);
+        // onResume can run before the UI event channel exists.
+        cx.set_global(PlatformPermissions {
+            battery_unrestricted: load_battery_unrestricted(&android),
+            ..Default::default()
+        });
+        refresh_termux(&android, termux_state(), cx);
         let activity = android.clone();
         Toast::set_native(
             move |message| activity_action(&activity, ActivityAction::Toast(message)).is_ok(),
@@ -1537,7 +1555,6 @@ fn android_main(android: AndroidApp) {
                     gateway_policy,
                     gateway_details: paxri_ui::components::Disclosure::new(cx),
                     data_dir: disk,
-                    battery_unrestricted: load_battery_unrestricted(&android),
                     terminal_zoom,
                     session_names: paxri_pages::sessions::title::SessionTitles::open(
                         android

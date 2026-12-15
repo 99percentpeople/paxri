@@ -276,7 +276,7 @@ impl Mobile {
             ),
         );
 
-        let unrestricted = self.battery_unrestricted;
+        let unrestricted = cx.global::<PlatformPermissions>().battery_unrestricted;
         let (badge, badge_color, action_label) = if unrestricted {
             ("Unrestricted", ui.colors.success, "Manage")
         } else {
@@ -497,7 +497,7 @@ impl Mobile {
                 self.gateway_policy.session_keep_alive,
                 cx.listener(|view, change: &GatewayChange, _, cx| {
                     if matches!(change, GatewayChange::Shell(paxri_config::shell::Shell::Termux))
-                        && termux_state() != TermuxState::Granted
+                        && cx.global::<PlatformPermissions>().termux != TermuxState::Granted
                     {
                         return view.open_termux_guide(true, cx);
                     }

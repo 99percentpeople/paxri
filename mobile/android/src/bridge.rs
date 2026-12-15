@@ -56,18 +56,15 @@ impl GatewayHost for AndroidGatewayHost {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TermuxState {
-    Missing,
-    Unsupported,
-    NeedsPermission,
-    Granted,
-}
-
+// Package discovery also runs before GPUI starts and on gateway worker threads.
 static TERMUX_STATE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 pub(crate) fn termux_state() -> TermuxState {
-    match TERMUX_STATE.load(Ordering::Acquire) {
+    decode_termux_state(TERMUX_STATE.load(Ordering::Acquire))
+}
+
+fn decode_termux_state(state: i32) -> TermuxState {
+    match state {
         0 => TermuxState::Missing,
         2 => TermuxState::NeedsPermission,
         3 => TermuxState::Granted,
@@ -84,7 +81,7 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_termuxStateChanged(
     _env: EnvUnowned, _class: JClass, state: i32,
 ) {
     if TERMUX_STATE.swap(state, Ordering::AcqRel) != state {
-        post(Update::TermuxStateChanged);
+        post(Update::TermuxStateChanged(decode_termux_state(state)));
     }
 }
 
@@ -234,12 +231,13 @@ pub extern "system" fn Java_org_paxri_android_PaxriActivity_termuxAccessResult(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_paxri_android_PaxriActivity_batteryStatusChanged(
+pub extern "system" fn Java_org_paxri_android_PaxriActivity_platformPermissionsChanged(
     _env: EnvUnowned,
     _class: JClass,
     unrestricted: bool,
+    resumed: bool,
 ) {
-    post(Update::BatteryStatus(unrestricted));
+    post(Update::PlatformPermissions { unrestricted, resumed });
 }
 
 #[unsafe(no_mangle)]
