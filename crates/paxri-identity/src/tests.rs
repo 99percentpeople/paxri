@@ -175,6 +175,40 @@ fn concurrent_creators_leave_one_live_credential() -> Result<()> {
 
 #[cfg(windows)]
 #[test]
+fn running_gateway_allows_identity_reads_but_defers_migration() -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::LockFile;
+
+    fn gateway_lock(path: &Path) -> Result<File> {
+        let file = File::open(path)?;
+        let eof = file.metadata()?.len().try_into()?;
+        // Same exclusive byte as the gateway. The file owns the handle and lock.
+        if unsafe { LockFile(file.as_raw_handle(), eof, 0, 1, 0) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(file)
+    }
+
+    let dir = tempdir()?;
+    let path = dir.path().join("device.key");
+    let store: Arc<CredentialStore> = mock::Store::new()?;
+    let lookup = mock_lookup(&store);
+    let id = initialize(&path, &unavailable)?.public();
+    let lock = gateway_lock(&path)?;
+    assert_eq!(load(&path)?.public(), id);
+    assert_eq!(initialize(&path, &lookup)?.public(), id);
+    assert_eq!(count_keys(&store), 0);
+    drop(lock);
+
+    assert_eq!(initialize(&path, &lookup)?.public(), id);
+    let _lock = gateway_lock(&path)?;
+    assert_eq!(initialize(&path, &lookup)?.public(), id);
+    assert_eq!(count_keys(&store), 1);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
 fn blocked_replacement_preserves_seed_and_cleans_up_staged_credential() -> Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;

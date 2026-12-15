@@ -1,7 +1,7 @@
 //! Persistent iroh identities. Only managed profiles upgrade legacy seed files.
 use std::{
     fs::{self, File},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     path::Path,
 };
 
@@ -54,10 +54,26 @@ fn decode(bytes: &[u8], lookup: &Lookup<'_>) -> Result<SecretKey> {
     Ok(key)
 }
 
-pub fn load(path: &Path) -> Result<SecretKey> {
-    let bytes = Zeroizing::new(
-        fs::read(path).with_context(|| format!("read device key {}", path.display()))?,
+fn read_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    // The Windows gateway locks the byte at EOF. A read-to-end operation can
+    // overlap that byte even when all the key data is readable.
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    ensure!(
+        len == 32 || len == (PREFIX.len() + 32 + 1 + 64) as u64,
+        "invalid device key length"
     );
+    let mut bytes = Zeroizing::new(vec![0; len as usize]);
+    file.read_exact(&mut bytes)?;
+    ensure!(
+        file.metadata()?.len() == len,
+        "device key changed while reading"
+    );
+    Ok(bytes)
+}
+
+pub fn load(path: &Path) -> Result<SecretKey> {
+    let bytes = read_key(path).with_context(|| format!("read device key {}", path.display()))?;
     decode(&bytes, &keyring::entry).with_context(|| format!("load device key {}", path.display()))
 }
 
@@ -81,7 +97,7 @@ impl Drop for PendingEntry {
 fn initialize(path: &Path, lookup: &Lookup<'_>) -> Result<SecretKey> {
     let (key, existing) = match fs::symlink_metadata(path) {
         Ok(meta) => {
-            let bytes = Zeroizing::new(fs::read(path)?);
+            let bytes = read_key(path)?;
             let key = decode(&bytes, lookup)?;
             if bytes.starts_with(PREFIX.as_bytes())
                 || !meta.is_file()
@@ -141,7 +157,7 @@ fn initialize(path: &Path, lookup: &Lookup<'_>) -> Result<SecretKey> {
         file.write_all(&seed[..])?;
     }
     file.as_file().sync_all()?;
-    let staged = Zeroizing::new(fs::read(file.path())?);
+    let staged = read_key(file.path())?;
     ensure!(
         decode(&staged, lookup)?.public() == key.public(),
         "device key verification failed"
@@ -170,7 +186,6 @@ fn initialize(path: &Path, lookup: &Lookup<'_>) -> Result<SecretKey> {
                 "device key replaced during migration"
             );
         }
-        use std::io::Read;
         let mut current = Zeroizing::new(Vec::new());
         original.read_to_end(&mut current)?;
         ensure!(
@@ -187,7 +202,7 @@ fn initialize(path: &Path, lookup: &Lookup<'_>) -> Result<SecretKey> {
         match file.persist_noclobber(path) {
             Ok(_) => {}
             Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
-                return decode(&Zeroizing::new(fs::read(path)?), lookup);
+                return decode(&read_key(path)?, lookup);
             }
             Err(err) => return Err(err.error).context("save device key"),
         }
