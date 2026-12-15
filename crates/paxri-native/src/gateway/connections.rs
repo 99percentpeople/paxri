@@ -1530,6 +1530,7 @@ mod tests {
         pb.local_info.send_modify(|info| {
             info.platform = paxri_config::DevicePlatform::Android;
             info.capabilities.shell = true;
+            info.capabilities.exec = true;
             info.capabilities.managed_terminals = true;
             info.capabilities.terminal_heartbeat = true;
         });
@@ -1548,7 +1549,7 @@ mod tests {
                 remote_info.wait_for(|all| all.get(&id).is_some_and(|info| {
                     let caps = info.capabilities;
                     caps.shell == grant && caps.managed_terminals == grant
-                        && caps.terminal_heartbeat == grant && !caps.exec
+                        && caps.terminal_heartbeat == grant && caps.exec == grant
                 })).await?;
                 assert!(pa.live(b.id()).unwrap().same_connection(&session));
             }

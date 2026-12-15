@@ -12,10 +12,14 @@ paxri-core = { path = "../paxri-core" }
 portable-pty = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["io-util", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "signal", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 rustix = { version = "1", features = ["event", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Threading", "Win32_System_JobObjects"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "test-util"] }

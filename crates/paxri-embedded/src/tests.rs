@@ -155,15 +155,16 @@ async fn paired_cli() -> Result<()> {
     let (incoming, mut requests) = mpsc::channel(16);
     let (transport, router, _) = paxri_native::gateway::start(
         phone_key, &profile, config, true,
-        paxri_config::DeviceCapabilities { shell: true, managed_terminals: true, ..Default::default() },
+        paxri_config::DeviceCapabilities { shell: true, exec: true, managed_terminals: true, ..Default::default() },
         mpsc::channel(1).0, incoming, mpsc::channel(1).0,
     ).await?;
     let transport = Arc::new(transport);
     symlink(&cli, files.join("libpaxri_cli.so"))?;
     let tools = ShellTools::install(files, files)?;
     let socket = tools.socket.clone();
+    let terminal_slots = Arc::new(Semaphore::new(4));
     let registry = Arc::new(Registry::new(
-        transport.clone(), Arc::new(Semaphore::new(4)), Config::allows_android_shell,
+        transport.clone(), terminal_slots.clone(), Config::allows_android_shell,
         move |_, _, _| {
             let mut cmd = CommandBuilder::new("/bin/sh");
             tools.configure(&mut cmd);
@@ -179,11 +180,24 @@ async fn paired_cli() -> Result<()> {
             let registry = host.clone();
             let slots = slots.clone();
             let cfg = config.clone();
+            let terminal_slots = terminal_slots.clone();
             tokio::spawn(async move {
                 let id = r.session.peer_id();
                 match r.kind {
                     StreamKind::Services => { let _ = paxri_core::serve(cfg, &id, r.stream).await; }
                     StreamKind::ManagedTerminal => { let _ = registry.remote(r.session, slots, r.stream).await; }
+                    StreamKind::Command | StreamKind::Pipe => {
+                        use paxri_terminal_host::command::{Host, Target};
+                        let host = Host {
+                            config: cfg, slots: &terminal_slots,
+                            permission: Config::allows_android_shell, can_launch: || true,
+                        };
+                        let _ = host.serve(&id, r.kind, r.stream, |request| async move {
+                            let mut builder = CommandBuilder::new("/bin/sh");
+                            request.apply(&mut builder);
+                            Ok(Target::Local { builder, clear_env: false })
+                        }).await;
+                    }
                     _ => {}
                 }
             });
@@ -232,9 +246,23 @@ async fn paired_cli() -> Result<()> {
     managed::read_history(&mut shell).await?;
     assert!(execute(&mut shell, "printf 'hello-%s' world").await?.contains("hello-world"));
     assert!(paxri_control::open_terminal(&desktop_ipc, "phone".into(), size).await.is_err());
+    // Exercise the inbound command path through the paired desktop gateway.
+    let phone_exec = async |args: &[&str]| -> Result<std::process::Output> {
+        Ok(tokio::time::timeout(Duration::from_secs(10), Process::new(&cli)
+            .arg("--ipc").arg(&desktop_sock).arg("exec").args(args)
+            .kill_on_drop(true).output()).await??)
+    };
+    assert!(!phone_exec(&["--pipe", "phone", "--", "true"]).await?.status.success());
     let mut allowed = paxri_config::file::read_config(&profile)?;
     allowed.permissions.android_shell = true;
     transport.update_config(Arc::new(allowed));
+    let pty = phone_exec(&["phone", "--", "printf", "%s", "a b"]).await?;
+    assert!(pty.status.success(), "{}", String::from_utf8_lossy(&pty.stderr));
+    assert_eq!(pty.stdout, b"a b");
+    let pipe = phone_exec(&["--pipe", "phone", "-c", "printf ok; printf err >&2; exit 17"]).await?;
+    assert_eq!(pipe.status.code(), Some(17));
+    assert_eq!(pipe.stdout, b"ok");
+    assert_eq!(pipe.stderr, b"err");
     // This peer advertises ordinary managed shells but no per-session selection.
     assert!(paxri_control::list_shells(&desktop_ipc, Some("phone".into())).await.is_err());
     let action = Request::CreateShell(Key::new(1)?, size, "sh".into(), Default::default());

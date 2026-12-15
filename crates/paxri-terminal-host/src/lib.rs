@@ -1,4 +1,5 @@
 //! A window owns an attachment. The gateway owns the PTY and the pairing lease.
+pub mod command;
 mod replay;
 
 #[cfg(all(unix, not(target_os = "android")))]
@@ -256,7 +257,9 @@ impl Registry {
                 session = paxri_ipc::termux::start(launch, size, cli) => session?,
             }
         } else {
-            spawn_native((self.shell)(caller, false, choice).await?).await??
+            let mut command = (self.shell)(caller, false, choice).await?;
+            command.arg("-i");
+            spawn_native(command).await??
         };
         #[cfg(not(target_os = "android"))]
         let cmd = (self.shell)(caller, forwards.enabled(), choice).await?;

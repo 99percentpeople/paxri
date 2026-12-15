@@ -33,9 +33,9 @@ The gateway tries to notify the other device in the background for up to two min
 
 ## Device permissions
 
-On the computer you want to protect, open **Settings → Permissions**. Turn off **Command execution** to block interactive shells, remote commands and file transfers. Turn off **Port forwarding** to block TCP and UDP access, reverse listeners and management of forwarding rules. On Android, **Remote terminal** controls access to the phone’s interactive shell. It is off by default.
+On the computer you want to protect, open **Settings → Permissions**. Turn off **Command execution** to block interactive shells, remote commands and file transfers. Turn off **Port forwarding** to block TCP and UDP access, reverse listeners and management of forwarding rules. On Android, **Remote terminal** controls access to the phone’s interactive shells and single commands. It is off by default.
 
-To allow one computer to open a terminal on your phone, open **Devices** on the phone, select the paired computer, enable **Custom permissions** and turn on **Remote terminal**. On the computer, select the phone and choose **New session**, or run `paxri shell <phone>` with the phone’s name or ID. Only grant this to a trusted device. The shell can read and change Paxri’s private files, including its configuration and device key. Android does not host `paxri exec`, file transfers, X11 or SSH agent forwarding.
+To allow one computer to open a terminal on your phone, open **Devices** on the phone, select the paired computer, enable **Custom permissions** and turn on **Remote terminal**. On the computer, select the phone and choose **New session**, or run `paxri shell <phone>` with the phone’s name or ID. Only grant this to a trusted device. The shell can read and change Paxri’s private files, including its configuration and device key. Android accepts `paxri shell`, `paxri exec` and `paxri exec --pipe`. It does not host `paxri cp`, X11 or SSH agent forwarding.
 
 Devices inherit the global settings by default. Open **Devices** and select a device. When **Custom permissions** is off, the switches below it are read-only and reflect changes to the global settings. The link under the switch label opens **Settings → Permissions**.
 
@@ -84,7 +84,7 @@ The host resolves the selector and checks the executable. Built-in names such as
 
 An override applies only to the new session. Resume it with `--attach` and its session ID. Use `--list` for sessions and `--list-shells` for shell choices. Neither listing starts a session.
 
-**Default shell.** On the host, open **Settings → Terminal → Sessions → Default shell**. Choose an installed shell for new local and paired sessions. The host falls back to its default if the selected shell is removed. Reconnecting keeps the original process. The selection does not affect `paxri exec`.
+**Default shell.** On the host, open **Settings → Terminal → Sessions → Default shell**. Choose an installed shell for new local and paired sessions. The host falls back to its default if the selected shell is removed. Reconnecting keeps the original process. Desktop shell selection does not affect `paxri exec`. On Android, the default determines where commands run.
 
 Opening the menu refreshes the list. Paxri checks common install locations and looks for known shells on `PATH`. Unix also checks `SHELL` and desktop Unix checks `/etc/shells`. Select **Custom path…** to enter the absolute path to a trusted executable. Include spaces as written and omit quotes and arguments. Windows requires an `.exe` file. Paxri checks the file without running it. Select **Save** on desktop or tap the checkmark in the top bar on Android to add the path to **Shell profiles** and select it. Choose **Cancel** on desktop or go back on Android to keep the previous setting.
 
@@ -232,7 +232,17 @@ If you see **Start failed** or can only open sessions while Termux is running, t
 
 On the phone, open a trusted computer’s **Custom permissions** and enable **Remote terminal**. Run `paxri shell phone --list-shells` and `paxri shell phone --shell termux` on the computer. Replace `phone` with the paired device’s name. If Termux is the default shell, `paxri shell phone` opens it directly.
 
-**Remote terminal** is off by default and covers every shell. Once you connect Termux, devices that already have this permission can run commands and access files in Termux, even if the old **Remote Termux sessions** switch was off. Review your global and per-device permissions before upgrading. Turning off **Remote terminal** for a device ends its active and detached shells on the phone.
+**Remote terminal** is off by default and covers every shell. Once you connect Termux, devices that already have this permission can run commands and access files in Termux, even if the old **Remote Termux sessions** switch was off. Review your global and per-device permissions before upgrading. Turning off **Remote terminal** for a device stops its running commands and ends its active and detached shells on the phone.
+
+To run a single command from a paired computer, enable **Remote terminal** for that computer and select **Termux** as the phone’s default shell. Replace `phone` with the phone’s name or short ID.
+
+```sh
+paxri exec phone -- uname -a
+paxri exec phone -c 'printf "%s\n" "$HOME"'
+printf 'hello\n' | paxri exec --pipe phone -- cat
+```
+
+Each command starts in the Termux home directory with the background task’s environment. Login scripts and interactive aliases do not run. Use `-c` for shell syntax. A Termux startup failure returns an error. Choose **Default (sh)** to run commands in Paxri’s private home instead. A command ends on disconnect and cannot be reattached.
 
 In a Termux session opened by Paxri, run `paxri status` to list paired devices. Use `paxri shell home` or `paxri exec home -- uname -a` with your computer’s name. Local file paths for `paxri cp` belong to Termux. Use the Paxri app or its built-in shell to manage the phone’s own sessions.
 

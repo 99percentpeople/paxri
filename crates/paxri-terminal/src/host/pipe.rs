@@ -1,32 +1,29 @@
 use anyhow::{Context, Result, bail};
-use paxri_config::Config;
-use paxri_terminal::{self as wire, pipe, pty::CommandBuilder};
-use std::{io, process::Stdio, sync::Arc, time::Duration};
+use crate::{self as wire, pipe, pty::CommandBuilder};
+use std::{io, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::{Child, ChildStdin, Command},
-    sync::watch,
 };
 
 mod cleanup;
 
 const MAX_DISCONNECT_CLEANUP: Duration = Duration::from_secs(10);
 
-struct Process {
+pub(super) struct Process {
     child: Child,
     #[cfg(windows)]
     job: std::os::windows::io::OwnedHandle,
 }
 
 impl Process {
-    fn spawn(builder: CommandBuilder) -> Result<Self> {
+    pub(super) fn spawn(builder: CommandBuilder, clear_env: bool) -> Result<Self> {
         let (program, args) = builder
             .get_argv()
             .split_first()
             .context("missing pipe program")?;
         let mut cmd = Command::new(program);
-        #[cfg(unix)]
-        if !crate::account::is_standard_user()? { cmd.env_clear(); }
+        if clear_env { cmd.env_clear(); }
         cmd.env_remove("PAXRI_IPC").args(args)
             .envs(builder.iter_full_env_as_str())
             .stdin(Stdio::piped())
@@ -52,7 +49,7 @@ impl Process {
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         let child = cmd.spawn()?;
         #[cfg(windows)]
-        let job = super::windows::pipe_job(&child)?;
+        let job = pipe_job(&child)?;
         Ok(Self {
             child,
             #[cfg(windows)]
@@ -122,43 +119,34 @@ impl Drop for Process {
     }
 }
 
+#[cfg(windows)]
+fn pipe_job(child: &tokio::process::Child) -> Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    let handle = child.raw_handle().context("missing process handle")?;
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let job = OwnedHandle::from_raw_handle(job);
+        if AssignProcessToJobObject(job.as_raw_handle(), handle) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(job)
+    }
+}
+
 pub(super) async fn serve(
-    builder: Result<CommandBuilder>,
+    mut process: Process,
     mut recv: impl AsyncRead + Unpin,
     mut send: impl AsyncWrite + Unpin,
-    mut config: watch::Receiver<Arc<Config>>,
-    peer: &str,
 ) -> Result<()> {
-    let started = {
-        let cfg = config.borrow_and_update();
-        if cfg.allows_commands(peer) {
-            builder.and_then(Process::spawn).map_err(|e| {
-                log::warn!("start piped command: {e:#}");
-                wire::UNAVAILABLE
-            })
-        } else {
-            Err(wire::DENIED)
-        }
-    };
-    let mut process = match started {
-        Ok(process) => process,
-        Err(code) => {
-            send.write_u8(code).await?;
-            send.shutdown().await?;
-            return Ok(());
-        }
-    };
-    tokio::select! {
-        biased;
-        _ = config.wait_for(|cfg| !cfg.allows_commands(peer)) => Ok(()),
-        result = async {
-            let result = process.exchange(&mut recv, &mut send).await;
-            if result.is_err() && process.child.id().is_some() {
-                process.finish_disconnected().await;
-            }
-            result
-        } => result,
+    let result = process.exchange(&mut recv, &mut send).await;
+    if result.is_err() && process.child.id().is_some() {
+        process.finish_disconnected().await;
     }
+    result
 }
 
 async fn forward_input(input: &mut (impl AsyncRead + Unpin), stdin: ChildStdin) -> Result<()> {

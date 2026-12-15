@@ -1,6 +1,5 @@
 //! Host paired terminal sessions and piped commands under the gateway account.
 pub(crate) mod forwarding;
-mod pipe;
 mod tools;
 pub(crate) use tools::SessionTools;
 #[cfg(windows)]
@@ -8,21 +7,13 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::launch_if_requested;
 
-use crate::STREAM_TIMEOUT;
-use anyhow::{Result, bail};
+use anyhow::Result;
 use paxri_config::{Config, shell::Shell};
 use paxri_core::StreamKind;
-use paxri_terminal::{
-    self as wire, Frame, Size,
-    exec::Invocation,
-    pty::{CommandBuilder, Output, Session},
-};
+use paxri_terminal::{exec::Invocation, pty::CommandBuilder};
+use paxri_terminal_host::command::{Host, Target};
 use std::sync::Arc;
-use tokio::{
-    io::AsyncWriteExt,
-    sync::{Semaphore, watch},
-    time::timeout,
-};
+use tokio::sync::{Semaphore, watch};
 
 pub use paxri_terminal::{open, open_shell};
 
@@ -126,94 +117,14 @@ impl Terminals {
         kind: StreamKind,
         stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     ) -> Result<()> {
-        let allowed = |cfg: &Config| cfg.allows_commands(&id);
-        let mut config = self.config.clone();
-        let (mut recv, mut send) = tokio::io::split(stream);
-        let size = if kind == StreamKind::Pipe {
-            None
-        } else {
-            Some(timeout(STREAM_TIMEOUT, Size::read(&mut recv)).await??)
-        };
-        let admission = if !allowed(&config.borrow_and_update()) {
-            Err(wire::DENIED)
-        } else if !crate::account::can_launch() {
-            Err(wire::PRIVILEGED)
-        } else {
-            self.slots.try_acquire().map_err(|_| wire::BUSY)
-        };
-        let _slot = match admission {
-            Ok(slot) => slot,
-            Err(code) => {
-                send.write_u8(code).await?;
-                send.shutdown().await?;
-                return Ok(());
-            }
-        };
-        let invocation = timeout(STREAM_TIMEOUT, Invocation::read(&mut recv)).await??;
-        let command = command_for(Some(invocation), Shell::Default, &self.tools, &id).await;
-        let Some(size) = size else {
-            return pipe::serve(command, recv, send, config, &id).await;
-        };
-        let latest = config.clone();
-        let peer_id = id.clone();
-        let prepared = tokio::task::spawn_blocking(move || {
-            let config = latest.borrow();
-            if !config.allows_commands(&peer_id) {
-                return Err(wire::DENIED);
-            }
-            command
-                .and_then(|cmd| Session::spawn(cmd, size.into()))
-                .map_err(|e| {
-                    log::warn!("start native terminal: {e:#}");
-                    wire::UNAVAILABLE
-                })
-        })
-        .await?;
-        match prepared {
-            Ok((session, output)) if allowed(&config.borrow_and_update()) => {
-                send.write_u8(wire::READY).await?;
-                let input = async {
-                    loop {
-                        match Frame::read(&mut recv).await? {
-                            Frame::Data(bytes) => {
-                                if session.input.send(bytes).await.is_err() {
-                                    // The shell is exiting. The output task still owns its trailing bytes and status.
-                                    return std::future::pending().await;
-                                }
-                            }
-                            Frame::Resize(size) => session.resize(size.into()),
-                            Frame::Exit(_) => {
-                                return Err(anyhow::anyhow!(
-                                    "unexpected exit from terminal client"
-                                ));
-                            }
-                        }
-                    }
-                };
-                let stream_output = async {
-                    loop {
-                        match output.recv().await? {
-                            Output::Bytes(bytes) | Output::Replay(bytes) => Frame::Data(bytes).write(&mut send).await?,
-                            Output::Exited(result) => {
-                                return Frame::Exit(result?.exit_code()).write(&mut send).await;
-                            }
-                            Output::Error(error) => bail!("terminal I/O: {error}"),
-                        }
-                    }
-                };
-                let result = tokio::select! {
-                    biased;
-                    _ = config.wait_for(|cfg| !allowed(cfg)) => Ok(()),
-                    result = stream_output => result,
-                    result = input => result,
-                };
-                drop(session);
-                result?;
-            }
-            Ok(_) => send.write_u8(wire::DENIED).await?,
-            Err(code) => send.write_u8(code).await?,
-        }
-        send.shutdown().await?;
-        Ok(())
+        Host {
+            config: self.config.clone(),
+            slots: &self.slots,
+            permission: Config::allows_commands,
+            can_launch: crate::account::can_launch,
+        }.serve(&id, kind, stream, |invocation| async {
+            let builder = command_for(Some(invocation), Shell::Default, &self.tools, &id).await?;
+            Ok(Target::Local { builder, clear_env: cfg!(unix) && !crate::account::is_standard_user()? })
+        }).await
     }
 }

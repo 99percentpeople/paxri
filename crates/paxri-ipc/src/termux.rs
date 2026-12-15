@@ -1,13 +1,15 @@
-//! One Termux AppShell task owns the PTY and its temporary CLI endpoint.
+//! One Termux AppShell task owns the child and its temporary CLI endpoint.
 use anyhow::{Context, Result, bail, ensure};
 use paxri_control::terminal::{
     self, Frame, Size,
+    exec::Invocation,
+    host::Command,
     pty::{CommandBuilder, ExitStatus, Output, Session},
 };
 use paxri_control::{ControlStream, Endpoint, StreamAcceptor};
 use std::{net::Ipv4Addr, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::JoinSet,
     time::timeout,
@@ -20,7 +22,45 @@ pub type Launch = fn(u16, &str) -> Result<()>;
 type Request = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 pub type Handler = Arc<dyn Fn(ControlStream) -> Request + Send + Sync>;
 
-struct Host {
+const LOGIN: u8 = 0;
+const EXEC: u8 = 1;
+const PIPE: u8 = 2;
+
+enum Task {
+    Login(Size),
+    Command(Option<Size>, Invocation),
+}
+
+impl Task {
+    async fn write(&self, stream: &mut TcpStream) -> Result<()> {
+        let (mode, size) = match self {
+            Self::Login(size) => (LOGIN, Some(*size)),
+            Self::Command(size, _) => (if size.is_some() { EXEC } else { PIPE }, *size),
+        };
+        stream.write_u8(mode).await?;
+        if let Some(size) = size {
+            size.write(stream).await?;
+        }
+        if let Self::Command(_, invocation) = self {
+            invocation.write(stream).await?;
+        }
+        Ok(())
+    }
+
+    async fn read(stream: &mut TcpStream) -> Result<Self> {
+        match stream.read_u8().await? {
+            LOGIN => Ok(Self::Login(Size::read(stream).await?)),
+            EXEC => Ok(Self::Command(
+                Some(Size::read(stream).await?),
+                Invocation::read(stream).await?,
+            )),
+            PIPE => Ok(Self::Command(None, Invocation::read(stream).await?)),
+            _ => bail!("Unknown Termux task"),
+        }
+    }
+}
+
+pub struct Host {
     terminal: ControlStream,
     requests: Box<dyn StreamAcceptor>,
 }
@@ -42,7 +82,7 @@ async fn requests(listener: &mut dyn StreamAcceptor, handle: Handler) -> Result<
 
 /// The gateway owns the listener until the intended task arrives. Each side proves
 /// knowledge of a different half of the ticket before any terminal data is exchanged.
-async fn accept(listener: TcpListener, ticket: &[u8], size: Size, cli: bool) -> Result<Host> {
+async fn accept(listener: TcpListener, ticket: &[u8], task: Task, cli: bool) -> Result<Host> {
     loop {
         let (mut stream, _) = listener.accept().await?;
         let mut proof = [0; PROOF];
@@ -56,18 +96,18 @@ async fn accept(listener: TcpListener, ticket: &[u8], size: Size, cli: bool) -> 
         drop(listener);
         stream.set_nodelay(true)?;
         stream.write_all(&ticket[PROOF..]).await?;
-        size.write(&mut stream).await?;
+        task.write(&mut stream).await?;
         stream.write_u8(u8::from(cli)).await?;
-        // The first stream is reserved for the PTY. Subsequent streams are
+        // The first stream is reserved for the child. Subsequent streams are
         // individual CLI connections on the same authenticated transport.
         let mut requests = crate::pipe_server(stream);
         let mut terminal = requests
             .accept_stream()
             .await?
-            .context("Missing Termux PTY")?;
+            .context("Missing Termux stream")?;
         ensure!(
             terminal.read_u8().await? == terminal::READY,
-            "Could not start the Termux login shell"
+            "Could not start the Termux process"
         );
         return Ok(Host {
             terminal,
@@ -81,6 +121,20 @@ pub async fn start(
     size: Size,
     handler: Option<Handler>,
 ) -> Result<(Session, async_channel::Receiver<Output>)> {
+    let host = start_task(launch, Task::Login(size), handler.is_some()).await?;
+    Ok(proxy(host, handler))
+}
+
+pub async fn start_command(
+    launch: Launch,
+    size: Option<Size>,
+    invocation: Invocation,
+    cli: bool,
+) -> Result<Host> {
+    start_task(launch, Task::Command(size, invocation), cli).await
+}
+
+async fn start_task(launch: Launch, task: Task, cli: bool) -> Result<Host> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let mut random = [0; PROOF];
     getrandom::fill(&mut random)
@@ -90,15 +144,49 @@ pub async fn start(
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     let port = listener.local_addr()?.port();
-    let cli = handler.is_some();
-    let stream = timeout(START, async move {
+    timeout(START, async move {
         let ticket = tokio::task::spawn_blocking(move || {
             launch(port, &ticket)?;
             Ok::<_, anyhow::Error>(ticket)
         }).await??;
-        accept(listener, ticket.as_bytes(), size, cli).await
-    }).await.context("Termux did not respond. Open Termux and set allow-external-apps=true in ~/.termux/termux.properties, then run termux-reload-settings.")??;
-    Ok(proxy(stream, handler))
+        accept(listener, ticket.as_bytes(), task, cli).await
+    }).await.context("Termux did not respond. Open Termux and set allow-external-apps=true in ~/.termux/termux.properties, then run termux-reload-settings.")?
+}
+
+impl Host {
+    /// A peer disconnect closes the child's input stream and allows bounded cleanup.
+    /// Revocation drops the whole multiplex connection, cancelling the child immediately.
+    pub async fn relay(
+        mut self,
+        mut peer: impl AsyncRead + AsyncWrite + Unpin,
+        handler: Option<Handler>,
+    ) -> Result<()> {
+        peer.write_u8(terminal::READY).await?;
+        let (mut input, mut output) = tokio::io::split(peer);
+        let (mut reader, mut writer) = tokio::io::split(self.terminal);
+        let cli = async {
+            if let Some(handler) = handler {
+                requests(self.requests.as_mut(), handler).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let response = async {
+            tokio::io::copy(&mut reader, &mut output).await?;
+            output.shutdown().await
+        };
+        tokio::pin!(response);
+        tokio::select! {
+            result = &mut response => result?,
+            _ = tokio::io::copy(&mut input, &mut writer) => {
+                // The child may have exited while the peer was still uploading.
+                // Preserve a buffered exit frame and allow for the 10s pipe cleanup.
+                let _ = writer.shutdown().await;
+                timeout(Duration::from_secs(11), response).await??
+            }
+            Err(error) = cli => return Err(error),
+        };
+        Ok(())
+    }
 }
 
 fn proxy(mut host: Host, handler: Option<Handler>) -> (Session, async_channel::Receiver<Output>) {
@@ -143,6 +231,10 @@ pub fn run(port: u16) -> Result<()> {
         cmd.args(["-l", "-i"]);
         cmd
     };
+    let shell = std::env::var_os("SHELL")
+        .filter(|path| std::path::Path::new(path).starts_with(bin))
+        .unwrap_or_else(|| bin.join("sh").into_os_string());
+    command.env("SHELL", shell);
     command.cwd(std::env::var_os("HOME").context("Missing Termux home")?);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -181,19 +273,19 @@ async fn install_cli(
 }
 
 async fn serve(port: u16, ticket: &[u8], mut cmd: CommandBuilder) -> Result<()> {
-    let (stream, size, enable_cli) = timeout(START, async {
+    let (stream, task, enable_cli) = timeout(START, async {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
         stream.set_nodelay(true)?;
         stream.write_all(&ticket[..PROOF]).await?;
         let mut answer = [0; PROOF];
         stream.read_exact(&mut answer).await?;
         ensure!(answer == ticket[PROOF..], "Termux session ticket mismatch");
-        let size = Size::read(&mut stream).await?;
+        let task = Task::read(&mut stream).await?;
         let cli = stream.read_u8().await? != 0;
-        Ok::<_, anyhow::Error>((stream, size, cli))
+        Ok::<_, anyhow::Error>((stream, task, cli))
     })
     .await??;
-    let (client, _owner) = crate::pipe_client(stream);
+    let (client, mut owner) = crate::pipe_client(stream);
     let cli = Endpoint::new(client);
     let mut stream = cli.open_stream().await?;
     // A missing or read-only Termux temp directory must not prevent login.
@@ -225,6 +317,42 @@ async fn serve(port: u16, ticket: &[u8], mut cmd: CommandBuilder) -> Result<()> 
         }
         std::future::pending::<Result<()>>().await
     };
+    tokio::pin!(forward);
+    let size = match task {
+        Task::Login(size) => Some(size),
+        Task::Command(size, invocation) => {
+            // A command inherits the task environment without running login scripts.
+            let shell = cmd
+                .get_env("SHELL")
+                .context("Missing Termux shell")?
+                .to_owned();
+            *cmd.get_argv_mut() = vec![shell];
+            invocation.apply(&mut cmd);
+            size
+        }
+    };
+    let Some(size) = size else {
+        let child = match Command::spawn(cmd, None, false) {
+            Ok(child) => child,
+            Err(e) => {
+                stream.write_u8(terminal::UNAVAILABLE).await?;
+                stream.shutdown().await?;
+                let _ = timeout(START, owner.closed()).await;
+                return Err(e);
+            }
+        };
+        let (input, output) = tokio::io::split(stream);
+        let result = tokio::select! {
+            biased;
+            _ = owner.closed() => return Ok(()),
+            result = child.serve(input, output) => result,
+            result = forward => result,
+        };
+        // Keep the driver alive until the gateway receives the final frame.
+        let _ = timeout(START, owner.closed()).await;
+        return result;
+    };
+    // Both PTY modes must wait for the foreground job before this task exits.
     let (pty, events) = match Session::spawn_managed(cmd, size.into()) {
         Ok(pair) => pair,
         Err(e) => {
@@ -304,6 +432,160 @@ async fn serve(port: u16, ticket: &[u8], mut cmd: CommandBuilder) -> Result<()> 
 mod tests {
     use super::*;
 
+    async fn command(
+        size: Option<Size>,
+        invocation: Invocation,
+    ) -> Result<tokio::io::DuplexStream> {
+        let host = start_command(spawn_command, size, invocation, false).await?;
+        let (mut client, gateway) = tokio::io::duplex(4096);
+        tokio::spawn(async move { host.relay(gateway, None).await });
+        assert_eq!(client.read_u8().await?, terminal::READY);
+        Ok(client)
+    }
+
+    #[tokio::test]
+    async fn command_pty_preserves_argv_size_and_status() -> Result<()> {
+        timeout(Duration::from_secs(5), async {
+            let mut client = command(
+                Some(Size { rows: 31, cols: 96 }),
+                Invocation::Program {
+                    program: "sh".into(),
+                    args: [
+                        "-c",
+                        r#"stty size; printf '<%s>' "$@"; exit 23"#,
+                        "sh",
+                        "",
+                        "a b",
+                        "$HOME",
+                        "'",
+                    ]
+                    .map(String::from)
+                    .into(),
+                },
+            )
+            .await?;
+            let mut output = Vec::new();
+            loop {
+                match Frame::read(&mut client).await? {
+                    Frame::Data(bytes) => output.extend(bytes),
+                    Frame::Exit(code) => {
+                        assert_eq!(code, 23);
+                        assert_eq!(output, b"31 96\r\n<><a b><$HOME><'>");
+                        return Ok(());
+                    }
+                    _ => bail!("Unexpected command frame"),
+                }
+            }
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn command_pipe_round_trips_binary_eof_stderr_and_status() -> Result<()> {
+        timeout(Duration::from_secs(10), async {
+            let client = command(
+                None,
+                Invocation::Shell {
+                    script: "cat; printf done >&2; exit 17".into(),
+                },
+            )
+            .await?;
+            let data: Vec<_> = (0..=255u8).cycle().take(1024 * 1024 + 1).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = terminal::pipe::client(client, &data[..], &mut out, &mut err).await?;
+            assert_eq!(code, 17);
+            assert_eq!(err, b"done");
+            assert_eq!(out.len(), data.len());
+            assert!(out == data);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn command_early_exit_keeps_the_final_frame_during_upload() -> Result<()> {
+        timeout(Duration::from_secs(5), async {
+            let client = command(
+                None,
+                Invocation::Shell {
+                    script: "printf finished; exit 9".into(),
+                },
+            )
+            .await?;
+            let mut out = Vec::new();
+            let code =
+                terminal::pipe::client(client, tokio::io::repeat(42), &mut out, tokio::io::sink())
+                    .await?;
+            assert_eq!(code, 9);
+            assert_eq!(out, b"finished");
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn command_pipe_disconnect_allows_cleanup_but_revocation_kills_the_group() -> Result<()> {
+        use terminal::pipe;
+        for revoke in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let marker = dir.path().join("term");
+            let request = Invocation::Program {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"trap 'echo term > "$1"; exit' TERM; printf "%s" "$$"; while :; do :; done"#.into(),
+                    "sh".into(), marker.to_str().unwrap().into(),
+                ],
+            };
+            let host = start_command(spawn_command, None, request, false).await?;
+            let (mut client, gateway) = tokio::io::duplex(4096);
+            let task = tokio::spawn(host.relay(gateway, None));
+            timeout(Duration::from_secs(5), async {
+                assert_eq!(client.read_u8().await?, terminal::READY);
+                assert_eq!(client.read_u8().await?, pipe::STDOUT);
+                let mut buf = [0; 20];
+                let n = pipe::read_chunk(&mut client, &mut buf).await?;
+                let pid = std::str::from_utf8(&buf[..n])?.parse::<i32>()?;
+                if revoke {
+                    task.abort();
+                }
+                drop(client);
+                let _ = task.await;
+                let pid = rustix::process::Pid::from_raw(pid).unwrap();
+                while rustix::process::test_kill_process(pid).is_ok() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert_eq!(marker.is_file(), !revoke);
+                anyhow::Ok(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn command_unavailable_is_reported_before_ready() {
+        let invocation = Invocation::Program {
+            program: "/does/not/exist".into(),
+            args: vec![],
+        };
+        assert!(
+            start_command(spawn_command, None, invocation, false)
+                .await
+                .is_err()
+        );
+    }
+
+    fn spawn_command(port: u16, ticket: &str) -> Result<()> {
+        let ticket = ticket.as_bytes().to_vec();
+        tokio::spawn(async move {
+            let mut cmd = CommandBuilder::new("/unused/login");
+            cmd.env("SHELL", "/bin/sh");
+            let _ = serve(port, &ticket, cmd).await;
+        });
+        Ok(())
+    }
+
     fn spawn(port: u16, ticket: &str) -> Result<()> {
         let ticket = ticket.as_bytes().to_vec();
         tokio::spawn(async move {
@@ -360,7 +642,13 @@ mod tests {
         ]);
         let task = tokio::spawn(async move { serve(port, &ticket, cmd).await });
         timeout(Duration::from_secs(5), async {
-            let host = accept(listener, &ticket, Size { rows: 24, cols: 80 }, true).await?;
+            let host = accept(
+                listener,
+                &ticket,
+                Task::Login(Size { rows: 24, cols: 80 }),
+                true,
+            )
+            .await?;
             let handler: Handler = Arc::new(|mut stream| {
                 Box::pin(async move {
                     let byte = stream.read_u8().await?;
@@ -414,7 +702,13 @@ mod tests {
         cmd.args(["-c", "echo ready; exec sleep 60"]);
         let task = tokio::spawn(async move { serve(port, &ticket, cmd).await });
         timeout(Duration::from_secs(5), async {
-            let stream = accept(listener, &ticket, Size { rows: 24, cols: 80 }, false).await?;
+            let stream = accept(
+                listener,
+                &ticket,
+                Task::Login(Size { rows: 24, cols: 80 }),
+                false,
+            )
+            .await?;
             let (pty, events) = proxy(stream, None);
             assert!(matches!(events.recv().await?, Output::Bytes(_)));
             drop(pty);
@@ -430,7 +724,13 @@ mod tests {
         let address = listener.local_addr()?;
         let ticket = [b'a'; PROOF * 2];
         let host = tokio::spawn(async move {
-            accept(listener, &ticket, Size { rows: 24, cols: 80 }, false).await
+            accept(
+                listener,
+                &ticket,
+                Task::Login(Size { rows: 24, cols: 80 }),
+                false,
+            )
+            .await
         });
         let mut bad = TcpStream::connect(address).await?;
         bad.write_all(&[b'0'; PROOF]).await?;
@@ -440,6 +740,7 @@ mod tests {
         let mut reply = [0; PROOF];
         good.read_exact(&mut reply).await?;
         assert_eq!(reply, ticket[PROOF..]);
+        assert_eq!(good.read_u8().await?, LOGIN);
         assert_eq!(Size::read(&mut good).await?.cols, 80);
         assert_eq!(good.read_u8().await?, 0);
         let (cli, _owner) = crate::pipe_client(good);

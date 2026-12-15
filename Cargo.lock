@@ -6073,12 +6073,14 @@ dependencies = [
  "anyhow",
  "async-channel",
  "getrandom 0.4.3",
+ "libc",
  "paxri-core",
  "portable-pty",
  "rustix",
  "serde",
  "serde_json",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

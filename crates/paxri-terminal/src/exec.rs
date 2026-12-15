@@ -13,6 +13,18 @@ pub enum Invocation {
 }
 
 impl Invocation {
+    /// Preserve the host environment and working directory. Only -c uses a shell.
+    pub fn apply(self, shell: &mut crate::pty::CommandBuilder) {
+        match self {
+            Self::Program { program, args } => {
+                shell.get_argv_mut().clear();
+                shell.get_argv_mut().push(program.into());
+                shell.args(args);
+            }
+            Self::Shell { script } => shell.args(["-c", &script]),
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         match self {
             Self::Program { program, args } => {

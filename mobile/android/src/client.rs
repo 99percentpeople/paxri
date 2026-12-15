@@ -154,7 +154,6 @@ fn android_shell(
     } else {
         command.env("SHELL", program);
     }
-    command.arg("-i");
     command.cwd(home);
     command.env("HOME", home);
     command.env("TMPDIR", home);
@@ -314,6 +313,7 @@ impl Client {
             false,
             paxri_config::DeviceCapabilities {
                 shell: true,
+                exec: true,
                 managed_terminals: true,
                 shell_selection: true,
                 terminal_heartbeat: true,
@@ -431,7 +431,7 @@ impl Client {
                     stream = unsolicited.recv() => {
                         let Some(request) = stream else { break };
                         let id = request.session.peer_id();
-                        if !matches!(request.kind, StreamKind::Services | StreamKind::Listen | StreamKind::ManagedTerminal) || !config.borrow().is_paired(&id) { continue; }
+                        if !matches!(request.kind, StreamKind::Services | StreamKind::Listen | StreamKind::ManagedTerminal | StreamKind::Command | StreamKind::Pipe) || !config.borrow().is_paired(&id) { continue; }
                         let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
                         let mut cfg = config.clone();
                         let listeners = listeners.clone();
@@ -446,6 +446,7 @@ impl Client {
                                 result = async {
                                     match request.kind {
                                         StreamKind::ManagedTerminal => terminals.remote(request.session, stream_slots, request.stream).await,
+                                        StreamKind::Command | StreamKind::Pipe => terminals.command(&id, request.kind, request.stream).await,
                                         StreamKind::Listen => listeners.serve(request.session, request.stream).await,
                                         _ => paxri_core::serve(current, &id, request.stream).await,
                                     }
@@ -764,6 +765,7 @@ impl Client {
         let mut local = self.transport.contact(crate::DEVICE_NAME.borrow().effective());
         // The per-device capability is published after admission.
         local.capabilities.shell = false;
+        local.capabilities.exec = false;
         local.capabilities.managed_terminals = false;
         local.capabilities.shell_selection = false;
         local.capabilities.terminal_heartbeat = false;
