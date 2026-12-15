@@ -45,7 +45,7 @@ paxri forward add web --peer home --listen 8080 --target 3000
 
 Open `http://127.0.0.1:8080` to reach the service on port 3000 at home.
 
-- **Terminals** · Open **Sessions → New session** and choose **This device** for a local shell on desktop or Android. The shell opens directly when there is only one target. Run `paxri shell` for a local shell in the CLI. Reattach to a running shell from **Sessions**. If Android recreates the window while the gateway stays running, Paxri returns to the terminal you were viewing. Customize the Android shortcut bar in **Settings → Terminal → Terminal keys**. Open wrapped terminal links from any line. Use `exec --pipe` for scripts and binary output.
+- **Terminals** · Open **Sessions → New session** and choose **This device** for a local shell on desktop or Android. The shell opens directly when there is only one target. Run `paxri shell` for a local shell in the CLI. Reattach to a running shell from **Sessions**. If Android recreates the window while the gateway stays running, Paxri returns to the terminal you were viewing. Customize the Android shortcut bar in **Settings → Terminal → Terminal keys**. The phone’s volume keys still control system audio while a terminal is open. Open wrapped terminal links from any line. Use `exec --pipe` for scripts and binary output.
 - **Files** · Copy files and directories in either direction with the CLI.
 - **Port forwarding** · Create local or reverse rules for TCP, UDP or both.
 - **Connections** · Open a device to see live traffic and latency on desktop and Android. Expand **Route details** for addresses and route changes. Route details, network nodes and **Gateway details** expand in place. Select the same control again to reverse the animation.

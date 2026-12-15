@@ -23,7 +23,8 @@ JVM_DEPENDENCIES = APP / "jvm-dependencies.json"
 # Entries are applied in order to the package pinned in Cargo.lock.
 PATCH_SERIES = {
     "gpui-mobile": ("hardware-shortcuts.patch", "frame-pacing.patch", "ime-composition.patch",
-                    "activity-recreation.patch", "system-appearance.patch", "pointer-input.patch"),
+                    "activity-recreation.patch", "system-appearance.patch", "pointer-input.patch",
+                    "volume-keys.patch"),
     "gpui-pre-wgpu": ("font-fallback.patch", "batch-glyph-uploads.patch"),
 }
 
