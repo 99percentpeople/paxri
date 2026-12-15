@@ -46,7 +46,19 @@ impl Config {
     }
 
     pub fn resolve_peer(&self, selector: &str) -> anyhow::Result<(&String, &Peer)> {
-        peer_id::resolve(&self.peers, selector, |peer| &peer.endpoint_id)
+        self.resolve_peer_with_info(selector, &BTreeMap::new())
+    }
+
+    pub fn resolve_peer_with_info(
+        &self,
+        selector: &str,
+        live: &BTreeMap<String, DeviceInfo>,
+    ) -> anyhow::Result<(&String, &Peer)> {
+        peer_id::resolve_with_names(&self.peers, selector, |peer| &peer.endpoint_id, |_, peer| {
+            live.get(&peer.endpoint_id.to_ascii_lowercase())
+                .and_then(|info| info.device_name.as_deref())
+                .or(peer.device_name.as_deref()) == Some(selector)
+        })
     }
 }
 

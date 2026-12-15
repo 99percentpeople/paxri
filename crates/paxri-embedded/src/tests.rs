@@ -36,11 +36,20 @@ device_name="desk"
 endpoint_id="{other}"
 device_name="desk"
 "#)).unwrap();
-    assert!(resolve(&config, "desk").is_err());
-    assert!(resolve(&config, "abcd").is_err());
-    assert!(resolve(&config, "unknown").is_err());
-    assert_eq!(resolve(&config, "ABCD1").unwrap(), first);
-    assert_eq!(resolve(&config, &other).unwrap(), other);
+    let resolve = |selector: &str| config.resolve_peer(selector).map(|(id, _)| id.as_str());
+    assert!(resolve("desk").is_err());
+    assert!(resolve("abcd").is_err());
+    assert!(resolve("unknown").is_err());
+    assert_eq!(resolve("ABCD1").unwrap(), first);
+    assert_eq!(resolve(&other).unwrap(), other);
+
+    let live = [(first.clone(), paxri_config::DeviceInfo {
+        device_name: Some("New phone".into()),
+        platform: paxri_config::DevicePlatform::Android,
+        capabilities: Default::default(),
+    })].into();
+    assert_eq!(config.resolve_peer_with_info("New phone", &live).unwrap().0, &first);
+    assert_eq!(config.resolve_peer_with_info("desk", &live).unwrap().0, &other);
 }
 
 #[tokio::test]
@@ -127,6 +136,7 @@ async fn private_socket_shares_identity_and_terminal_registry() -> Result<()> {
 #[tokio::test]
 #[ignore = "set PAXRI_TEST_CLI to the absolute path of the built paxri binary"]
 async fn paired_cli() -> Result<()> {
+    use anyhow::Context;
     use tokio::process::Command as Process;
     use paxri_core::StreamKind;
     let cli = std::path::PathBuf::from(std::env::var_os("PAXRI_TEST_CLI").context("PAXRI_TEST_CLI")?);
@@ -138,7 +148,7 @@ async fn paired_cli() -> Result<()> {
     let desktop_id = paxri_native::identity::init(&desktop_key)?.public().to_string();
     let desktop_cfg = files.join("desktop.toml");
     let desktop_sock = files.join("desktop/gateway.sock");
-    fs::write(&desktop_cfg, format!("version=1\n[peers.phone]\nendpoint_id='{phone_id}'\n"))?;
+    fs::write(&desktop_cfg, format!("version=1\ndevice_name='desk'\n[peers.phone]\nendpoint_id='{phone_id}'\n"))?;
     let mut desktop = Process::new(cli.with_file_name("paxri-gateway"))
         .arg("--no-relay").arg("--config").arg(&desktop_cfg).arg("--key").arg(&desktop_key)
         .arg("--ipc").arg(&desktop_sock).kill_on_drop(true).spawn()?;
@@ -159,6 +169,7 @@ async fn paired_cli() -> Result<()> {
         mpsc::channel(1).0, incoming, mpsc::channel(1).0,
     ).await?;
     let transport = Arc::new(transport);
+    transport.set_device_name("Test phone".into());
     symlink(&cli, files.join("libpaxri_cli.so"))?;
     let tools = ShellTools::install(files, files)?;
     let socket = tools.socket.clone();
@@ -246,6 +257,10 @@ async fn paired_cli() -> Result<()> {
     managed::read_history(&mut shell).await?;
     assert!(execute(&mut shell, "printf 'hello-%s' world").await?.contains("hello-world"));
     assert!(paxri_control::open_terminal(&desktop_ipc, "phone".into(), size).await.is_err());
+    let detail = paxri_control::peer_status(&desktop_ipc, "Test phone", false).await?;
+    assert_eq!(detail.peer, "phone");
+    assert_eq!(detail.device_name.as_deref(), Some("Test phone"));
+    assert_eq!(detail.device_id, phone_id);
     // Exercise the inbound command path through the paired desktop gateway.
     let phone_exec = async |args: &[&str]| -> Result<std::process::Output> {
         Ok(tokio::time::timeout(Duration::from_secs(10), Process::new(&cli)
@@ -259,7 +274,7 @@ async fn paired_cli() -> Result<()> {
     let pty = phone_exec(&["phone", "--", "printf", "%s", "a b"]).await?;
     assert!(pty.status.success(), "{}", String::from_utf8_lossy(&pty.stderr));
     assert_eq!(pty.stdout, b"a b");
-    let pipe = phone_exec(&["--pipe", "phone", "-c", "printf ok; printf err >&2; exit 17"]).await?;
+    let pipe = phone_exec(&["--pipe", "Test phone", "-c", "printf ok; printf err >&2; exit 17"]).await?;
     assert_eq!(pipe.status.code(), Some(17));
     assert_eq!(pipe.stdout, b"ok");
     assert_eq!(pipe.stderr, b"err");

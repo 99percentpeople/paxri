@@ -19,6 +19,32 @@ pub fn default_prefix(id: &str) -> &str {
     }
 }
 
+/// Keep ID-like selectors reserved even when no device currently matches them.
+pub fn is_id_selector(selector: &str) -> bool {
+    selector.len() >= MIN_PREFIX && selector.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Saved aliases and ID selectors take precedence over names chosen by peers.
+pub fn resolve_with_names<'a, T>(
+    peers: &'a BTreeMap<String, T>,
+    selector: &str,
+    id_of: impl Fn(&T) -> &str,
+    matches_name: impl Fn(&str, &T) -> bool,
+) -> Result<(&'a String, &'a T)> {
+    if selector.is_empty() || peers.contains_key(selector) || is_id_selector(selector) {
+        return resolve(peers, selector, id_of);
+    }
+    let mut matches = peers.iter().filter(|(alias, peer)| matches_name(alias, peer));
+    let Some(first) = matches.next() else {
+        return resolve(peers, selector, id_of);
+    };
+    ensure!(
+        matches.next().is_none(),
+        "Ambiguous device name {selector:?}. Use a short device ID from paxri status."
+    );
+    Ok(first)
+}
+
 pub fn resolve<'a, T>(
     peers: &'a BTreeMap<String, T>,
     selector: &str,

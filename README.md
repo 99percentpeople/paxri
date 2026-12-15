@@ -32,7 +32,7 @@ paxri gateway start
 paxri pair join "PAIRING_CODE"
 ```
 
-Approve the request on the first computer. Run `paxri status` on the second to find the paired name or short ID. The examples below use `home`.
+Approve the request on the first computer. Run `paxri status` on the second to find the device name or short ID. Quote names with spaces, as in `paxri status "My phone"`. The examples below use `home`.
 
 ## Use a paired device
 

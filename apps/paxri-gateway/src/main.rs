@@ -213,8 +213,12 @@ impl Gateway {
         }
     }
 
+    fn resolve_peer(&self, selector: &str) -> Result<(&String, &paxri_config::Peer)> {
+        self.config.resolve_peer_with_info(selector, &self.device_info.borrow())
+    }
+
     fn canonicalize_peer(&self, selector: &mut String) -> Result<()> {
-        let (name, _) = self.config.resolve_peer(selector)?;
+        let (name, _) = self.resolve_peer(selector)?;
         if name != selector {
             selector.clone_from(name);
         }
@@ -244,11 +248,12 @@ impl Gateway {
     }
 
     fn peer_status(&self, selector: &str) -> Result<PeerStatus> {
-        let (name, peer) = self.config.resolve_peer(selector)?;
+        let (name, peer) = self.resolve_peer(selector)?;
         let session = self.transport.online_session(name).ok();
         let phase = self.transport.connection_phase(name);
         Ok(PeerStatus {
             peer: name.clone(),
+            device_name: self.peer_device_name(peer),
             device_id: peer.endpoint_id.clone(),
             platform: self.peer_platform(peer).unwrap_or_default(),
             capabilities: self.device_info_for(peer).map(|i| i.capabilities),
@@ -832,7 +837,7 @@ async fn check_peer<'a>(
 ) -> Result<(tokio::sync::MutexGuard<'a, Gateway>, String)> {
     let (transport, name, expected_id) = {
         let state = gateway.lock().await;
-        let (name, peer) = state.config.resolve_peer(selector)?;
+        let (name, peer) = state.resolve_peer(selector)?;
         (state.transport.clone(), name.clone(), peer.endpoint_id.clone())
     };
     tokio::time::timeout(
@@ -852,7 +857,7 @@ async fn check_peer<'a>(
 async fn reconnect_peer(gateway: &Mutex<Gateway>, selector: &str) -> Result<Status> {
     let (transport, name, expected_id) = {
         let state = gateway.lock().await;
-        let (name, peer) = state.config.resolve_peer(selector)?;
+        let (name, peer) = state.resolve_peer(selector)?;
         (state.transport.clone(), name.clone(), peer.endpoint_id.clone())
     };
     tokio::time::timeout(

@@ -1,6 +1,6 @@
 //! App-private CLI access to an existing, device-ID-keyed mobile gateway.
 //! No listener is exposed on the network. Pairing and policy changes stay in the app.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use paxri_config::{Config, startup::IpcTransport};
 use paxri_control::{Command, ControlStream, PeerForward, PeerStatus, Status, respond};
 use paxri_core::{PeerSession, Transport};
@@ -29,6 +29,7 @@ pub async fn listen(
     let gateway = Arc::new(Gateway { transport, terminals, name, slots: Arc::new(Semaphore::new(max)) });
     #[cfg(target_os = "android")]
     {
+        use anyhow::Context;
         // A registry outlives individual PTYs. Do not keep the gateway alive through it.
         let weak = Arc::downgrade(&gateway);
         *gateway.terminals.termux_cli.lock().expect("Termux handler") = Some(Arc::new(move |stream| {
@@ -79,18 +80,6 @@ enum Reply {
     Shells(Vec<managed::ShellChoice>),
     Framed(ControlStream),
     Tcp(<NativeSession as PeerSession>::Stream, Option<bool>),
-}
-
-// Device IDs and unique prefixes take precedence over advertised display names.
-// Never choose the first device when two names collide.
-fn resolve(config: &Config, selector: &str) -> Result<String> {
-    if selector.len() >= 4 && selector.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(config.resolve_peer(selector)?.0.clone());
-    }
-    let mut matches = config.peers.iter().filter(|(_, p)| p.device_name.as_deref() == Some(selector));
-    let (id, _) = matches.next().with_context(|| format!("Unknown paired device {selector:?}"))?;
-    ensure!(matches.next().is_none(), "Ambiguous device name {selector:?}. Use a device ID.");
-    Ok(id.clone())
 }
 
 impl Gateway {
@@ -214,7 +203,10 @@ impl Gateway {
         }
         let transport = self.transport.as_ref();
         let config = self.config();
-        let id = |peer: &str| resolve(&config, peer);
+        let id = |peer: &str| {
+            let live = transport.subscribe_device_info();
+            config.resolve_peer_with_info(peer, &live.borrow()).map(|(id, _)| id.clone())
+        };
         match command {
             Command::Status => {}
             Command::RefreshNodeDirectories => transport.directory.refresh(),
@@ -228,6 +220,7 @@ impl Gateway {
                 let phase = status.peer_phase(&id);
                 return Ok(Reply::Peer(PeerStatus {
                     peer: id.clone(),
+                    device_name: status.peer_device_names.get(&id).cloned(),
                     platform: status.peer_platform(&id),
                     capabilities: status.peer_capabilities.get(&id).copied(),
                     state: phase.label(true).into(),

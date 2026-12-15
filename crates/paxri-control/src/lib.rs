@@ -256,6 +256,8 @@ pub struct PairingPeer {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PeerStatus {
     pub peer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
     pub device_id: String,
     pub platform: DevicePlatform,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -497,7 +499,10 @@ impl Status {
     }
 
     pub fn resolve_peer(&self, selector: &str) -> Result<(&str, &str)> {
-        let (name, id) = paxri_config::peer_id::resolve(&self.peers, selector, String::as_str)?;
+        let (name, id) = paxri_config::peer_id::resolve_with_names(
+            &self.peers, selector, String::as_str,
+            |alias, _| self.peer_display_name(alias) == selector,
+        )?;
         Ok((name, id))
     }
 

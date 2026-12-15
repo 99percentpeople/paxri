@@ -23,7 +23,9 @@ For a small terminal, save the QR image with `paxri pair qr --svg > pairing.svg`
 
 Run `paxri --oneshot pair listen` to issue an invitation from a terminal without a resident gateway. Copy the printed code to the other device. The listener shows the requesting device’s name and public ID. Enter `yes` to approve it. By default the command exits after the first approval. `--max-devices 3` waits for three distinct approvals, `--timeout 90` limits the wait to 90 seconds, and Ctrl+C stops listening. `--auto-accept` grants access to devices that present the current invitation without prompting. New codes print on stdout as they rotate. Prompts and results go to stderr.
 
-`paxri pair accept` and `paxri pair decline` accept a full public ID or a unique hexadecimal prefix of at least four characters. Peer commands accept the displayed device name, the full public ID, or a unique hexadecimal prefix of at least four characters.
+`paxri pair accept` and `paxri pair decline` accept a full public ID or a unique hexadecimal prefix of at least four characters. Peer commands accept the saved alias, the full public ID, a unique hexadecimal prefix of at least four characters, or a unique device name. Exact aliases take precedence. Names made up of four or more hexadecimal digits are treated as IDs unless they are saved aliases.
+
+`paxri status` and `paxri forward list` show the last reported device name when available. If the name matches another alias or looks like an ID, the list keeps the saved alias. For duplicate names, use the short ID. Run `paxri status "My phone"` to see the name, alias and full ID. Use a saved alias or full ID in scripts because devices can change their names.
 
 Desktop and Android wait up to two minutes for approval. Canceling or reaching the deadline withdraws that request, including an approval the other device has just saved. On Android, tapping **Cancel** removes the request from the device list immediately. You can pair again with a fresh request.
 

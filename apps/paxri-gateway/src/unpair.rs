@@ -181,7 +181,7 @@ pub(super) async fn remove(
     expected_id: Option<&str>,
 ) -> Result<Status> {
     let name = remove_identity(gateway, |g| {
-        let (name, peer) = g.config.resolve_peer(selector)?;
+        let (name, peer) = g.resolve_peer(selector)?;
         let id = peer.endpoint_id.to_ascii_lowercase();
         ensure!(
             expected_id.is_none_or(|expected| expected.eq_ignore_ascii_case(&id)),
