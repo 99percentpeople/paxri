@@ -1,10 +1,35 @@
 //! Tab movement in strip coordinates. Measured slots stay fixed for drag hit tests.
 use super::{DockState, state::tab_axis};
+use crate::components::Icon;
 use gpui::{prelude::*, *};
 use std::time::{Duration, Instant};
 
 const SLIDE: Duration = Duration::from_millis(160);
 const LIFT: Duration = Duration::from_millis(110);
+const OPEN: Duration = Duration::from_millis(200);
+const CLOSE: Duration = Duration::from_millis(170);
+
+fn visibility(start: Instant, now: Instant, duration: Duration) -> f32 {
+    let t = now.saturating_duration_since(start).div_duration_f32(duration).min(1.);
+    t * t * (3. - 2. * t)
+}
+
+// A closing tab must not keep a terminal entity, focus handle or callbacks alive.
+pub(super) struct ClosingTab {
+    pub before: usize,
+    pub size: Size<Pixels>,
+    pub icon: Icon,
+    pub label: SharedString,
+    pub selected: bool,
+    pub opacity: f32,
+    pub started: Instant,
+}
+
+impl ClosingTab {
+    pub fn remaining(&self, now: Instant) -> f32 {
+        1. - visibility(self.started, now, CLOSE)
+    }
+}
 
 fn progress(start: Instant, now: Instant, duration: Duration) -> f32 {
     let t = now
@@ -49,6 +74,8 @@ pub(super) struct Motion<K> {
     floating: Option<Floating<K>>,
     slides: Vec<(K, Slide)>,
     indent: Option<Slide>,
+    opening: Vec<(K, Instant)>,
+    pub closing: Vec<ClosingTab>,
 }
 
 impl<K> Default for Motion<K> {
@@ -57,6 +84,8 @@ impl<K> Default for Motion<K> {
             floating: None,
             slides: Vec::new(),
             indent: None,
+            opening: Vec::new(),
+            closing: Vec::new(),
         }
     }
 }
@@ -71,6 +100,36 @@ impl<K: PartialEq> Motion<K> {
             self.floating = None;
         }
         self.slides.retain(|(page, _)| page != key);
+        self.opening.retain(|(page, _)| page != key);
+    }
+
+    pub(super) fn open(&mut self, key: K, now: Instant) {
+        self.opening.push((key, now));
+    }
+
+    pub(super) fn opening(&self, key: &K, now: Instant) -> Option<f32> {
+        self.opening.iter().find(|(page, _)| page == key)
+            .map(|(_, start)| visibility(*start, now, OPEN))
+    }
+
+    pub(super) fn close(&mut self, tab: ClosingTab) {
+        // Count live tabs before each snapshot. Multiple closes can overlap.
+        let index = self.closing.partition_point(|item| item.before <= tab.before);
+        for item in &mut self.closing[index..] {
+            item.before -= 1;
+        }
+        self.closing.insert(index, tab);
+    }
+
+    pub(super) fn advance_tabs(&mut self, now: Instant, dragging: bool) -> bool {
+        if dragging {
+            // Reordering uses one stable measured slot per live tab.
+            self.opening.clear();
+            self.closing.clear();
+        }
+        self.opening.retain(|(_, start)| now.saturating_duration_since(*start) < OPEN);
+        self.closing.retain(|tab| tab.remaining(now) > 0.);
+        !self.opening.is_empty() || !self.closing.is_empty()
     }
 
     pub(super) fn begin_frame(&mut self, dragging: bool, reduced: bool) -> bool {
@@ -264,7 +323,65 @@ impl<K: Clone + PartialEq + 'static> Element for SlidingTab<K> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Instant, LIFT, Motion, SLIDE, px};
+    use super::{CLOSE, ClosingTab, Icon, Instant, LIFT, Motion, OPEN, SLIDE, px, size};
+
+    fn closing(before: usize, label: &'static str, started: Instant) -> ClosingTab {
+        ClosingTab {
+            before,
+            label: label.into(),
+            icon: Icon::Terminal,
+            selected: true,
+            size: size(px(140.), px(32.)),
+            opacity: 1.,
+            started,
+        }
+    }
+
+    #[test]
+    fn opening_and_closing_finish_without_retaining_the_removed_key() {
+        let start = Instant::now();
+        let mut motion = Motion::default();
+        motion.open(1, start);
+        assert_eq!(motion.opening(&1, start), Some(0.));
+        let middle = start + OPEN / 2;
+        assert_eq!(motion.opening(&1, middle), Some(0.5));
+        motion.close(closing(1, "first", middle));
+        motion.forget(&1);
+        assert!(motion.opening(&1, middle).is_none());
+        assert_eq!(motion.closing[0].remaining(middle + CLOSE / 2), 0.5);
+        assert!(!motion.advance_tabs(middle + CLOSE, false));
+        motion.open(2, start);
+        assert!(!motion.advance_tabs(start + OPEN, false));
+    }
+
+    #[test]
+    fn overlapping_closes_keep_the_original_order_and_expire_independently() {
+        let start = Instant::now();
+        let middle = start + CLOSE / 2;
+        let mut motion = Motion::<u8>::default();
+        motion.close(closing(2, "C", start));
+        motion.close(closing(1, "B", middle));
+        motion.close(closing(1, "D", middle));
+        let order = |motion: &Motion<u8>| motion.closing.iter()
+            .map(|tab| (tab.before, tab.label.to_string())).collect::<Vec<_>>();
+        assert_eq!(order(&motion), [(1, "B".into()), (1, "C".into()), (1, "D".into())]);
+        assert!(motion.advance_tabs(start + CLOSE, false));
+        assert_eq!(order(&motion), [(1, "B".into()), (1, "D".into())]);
+        assert!(!motion.advance_tabs(middle + CLOSE, false));
+    }
+
+    #[test]
+    fn dragging_or_reducing_motion_settles_the_strip_immediately() {
+        let now = Instant::now();
+        for reduced in [true, false] {
+            let mut motion = Motion::default();
+            motion.open(1, now);
+            motion.close(closing(0, "other", now));
+            motion.begin_frame(!reduced, reduced);
+            assert!(!motion.advance_tabs(now, !reduced));
+            assert!(motion.opening.is_empty() && motion.closing.is_empty());
+        }
+    }
 
     #[test]
     fn neighbours_reverse_from_the_visible_position_without_restarting() {

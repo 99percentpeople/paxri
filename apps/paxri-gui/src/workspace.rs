@@ -375,7 +375,7 @@ impl Workspace {
     }
 
     fn append_tab(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
-        self.dock.update(cx, |dock, _| dock.reveal_tab(page.clone()));
+        self.dock.update(cx, |dock, _| dock.open_tab(page.clone()));
         self.tabs.push(page.clone());
         self.focus_tab(page, w, cx);
         self.refresh_title(w);
@@ -435,6 +435,11 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, page: &Page, ended_on_host: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if !cx.reduce_motion() && self.dragged_tab.is_none() {
+            self.dock.update(cx, |dock, cx| {
+                dock.closing_tab(page, page.icon(cx), page.label(cx), self.active == *page);
+            });
+        }
         self.forget_terminal(page, ended_on_host, cx);
         // If the user already closed the separate Home window, keep Home reachable.
         if self.tabs.len() == 1

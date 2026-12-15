@@ -80,6 +80,9 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
             let axis = state::tab_axis(layout.placement());
             layout.drag_scroll.update(&layout.scroll, axis, cursor, w);
             let animate = layout.motion.begin_frame(dragging, cx.reduce_motion());
+            if layout.motion.advance_tabs(now, dragging) {
+                w.request_animation_frame();
+            }
             let indent = if cx.reduce_motion() { self.indent } else { layout.motion.indent(self.indent, now) };
             (animate, indent)
         });
@@ -99,8 +102,16 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
             .as_ref()
             .is_none_or(|drag| layout.bounds(&drag.page).is_none());
         let mut strip = div();
-        let mut keys = Vec::with_capacity(items.len());
-        for (key, tab) in items {
+        let mut keys = Vec::with_capacity(items.len() + layout.motion.closing.len());
+        let mut closing = layout.motion.closing.iter().peekable();
+        let mut items = items.into_iter();
+        for index in 0..=items.len() {
+            while let Some(snapshot) = closing.next_if(|tab| tab.before == index) {
+                strip = strip.child(snapshot.render(ui, layout.settings(), now));
+                // Keep the scroll index, but exclude this slot from live tab geometry.
+                keys.push(None);
+            }
+            let Some((key, tab)) = items.next() else { break };
             let moving = self.floating.as_ref() == Some(&key);
             let tab = tab.cursor_pointer()
                 .on_mouse_down(MouseButton::Left, {
@@ -112,7 +123,9 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
                     DockPlacement::Top => t.ml(indent),
                     DockPlacement::Left => t.mt(indent),
                 });
-            strip = if animate && !moving {
+            strip = if let Some(amount) = layout.motion.opening(&key, now) {
+                strip.child(transition(placement, size(TAB_MAX_WIDTH, BUTTON_HEIGHT), amount, tab))
+            } else if animate && !moving {
                 strip.child(motion::SlidingTab {
                     state: self.state.clone(),
                     key: key.clone(),
@@ -124,7 +137,7 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
             } else {
                 strip.child(tab)
             };
-            keys.push(key);
+            keys.push(Some(key));
         }
         let viewport = scroll.clone();
         let button_height = top_tab_height(w);
@@ -136,9 +149,7 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
                         layout
                             .tabs
                             .extend(keys.iter().enumerate().filter_map(|(index, key)| {
-                                scroll
-                                    .bounds_for_item(index)
-                                    .map(|bounds| (key.clone(), bounds))
+                                Some((key.clone()?, scroll.bounds_for_item(index)?))
                             }));
                     }
                     if placement == DockPlacement::Top {
@@ -154,9 +165,12 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
                     }
                     if !dragging
                         && let Some(key) = layout.pending_reveal.take()
-                        && let Some(index) = keys.iter().position(|tab| tab == &key)
+                        && let Some(index) = keys.iter().position(|tab| tab.as_ref() == Some(&key))
                     {
                         scroll.scroll_to_item(index);
+                        if layout.motion.opening(&key, now).is_some() {
+                            layout.pending_reveal = Some(key);
+                        }
                         w.request_animation_frame();
                     }
                 });
@@ -219,6 +233,24 @@ impl<K: Clone + PartialEq + 'static> RenderOnce for DockTabs<K> {
                     )
                 }),
         }
+    }
+}
+
+impl motion::ClosingTab {
+    fn render(&self, ui: Ui, settings: DockSettings, now: Instant) -> Div {
+        let face = tab(ui, settings, self.icon, self.label.clone(), self.selected, Some(tab_close(ui)))
+            .h(self.size.height)
+            .opacity(self.opacity);
+        transition(settings.placement, self.size, self.remaining(now), face)
+    }
+}
+
+// Clip the face along the strip without squeezing the label and close button together.
+fn transition(placement: DockPlacement, size: Size<Pixels>, amount: f32, face: impl IntoElement) -> Div {
+    let clip = div().flex().flex_none().overflow_hidden().opacity(amount).child(face);
+    match placement {
+        DockPlacement::Top => clip.h_full().max_w(size.width * amount),
+        DockPlacement::Left => clip.w_full().items_center().h(size.height * amount),
     }
 }
 

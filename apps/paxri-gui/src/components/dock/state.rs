@@ -1,7 +1,9 @@
 //! Measured geometry shared by the tab strip, drag preview and docking hit tests.
 use super::{DockSettings, sidebar::SidebarResize, tabs::ScrollArrows};
+use crate::components::Icon;
 use gpui::{prelude::*, *};
 use paxri_ui::components::DragScroll;
+use std::time::Instant;
 
 const DETACH_DISTANCE: Pixels = px(24.);
 
@@ -85,6 +87,30 @@ impl<K: Clone + PartialEq + 'static> DockState<K> {
     pub fn forget(&mut self, key: &K) {
         self.motion.forget(key);
         self.tabs.retain(|(id, _)| id != key);
+        if self.pending_reveal.as_ref() == Some(key) {
+            self.pending_reveal = None;
+        }
+    }
+
+    pub fn open_tab(&mut self, key: K) {
+        self.motion.open(key.clone(), Instant::now());
+        self.reveal_tab(key);
+    }
+
+    pub fn closing_tab(&mut self, key: &K, icon: Icon, label: SharedString, selected: bool) {
+        let Some(before) = self.tabs.iter().position(|(page, _)| page == key) else {
+            return;
+        };
+        let started = Instant::now();
+        self.motion.close(super::motion::ClosingTab {
+            before,
+            size: self.tabs[before].1.size,
+            icon,
+            label,
+            selected,
+            opacity: self.motion.opening(key, started).unwrap_or(1.),
+            started,
+        });
     }
 
     pub fn reveal_tab(&mut self, key: K) {
