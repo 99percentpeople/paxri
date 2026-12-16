@@ -44,7 +44,9 @@ Install `paxri-android-arm64.apk` on an ARM64 device running Android 10 or later
 Open **Settings → About Paxri**. If the channel has no signed manifest yet, use **View downloads**. You can also review the [release notes](../CHANGELOG.md).
 
 1. Select **Download** or enable **Download updates automatically**. Paxri verifies the signed manifest, package size and SHA-256 digest. You can keep working while it downloads.
-2. Choose **Restart to update** on desktop or **Install** on Android. Paxri checks the local package again before installation. On desktop, you can also use the download arrow and then the circular arrow beside your device name in **Devices**.
+2. Choose **Restart to update** on desktop or **Install** on Android. Paxri checks the local package again before installation.
+
+You can also use the download arrow and then the circular arrow beside your device name in the Android navigation drawer or the desktop **Devices** sidebar.
 
 Paxri asks before closing active terminal tabs. Desktop also asks if the gateway has active work. Choose **Cancel** to keep working and retain the verified download. On desktop, **Stop and update** ends all sessions hosted on this computer, including detached sessions. It interrupts transfers and disconnects forwarded connections. You can reopen remote shells from **Sessions** while the peer gateway keeps them alive.
 

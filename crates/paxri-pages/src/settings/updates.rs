@@ -175,7 +175,7 @@ impl Updates {
         self.control(ui, false, cx)
     }
 
-    /// Only show the desktop shortcut when an update is available or in progress.
+    /// Show the sidebar or drawer shortcut only for an available or pending update.
     pub fn sidebar_action<T: UpdateHost>(&self, ui: Ui, cx: &Context<T>) -> Option<AnyElement> {
         match self.phase {
             Phase::Idle | Phase::Current | Phase::Checking(Check::Automatic | Check::Manual) => None,
@@ -270,7 +270,7 @@ impl Updates {
             Phase::Available(release) if release.channel == UpdateChannel::Dev => {
                 state.check(Check::Download(release.clone()), cx)
             }
-            Phase::Available(release) => state.download(release.clone(), cx),
+            Phase::Available(release) => state.download(release.clone(), true, cx),
             Phase::Ready(item) => {
                 let item = item.clone();
                 state.error = None;
@@ -328,20 +328,22 @@ impl Updates {
                 }
                 state.job = None;
                 let Phase::Checking(check) = &state.phase else { return };
+                let automatic = matches!(check, Check::Automatic);
+                // On Android the drawer and About page show background results without a toast.
+                let announce = !automatic || !cfg!(target_os = "android");
                 match result {
                     Ok(Ok(None)) => state.phase = Phase::Current,
                     Ok(Ok(Some(release))) if matches!(check, Check::Download(_)) || state.settings.auto_download => {
-                        state.download(release, cx)
+                        state.download(release, announce, cx)
                     }
                     Ok(Ok(Some(release))) => {
                         let label = release.label();
-                        let automatic = matches!(check, Check::Automatic);
                         state.phase = Phase::Available(release);
-                        if automatic {
+                        if automatic && announce {
                             host.announce(format!("Paxri {label} is available."), cx);
                         }
                     }
-                    _ if matches!(check, Check::Automatic) => state.phase = Phase::Idle,
+                    _ if automatic => state.phase = Phase::Idle,
                     other => {
                         let message = match other {
                             Ok(Err(e)) => e.to_string(),
@@ -365,6 +367,7 @@ impl Updates {
     fn download<T: UpdateHost>(
         &mut self,
         release: updater::Release,
+        announce: bool,
         cx: &mut Context<T>,
     ) {
         self.phase = Phase::Downloading {
@@ -413,7 +416,9 @@ impl Updates {
                     Ok(Ok(item)) => {
                         let label = item.release.label();
                         state.phase = Phase::Ready(Arc::new(item));
-                        host.announce(format!("Paxri {label} is ready to install."), cx);
+                        if announce {
+                            host.announce(format!("Paxri {label} is ready to install."), cx);
+                        }
                     }
                     other => {
                         if let Phase::Downloading { release, .. } = &state.phase {
@@ -424,7 +429,9 @@ impl Updates {
                             _ => "Could not download update.".into(),
                         };
                         state.error = Some(message.clone());
-                        host.announce(message, cx);
+                        if announce {
+                            host.announce(message, cx);
+                        }
                     }
                 }
                 cx.notify();

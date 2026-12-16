@@ -938,6 +938,16 @@ impl Mobile {
                 cx.notify();
             }))
         };
+        let status = match &self.gateway_status {
+            GatewayStatus::Running { .. } => "Gateway running",
+            GatewayStatus::Starting => "Starting gateway…",
+            GatewayStatus::Restarting => "Restarting gateway…",
+            GatewayStatus::Stopping => "Stopping gateway…",
+            GatewayStatus::Stopped => "Gateway stopped",
+            GatewayStatus::Failed(_) => "Gateway offline",
+        };
+        let footer = devices::local_device_footer(ui, DEVICE_NAME.borrow().effective().into(), Some(status))
+            .children(self.app_updates.sidebar_action(ui, cx));
         // Subtle parallax glide behind the sliding main screen.
         let parallax_x = -width * 0.25 * (1. - position);
         div()
@@ -1009,18 +1019,7 @@ impl Mobile {
             ))
             .child(div().flex_1())
             .child(ui.separator())
-            .child(div().px_3().py_2().child(devices::local_device_footer(
-                ui,
-                DEVICE_NAME.borrow().effective().into(),
-                Some(match &self.gateway_status {
-                    GatewayStatus::Running { .. } => "Gateway running",
-                    GatewayStatus::Starting => "Starting gateway…",
-                    GatewayStatus::Restarting => "Restarting gateway…",
-                    GatewayStatus::Stopping => "Stopping gateway…",
-                    GatewayStatus::Stopped => "Gateway stopped",
-                    GatewayStatus::Failed(_) => "Gateway offline",
-                }),
-            )))
+            .child(div().px_3().py_2().child(footer))
     }
 
     pub(super) fn navigation_scrim(

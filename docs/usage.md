@@ -268,7 +268,9 @@ If Android closes the window while the gateway stays running, reopening Paxri re
 
 Open **Settings → About Paxri**. Select the circular arrow beside the installed version to check for updates. When an update is available, select **Download**. A ring shows progress and the page displays the percentage. Paxri waits after verifying the download, even when **Download updates automatically** is on.
 
-Choose **Restart to update** on desktop or **Install** on Android when you are ready. The desktop restarts after installation. Android opens the system installer. On desktop, the shortcut beside your device name at the bottom of the **Devices** sidebar changes from a download arrow to a circular arrow when the package is ready to install.
+Choose **Restart to update** on desktop or **Install** on Android when you are ready. The desktop restarts after installation. Android opens the system installer.
+
+Android runs automatic checks and downloads silently. To see an available update, open the navigation drawer on Android or the **Devices** sidebar on desktop. The shortcut to the right of your device name at the bottom shows a download arrow, a progress ring, then a circular arrow to install. It shares progress with **Settings → About Paxri**.
 
 On desktop, Paxri asks before interrupting active terminal tabs or gateway activity, even if no tabs are open. **Stop and update** closes the tabs, ends all sessions hosted on this computer and interrupts file transfers and forwarded connections. This includes detached sessions and work started from another device. Save your work before confirming.
 
