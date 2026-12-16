@@ -63,9 +63,38 @@ async fn revoking_android_access_ends_only_the_remote_shell() -> Result<()> {
         s.0 = Shell::Bash;
         s.1.insert("Work".into(), "/bin/sh".into());
     });
-    let mut allowed = config()?;
-    allowed.permissions.android_shell = true;
-    transport.update_config(Arc::new(allowed));
+    let size = Size { rows: 24, cols: 80 };
+    let forwards = Forwards {
+        x11: Some(protocol::X11Forward {
+            listener: [1; 16], cookie: protocol::Cookie([2; 16]), screen: 0,
+        }),
+        agent: Some([3; 16]),
+    };
+    let forwarded = Request::CreateShell(key, size, "Work".into(), forwards);
+    assert!(remote(&host, &peer, forwarded.clone()).await.is_err());
+    assert!(host.local(forwarded.clone()).await.is_err());
+    let allow_shell = |forwarding| -> Result<()> {
+        let mut allowed = config()?;
+        allowed.permissions.android_shell = true;
+        allowed.permissions.port_forwarding = forwarding;
+        transport.update_config(Arc::new(allowed));
+        Ok(())
+    };
+    allow_shell(false)?;
+    let denied = remote(&host, &peer, forwarded.clone()).await.unwrap_err();
+    assert!(denied.to_string().contains("Port forwarding denied"));
+    assert_eq!(*launches.lock().unwrap(), [Shell::Default]);
+    allow_shell(true)?;
+    let (mut stream, _) = remote(&host, &peer, forwarded).await?;
+    protocol::read_history(&mut stream).await?;
+    drop(stream);
+    let (mut resumed, _) = remote(&host, &peer, Request::AttachForwarded(key, size, forwards)).await?;
+    protocol::read_history(&mut resumed).await?;
+    allow_shell(false)?;
+    let slot = timeout(Duration::from_secs(3), slots.acquire()).await??;
+    assert!(remote(&host, &peer, Request::List).await?.1.is_empty());
+    assert_eq!(host.local(Request::List).await?.1, [key]);
+    drop(slot);
     let (mut stream, _) = remote(&host, &peer, selected).await?;
     protocol::read_history(&mut stream).await?;
     assert_eq!(remote(&host, &peer, Request::List).await?.1, [key]);
@@ -73,7 +102,7 @@ async fn revoking_android_access_ends_only_the_remote_shell() -> Result<()> {
     assert_eq!(host.shells.borrow().0, Shell::Bash);
     host.shells.send_modify(|s| s.1.clear());
     let (reattached, _) = remote(&host, &peer, Request::Attach(key, Size { rows: 25, cols: 80 })).await?;
-    assert_eq!(*launches.lock().unwrap(), [Shell::Default, Shell::Custom("/bin/sh".into())]);
+    assert_eq!(*launches.lock().unwrap(), [Shell::Default, Shell::Custom("/bin/sh".into()), Shell::Custom("/bin/sh".into())]);
     drop(reattached);
     assert_eq!(slots.available_permits(), 0);
     transport.update_config(Arc::new(config()?));

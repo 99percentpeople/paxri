@@ -2,7 +2,7 @@
 pub mod command;
 mod replay;
 
-#[cfg(all(unix, not(target_os = "android")))]
+#[cfg(unix)]
 mod forwarding;
 
 use anyhow::{Result, bail};
@@ -63,13 +63,13 @@ struct Viewer {
     history: Vec<u8>,
     output: mpsc::Receiver<Vec<u8>>,
     replaced: watch::Receiver<()>,
-    #[cfg(all(unix, not(target_os = "android")))]
+    #[cfg(unix)]
     connections: Option<forwarding::Connections>,
 }
 
 struct Entry {
-    #[cfg(all(unix, not(target_os = "android")))]
-    forwarding: Mutex<Option<forwarding::Host>>,
+    #[cfg(unix)]
+    forwarding: tokio::sync::Mutex<Option<forwarding::Host>>,
     history: Mutex<History>,
     pty: Weak<Session>,
     attachment: watch::Sender<()>,
@@ -231,13 +231,22 @@ impl Registry {
         } else {
             self.shells.borrow().0.clone()
         };
-        #[cfg(any(not(unix), target_os = "android"))]
+        #[cfg(not(unix))]
         anyhow::ensure!(!forwards.enabled(), "This gateway does not host terminal forwarding");
         #[cfg(target_os = "android")]
         let choice = if choice == Shell::Termux && implicit && !choice.is_available() {
             Shell::Default
         } else {
             choice
+        };
+        let allowed = |cfg: &Config| owner.0.allowed(cfg, permission)
+            && (!forwards.enabled() || owner.0.can_forward(cfg));
+        anyhow::ensure!(allowed(&config.borrow()), "Terminal permission denied");
+        #[cfg(unix)]
+        let setup = if forwards.enabled() {
+            Some(forwarding::Setup::prepare(forwards).await?)
+        } else {
+            None
         };
         let spawn_native = |cmd| {
             let cfg = config.clone();
@@ -248,40 +257,41 @@ impl Registry {
                 Session::spawn_managed(cmd, size.into())
             })
         };
+        #[cfg(unix)]
+        let spawn_local = |choice, setup: Option<forwarding::Setup>| async move {
+            let mut cmd = (self.shell)(caller, forwards.enabled(), choice).await?;
+            #[cfg(target_os = "android")]
+            cmd.arg("-i");
+            let host = setup.map(|s| s.local(&mut cmd)).transpose()?;
+            anyhow::Ok((spawn_native(cmd).await??, host))
+        };
         #[cfg(target_os = "android")]
-        let (pty, output) = if choice == Shell::Termux {
-            anyhow::ensure!(owner.0.allowed(&config.borrow(), permission), "Terminal permission denied");
+        let ((pty, output), forwarding) = if choice == Shell::Termux {
             let launch = self.termux.ok_or_else(|| anyhow::anyhow!("Termux is unavailable"))?;
             let mut changing = config.clone();
             let cli = self.termux_cli.lock().expect("Termux handler").clone();
-            tokio::select! {
+            let options = setup.as_ref().map(forwarding::Setup::termux);
+            let (session, controller) = tokio::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => bail!("Gateway is stopping"),
-                _ = changing.wait_for(|cfg| !owner.0.allowed(cfg, permission)) => bail!("Terminal permission revoked"),
-                session = paxri_ipc::termux::start(launch, size, cli) => session?,
-            }
+                _ = changing.wait_for(|cfg| !allowed(cfg)) => bail!("Terminal permission revoked"),
+                session = paxri_ipc::termux::start(launch, size, cli, options) => session?,
+            };
+            (session, setup.zip(controller).map(|(setup, control)| setup.started(control)))
         } else {
-            let mut command = (self.shell)(caller, false, choice).await?;
-            command.arg("-i");
-            spawn_native(command).await??
+            spawn_local(choice, setup).await?
         };
-        #[cfg(not(target_os = "android"))]
-        let cmd = (self.shell)(caller, forwards.enabled(), choice).await?;
         #[cfg(all(unix, not(target_os = "android")))]
-        let (cmd, forwarding) = {
-            let mut cmd = cmd;
-            let forwarding = if forwards.enabled() { Some(forwarding::Host::prepare(forwards, &mut cmd).await?) } else { None };
-            (cmd, forwarding)
-        };
-        #[cfg(not(target_os = "android"))]
-        let (pty, output) = spawn_native(cmd).await??;
+        let ((pty, output), forwarding) = spawn_local(choice, setup).await?;
+        #[cfg(not(unix))]
+        let (pty, output) = spawn_native((self.shell)(caller, false, choice).await?).await??;
         let pty = Arc::new(pty);
         let (stop, mut stopping) = watch::channel(false);
         let (finished, done) = watch::channel(false);
         let entry = Arc::new(Entry {
             history: Mutex::default(),
-            #[cfg(all(unix, not(target_os = "android")))]
-            forwarding: Mutex::new(forwarding),
+            #[cfg(unix)]
+            forwarding: tokio::sync::Mutex::new(forwarding),
             pty: Arc::downgrade(&pty),
             attachment: watch::channel(()).0,
             stop,
@@ -331,7 +341,7 @@ impl Registry {
             if let Some(registry) = registry.upgrade() {
                 registry.entries.lock().unwrap().remove(&owner);
             }
-            active.finish(code);
+            active.finish(code).await;
             drop(slot);
             finished.send_replace(true);
         });
@@ -389,7 +399,10 @@ impl Registry {
             return timeout(STREAM_TIMEOUT, protocol::write_shells(&mut stream, choices)).await?;
         }
         if let Request::Forwarding(key) = request {
-            let features = find(key).map(|entry| entry.forwarding_features()).map_err(|e| e.to_string());
+            let features = match find(key) {
+                Ok(entry) => Ok(entry.forwarding_features().await),
+                Err(error) => Err(error.to_string()),
+            };
             return timeout(STREAM_TIMEOUT, protocol::write(&mut stream, &features)).await?;
         }
         let mut attachment = None;
@@ -427,7 +440,7 @@ impl Registry {
                     } else {
                         self.create((peer.clone(), key), size, forwards, selector).await?
                     };
-                    let viewer = entry.subscribe(forwards)?;
+                    let viewer = entry.subscribe(forwards).await?;
                     if replay && let Some(pty) = entry.pty.upgrade() {
                         pty.resize(size.into());
                     }
@@ -439,14 +452,14 @@ impl Registry {
         .await;
         timeout(STREAM_TIMEOUT, protocol::write(&mut stream, &result.map_err(|e| e.to_string()))).await??;
         if let Some((entry, viewer, replay)) = attachment {
-            #[cfg(all(unix, not(target_os = "android")))]
+            #[cfg(unix)]
             let (viewer, connections) = {
                 let mut viewer = viewer;
                 let connections = viewer.connections.take();
                 (viewer, connections)
             };
             let side_channels = async {
-                #[cfg(all(unix, not(target_os = "android")))]
+                #[cfg(unix)]
                 if let (Some(connections), Some((session, stream_slots))) = (connections, remote) {
                     let mut done = entry.finished.clone();
                     tokio::select! {
@@ -454,7 +467,7 @@ impl Registry {
                         _ = done.wait_for(|finished| *finished) => {}
                     }
                 }
-                #[cfg(any(not(unix), target_os = "android"))]
+                #[cfg(not(unix))]
                 let _ = remote;
                 std::future::pending::<Result<()>>().await
             };
@@ -469,10 +482,10 @@ impl Registry {
 }
 
 impl Entry {
-    fn forwarding_features(&self) -> protocol::ForwardingFeatures {
-        #[cfg(all(unix, not(target_os = "android")))]
-        { self.forwarding.lock().unwrap().as_ref().map(forwarding::Host::features).unwrap_or_default() }
-        #[cfg(any(not(unix), target_os = "android"))]
+    async fn forwarding_features(&self) -> protocol::ForwardingFeatures {
+        #[cfg(unix)]
+        { self.forwarding.lock().await.as_ref().map(forwarding::Host::features).unwrap_or_default() }
+        #[cfg(not(unix))]
         { Default::default() }
     }
 
@@ -490,24 +503,27 @@ impl Entry {
         }
     }
 
-    fn finish(&self, code: u32) {
+    async fn finish(&self, code: u32) {
+        #[cfg(unix)]
+        self.forwarding.lock().await.take();
         let mut h = self.history.lock().unwrap();
-        #[cfg(all(unix, not(target_os = "android")))]
-        self.forwarding.lock().unwrap().take();
         h.exit = Some(code);
         h.viewer = None;
     }
 
-    fn subscribe(&self, forwards: Forwards) -> Result<Viewer> {
-        let mut history = self.history.lock().unwrap();
-        #[cfg(all(unix, not(target_os = "android")))]
-        let connections = match &*self.forwarding.lock().unwrap() {
-            Some(host) => Some(host.attach(forwards)?),
+    async fn subscribe(&self, forwards: Forwards) -> Result<Viewer> {
+        // Serialize credential rotation and viewer replacement without blocking PTY output.
+        #[cfg(unix)]
+        let mut forwarding = self.forwarding.lock().await;
+        #[cfg(unix)]
+        let connections = match &mut *forwarding {
+            Some(host) => Some(host.attach(forwards).await?),
             None if forwards.enabled() => bail!("This shell was created without forwarding. Start a new shell with the requested options."),
             None => None,
         };
-        #[cfg(any(not(unix), target_os = "android"))]
+        #[cfg(not(unix))]
         anyhow::ensure!(!forwards.enabled(), "This gateway does not host terminal forwarding");
+        let mut history = self.history.lock().unwrap();
         self.attachment.send_replace(());
         let (sender, output) = mpsc::channel(OUTPUT_QUEUE_SIZE);
         if history.exit.is_none() {
@@ -515,7 +531,7 @@ impl Entry {
         }
         Ok(Viewer {
             history: history.bytes.snapshot(), output, replaced: self.attachment.subscribe(),
-            #[cfg(all(unix, not(target_os = "android")))]
+            #[cfg(unix)]
             connections,
         })
     }
@@ -589,8 +605,8 @@ mod tests {
     fn entry() -> Arc<Entry> {
         Arc::new(Entry {
             history: Mutex::default(),
-            #[cfg(all(unix, not(target_os = "android")))]
-            forwarding: Mutex::default(),
+            #[cfg(unix)]
+            forwarding: tokio::sync::Mutex::default(),
             pty: Weak::new(),
             attachment: watch::channel(()).0,
             stop: watch::channel(false).0,
@@ -601,7 +617,7 @@ mod tests {
     fn viewer(entry: &Arc<Entry>) -> DuplexStream {
         let (stream, host) = duplex(16);
         let entry = entry.clone();
-        tokio::spawn(async move { entry.attach(host, true, entry.subscribe(Forwards::default()).unwrap()).await.unwrap() });
+        tokio::spawn(async move { entry.attach(host, true, entry.subscribe(Forwards::default()).await.unwrap()).await.unwrap() });
         stream
     }
 
@@ -656,7 +672,7 @@ mod tests {
             async {
                 blocked.await;
                 entry.publish(b"tail".to_vec()).await;
-                entry.finish(23);
+                entry.finish(23).await;
             },
             async {
                 loop {

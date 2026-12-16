@@ -8,6 +8,8 @@ use paxri_control::{ControlStream, Endpoint, StreamAcceptor, StreamConnector};
 use std::path::{Path, PathBuf};
 
 pub mod fifo;
+#[cfg(unix)]
+pub mod shell;
 #[cfg(any(target_os = "android", all(test, unix)))]
 pub mod termux;
 #[cfg(windows)]

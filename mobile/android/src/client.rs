@@ -137,11 +137,9 @@ impl Peer {
 /// Shells that run in Paxri's own sandbox share the private home and CLI.
 fn android_shell(
     shell: Shell,
-    forwarding: bool,
     home: &Path,
     tools: Option<&paxri_embedded::ShellTools>,
 ) -> Result<paxri_terminal::pty::CommandBuilder> {
-    ensure!(!forwarding, "Android does not host terminal forwarding");
     std::fs::create_dir_all(home)?;
     let system = Path::new(paxri_config::shell::ANDROID_DEFAULT_SHELL);
     let selected = shell.program();
@@ -317,6 +315,7 @@ impl Client {
                 managed_terminals: true,
                 shell_selection: true,
                 terminal_heartbeat: true,
+                terminal_forwarding: true,
                 forward_rules: Some(false),
                 udp_forwarding: true,
                 dual_forwarding: true,
@@ -344,8 +343,8 @@ impl Client {
             transport.clone(),
             Arc::new(tokio::sync::Semaphore::new(limits.max_terminal_sessions)),
             Config::allows_android_shell,
-            move |_, forwarding, shell| {
-                let command = android_shell(shell, forwarding, &home, tools.as_ref());
+            move |_, _, shell| {
+                let command = android_shell(shell, &home, tools.as_ref());
                 async move { command }
             },
         );

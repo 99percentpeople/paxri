@@ -37,7 +37,7 @@ The gateway tries to notify the other device in the background for up to two min
 
 On the computer you want to protect, open **Settings → Permissions**. Turn off **Command execution** to block interactive shells, remote commands and file transfers. Turn off **Port forwarding** to block TCP and UDP access, reverse listeners and management of forwarding rules. On Android, **Remote terminal** controls access to the phone’s interactive shells and single commands. It is off by default.
 
-To allow one computer to open a terminal on your phone, open **Devices** on the phone, select the paired computer, enable **Custom permissions** and turn on **Remote terminal**. On the computer, select the phone and choose **New session**, or run `paxri shell <phone>` with the phone’s name or ID. Only grant this to a trusted device. The shell runs with Paxri’s app privileges. It can read and change the configuration, replace the device key reference and use the running gateway. Keystore protection does not isolate the gateway from that shell. Android accepts `paxri shell`, `paxri exec` and `paxri exec --pipe`. It does not host `paxri cp`, X11 or SSH agent forwarding.
+To allow one computer to open a terminal on your phone, open **Devices** on the phone, select the paired computer, enable **Custom permissions** and turn on **Remote terminal**. On the computer, select the phone and choose **New session**, or run `paxri shell <phone>` with the phone’s name or ID. Only grant this to a trusted device. The built-in shell runs with Paxri’s app privileges. It can read and change the configuration, replace the device key reference and use the running gateway. Keystore protection does not isolate the gateway from that shell. Android accepts `paxri shell`, `paxri exec` and `paxri exec --pipe`. Interactive shells support [X11 and SSH agent forwarding](#x11-and-ssh-agent-forwarding). Android cannot host `paxri cp`.
 
 Devices inherit the global settings by default. Open **Devices** and select a device. When **Custom permissions** is off, the switches below it are read-only and reflect changes to the global settings. The link under the switch label opens **Settings → Permissions**.
 
@@ -120,7 +120,7 @@ Inside a terminal hosted by a gateway with shared IPC, `paxri status` queries th
 
 ### X11 and SSH agent forwarding
 
-**Forward a display or SSH agent.** On Windows, Linux or macOS, open **Settings → Terminal → Forwarding** and enable **X11 forwarding**, **SSH agent forwarding**, or both. Both switches default to off. Open a new terminal on a connected Unix peer to use the selected features. Run `xmessage -center "Hello from paxri"` to open a window on your desktop, or `ssh-add -l` to list keys from your local agent. CLI sessions select forwarding per invocation with `-X` and `-A` (`--agent`).
+**Forward a display or SSH agent.** On Windows, Linux or macOS, open **Settings → Terminal → Forwarding** and enable **X11 forwarding**, **SSH agent forwarding**, or both. Both switches default to off. Open a new terminal on a supported Linux, macOS or Android peer. Both devices must allow **Port forwarding** for each other. Run `xmessage -center "Hello from paxri"` to open a window on your desktop, or `ssh-add -l` to list keys from your local agent. CLI sessions select forwarding per invocation with `-X` and `-A` (`--agent`).
 
 ```sh
 paxri shell -AX home
@@ -128,6 +128,12 @@ paxri shell -AX home
 paxri shell home --list
 paxri shell -AX home --attach 1
 ```
+
+**Run an X11 program on Android.** Enable **Remote terminal** for the computer on the phone. [Set up Termux](#termux-on-android) and install the X11 applications you want to run there. On the computer, run `paxri shell -X phone --shell termux`. Replace `phone` with the phone’s name or short ID. In that shell, run an X11 application or check the connection with `xdpyinfo` if installed. The X server runs on the computer. No Termux:X11 app or manual `DISPLAY` setting is needed. This works for X11 clients only. Android app windows stay on the phone.
+
+Update both devices together before using X11 forwarding. Paxri uses a single block format and compresses large updates when it saves space. For image viewers, a smaller window also reduces the number of pixels sent on each redraw.
+
+The built-in Android shell supports the same forwarding options for tools available in Paxri’s sandbox. Use `paxri shell -A phone --shell termux` to use the computer’s SSH agent in Termux, or `-AX` for both services. Other programs under the same shell account can use the forwarded services while attached.
 
 On Windows, install VcXsrv before opening an X11 terminal. With `DISPLAY` unset, paxri starts a private multiwindow VcXsrv for the attachment and closes it when the attachment ends. An explicit `DISPLAY` such as `127.0.0.1:0.0` selects your running, authenticated local X server. On Unix the initiating desktop supplies `DISPLAY` and `xauth`. The X server must support untrusted authorization. The remote host can be headless. New X11 connections are authorized for 20 minutes per attachment.
 

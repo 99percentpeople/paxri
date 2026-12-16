@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use paxri_control::shell_forwarding::{Display, DisplayAddress, LocalForwards, X11_AUTH};
 use paxri_ipc::ssh_agent;
-use paxri_terminal::managed::{Cookie, Forwards, X11Forward};
+use paxri_terminal::{managed::{Cookie, Forwards, X11Forward}, x11};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -67,7 +67,7 @@ impl Routes {
             let mut cookie = Cookie([0; 16]);
             getrandom::fill(&mut cookie.0).context("generate X11 session cookie")?;
             let screen = display.screen;
-            let route = register(Endpoint::X11 {
+            let listener = register(Endpoint::X11 {
                 display,
                 substitute: cookie,
                 expires: Instant::now()
@@ -76,7 +76,7 @@ impl Routes {
                     ),
             })?;
             forwards.x11 = Some(X11Forward {
-                route,
+                listener,
                 cookie,
                 screen,
             });
@@ -120,13 +120,9 @@ impl Endpoint {
                         .await
                     }
                     DisplayAddress::Tcp { host, port } => {
-                        x11_copy(
-                            stream,
-                            timeout(STREAM_TIMEOUT, TcpStream::connect((host.as_str(), port)))
-                                .await??,
-                            &setup,
-                        )
-                        .await
+                        let display = timeout(STREAM_TIMEOUT, TcpStream::connect((host.as_str(), port))).await??;
+                        display.set_nodelay(true)?;
+                        x11_copy(stream, display, &setup).await
                     }
                 }
             }
@@ -155,9 +151,9 @@ async fn x11_setup(
     stream: &mut (impl AsyncRead + Unpin),
     substitute: Cookie,
     real: Cookie,
-) -> Result<[u8; 48]> {
+) -> Result<[u8; x11::SETUP_LEN]> {
     // 12-byte header, 18-byte auth name padded to 20, 16-byte cookie.
-    let mut bytes = [0; 48];
+    let mut bytes = [0; x11::SETUP_LEN];
     stream.read_exact(&mut bytes[..12]).await?;
     let u16_at = match bytes[0] {
         b'l' => u16::from_le_bytes,
@@ -181,12 +177,12 @@ async fn x11_setup(
 }
 
 async fn x11_copy(
-    mut peer: impl AsyncRead + AsyncWrite + Unpin,
+    peer: impl AsyncRead + AsyncWrite + Unpin,
     mut display: impl AsyncRead + AsyncWrite + Unpin,
     setup: &[u8],
 ) -> Result<()> {
     display.write_all(setup).await?;
-    tokio::io::copy_bidirectional(&mut peer, &mut display).await?;
+    x11::relay(peer, display).await?;
     Ok(())
 }
 

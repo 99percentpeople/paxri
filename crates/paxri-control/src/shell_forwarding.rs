@@ -13,6 +13,14 @@ use std::{
 pub const X11_AUTHORIZATION_SECONDS: u64 = 20 * 60;
 pub const X11_AUTH: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
+/// Shell-side X11 endpoint. Only the substitute cookie enters the shell account.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ProxyDisplay {
+    pub number: u16,
+    pub screen: u16,
+    pub cookie: Cookie,
+}
+
 /// Encode a single Xauthority record. FamilyWild also matches Xlib's local hostname normalization.
 pub fn write_xauthority(mut writer: impl std::io::Write, number: u16, cookie: Cookie) -> std::io::Result<()> {
     writer.write_all(&u16::MAX.to_be_bytes())?;

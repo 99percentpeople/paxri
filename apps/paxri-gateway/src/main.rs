@@ -1221,8 +1221,10 @@ async fn serve_client(
                     let caps = state.device_info.borrow().get(&session.peer_id()).map(|info| info.capabilities).unwrap_or_default();
                     anyhow::ensure!(!action.selects_shell() || caps.shell_selection,
                         "Update the remote gateway to list or select shells");
+                    if local.is_some() || matches!(action, Request::Forwarding(_)) {
+                        anyhow::ensure!(caps.terminal_forwarding, "The peer does not advertise terminal forwarding. Use a supported Unix or Android gateway.");
+                    }
                     let (action, lease) = if let Some(local) = local {
-                        anyhow::ensure!(caps.terminal_forwarding, "The peer does not advertise terminal forwarding. Use an updated Unix gateway.");
                         anyhow::ensure!(state.config.allows_forwarding(&session.peer_id()), "Port forwarding denied for this device");
                         let (forwards, lease) = state.reverse_routes.shell(&session.peer_id(), local)?;
                         let action = match action {
@@ -1233,12 +1235,12 @@ async fn serve_client(
                         };
                         (action, Some(lease))
                     } else { (action, None) };
-                    Ok((session, permit, action, lease, caps))
+                    Ok((session, permit, action, lease))
                 });
                 (state.transport.clone(), access)
             };
             drop(management_slot);
-            let (session, _permit, action, _forwarding_lease, caps) = match access {
+            let (session, _permit, action, _forwarding_lease) = match access {
                 Ok(result) => result,
                 Err(e) => return paxri_control::respond::<()>(&mut socket, Err(e)).await,
             };
@@ -1259,9 +1261,6 @@ async fn serve_client(
                 return paxri_control::respond(&mut socket, result).await;
             }
             if let Request::Forwarding(key) = action {
-                if !caps.terminal_forwarding_info {
-                    return paxri_control::respond(&mut socket, Ok(managed::ForwardingFeatures::default())).await;
-                }
                 let id = session.peer_id();
                 let result = tokio::select! {
                     features = managed::forwarding_features(transport.as_ref(), &id, key) => features,

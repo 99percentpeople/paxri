@@ -128,6 +128,12 @@ A local forward accepts a local TCP socket and asks the peer to connect to the t
 
 Managed shell attachments can also own X11 and SSH agent reverse routes. The initiating CLI or desktop supplies its local SSH agent endpoint and display credentials through local IPC. On Windows, a private VcXsrv started for an attachment belongs to the initiating process’s job object. The gateway registers each route for the authenticated peer until that attachment closes. The shell host keeps its endpoint paths across detach and assigns accepted sockets only to the current viewer. [Terminal forwarding](native-protocol.md#terminal-forwarding)
 
+Desktop Unix and Android share the terminal host’s loopback X11 listener, route selection and stream limits. The shell account creates the private Xauthority file and Unix agent socket. For Termux the gateway sends the display number, screen and substitute cookie over the authenticated task connection. A second multiplexed stream acknowledges authorization changes before reattachment completes. Further streams distinguish CLI requests from agent connections. Each agent connection carries the attachment generation. The gateway rejects stale generations and selects the route itself. X11 traffic goes directly to the gateway listener.
+
+The two gateways use the same X11 relay in `paxri-terminal`. The initiating gateway validates and replaces the setup cookie before processing any X11 blocks. Blocks in either direction are independent and bounded. SSH agent traffic keeps its existing framing.
+
+The X11 relay sends each read immediately. It writes uncompressed blocks from the input buffer and reuses LZ4 scratch space within each stream. The receiver can read a short request with its header in one operation. Larger buffers grow on demand after length validation.
+
 ## Desktop workspace
 
 The desktop runs one GUI per graphical session. Before creating a window, a graphical launch claims a local IPC endpoint or asks its owner to activate the last used window. On Unix the desktop can also claim its activation endpoint over FIFO when socket listening is restricted. On Linux the endpoint is scoped to the display, on macOS to the user, and on Windows to the login session. The running GUI keeps its gateway, configuration and open tabs. A closed or crashed GUI releases ownership so the next launch can start a new workspace. GUI subcommands run through the companion CLI before the desktop claims its graphical session.

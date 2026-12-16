@@ -22,9 +22,20 @@ opt-level = 2
 [profile.dev.package.taffy]
 opt-level = 2
 
+# Keep X11 block compression fast in desktop and Android development builds.
+[profile.dev.package.lz4_flex]
+opt-level = 3
+
 [profile.android-dev]
 inherits = "dev"
 debug = 0
+
+# Large display updates exercise QUIC packet processing on the phone.
+[profile.android-dev.package.noq-proto]
+opt-level = 2
+
+[profile.android-dev.package.noq]
+opt-level = 2
 
 # Optimize the per-frame UI and layout paths in Android development builds.
 [profile.android-dev.package.gpui-pre]

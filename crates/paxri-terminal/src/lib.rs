@@ -8,6 +8,7 @@ pub mod managed;
 mod open;
 pub mod pipe;
 pub mod pty;
+pub mod x11;
 
 pub use open::{open, open_shell, start_pipe};
 

@@ -48,7 +48,7 @@ pub struct Forwards {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct X11Forward {
-    pub route: paxri_core::reverse::ListenerId,
+    pub listener: paxri_core::reverse::ListenerId,
     pub cookie: Cookie,
     pub screen: u16,
 }
@@ -357,6 +357,18 @@ pub async fn client(
 mod tests {
     use super::*;
     use tokio::{io::duplex, sync::mpsc};
+
+    #[test]
+    fn x11_requires_a_block_stream_listener() {
+        let x11 = X11Forward { listener: [1; 16], cookie: Cookie([2; 16]), screen: 0 };
+        let mut value = serde_json::to_value(x11).unwrap();
+        assert_eq!(value, serde_json::json!({
+            "listener": x11.listener, "cookie": x11.cookie, "screen": 0,
+        }));
+        // An unframed route must fail before opening a display.
+        value["route"] = value.as_object_mut().unwrap().remove("listener").unwrap();
+        assert!(serde_json::from_value::<X11Forward>(value).is_err());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn output_without_a_probe_reply_does_not_mark_a_restored_terminal_ready() {

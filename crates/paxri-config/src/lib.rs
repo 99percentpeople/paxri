@@ -183,10 +183,8 @@ pub struct DeviceCapabilities {
     pub shell_selection: bool,
     /// The managed terminal stream can acknowledge a probe without writing to the PTY.
     pub terminal_heartbeat: bool,
-    /// Supports attachment-scoped X11 and SSH agent forwarding in managed Unix shells.
+    /// Supports X11 and SSH agent forwarding and reports the shell's original endpoints.
     pub terminal_forwarding: bool,
-    /// Can report the endpoints that were enabled when a managed shell was created.
-    pub terminal_forwarding_info: bool,
     pub exec: bool,
     /// None for older peers that did not advertise rule management.
     #[serde(skip_serializing_if = "Option::is_none")]

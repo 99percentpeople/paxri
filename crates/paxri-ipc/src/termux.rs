@@ -1,4 +1,5 @@
 //! Termux AppShell hosts for interactive sessions and one-shot commands.
+mod forwarding;
 mod worker;
 use anyhow::{Context, Result, bail, ensure};
 use paxri_control::terminal::{
@@ -7,7 +8,7 @@ use paxri_control::terminal::{
     host::Command,
     pty::{CommandBuilder, ExitStatus, Output, Session},
 };
-use paxri_control::{ControlStream, Endpoint, StreamAcceptor};
+use paxri_control::{ControlStream, Endpoint, StreamAcceptor, shell_forwarding::ProxyDisplay};
 use std::{net::Ipv4Addr, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -15,6 +16,7 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+pub use forwarding::{Controller, Forwarding};
 pub use worker::CommandPool;
 
 const START: Duration = Duration::from_secs(10);
@@ -28,9 +30,11 @@ const LOGIN: u8 = 0;
 const EXEC: u8 = 1;
 const PIPE: u8 = 2;
 const WORKER: u8 = 3;
+const FORWARDED_LOGIN: u8 = 4;
 
 enum Task {
     Login(Size),
+    ForwardedLogin(Size, bool, Option<ProxyDisplay>),
     Command(Option<Size>, Invocation),
 }
 
@@ -38,11 +42,15 @@ impl Task {
     async fn write(&self, stream: &mut TcpStream) -> Result<()> {
         let (mode, size) = match self {
             Self::Login(size) => (LOGIN, Some(*size)),
+            Self::ForwardedLogin(size, ..) => (FORWARDED_LOGIN, Some(*size)),
             Self::Command(size, _) => (if size.is_some() { EXEC } else { PIPE }, *size),
         };
         stream.write_u8(mode).await?;
         if let Some(size) = size {
             size.write(stream).await?;
+        }
+        if let Self::ForwardedLogin(_, agent, display) = self {
+            terminal::managed::write(stream, &(agent, display)).await?;
         }
         if let Self::Command(_, invocation) = self {
             invocation.write(stream).await?;
@@ -53,6 +61,11 @@ impl Task {
     async fn read(stream: &mut TcpStream, mode: u8) -> Result<Self> {
         match mode {
             LOGIN => Ok(Self::Login(Size::read(stream).await?)),
+            FORWARDED_LOGIN => {
+                let size = Size::read(stream).await?;
+                let (agent, display) = terminal::managed::read(stream).await?;
+                Ok(Self::ForwardedLogin(size, agent, display))
+            }
             EXEC => Ok(Self::Command(
                 Some(Size::read(stream).await?),
                 Invocation::read(stream).await?,
@@ -112,8 +125,8 @@ async fn accept(listener: TcpListener, ticket: &[u8], task: Task, cli: bool) -> 
 async fn open_task(mut stream: TcpStream, task: Task, cli: bool) -> Result<Host> {
     task.write(&mut stream).await?;
     stream.write_u8(u8::from(cli)).await?;
-    // The first stream is reserved for the child. Subsequent streams are
-    // individual CLI connections on the same authenticated transport.
+    // The first stream is reserved for the child. Forwarded logins reserve
+    // the second stream for attachment updates before accepting requests.
     let mut requests = crate::pipe_server(stream);
     let mut terminal = requests
         .accept_stream()
@@ -134,11 +147,26 @@ pub async fn start(
     launch: Launch,
     size: Size,
     handler: Option<Handler>,
-) -> Result<(Session, async_channel::Receiver<Output>)> {
-    let host = timeout(START, async {
-        open_task(launch_task(launch).await?, Task::Login(size), handler.is_some()).await
+    forwarding: Option<Forwarding>,
+) -> Result<((Session, async_channel::Receiver<Output>), Option<Controller>)> {
+    let (host, controller) = timeout(START, async {
+        let task = match &forwarding {
+            Some(f) => Task::ForwardedLogin(size, f.agent.is_some(), f.display),
+            None => Task::Login(size),
+        };
+        let mut host = open_task(launch_task(launch).await?, task, handler.is_some()).await?;
+        let controller = if forwarding.is_some() {
+            Some(Controller::open(&mut host).await?)
+        } else {
+            None
+        };
+        anyhow::Ok((host, controller))
     }).await.context("Termux did not respond. Open Termux and set allow-external-apps=true in ~/.termux/termux.properties, then run termux-reload-settings.")??;
-    Ok(proxy(host, handler))
+    let handler = match forwarding {
+        Some(f) => Some(f.handler(handler)),
+        None => handler,
+    };
+    Ok((proxy(host, handler), controller))
 }
 
 async fn listen() -> Result<(TcpListener, u16, String)> {
@@ -253,6 +281,13 @@ pub fn run(port: u16) -> Result<()> {
         .block_on(serve(port, &ticket, command))
 }
 
+fn temp_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "android")]
+    return "/data/data/com.termux/files/usr/tmp".into();
+    #[cfg(not(target_os = "android"))]
+    std::env::temp_dir()
+}
+
 // Only this login shell and its children inherit the temporary PATH and socket.
 // The executable is the same read-only APK library already running this task.
 async fn install_cli(
@@ -262,13 +297,9 @@ async fn install_cli(
         fs,
         os::unix::fs::{PermissionsExt, symlink},
     };
-    #[cfg(target_os = "android")]
-    let parent = "/data/data/com.termux/files/usr/tmp";
-    #[cfg(not(target_os = "android"))]
-    let parent = std::env::temp_dir();
     let dir = tempfile::Builder::new()
         .prefix("paxri-")
-        .tempdir_in(parent)?;
+        .tempdir_in(temp_dir())?;
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     symlink(std::env::current_exe()?, dir.path().join("paxri"))?;
     let socket = dir.path().join("gateway.sock");
@@ -298,7 +329,7 @@ async fn serve(port: u16, ticket: &[u8], cmd: CommandBuilder) -> Result<()> {
     let (stream, mode) = timeout(START, connect(port, ticket)).await??;
     match mode {
         WORKER => worker::serve(stream, cmd).await,
-        LOGIN => serve_task(stream, mode, cmd).await,
+        LOGIN | FORWARDED_LOGIN => serve_task(stream, mode, cmd).await,
         _ => bail!("Unknown Termux host mode"),
     }
 }
@@ -325,26 +356,41 @@ async fn serve_task(mut stream: TcpStream, mode: u8, mut cmd: CommandBuilder) ->
     } else {
         None
     };
+    let endpoints = if let Task::ForwardedLogin(_, agent, display) = task {
+        Some(crate::shell::SessionFiles::prepare(&mut cmd, &temp_dir(), agent, display)?)
+    } else {
+        None
+    };
     let forward = async move {
-        if let Some((_dir, mut listener)) = local {
-            return requests(
+        let tagged = endpoints.is_some();
+        let cli_requests = async {
+            let Some((_dir, mut listener)) = local else {
+                return std::future::pending::<Result<()>>().await;
+            };
+            let cli = cli.clone();
+            requests(
                 listener.as_mut(),
                 Arc::new(move |mut local| {
                     let cli = cli.clone();
                     Box::pin(async move {
-                        let mut remote = cli.open_stream().await?;
+                        let mut remote = forwarding::open_cli(&cli, tagged).await?;
                         tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
                         Ok(())
                     })
                 }),
-            )
-            .await;
+            ).await
+        };
+        let Some((files, listener)) = endpoints else { return cli_requests.await };
+        let mut control = cli.open_stream().await?;
+        control.write_u8(terminal::READY).await?;
+        tokio::select! {
+            result = forwarding::serve(cli.clone(), control, files, listener) => result,
+            result = cli_requests => result,
         }
-        std::future::pending::<Result<()>>().await
     };
     tokio::pin!(forward);
     let size = match task {
-        Task::Login(size) => Some(size),
+        Task::Login(size) | Task::ForwardedLogin(size, ..) => Some(size),
         Task::Command(size, invocation) => {
             // A command inherits the task environment without running login scripts.
             let shell = cmd
@@ -385,6 +431,7 @@ async fn serve_task(mut stream: TcpStream, mode: u8, mut cmd: CommandBuilder) ->
             return Err(e);
         }
     };
+    stream.write_u8(terminal::READY).await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let receive = async {
         loop {
@@ -400,7 +447,6 @@ async fn serve_task(mut stream: TcpStream, mode: u8, mut cmd: CommandBuilder) ->
         }
     };
     let send = async {
-        writer.write_u8(terminal::READY).await?;
         while let Ok(event) = events.recv().await {
             match event {
                 Output::Bytes(data) | Output::Replay(data) => {
@@ -663,7 +709,7 @@ mod tests {
     #[tokio::test]
     async fn task_uses_requested_size_forwards_input_and_reports_exit() -> Result<()> {
         timeout(Duration::from_secs(5), async {
-            let (pty, events) = start(spawn, Size { rows: 26, cols: 82 }, None).await?;
+            let ((pty, events), _) = start(spawn, Size { rows: 26, cols: 82 }, None, None).await?;
             let mut bytes = Vec::new();
             let mut sent = false;
             loop {

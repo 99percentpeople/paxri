@@ -1,25 +1,27 @@
 //! Stable endpoints in the shell's environment, routed only to its current, opted-in viewer.
 use anyhow::{Context, Result, ensure};
+use paxri_control::{ControlStream, shell_forwarding::ProxyDisplay};
 use paxri_core::{PeerSession, StreamKind, reverse::ListenerId};
-use paxri_terminal::{
-    managed::{Cookie, Forwards, X11Forward},
-    pty::CommandBuilder,
-};
-use std::{os::unix::fs::PermissionsExt, sync::Arc};
-use tempfile::{NamedTempFile, TempDir};
+use paxri_ipc::shell::SessionFiles;
+use paxri_terminal::{managed::Forwards, pty::CommandBuilder, x11};
+use std::sync::Arc;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UnixListener},
     sync::{Semaphore, mpsc, watch},
     task::JoinSet,
 };
 
-trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
-type Incoming = (ListenerId, Box<dyn Socket>);
+struct Incoming {
+    id: ListenerId,
+    socket: ControlStream,
+    is_x11: bool,
+}
 
 #[derive(Clone)]
 struct Viewer {
+    #[cfg(target_os = "android")]
+    generation: u64,
     forwards: Forwards,
     accepted: mpsc::Sender<Incoming>,
 }
@@ -38,11 +40,14 @@ impl Listener {
                 Self::Agent(listener) => listener
                     .accept()
                     .await
-                    .map(|(s, _)| Box::new(s) as Box<dyn Socket>),
+                    .map(|(s, _)| Box::new(s) as ControlStream),
                 Self::X11(listener) => listener
                     .accept()
                     .await
-                    .map(|(s, _)| Box::new(s) as Box<dyn Socket>),
+                    .and_then(|(s, _)| {
+                        s.set_nodelay(true)?;
+                        Ok(Box::new(s) as ControlStream)
+                    }),
             };
             let socket = match incoming {
                 Ok(socket) => socket,
@@ -55,94 +60,169 @@ impl Listener {
             if let Some(active) = &*viewer.borrow() {
                 let route = match self {
                     Self::Agent(_) => active.forwards.agent,
-                    Self::X11(_) => active.forwards.x11.map(|x| x.route),
+                    Self::X11(_) => active.forwards.x11.map(|x| x.listener),
                 };
                 if let Some(id) = route {
-                    let _ = active.accepted.try_send((id, socket));
+                    let _ = active.accepted.try_send(Incoming {
+                        id,
+                        socket,
+                        is_x11: matches!(self, Self::X11(_)),
+                    });
                 }
             }
         }
     }
 }
 
-pub(crate) struct Host {
-    directory: TempDir,
-    display: Option<(u16, u16)>,
+pub(crate) struct Setup {
+    display: Option<ProxyDisplay>,
     agent: bool,
     viewer: watch::Sender<Option<Viewer>>,
-    _listeners: JoinSet<Result<()>>,
+    listeners: JoinSet<Result<()>>,
 }
 
-impl Host {
-    pub(crate) async fn prepare(forwards: Forwards, cmd: &mut CommandBuilder) -> Result<Self> {
-        let directory = tempfile::Builder::new()
-            .prefix("paxri-shell-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+impl Setup {
+    pub(crate) async fn prepare(forwards: Forwards) -> Result<Self> {
         let (viewer, _) = watch::channel(None);
         let mut listeners = JoinSet::new();
-        if forwards.agent.is_some() {
-            let path = directory.path().join("agent.sock");
-            let listener = UnixListener::bind(&path).context("bind session SSH agent socket")?;
-            cmd.env("SSH_AUTH_SOCK", path);
-            listeners.spawn(Listener::Agent(listener).listen(viewer.subscribe()));
-        }
-        let mut display = None;
-        if let Some(x11) = forwards.x11 {
+        let display = if let Some(x11) = forwards.x11 {
             let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
             let number = listener
                 .local_addr()?
                 .port()
                 .checked_sub(6000)
                 .context("invalid X11 display port")?;
-            cmd.env("DISPLAY", format!("127.0.0.1:{number}.{}", x11.screen));
-            cmd.env("XAUTHORITY", directory.path().join("Xauthority"));
-            write_authority(&directory, number, x11.cookie)?;
             listeners.spawn(Listener::X11(listener).listen(viewer.subscribe()));
-            display = Some((number, x11.screen));
-        }
+            Some(ProxyDisplay {
+                number,
+                screen: x11.screen,
+                cookie: x11.cookie,
+            })
+        } else {
+            None
+        };
         Ok(Self {
-            directory,
             display,
             agent: forwards.agent.is_some(),
             viewer,
-            _listeners: listeners,
+            listeners,
         })
     }
 
-    pub(crate) fn features(&self) -> paxri_terminal::managed::ForwardingFeatures {
-        paxri_terminal::managed::ForwardingFeatures { agent: self.agent, x11: self.display.is_some() }
+    pub(crate) fn local(mut self, cmd: &mut CommandBuilder) -> Result<Host> {
+        #[cfg(target_os = "android")]
+        let parent = std::path::PathBuf::from(
+            cmd.get_env("TMPDIR")
+                .context("Missing Android shell home")?,
+        );
+        #[cfg(not(target_os = "android"))]
+        let parent = std::env::temp_dir();
+        let (files, listener) = SessionFiles::prepare(cmd, &parent, self.agent, self.display)?;
+        if let Some(listener) = listener {
+            self.listeners
+                .spawn(Listener::Agent(listener).listen(self.viewer.subscribe()));
+        }
+        Ok(Host {
+            setup: self,
+            files: Files::Local(files),
+        })
     }
 
-    pub(crate) fn attach(&self, forwards: Forwards) -> Result<Connections> {
-        ensure!(
-            forwards.agent.is_none() || self.agent,
-            "This shell was created without SSH agent forwarding. Start a new shell with -A."
-        );
-        if let Some(X11Forward { cookie, screen, .. }) = forwards.x11 {
-            let (number, original_screen) = self.display.context(
-                "This shell was created without X11 forwarding. Start a new shell with -X.",
-            )?;
-            ensure!(
-                screen == original_screen,
-                "This shell uses X11 screen {original_screen}"
-            );
-            write_authority(&self.directory, number, cookie)?;
+    #[cfg(target_os = "android")]
+    pub(crate) fn termux(&self) -> paxri_ipc::termux::Forwarding {
+        let viewer = self.viewer.subscribe();
+        let mut forwarding = paxri_ipc::termux::Forwarding {
+            display: self.display,
+            agent: None,
+        };
+        if self.agent {
+            forwarding.agent = Some(Arc::new(move |generation, socket| {
+                // A delayed stream must never be assigned to a replacement viewer.
+                if let Some(active) = &*viewer.borrow()
+                    && active.generation == generation
+                    && let Some(id) = active.forwards.agent
+                {
+                    let _ = active.accepted.try_send(Incoming { id, socket, is_x11: false });
+                }
+            }));
         }
-        let (accepted, receiver) = mpsc::channel(16);
-        self.viewer
-            .send_replace(Some(Viewer { forwards, accepted }));
-        Ok(Connections(receiver))
+        forwarding
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn started(self, controller: paxri_ipc::termux::Controller) -> Host {
+        Host {
+            setup: self,
+            files: Files::Termux(controller),
+        }
     }
 }
 
-// A private, single-display Xauthority file. FamilyWild also matches Xlib's
-// hostname/unix normalization of loopback addresses. Replace atomically on attach.
-fn write_authority(dir: &TempDir, number: u16, cookie: Cookie) -> Result<()> {
-    let mut file = NamedTempFile::new_in(dir.path())?;
-    paxri_control::shell_forwarding::write_xauthority(&mut file, number, cookie)?;
-    file.persist(dir.path().join("Xauthority"))?;
-    Ok(())
+enum Files {
+    Local(SessionFiles),
+    #[cfg(target_os = "android")]
+    Termux(paxri_ipc::termux::Controller),
+}
+
+pub(crate) struct Host {
+    setup: Setup,
+    files: Files,
+}
+
+impl Host {
+    pub(crate) fn features(&self) -> paxri_terminal::managed::ForwardingFeatures {
+        paxri_terminal::managed::ForwardingFeatures {
+            agent: self.setup.agent,
+            x11: self.setup.display.is_some(),
+        }
+    }
+
+    pub(crate) async fn attach(&mut self, forwards: Forwards) -> Result<Connections> {
+        ensure!(
+            forwards.agent.is_none() || self.setup.agent,
+            "This shell was created without SSH agent forwarding. Start a new shell with -A."
+        );
+        if let Some(x11) = forwards.x11 {
+            let original_screen = self
+                .setup
+                .display
+                .context(
+                    "This shell was created without X11 forwarding. Start a new shell with -X.",
+                )?
+                .screen;
+            ensure!(
+                x11.screen == original_screen,
+                "This shell uses X11 screen {original_screen}"
+            );
+        }
+        let cookie = forwards.x11.map(|x11| x11.cookie);
+        #[cfg(target_os = "android")]
+        let generation = self
+            .setup
+            .viewer
+            .borrow()
+            .as_ref()
+            .map_or(1, |v| v.generation + 1);
+        if let (Files::Local(files), Some(cookie)) = (&self.files, cookie) {
+            files.authorize(cookie)?;
+        }
+        let (accepted, receiver) = mpsc::channel(16);
+        self.setup.viewer.send_replace(Some(Viewer {
+            #[cfg(target_os = "android")]
+            generation,
+            forwards,
+            accepted,
+        }));
+        // Publish the new queue before Termux can release an early agent socket.
+        // No connection is served until the helper acknowledges the update.
+        #[cfg(target_os = "android")]
+        if let Files::Termux(control) = &mut self.files {
+            control
+                .update(forwards.agent.map(|_| generation), cookie)
+                .await?;
+        }
+        Ok(Connections(receiver))
+    }
 }
 
 pub(crate) struct Connections(mpsc::Receiver<Incoming>);
@@ -155,7 +235,7 @@ impl Connections {
             tokio::select! {
                 Some(_) = flows.join_next(), if !flows.is_empty() => {}
                 next = self.0.recv() => {
-                    let Some((id, mut socket)) = next else { return };
+                    let Some(Incoming { id, mut socket, is_x11 }) = next else { return };
                     let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
                     let session = session.clone();
                     flows.spawn(async move {
@@ -163,10 +243,21 @@ impl Connections {
                         let mut stream = tokio::time::timeout(crate::STREAM_TIMEOUT, async {
                             let mut stream = session.open(StreamKind::ForwardedTcp).await?;
                             stream.write_all(&id).await?;
+                            // Leave the fixed setup outside the codec. The desktop validates
+                            // the substitute cookie before it connects to the display.
+                            if is_x11 {
+                                let mut setup = [0; x11::SETUP_LEN];
+                                socket.read_exact(&mut setup).await?;
+                                stream.write_all(&setup).await?;
+                            }
                             stream.flush().await?;
                             anyhow::Ok(stream)
                         }).await??;
-                        tokio::io::copy_bidirectional(&mut stream, &mut socket).await?;
+                        if is_x11 {
+                            x11::relay(stream, socket).await?;
+                        } else {
+                            tokio::io::copy_bidirectional(&mut stream, &mut socket).await?;
+                        }
                         anyhow::Ok(())
                     });
                 }

@@ -18,7 +18,7 @@ Each desktop archive includes `README.md`, `CHANGELOG.md` and this guide, `insta
 
 On Windows, extract the whole ZIP into one directory. Keep `conpty.dll` and `OpenConsole.exe` beside the gateway to support mouse input and screen switching in remote terminal applications. Restart the gateway after updating those files.
 
-To show a remote Unix application on a Windows desktop, install VcXsrv for the current user or for all users. Enable **X11 forwarding** in **Settings → Terminal → Forwarding**, then open a new terminal on the Unix peer. The CLI accepts `paxri shell -X PEER` from PowerShell or Windows Terminal. [VcXsrv releases](https://github.com/marchaesen/vcxsrv/releases)
+To show an X11 application on a Windows desktop, install VcXsrv for the current user or for all users. Enable **X11 forwarding** in **Settings → Terminal → Forwarding**, then open a new terminal on the Linux, macOS or Android peer. The CLI accepts `paxri shell -X PEER` from PowerShell or Windows Terminal. [VcXsrv releases](https://github.com/marchaesen/vcxsrv/releases)
 
 For SSH agent forwarding on Windows, start the **OpenSSH Authentication Agent** service or your compatible local agent and check its identities with `ssh-add -l`. Enable **SSH agent forwarding** in the same Features group for desktop terminals, or run `paxri shell -A PEER` for one CLI session. [Windows OpenSSH key management](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_keymanagement)
 

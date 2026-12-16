@@ -26,7 +26,7 @@ Run `cargo test --locked -p paxri-identity --lib` to check device key migration,
 
 CI runs the shared terminal host tests with `cargo test --locked -p paxri-terminal-host --lib`. On Linux, `python3 scripts/check-gateway.py --native-terminal` covers local and remote shells, reattachment and owner isolation.
 
-On Linux, `python3 scripts/check-gateway.py --terminal-forwarding` tests CLI reattachment, X11 windows and SSH agent signing between two temporary gateways. It uses the debug CLI and gateway, Xvfb, xauth, xdpyinfo, xmessage, xwininfo, xdotool and the OpenSSH client tools.
+On Linux, `python3 scripts/check-gateway.py --terminal-forwarding` tests CLI reattachment, X11 windows and SSH agent signing between two temporary gateways. It uses the debug CLI and gateway, Xvfb, xauth, xdpyinfo, xmessage, xwininfo, xdotool and the OpenSSH client tools. Run `cargo test --locked -p paxri-ipc --lib x11_only_login -- --ignored` to check the Termux helper with a local shell and `xdpyinfo`. This test checks the X11 handshake before and after cookie rotation. It runs without an Android device.
 
 ## Dependency patches
 
