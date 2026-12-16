@@ -266,17 +266,15 @@ If Android closes the window while the gateway stays running, reopening Paxri re
 
 ## Updates
 
-When a new version is available, the desktop shows a download icon beside your device name at the bottom of the **Devices** sidebar. On Android, the update button appears only in **Settings → About Paxri**. Select the download icon to download, verify and install the update. The desktop app restarts automatically. Android may ask for confirmation.
+Open **Settings → About Paxri**. Select the circular arrow beside the installed version to check for updates. When an update is available, select **Download**. A ring shows progress and the page displays the percentage. Paxri waits after verifying the download, even when **Download updates automatically** is on.
 
-A ring fills around the arrow as the download progresses. Hover over the ring on desktop or open **Settings → About Paxri** to see the percentage.
+Choose **Restart to update** on desktop or **Install** on Android when you are ready. The desktop restarts after installation. Android opens the system installer. On desktop, the shortcut beside your device name at the bottom of the **Devices** sidebar changes from a download arrow to a circular arrow when the package is ready to install.
 
 On desktop, Paxri asks before interrupting active terminal tabs or gateway activity, even if no tabs are open. **Stop and update** closes the tabs, ends all sessions hosted on this computer and interrupts file transfers and forwarded connections. This includes detached sessions and work started from another device. Save your work before confirming.
 
-On Android, select **Close tabs and update** to continue with active terminal tabs. On either platform, **Cancel** keeps your work and the verified download. Select the circular arrow to retry before changing channels or quitting.
+On Android, select **Close tabs and update** to continue with active terminal tabs. On either platform, **Cancel** keeps your work and the verified download. If installation fails, you can retry with the same package while the app stays open. If the package is missing or damaged, choose **Download** again. See [Upgrading](installation.md#upgrading) for permissions and manual installation.
 
-For a manual check, open **Settings → About Paxri** and select the circular arrow beside the installed version. Select the download icon on this page to download and install the update. See [Upgrading](installation.md#upgrading) for permissions and manual installation.
-
-**Update channel** defaults to **Stable**. Choose **Dev** for development builds from `main`. Each channel checks only its own signed update list. Changing channels discards a pending download. Switching back waits for a newer stable version. Automatic checks run shortly after startup and daily while the app stays open. Turn on **Download updates automatically** to fetch the package in advance. Background downloads wait for you to select the circular arrow to install.
+**Update channel** defaults to **Stable**. Choose **Dev** for development builds from `main`. The installed build number appears beside the version on **Dev** builds from CI. Each channel checks only its own signed update list. Changing channels discards a pending download. Switching back waits for a newer stable version. Automatic checks run shortly after startup and daily while the app stays open.
 
 ## Reset app settings
 

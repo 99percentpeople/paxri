@@ -34,16 +34,15 @@ pub fn install_body(ui: Ui, package: &Download) -> Div {
         .child(ui.muted("Save your work first. You can reopen sessions that are still running on the remote device."))
 }
 
-// Only an explicit update command may continue straight into installation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AfterDownload {
-    Wait,
-    Install,
+enum Check {
+    Automatic,
+    Manual,
+    Download(updater::Release),
 }
 
 enum Phase {
     Idle,
-    Checking,
+    Checking(Check),
     Current,
     Available(updater::Release),
     Downloading {
@@ -106,7 +105,7 @@ impl Updates {
                                 Phase::Idle | Phase::Current | Phase::Available(_)
                             )
                         {
-                            state.check(true, cx);
+                            state.check(Check::Automatic, cx);
                         }
                     })
                     .is_err()
@@ -143,11 +142,12 @@ impl Updates {
         let state = host.updates();
         state.error = error;
         if let Phase::Installing(item) = &state.phase {
-            state.phase = if state.settings.channel == item.release.channel && item.path().is_file()
-            {
+            state.phase = if state.settings.channel != item.release.channel {
+                Phase::Idle
+            } else if item.path().is_file() {
                 Phase::Ready(item.clone())
             } else {
-                Phase::Idle
+                Phase::Available(item.release.clone())
             };
         }
         cx.notify();
@@ -159,7 +159,7 @@ impl Updates {
         }
         match &self.phase {
             Phase::Idle => hint.to_owned(),
-            Phase::Checking => "Looking for updates…".into(),
+            Phase::Checking(_) => "Looking for updates…".into(),
             Phase::Current => "You're up to date.".into(),
             Phase::Available(release) => format!("{} is available.", release.label()),
             Phase::Downloading { percent: 100, .. } => "Verifying update…".into(),
@@ -178,7 +178,7 @@ impl Updates {
     /// Only show the desktop shortcut when an update is available or in progress.
     pub fn sidebar_action<T: UpdateHost>(&self, ui: Ui, cx: &Context<T>) -> Option<AnyElement> {
         match self.phase {
-            Phase::Idle | Phase::Current | Phase::Checking => None,
+            Phase::Idle | Phase::Current | Phase::Checking(Check::Automatic | Check::Manual) => None,
             _ => Some(self.control(ui, true, cx)),
         }
     }
@@ -210,9 +210,9 @@ impl Updates {
                 .aria_label(hint.clone())
                 .tooltip(tooltip(hint.into()))
         };
-        let (icon, label) = match &self.phase {
-            Phase::Idle | Phase::Current => (Icon::Refresh, "Check for updates".to_owned()),
-            Phase::Checking | Phase::Installing(_) => {
+        let (icon, caption, label) = match &self.phase {
+            Phase::Idle | Phase::Current => (Icon::Refresh, None, "Check for updates".to_owned()),
+            Phase::Checking(_) | Phase::Installing(_) => {
                 return status()
                     .child(Icon::Refresh.draw(glyph))
                     .with_animation(
@@ -226,10 +226,11 @@ impl Updates {
                     )
                     .into_any_element();
             }
-            Phase::Available(release) => {
-                let action = if mobile { "Update" } else { "Update & restart" };
-                (Icon::Download, format!("{action} · {}", release.label()))
-            }
+            Phase::Available(release) => (
+                Icon::Download,
+                Some("Download"),
+                format!("Download · {}", release.label()),
+            ),
             Phase::Downloading { percent, .. } => {
                 let ring = ui.progress_ring(Icon::Download, *percent, glyph + 4.);
                 return status()
@@ -238,37 +239,38 @@ impl Updates {
                     .into_any_element();
             }
             Phase::Ready(item) => {
-                let action = if mobile {
-                    "Install update"
-                } else {
-                    "Restart to update"
-                };
+                let action = if mobile { "Install" } else { "Restart to update" };
                 (
                     Icon::Refresh,
+                    Some(action),
                     format!("{action} · {}", item.release.label()),
                 )
             }
         };
-        let glyph = div().flex().text_color(color).child(icon.draw(glyph));
-        let button = ui
-            .button(if sidebar { Ghost } else { Secondary }, id, glyph)
-            .role(Role::Button)
-            .aria_label(label.clone())
-            .tooltip(tooltip(label.into()))
-            .on_click(cx.listener(|host, _, _, cx| Self::act(host, cx)));
-        if mobile {
-            button.touch_icon()
+        let button = if !sidebar && let Some(caption) = caption {
+            ui.button(Secondary, id, caption)
         } else {
-            button.icon_only()
-        }
-        .into_any_element()
+            let glyph = div().flex().text_color(color).child(icon.draw(glyph));
+            let button = ui.button(if sidebar { Ghost } else { Secondary }, id, glyph)
+                .tooltip(tooltip(label.clone().into()));
+            if mobile { button.touch_icon() } else { button.icon_only() }
+        };
+        button
+            .role(Role::Button)
+            .aria_label(label)
+            .on_click(cx.listener(|host, _, _, cx| Self::act(host, cx)))
+            .into_any_element()
     }
 
     fn act<T: UpdateHost>(host: &mut T, cx: &mut Context<T>) {
         let state = host.updates();
         match &state.phase {
-            Phase::Idle | Phase::Current => state.check(false, cx),
-            Phase::Available(release) => state.download(release.clone(), AfterDownload::Install, cx),
+            Phase::Idle | Phase::Current => state.check(Check::Manual, cx),
+            // Dev reuses one URL. Its archive may have changed since the last daily check.
+            Phase::Available(release) if release.channel == UpdateChannel::Dev => {
+                state.check(Check::Download(release.clone()), cx)
+            }
+            Phase::Available(release) => state.download(release.clone(), cx),
             Phase::Ready(item) => {
                 let item = item.clone();
                 state.error = None;
@@ -310,9 +312,9 @@ impl Updates {
         host.install(item, mode, cx);
     }
 
-    fn check<T: UpdateHost>(&mut self, automatic: bool, cx: &mut Context<T>) {
+    fn check<T: UpdateHost>(&mut self, check: Check, cx: &mut Context<T>) {
         self.error = None;
-        self.phase = Phase::Checking;
+        self.phase = Phase::Checking(check);
         cx.notify();
         let generation = self.generation;
         let task = self.runtime.spawn(updater::check(self.settings.channel));
@@ -325,25 +327,32 @@ impl Updates {
                     return;
                 }
                 state.job = None;
+                let Phase::Checking(check) = &state.phase else { return };
                 match result {
                     Ok(Ok(None)) => state.phase = Phase::Current,
-                    Ok(Ok(Some(release))) if state.settings.auto_download => {
-                        state.download(release, AfterDownload::Wait, cx)
+                    Ok(Ok(Some(release))) if matches!(check, Check::Download(_)) || state.settings.auto_download => {
+                        state.download(release, cx)
                     }
                     Ok(Ok(Some(release))) => {
                         let label = release.label();
+                        let automatic = matches!(check, Check::Automatic);
                         state.phase = Phase::Available(release);
                         if automatic {
                             host.announce(format!("Paxri {label} is available."), cx);
                         }
                     }
+                    _ if matches!(check, Check::Automatic) => state.phase = Phase::Idle,
                     other => {
-                        state.phase = Phase::Idle;
-                        if !automatic {
-                            state.error = Some(match other {
-                                Ok(Err(e)) => e.to_string(),
-                                _ => "Could not check for updates.".into(),
-                            });
+                        let message = match other {
+                            Ok(Err(e)) => e.to_string(),
+                            _ => "Could not check for updates.".into(),
+                        };
+                        state.error = Some(message.clone());
+                        if let Check::Download(release) = check {
+                            state.phase = Phase::Available(release.clone());
+                            host.announce(message, cx);
+                        } else {
+                            state.phase = Phase::Idle;
                         }
                     }
                 }
@@ -356,7 +365,6 @@ impl Updates {
     fn download<T: UpdateHost>(
         &mut self,
         release: updater::Release,
-        after: AfterDownload,
         cx: &mut Context<T>,
     ) {
         self.phase = Phase::Downloading {
@@ -403,12 +411,9 @@ impl Updates {
                 state.job = None;
                 match result {
                     Ok(Ok(item)) => {
+                        let label = item.release.label();
                         state.phase = Phase::Ready(Arc::new(item));
-                        if after == AfterDownload::Install {
-                            Self::act(host, cx);
-                        } else {
-                            host.announce("Update ready to install.".into(), cx);
-                        }
+                        host.announce(format!("Paxri {label} is ready to install."), cx);
                     }
                     other => {
                         if let Phase::Downloading { release, .. } = &state.phase {

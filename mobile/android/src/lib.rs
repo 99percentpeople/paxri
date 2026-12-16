@@ -1402,6 +1402,10 @@ fn refresh_termux(android: &AndroidApp, state: TermuxState, cx: &mut App) {
 #[unsafe(no_mangle)]
 fn android_main(android: AndroidApp) {
     let disk = android.internal_data_path();
+    static CLEAN_DOWNLOADS: std::sync::Once = std::sync::Once::new();
+    if let Some(dir) = &disk {
+        CLEAN_DOWNLOADS.call_once(|| paxri_pages::settings::updates::updater::clean_android_downloads(dir));
+    }
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)

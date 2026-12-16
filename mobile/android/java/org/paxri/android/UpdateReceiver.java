@@ -37,10 +37,14 @@ public final class UpdateReceiver extends BroadcastReceiver {
             }
             if (!pm.canRequestPackageInstalls()) {
                 app.runOnUiThread(() -> {
-                    Toast.makeText(app, "Allow installs from Paxri, then tap Install update again.",
+                    Toast.makeText(app, "Allow installs from Paxri, then tap Install again.",
                                    Toast.LENGTH_LONG).show();
                     Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + name));
-                    if (settings.resolveActivity(pm) != null) app.startActivity(settings);
+                    try {
+                        app.startActivity(settings);
+                    } catch (android.content.ActivityNotFoundException | SecurityException ignored) {
+                        // The user can still grant permission in system settings.
+                    }
                 });
                 return;
             }
@@ -48,9 +52,6 @@ public final class UpdateReceiver extends BroadcastReceiver {
                     PackageInstaller.SessionParams.MODE_FULL_INSTALL);
             params.setAppPackageName(name);
             params.setSize(apk.length());
-            if (Build.VERSION.SDK_INT >= 31) {
-                params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
-            }
             id = installer.createSession(params);
             try (PackageInstaller.Session session = installer.openSession(id)) {
                 try (FileInputStream input = new FileInputStream(apk);
@@ -81,12 +82,28 @@ public final class UpdateReceiver extends BroadcastReceiver {
                     ? intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class)
                     : intent.getParcelableExtra(Intent.EXTRA_INTENT);
             if (confirm != null) {
-                context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                return;
+                try {
+                    context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    return;
+                } catch (android.content.ActivityNotFoundException | SecurityException ignored) {
+                    // Show a retry hint below if the system installer cannot open.
+                }
             }
         }
         if (status != PackageInstaller.STATUS_SUCCESS) {
-            Toast.makeText(context, "Update was not installed. You can retry from Settings.", Toast.LENGTH_LONG).show();
+            Toast.makeText(context, failure(status) + " Retry in About Paxri.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private static String failure(int status) {
+        switch (status) {
+            case PackageInstaller.STATUS_PENDING_USER_ACTION: return "Could not open the Android installer.";
+            case PackageInstaller.STATUS_FAILURE_ABORTED: return "Installation canceled.";
+            case PackageInstaller.STATUS_FAILURE_BLOCKED: return "Android blocked the installation.";
+            case PackageInstaller.STATUS_FAILURE_STORAGE: return "Check available storage.";
+            case PackageInstaller.STATUS_FAILURE_CONFLICT: return "The APK conflicts with an installed app.";
+            case PackageInstaller.STATUS_FAILURE_INVALID: return "Android rejected the APK.";
+            default: return "Android could not install the update (status " + status + ").";
         }
     }
 }

@@ -216,7 +216,8 @@ pub const AUTO_CHECK: SettingSpec = SettingSpec::new(
 );
 pub const AUTO_DOWNLOAD: SettingSpec = SettingSpec::new(
     "auto_download", "Download updates automatically",
-    "Ask before installing an update.", "updates gui.updates.auto_download",
+    "Download and verify updates in the background. You choose when to install.",
+    "updates gui.updates.auto_download",
 );
 pub const UPDATE_CHANNEL: SettingSpec = SettingSpec::new(
     "channel", "Update channel", "Dev builds include changes still in testing.",

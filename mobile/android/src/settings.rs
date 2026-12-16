@@ -597,7 +597,7 @@ impl UpdateHost for Mobile {
 
     fn confirm_install(&mut self, package: Arc<Download>, cx: &mut Context<Self>) {
         if self.modal_motion.is_open() {
-            self.announce("Update ready. Tap Install update when you're done.".into(), cx);
+            self.announce("Update ready. Tap Install when you're done.".into(), cx);
         } else {
             self.open_modal(Modal::InstallUpdate(package), cx);
         }

@@ -1,5 +1,5 @@
 //! The installed application and its release links, independent of gateway settings.
-use super::{RowLayout, SettingsGroup, catalog, updates::{UpdateHost, Updates}};
+use super::{RowLayout, SettingsGroup, catalog, updates::{UpdateHost, Updates, updater}};
 use gpui::{prelude::*, *};
 use paxri_config::gui::UpdateChannel;
 use paxri_ui::components::{
@@ -36,10 +36,14 @@ impl SettingsGroup {
         let mut group = Self::new(catalog::ABOUT);
         let dev = paxri_ui::theme::current(cx).updates.channel == UpdateChannel::Dev;
         let downloads = if dev { DEV } else { DOWNLOADS };
+        let mut version = format!("Version {}", updater::VERSION);
+        if dev && let Some(build) = updater::BUILD {
+            version.push_str(&format!(" · #{build}"));
+        }
         group
             .add(
                 "",
-                concat!("Version ", env!("CARGO_PKG_VERSION")),
+                version,
                 updates.hint(if dev { "Development builds" } else { "Stable releases" }),
                 &format!("{FULL_NAME} installed version updates latest release {DOWNLOAD_LABEL}"),
                 updates.about_action(ui, cx),

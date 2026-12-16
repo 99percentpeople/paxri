@@ -15,10 +15,12 @@ use std::{
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const BUILD: Option<&str> = option_env!("PAXRI_BUILD_NUMBER");
 const RELEASES: &str = "https://github.com/99percentpeople/paxri/releases";
 const PUBLIC_KEY: &str = include_str!("../public-key.hex");
 const MAX_MANIFEST: usize = 32 * 1024;
 const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
+const DOWNLOAD_PREFIX: &str = ".paxri-download-";
 
 pub fn package() -> Option<&'static str> {
     match (
@@ -174,7 +176,7 @@ pub async fn check(channel: UpdateChannel) -> Result<Option<Release>> {
         );
         data.extend_from_slice(&chunk);
     }
-    let build = option_env!("PAXRI_BUILD_NUMBER").unwrap_or("0").parse()?;
+    let build = BUILD.unwrap_or("0").parse()?;
     parse(&data, channel, PUBLIC_KEY, VERSION, build)
 }
 
@@ -182,39 +184,40 @@ pub async fn check(channel: UpdateChannel) -> Result<Option<Release>> {
 #[derive(Debug)]
 pub struct Download {
     pub release: Release,
-    file: tempfile::NamedTempFile,
+    file: tempfile::TempPath,
 }
 
 impl Download {
     pub fn path(&self) -> &Path {
-        self.file.path()
+        &self.file
     }
 
     pub fn verify(&self) -> Result<()> {
-        let mut f = File::open(self.path())?;
-        ensure!(
-            f.metadata()?.len() == self.release.asset.size,
-            "Incomplete update"
-        );
-        let mut hash = Sha256::new();
-        let mut buf = [0; 65536];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let mut file = File::open(self.path()).context("Open downloaded update")?;
+        let asset = &self.release.asset;
+        if file.metadata()?.len() == asset.size {
+            let mut hash = Sha256::new();
+            let mut buf = [0; 65536];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
             }
-            hash.update(&buf[..n]);
+            if hash_matches(asset, hash) {
+                return Ok(());
+            }
         }
-        verify_hash(&self.release.asset, hash)
+        // Never offer a corrupt package for a second installation attempt.
+        drop(file);
+        let _ = std::fs::remove_file(self.path());
+        bail!("The downloaded update is damaged. Download it again.");
     }
 }
 
-fn verify_hash(asset: &Package, hash: Sha256) -> Result<()> {
-    ensure!(
-        hex::encode(hash.finalize()) == asset.sha256,
-        "Update checksum mismatch"
-    );
-    Ok(())
+fn hash_matches(asset: &Package, hash: Sha256) -> bool {
+    hex::encode(hash.finalize()) == asset.sha256
 }
 
 pub async fn download(
@@ -230,7 +233,7 @@ pub async fn download(
         .error_for_status()?;
     let mut builder = tempfile::Builder::new();
     builder
-        .prefix(".paxri-download-")
+        .prefix(DOWNLOAD_PREFIX)
         .suffix(if cfg!(target_os = "android") {
             ".apk"
         } else {
@@ -255,9 +258,26 @@ pub async fn download(
         }
     }
     ensure!(size == release.asset.size, "Incomplete update");
-    verify_hash(&release.asset, hash)?;
+    ensure!(hash_matches(&release.asset, hash), "Update checksum mismatch");
     file.as_file().sync_all()?;
-    Ok(Download { release, file })
+    Ok(Download { release, file: file.into_temp_path() })
+}
+
+/// Android can end the process during installation without dropping the TempPath.
+/// Run once per process, before the first activity can start a download.
+#[cfg(any(target_os = "android", test))]
+pub fn clean_android_downloads(dir: &Path) {
+    let Ok(entries) = dir.read_dir() else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().and_then(|s| s.strip_prefix(DOWNLOAD_PREFIX))
+            .and_then(|s| s.strip_suffix(".apk"))
+            && id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -326,11 +346,29 @@ mod tests {
         let release = parse(&data, Stable, &key, "0.1.0", 2).unwrap().unwrap();
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(b"abc").unwrap();
-        let item = Download { release, file };
+        let item = Download { release, file: file.into_temp_path() };
         item.verify().unwrap();
         std::fs::write(item.path(), b"bad").unwrap();
         assert!(item.verify().is_err());
+        assert!(!item.path().exists());
         std::fs::write(item.path(), b"ab").unwrap();
         assert!(item.verify().is_err());
+        assert!(!item.path().exists());
+    }
+
+    #[test]
+    fn removes_only_abandoned_android_update_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = tempfile::Builder::new().prefix(DOWNLOAD_PREFIX).suffix(".apk")
+            .tempfile_in(dir.path()).unwrap().into_temp_path();
+        let keep = ["app.apk", ".paxri-download-abc123.pkg", ".paxri-download-backup1.apk"];
+        for name in keep {
+            std::fs::write(dir.path().join(name), b"keep").unwrap();
+        }
+        clean_android_downloads(dir.path());
+        assert!(!old.exists());
+        for name in keep {
+            assert!(dir.path().join(name).is_file());
+        }
     }
 }

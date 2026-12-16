@@ -78,7 +78,9 @@ Tabs expand and fade in when opened. When a tab closes, it fades out and nearby 
 
 Drag a tab to reorder it. Hold it near either end of an overflowing tab list to scroll. Move closer to the edge to scroll faster. Nearby tabs slide aside and the dragged tab settles into place on release. Press **Esc** during the drag to return it to its original position.
 
-On desktop, the update button appears to the right of your device name at the bottom of the **Devices** sidebar. On Android, open **Settings → About Paxri** to update. A ring shows download progress. If the desktop asks to stop active work, **Stop and update** ends sessions hosted on this device and interrupts transfers and forwarded connections. Choose **Cancel** to keep working and install later. Open **Settings → About Paxri** for the percentage, manual checks and update preferences. Automatic checks use **Stable** by default. Select **Dev** to follow development builds. **Reset app settings** restores interface and terminal preferences without removing paired devices.
+Open **Settings → About Paxri** and select **Download** when an update is available. A ring shows progress. Once the package is verified, choose **Restart to update** on desktop or **Install** on Android. Automatic downloads also wait for you to start installation. On desktop, the icon beside your device name in the **Devices** sidebar changes from a download arrow to a circular arrow when the update is ready.
+
+If the desktop asks to stop active work, **Stop and update** ends sessions hosted on this device and interrupts transfers and forwarded connections. Choose **Cancel** to keep working and install later. Automatic checks use **Stable** by default. Select **Dev** to follow development builds. **Reset app settings** restores interface and terminal preferences without removing paired devices.
 
 ## Documentation
 

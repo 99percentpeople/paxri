@@ -41,13 +41,16 @@ Install `paxri-android-arm64.apk` on an ARM64 device running Android 10 or later
 
 ## Upgrading
 
-Open **Settings → About Paxri** and select the download icon to download and install in one step. On desktop, you can also use the icon beside your device name at the bottom of the **Devices** sidebar. Background downloads wait for you to select the circular arrow to install. Paxri verifies the signed manifest, package size and SHA-256 digest. If the channel has no signed manifest yet, use **View downloads**. You can also review the [release notes](../CHANGELOG.md).
+Open **Settings → About Paxri**. If the channel has no signed manifest yet, use **View downloads**. You can also review the [release notes](../CHANGELOG.md).
+
+1. Select **Download** or enable **Download updates automatically**. Paxri verifies the signed manifest, package size and SHA-256 digest. You can keep working while it downloads.
+2. Choose **Restart to update** on desktop or **Install** on Android. Paxri checks the local package again before installation. On desktop, you can also use the download arrow and then the circular arrow beside your device name in **Devices**.
 
 Paxri asks before closing active terminal tabs. Desktop also asks if the gateway has active work. Choose **Cancel** to keep working and retain the verified download. On desktop, **Stop and update** ends all sessions hosted on this computer, including detached sessions. It interrupts transfers and disconnects forwarded connections. You can reopen remote shells from **Sessions** while the peer gateway keeps them alive.
 
 On desktop, Paxri restarts after installation. The updater needs a complete installation in a writable directory and the system `tar` utility. It replaces the CLI, gateway and desktop together, including the ConPTY files on Windows or the entire app bundle on macOS. The gateway restarts if it was running. Services managed by an external launcher require a manual upgrade.
 
-On Android, select **Close tabs and update** if terminal tabs are active. Grant permission to install from Paxri if prompted, then tap the circular arrow to retry and follow any system prompts. The APK must match the installed signing certificate. Canceling the Android installation prompt leaves terminal tabs connected.
+On Android, select **Close tabs and update** if terminal tabs are active. Grant permission to install from Paxri if prompted, then tap **Install** again. Confirm the update in the Android installer. The APK must match the installed signing certificate. Canceling the Android installation prompt leaves terminal tabs connected.
 
 The CLI has no standalone update command. For a headless installation, download the matching [release archive](../../../releases/latest), stop the gateway and replace the CLI and gateway together. Restart the gateway and run `paxri --version` and `paxri gateway status` to check the installation.
 
