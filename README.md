@@ -54,7 +54,7 @@ The CLI and desktop app share a local gateway. Android bundles the same `paxri` 
 
 ## App settings
 
-Desktop dialogs fit their contents. On small displays, the body scrolls while the title and action buttons stay visible.
+Desktop dialogs limit their width and adjust their height as text wraps. On small displays, the body scrolls while the title and action buttons stay visible.
 
 On desktop, **Settings → This device → App privileges** shows whether the app is running as an administrator. The gateway can run under a different account.
 

@@ -37,6 +37,7 @@ impl DialogContent {
 
 pub(crate) struct Dialog {
     title: &'static str,
+    max_width: Pixels,
     owner: AnyWindowHandle,
     mode: DialogMode,
     focus: FocusHandle,
@@ -197,6 +198,7 @@ impl Dialog {
                     .detach();
                     Self {
                         title,
+                        max_width: initial_size.width,
                         owner,
                         mode,
                         focus,
@@ -237,6 +239,18 @@ fn dialog_height(chrome: Pixels, body: Pixels, available: Pixels) -> Pixels {
     (chrome + body).ceil().min(available.floor())
 }
 
+fn dialog_resize(
+    viewport: Size<Pixels>,
+    max_width: Pixels,
+    height: Pixels,
+) -> Option<Size<Pixels>> {
+    if viewport.width - max_width >= px(1.) {
+        // Reflow at the capped width before using the measured body height.
+        return Some(size(max_width, viewport.height));
+    }
+    ((height - viewport.height).abs() >= px(1.)).then(|| size(viewport.width.min(max_width), height))
+}
+
 impl Render for Dialog {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = Ui::new(w, cx);
@@ -257,6 +271,7 @@ impl Render for Dialog {
                     .on_click(crate::chrome::close_window),
             )
             .children(parts.actions);
+        let max_width = self.max_width;
         let scroll = self.scroll.clone();
         let body = paxri_ui::components::ScrollArea::new(
             "dialog-content",
@@ -276,6 +291,9 @@ impl Render for Dialog {
                 .children(super::Toast::overlay(w, cx)))
             .child(footer)
             .on_children_prepainted(move |_, w, cx| {
+                // Win32 draws the hidden window at its system default size
+                // before activation applies the requested dialog bounds.
+                if !w.is_visible() { return; }
                 let Some(body) = scroll.bounds_for_item(0) else { return };
                 let Some(display) = w.display(cx) else { return };
                 let screen = display.visible_bounds();
@@ -285,8 +303,13 @@ impl Render for Dialog {
                 let available = (screen.size.height * 0.9).min(below.max(viewport.height));
                 let chrome = viewport.height - scroll.bounds().size.height;
                 let height = dialog_height(chrome, body.size.height, available);
-                if (height - viewport.height).abs() >= px(1.) {
-                    w.defer(cx, move |w, _| w.resize(size(viewport.width, height)));
+                let width = max_width.min(screen.size.width);
+                if let Some(target) = dialog_resize(viewport, width, height) {
+                    w.defer(cx, move |w, _| {
+                        if w.viewport_size() == viewport {
+                            w.resize(target);
+                        }
+                    });
                 }
             })
             .on_key_down(|e, w, cx| {
@@ -411,7 +434,25 @@ fn attach(parent: &Window, child: &Window) {
 
 #[cfg(test)]
 mod tests {
-    use super::{dialog_height, px};
+    use super::{dialog_height, dialog_resize, px, size};
+
+    #[test]
+    fn update_dialog_reflows_at_its_own_width_before_fitting_height() {
+        let wide = size(px(1440.), px(260.));
+        let initial = size(px(460.), px(260.));
+        let wrapped = size(px(460.), px(306.));
+        assert_eq!(dialog_resize(wide, px(460.), px(166.)), Some(initial));
+        assert_eq!(dialog_resize(initial, px(460.), wrapped.height), Some(wrapped));
+        assert_eq!(dialog_resize(wrapped, px(460.), wrapped.height), None);
+    }
+
+    #[test]
+    fn dialog_width_respects_smaller_screens_and_fractional_scaling() {
+        let narrow = size(px(360.), px(220.));
+        assert_eq!(dialog_resize(size(px(460.), px(220.)), px(360.), px(220.)), Some(narrow));
+        assert_eq!(dialog_resize(narrow, px(460.), px(260.)), Some(size(px(360.), px(260.))));
+        assert_eq!(dialog_resize(size(px(460.4), px(220.)), px(460.), px(220.5)), None);
+    }
 
     #[test]
     fn dialog_fits_content_until_the_visible_height_limit() {
