@@ -23,6 +23,7 @@ pub enum Icon {
     Code,
     ArrowUpRight,
     Download,
+    CircleArrowUp,
     Refresh,
     ShieldCheck,
     Filter,
@@ -185,6 +186,10 @@ impl Icon {
                 &[(4.5, 6.5), (8., 10.), (11.5, 6.5)],
                 &[(2., 10.), (2., 13.5), (14., 13.5), (14., 10.)],
             ],
+            Self::CircleArrowUp => &[
+                &[(8., 12.), (8., 4.)],
+                &[(4.5, 7.5), (8., 4.), (11.5, 7.5)],
+            ],
             Self::Refresh => &[
                 &[
                     (13.4, 6.5),
@@ -340,11 +345,13 @@ impl Icon {
                         BorderStyle::default(),
                     ));
                 }
-                if self == Self::Info {
+                if matches!(self, Self::Info | Self::CircleArrowUp) {
                     window.paint_quad(quad(
                         bounds, px(size / 2.), transparent_black(), px(1.25 * scale), color,
                         BorderStyle::default(),
                     ));
+                }
+                if self == Self::Info {
                     let dot_size = px(1.85 * scale);
                     let dot_origin = point(
                         bounds.origin.x + px(8. * scale) - dot_size / 2.,

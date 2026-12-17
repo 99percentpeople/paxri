@@ -27,6 +27,7 @@ pub trait UpdateHost: Sized + 'static {
 
 pub const INSTALL_TITLE: &str = "Close terminal tabs and update?";
 pub const INSTALL_LABEL: &str = "Close tabs and update";
+const INSTALL_ACTION: &str = if cfg!(target_os = "android") { "Install" } else { "Restart to update" };
 
 pub fn install_body(ui: Ui, package: &Download) -> Div {
     div().flex().flex_col().gap_2()
@@ -153,20 +154,22 @@ impl Updates {
         cx.notify();
     }
 
-    pub fn hint(&self, hint: &str) -> String {
-        if let Some(error) = &self.error {
-            return error.clone();
-        }
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub(super) fn status(&self) -> String {
         match &self.phase {
-            Phase::Idle => hint.to_owned(),
-            Phase::Checking(_) => "Looking for updates…".into(),
-            Phase::Current => "You're up to date.".into(),
-            Phase::Available(release) => format!("{} is available.", release.label()),
+            Phase::Idle => match self.settings.channel {
+                UpdateChannel::Dev => "Development builds".into(),
+                UpdateChannel::Stable => "Stable releases".into(),
+            },
+            Phase::Checking(_) => "Checking for updates…".into(),
+            Phase::Current => "Up to date".into(),
+            Phase::Available(release) => format!("Download {}", release.label()),
             Phase::Downloading { percent: 100, .. } => "Verifying update…".into(),
-            Phase::Downloading { release, percent } => {
-                format!("Downloading {} · {percent}%", release.label())
-            }
-            Phase::Ready(item) => format!("{} is ready to install.", item.release.label()),
+            Phase::Downloading { percent, .. } => format!("Downloading {percent}%"),
+            Phase::Ready(item) => format!("{INSTALL_ACTION} · {}", item.release.label()),
             Phase::Installing(_) => "Installing update…".into(),
         }
     }
@@ -198,7 +201,10 @@ impl Updates {
             theme::BUTTON_HEIGHT
         };
         let status = || {
-            let hint = self.hint("");
+            let mut hint = self.status();
+            if let Phase::Downloading { release, .. } = &self.phase {
+                hint.push_str(&format!(" · {}", release.label()));
+            }
             div()
                 .id(id)
                 .size(size)
@@ -210,8 +216,8 @@ impl Updates {
                 .aria_label(hint.clone())
                 .tooltip(tooltip(hint.into()))
         };
-        let (icon, caption, label) = match &self.phase {
-            Phase::Idle | Phase::Current => (Icon::Refresh, None, "Check for updates".to_owned()),
+        let (icon, label) = match &self.phase {
+            Phase::Idle | Phase::Current => (Icon::Refresh, "Check for updates".to_owned()),
             Phase::Checking(_) | Phase::Installing(_) => {
                 return status()
                     .child(Icon::Refresh.draw(glyph))
@@ -226,11 +232,7 @@ impl Updates {
                     )
                     .into_any_element();
             }
-            Phase::Available(release) => (
-                Icon::Download,
-                Some("Download"),
-                format!("Download · {}", release.label()),
-            ),
+            Phase::Available(_) => (Icon::Download, self.status()),
             Phase::Downloading { percent, .. } => {
                 let ring = ui.progress_ring(Icon::Download, *percent, glyph + 4.);
                 return status()
@@ -238,23 +240,12 @@ impl Updates {
                     .child(ring)
                     .into_any_element();
             }
-            Phase::Ready(item) => {
-                let action = if mobile { "Install" } else { "Restart to update" };
-                (
-                    Icon::Refresh,
-                    Some(action),
-                    format!("{action} · {}", item.release.label()),
-                )
-            }
+            Phase::Ready(_) => (Icon::CircleArrowUp, self.status()),
         };
-        let button = if !sidebar && let Some(caption) = caption {
-            ui.button(Secondary, id, caption)
-        } else {
-            let glyph = div().flex().text_color(color).child(icon.draw(glyph));
-            let button = ui.button(if sidebar { Ghost } else { Secondary }, id, glyph)
-                .tooltip(tooltip(label.clone().into()));
-            if mobile { button.touch_icon() } else { button.icon_only() }
-        };
+        let glyph = div().flex().text_color(color).child(icon.draw(glyph));
+        let button = ui.button(if sidebar { Ghost } else { Secondary }, id, glyph)
+            .tooltip(tooltip(label.clone().into()));
+        let button = if mobile { button.touch_icon() } else { button.icon_only() };
         button
             .role(Role::Button)
             .aria_label(label)

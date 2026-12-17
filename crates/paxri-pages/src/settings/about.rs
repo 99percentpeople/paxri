@@ -2,9 +2,12 @@
 use super::{RowLayout, SettingsGroup, catalog, updates::{UpdateHost, Updates, updater}};
 use gpui::{prelude::*, *};
 use paxri_config::gui::UpdateChannel;
-use paxri_ui::components::{
-    ButtonVariant::{Ghost, Secondary},
-    Icon, ListItem, Ui, tooltip,
+use paxri_ui::{
+    components::{
+        ButtonVariant::{Ghost, Secondary},
+        Icon, ListItem, Ui, tooltip,
+    },
+    theme::{CONTROL_RADIUS, SPACE_1, SPACE_2, SPACE_3, TextRole, TypographyExt},
 };
 
 const DOWNLOADS: &str = "https://github.com/99percentpeople/paxri/releases/latest";
@@ -36,24 +39,49 @@ impl SettingsGroup {
         let mut group = Self::new(catalog::ABOUT);
         let dev = paxri_ui::theme::current(cx).updates.channel == UpdateChannel::Dev;
         let downloads = if dev { DEV } else { DOWNLOADS };
-        let mut version = format!("Version {}", updater::VERSION);
-        if dev && let Some(build) = updater::BUILD {
-            version.push_str(&format!(" · #{build}"));
-        }
-        group
-            .add(
-                "",
-                version,
-                updates.hint(if dev { "Development builds" } else { "Stable releases" }),
-                &format!("{FULL_NAME} installed version updates latest release {DOWNLOAD_LABEL}"),
-                updates.about_action(ui, cx),
-            )
-            .layout = RowLayout::WithIcon(
-                ui.app_logo(48.)
+        let version = if dev && let Some(build) = updater::BUILD {
+            format!("v{} · #{build}", updater::VERSION)
+        } else {
+            format!("Version {}", updater::VERSION)
+        };
+        let status = updates.status();
+        // Only the text column can shrink. Keep the action in place as progress changes.
+        let mobile = cfg!(target_os = "android");
+        let header = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(if mobile { SPACE_2 } else { SPACE_3 })
+            .child(
+                ui.app_logo(if mobile { 40. } else { 48. })
                     .id("about-logo")
-                    .tooltip(tooltip(FULL_NAME.into()))
-                    .into_any_element(),
-            );
+                    .tooltip(tooltip(FULL_NAME.into())),
+            )
+            .child(
+                div()
+                    .id("about-version")
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(SPACE_1)
+                    .child(div().text_role(TextRole::Subtitle).truncate().text_ellipsis_middle().child(version.clone()))
+                    .child(ui.caption(status.clone()).truncate())
+                    .tooltip(tooltip(format!("{version}\n{status}").into())),
+            )
+            .child(updates.about_action(ui, cx));
+        let row = group.add(
+            "",
+            version,
+            status,
+            &format!("{FULL_NAME} installed version updates latest release {DOWNLOAD_LABEL} {}", updates.error().unwrap_or_default()),
+            header,
+        );
+        row.layout = RowLayout::Custom;
+        if let Some(error) = updates.error() {
+            row.set_details(ui.alert(error.to_owned()).rounded(CONTROL_RADIUS));
+        }
         for (id, label, icon, keywords, url) in [
             (
                 "about-changes",

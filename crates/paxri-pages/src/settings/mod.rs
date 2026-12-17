@@ -116,7 +116,7 @@ impl SettingSpec {
 
 enum RowLayout {
     Preference,
-    WithIcon(AnyElement),
+    Custom,
     Action,
 }
 
@@ -132,11 +132,32 @@ pub struct SettingRow {
 }
 
 impl SettingRow {
-    fn render(self, ui: Ui) -> Div {
-        if matches!(self.layout, RowLayout::Action) {
-            // The button paints its own hover and focus states inside the card.
-            return div().min_w_0().flex_none().mx(-SPACE_2).py(SPACE_1).child(self.control);
-        }
+    fn render(mut self, ui: Ui) -> Div {
+        let details = self.details.take();
+        let header = match self.layout {
+            RowLayout::Preference => self.preference(ui).into_any_element(),
+            RowLayout::Custom => self.control,
+            RowLayout::Action => {
+                // The button paints its own hover and focus states inside the card.
+                return div().min_w_0().flex_none().mx(-SPACE_2).py(SPACE_1).child(self.control);
+            }
+        };
+        div()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .py(if cfg!(target_os = "android") {
+                SPACE_3
+            } else {
+                px(14.)
+            })
+            .child(header)
+            .children(details)
+    }
+
+    fn preference(self, ui: Ui) -> Div {
         let title = actions()
             .child(
                 div()
@@ -168,19 +189,6 @@ impl SettingRow {
                 d.child(ui.muted(self.description))
             });
 
-        let copy = if let RowLayout::WithIcon(icon) = self.layout {
-            div()
-                .min_w_0()
-                .flex_1()
-                .flex_basis(px(260.))
-                .flex()
-                .items_center()
-                .gap(SPACE_3)
-                .child(icon)
-                .child(copy.flex_basis(px(0.)))
-        } else {
-            copy
-        };
         let control = div()
             .min_w_0()
             .max_w_full()
@@ -188,25 +196,12 @@ impl SettingRow {
             .flex()
             .justify_end()
             .ml_auto();
-        let header = row()
+        row()
             .w_full()
             .gap_x(SPACE_3)
             .gap_y(SPACE_2)
             .child(copy)
-            .child(control.child(self.control));
-        div()
-            .w_full()
-            .min_w_0()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .py(if cfg!(target_os = "android") {
-                SPACE_3
-            } else {
-                px(14.)
-            })
-            .child(header)
-            .children(self.details)
+            .child(control.child(self.control))
     }
 
     pub fn set_details(&mut self, details: impl IntoElement) {

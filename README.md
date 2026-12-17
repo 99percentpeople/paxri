@@ -80,7 +80,7 @@ Tabs expand and fade in when opened. When a tab closes, it fades out and nearby 
 
 Drag a tab to reorder it. Hold it near either end of an overflowing tab list to scroll. Move closer to the edge to scroll faster. Nearby tabs slide aside and the dragged tab settles into place on release. Press **Esc** during the drag to return it to its original position.
 
-Open **Settings → About Paxri** and select **Download** when an update is available. A ring shows progress. Once the package is verified, choose **Restart to update** on desktop or **Install** on Android. Automatic downloads also wait for you to start installation.
+Open **Settings → About Paxri**. The icon beside the version changes as you update. Select the circular arrow to check for updates and the down arrow to download. A ring and percentage show progress. After verification, select the circled up arrow to restart and update on desktop or open the Android installer. Automatic downloads also wait for you to start installation.
 
 Android checks for updates silently. You can also download and install updates from the icon beside your device name at the bottom of the Android navigation drawer or the desktop **Devices** sidebar.
 
