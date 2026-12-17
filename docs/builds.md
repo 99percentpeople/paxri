@@ -28,6 +28,8 @@ CI runs the shared terminal host tests with `cargo test --locked -p paxri-termin
 
 On Linux, `python3 scripts/check-gateway.py --terminal-forwarding` tests CLI reattachment, X11 windows and SSH agent signing between two temporary gateways. It uses the debug CLI and gateway, Xvfb, xauth, xdpyinfo, xmessage, xwininfo, xdotool and the OpenSSH client tools. Run `cargo test --locked -p paxri-ipc --lib x11_only_login -- --ignored` to check the Termux helper with a local shell and `xdpyinfo`. This test checks the X11 handshake before and after cookie rotation. It runs without an Android device.
 
+On Windows, `paxri-client` builds and embeds a windowless launcher for VcXsrv’s keyboard compiler. With VcXsrv installed and `DISPLAY` unset, run `cargo test --locked -p paxri-client --lib private_vcxsrv -- --ignored` to check startup, authorization and cleanup.
+
 ## Dependency patches
 
 Each shared dependency under `compat/` has a `changes.patch` against a specific crates.io release and a `LOCAL_CHANGES.md`. The patch header pins the release version and archive SHA-256. Before running Cargo directly in a fresh checkout, run `python3 compat/prepare.py` (on Windows, `python compat/prepare.py`). Rerun it after pulling changes to the patches. Packaging, Android and CI do this automatically.

@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use paxri_control::{shell_forwarding::write_xauthority, terminal::managed::Cookie};
 use std::{
     fs::File,
+    io::Write,
     net::Ipv4Addr,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
@@ -15,6 +16,8 @@ use tokio::{
     net::TcpStream,
     time::{sleep, timeout},
 };
+
+const XKB_LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/paxri-xkb.exe"));
 
 pub(super) struct PrivateDisplay {
     child: Child,
@@ -102,6 +105,12 @@ pub(super) async fn display() -> Result<(Display, Option<PrivateDisplay>)> {
     getrandom::fill(&mut cookie.0).context("Generate a private X server cookie")?;
     write_xauthority(File::create_new(&bootstrap)?, number, cookie)?;
     let job = display_job().context("Create the private X server job")?;
+    // VcXsrv uses the C runtime's system() for xkbcomp. Only this private
+    // server gets the launcher, with the same lifetime as its authority files.
+    let launcher = directory.path().join("paxri-xkb.exe");
+    File::create_new(&launcher)?
+        .write_all(XKB_LAUNCHER)
+        .context("Prepare the X11 keyboard launcher")?;
     drop(listener);
     let mut child = Command::new(installed.join("vcxsrv.exe"))
         .arg(format!(":{number}"))
@@ -118,6 +127,8 @@ pub(super) async fn display() -> Result<(Display, Option<PrivateDisplay>)> {
         .arg("-logfile")
         .arg(directory.path().join("Xserver.log"))
         .env("XAUTHORITY", &bootstrap)
+        .env("COMSPEC", &launcher)
+        .env("PAXRI_VCXSRV_DIR", &installed)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -163,4 +174,36 @@ pub(super) async fn display() -> Result<(Display, Option<PrivateDisplay>)> {
         "VcXsrv exited during authorization"
     );
     Ok((display, Some(server)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xkb_launcher_uses_the_windows_gui_subsystem() {
+        // The loader can allocate a console before main runs. Check the
+        // subsystem in the embedded PE, even on hosts without VcXsrv.
+        let pe = u32::from_le_bytes(XKB_LAUNCHER[0x3c..0x40].try_into().unwrap()) as usize;
+        let optional_header = pe + 4 + 20; // PE signature and COFF header
+        let subsystem = optional_header + 68;
+        assert_eq!(&XKB_LAUNCHER[subsystem..subsystem + 2], &2u16.to_le_bytes());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires VcXsrv with DISPLAY unset"]
+    async fn private_vcxsrv_authorizes_and_cleans_up() -> Result<()> {
+        ensure!(
+            std::env::var_os("DISPLAY").is_none_or(|s| s.is_empty()),
+            "Unset DISPLAY first"
+        );
+        let (_, server) = display().await?;
+        let server = server.context("Expected a private VcXsrv")?;
+        let path = server._directory.path().to_owned();
+        assert!(path.join("restricted").metadata()?.len() > 0);
+        assert!(path.join("paxri-xkb.exe").is_file());
+        drop(server);
+        assert!(!path.exists());
+        Ok(())
+    }
 }
