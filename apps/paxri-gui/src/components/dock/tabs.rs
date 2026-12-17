@@ -39,6 +39,28 @@ impl<K: Clone + PartialEq + 'static> DockTabs<K> {
         self
     }
 
+    /// Keep tracking a press across the caption, panel and window edges.
+    pub fn capture_mouse_move(
+        mut self,
+        listener: impl Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.root = self.root.child(
+            canvas(
+                |_, _, _| (),
+                move |_, _, w, _| {
+                    w.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                        if phase.capture() {
+                            listener(e, w, cx);
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
+        self
+    }
+
     pub fn indent(mut self, indent: Pixels) -> Self {
         self.indent = indent;
         self

@@ -235,7 +235,7 @@ impl Workspace {
                 ui.icon_button(Ghost, "open-settings", Icon::Settings, "Settings")
                     .on_click(cx.listener(|v, _, w, cx| v.show_page(Page::Settings, w, cx))),
             )
-            .when(self.dragged_tab.is_some(), |row| {
+            .when(self.tab_gesture.dragged().is_some(), |row| {
                 // A drag resumed after docking is tracked by the window system.
                 // Keep the buttons visible without activating their hover tooltips.
                 row.child(div().absolute().inset_0().occlude())

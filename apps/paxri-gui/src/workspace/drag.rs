@@ -74,6 +74,69 @@ pub(super) struct DragWatch {
     _task: Task<()>,
 }
 
+// Match GPUI's click tolerance before picking up the tab.
+const DRAG_THRESHOLD: f64 = 2.;
+
+// One left-button gesture per workspace. GPUI's app-wide drag ends on *any*
+// button-up, which can leave a tab floating after an unrelated button release.
+#[derive(Default)]
+pub(super) enum TabGesture {
+    #[default]
+    Idle,
+    Pressed(TabDrag),
+    Dragging(TabDrag),
+    // A native move handed this tab to us. The original window may still own capture.
+    Docked(TabDrag),
+}
+
+impl TabGesture {
+    pub(super) fn page(&self) -> Option<&Page> {
+        match self {
+            Self::Idle => None,
+            Self::Pressed(tab) | Self::Dragging(tab) | Self::Docked(tab) => Some(&tab.page),
+        }
+    }
+
+    pub(super) fn dragged(&self) -> Option<&TabDrag> {
+        match self {
+            Self::Dragging(tab) | Self::Docked(tab) => Some(tab),
+            _ => None,
+        }
+    }
+
+    fn move_held(&mut self, cursor: Point<Pixels>) -> Option<&TabDrag> {
+        if let Self::Pressed(press) = self {
+            if (cursor - press.cursor).magnitude() <= DRAG_THRESHOLD {
+                return None;
+            }
+            *self = Self::Dragging(press.clone());
+        }
+        match self {
+            Self::Dragging(tab) | Self::Docked(tab) => {
+                tab.cursor = cursor;
+                Some(tab)
+            }
+            _ => None,
+        }
+    }
+
+    // After a window transfer only the native observer knows which surface
+    // owns the press. It also samples the button when it first subscribes.
+    fn release_local(&mut self, button: MouseButton) -> Option<TabDrag> {
+        if button != MouseButton::Left || matches!(self, Self::Docked(_)) {
+            return None;
+        }
+        self.end()
+    }
+
+    fn end(&mut self) -> Option<TabDrag> {
+        match std::mem::take(self) {
+            Self::Dragging(tab) | Self::Docked(tab) => Some(tab),
+            _ => None,
+        }
+    }
+}
+
 async fn present_docked_page(
     page: &Page,
     target: WindowHandle<Workspace>,
@@ -170,28 +233,6 @@ pub(super) fn finish_transfer(
 }
 
 impl Workspace {
-    pub(super) fn begin_tab_drag(
-        &mut self,
-        drag: &DraggedTab,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(mut tab) = self.tab_press.take().filter(|tab| tab.page == drag.page) else {
-            return;
-        };
-        let cursor = w.mouse_position();
-        tab.cursor = cursor;
-        self.dragged_tab = Some(tab);
-        cx.notify();
-        // GPUI installs its drag after this callback. Process the first movement
-        // even when the next input is already mouse-up.
-        let source = cx.weak_entity();
-        let drag = drag.clone();
-        w.defer(cx, move |w, cx| {
-            let _ = source.update(cx, |v, cx| v.update_tab_drag(drag, cursor, w, cx));
-        });
-    }
-
     fn watch_drag<G: 'static>(
         &mut self,
         w: &mut Window,
@@ -209,16 +250,21 @@ impl Workspace {
         signal.send(DragEvent::Moved);
         let guard_signal = signal.0.clone();
         let task = cx.spawn_in(w, async move |this, cx| {
+            let current = |v: &Self| {
+                v.drag_watch
+                    .as_ref()
+                    .is_some_and(|watch| watch.signal.0.same_channel(&guard_signal))
+            };
             while let Ok(event) = rx.recv().await {
                 if !matches!(
                     this.update_in(cx, |v, w, cx| {
+                        if !current(v) {
+                            return false;
+                        }
                         if handle(&guard, event, v, w, cx) && event == DragEvent::Moved {
                             return true;
                         }
-                        if v.drag_watch
-                            .as_ref()
-                            .is_some_and(|watch| watch.signal.0.same_channel(&guard_signal))
-                        {
+                        if current(v) {
                             v.drag_watch = None;
                             v.settle_tab(cx);
                         }
@@ -237,11 +283,7 @@ impl Workspace {
         true
     }
 
-    pub(super) fn continue_tab_drag(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
-        let source = w
-            .window_handle()
-            .downcast::<Workspace>()
-            .expect("workspace root");
+    pub(super) fn continue_tab_drag(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let receiver = self.window_title();
         let watching = self.watch_drag(
@@ -272,25 +314,24 @@ impl Workspace {
                     return false;
                 };
                 if event == DragEvent::Released || !pressed {
-                    v.finish_tab_drag(cursor, w, cx);
+                    // A delayed sample can already belong to a hover or a new press.
+                    if let Some(tab) = v.tab_gesture.end() {
+                        if event == DragEvent::Released && !pressed {
+                            v.finish_tab_drag(tab, cursor, w, cx);
+                        } else {
+                            v.drop_in_strip(tab, w, cx);
+                        }
+                    }
                     return false;
                 }
-                let Some(tab) = &v.dragged_tab else {
+                let Some(tab) = v.tab_gesture.dragged() else {
                     return false;
                 };
                 if tab.cursor == cursor {
                     return true;
                 }
-                v.update_tab_drag(
-                    DraggedTab {
-                        page: page.clone(),
-                        source,
-                    },
-                    cursor,
-                    w,
-                    cx,
-                );
-                v.dragged_tab.is_some()
+                v.update_tab_drag(cursor, w, cx);
+                v.tab_gesture.dragged().is_some()
             },
         );
         if !watching {
@@ -307,49 +348,58 @@ impl Workspace {
     }
 
     fn clear_strip_drag(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(tab) = self.dragged_tab.take() else {
+        let Some(tab) = self.tab_gesture.end() else {
             return false;
         };
-        cx.stop_active_drag(w);
+        cx.notify();
         self.select(tab.previous_active, cx);
         self.focus_content(w, cx);
         true
     }
 
+    /// If the release was lost, commit only the last position seen with the
+    /// button held. A later hover or press must never become a tear-off.
+    pub(super) fn end_previous_press(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.drag_watch = None;
+        self.settle_tab(cx);
+        if let Some(tab) = self.tab_gesture.end() {
+            self.drop_in_strip(tab, w, cx);
+        }
+    }
+
     pub(super) fn move_tab_drag(
         &mut self,
-        e: &DragMoveEvent<DraggedTab>,
+        e: &MouseMoveEvent,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if e.event.dragging() && self.update_tab_drag(e.drag(cx).clone(), e.event.position, w, cx) {
+        if matches!(self.tab_gesture, TabGesture::Idle | TabGesture::Docked(_)) {
+            return;
+        }
+        if !e.dragging() {
+            self.end_previous_press(w, cx);
+        } else if self.update_tab_drag(e.position, w, cx) {
             cx.stop_propagation();
         }
     }
 
-    pub(super) fn update_tab_drag(
+    fn update_tab_drag(
         &mut self,
-        drag: DraggedTab,
         cursor: Point<Pixels>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if drag.source.window_id() != w.window_handle().window_id() {
-            return false;
-        }
-        let single = self.tabs.len() == 1;
-        let Some(mut tab) = self.dragged_tab.take() else {
+        let Some(tab) = self.tab_gesture.move_held(cursor) else {
             return false;
         };
-        tab.cursor = cursor;
+        let single = self.tabs.len() == 1;
         if !single && !tab.should_detach(self.dock.read(cx)) {
-            self.dragged_tab = Some(tab);
             cx.notify();
             return true;
         }
-        self.dragged_tab = None;
+        let tab = self.tab_gesture.end().expect("dragging tab");
         let page = tab.page.clone();
-        cx.stop_active_drag(w);
+        cx.notify();
 
         // AppKit and Wayland associate the initiating mouse event / seat
         // serial with the pressed surface. Move that window and leave its
@@ -391,7 +441,7 @@ impl Workspace {
 
         #[cfg(not(target_os = "macos"))]
         {
-            let source = drag.source;
+            let source = w.window_handle().downcast::<Workspace>().expect("workspace root");
             let offset = tab.window_grab(self.dock.read(cx)).unwrap_or_else(|| {
                 self.dock
                     .read(cx)
@@ -495,23 +545,24 @@ impl Workspace {
     }
 
     pub(super) fn release_tab(&mut self, e: &MouseUpEvent, w: &mut Window, cx: &mut Context<Self>) {
-        if e.button != MouseButton::Left {
-            return;
+        if e.button == MouseButton::Left {
+            self.settle_tab(cx);
         }
-        self.tab_press = None;
-        self.settle_tab(cx);
-        if cx.has_active_drag() && self.dragged_tab.is_some() {
-            self.finish_tab_drag(e.position, w, cx);
+        if let Some(tab) = self.tab_gesture.release_local(e.button) {
+            self.finish_tab_drag(tab, e.position, w, cx);
             cx.stop_propagation();
         }
     }
 
-    fn finish_tab_drag(&mut self, cursor: Point<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut tab) = self.dragged_tab.take() else {
-            return;
-        };
+    fn finish_tab_drag(
+        &mut self,
+        mut tab: TabDrag,
+        cursor: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         tab.cursor = cursor;
-        cx.stop_active_drag(w);
+        cx.notify();
         if self.tabs.len() > 1 && tab.should_detach(self.dock.read(cx)) {
             // The window system can coalesce a final move into mouse-up.
             let offset = tab.window_grab(self.dock.read(cx)).unwrap_or_else(|| {
@@ -531,20 +582,71 @@ impl Workspace {
             #[cfg(not(windows))]
             self.detach(tab.page, placement, px(0.), w, cx);
         } else {
-            tab.reorder(&mut self.tabs, self.dock.read(cx), |page| page);
-            self.select(tab.page, cx);
-            self.refresh_title(w);
-            self.focus_content(w, cx);
+            self.drop_in_strip(tab, w, cx);
         }
+    }
+
+    fn drop_in_strip(&mut self, tab: TabDrag, w: &mut Window, cx: &mut Context<Self>) {
+        tab.reorder(&mut self.tabs, self.dock.read(cx), |page| page);
+        self.select(tab.page, cx);
+        self.refresh_title(w);
+        self.focus_content(w, cx);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{DragEvent, DragSignal, Page, TabDrag, TabGesture};
+    use gpui::{MouseButton, point, px};
+
+    fn press() -> TabDrag {
+        TabDrag {
+            page: Page::Settings,
+            previous_active: Page::Home,
+            offset: point(px(35.), px(16.)),
+            cursor: point(px(140.), px(20.)),
+        }
+    }
+
+    #[test]
+    fn releasing_another_button_does_not_lose_the_left_drag() {
+        let mut gesture = TabGesture::Pressed(press());
+        let held = point(px(80.), px(20.));
+        assert!(gesture.move_held(held).is_some());
+        assert!(gesture.release_local(MouseButton::Right).is_none());
+        assert_eq!(gesture.release_local(MouseButton::Left).unwrap().cursor, held);
+        assert!(gesture.dragged().is_none());
+        assert!(gesture.release_local(MouseButton::Left).is_none());
+        assert!(gesture.move_held(point(px(550.), px(210.))).is_none());
+    }
+
+    #[test]
+    fn interrupted_drag_ends_at_last_held_position_before_next_press() {
+        let mut gesture = TabGesture::Pressed(press());
+        let held = point(px(40.), px(20.));
+        gesture.move_held(held);
+        assert_eq!(gesture.end().unwrap().cursor, held);
+        assert!(gesture.page().is_none());
+
+        let next = point(px(380.), px(20.));
+        gesture = TabGesture::Pressed(TabDrag { cursor: next, ..press() });
+        assert!(gesture.move_held(next + point(px(2.), px(0.))).is_none());
+        assert!(gesture.release_local(MouseButton::Left).is_none());
+        assert!(gesture.page().is_none());
+    }
+
+    #[test]
+    fn a_transferred_tab_finishes_only_once_under_native_tracking() {
+        let mut gesture = TabGesture::Docked(press());
+        assert!(gesture.release_local(MouseButton::Left).is_none());
+        let held = point(px(90.), px(20.));
+        assert!(gesture.move_held(held).is_some());
+        assert_eq!(gesture.end().unwrap().cursor, held);
+        assert!(gesture.end().is_none());
+    }
 
     #[test]
     fn release_or_cancel_supersedes_queued_motion() {
-        use super::{DragEvent, DragSignal};
         for end in [DragEvent::Released, DragEvent::Cancelled] {
             let (tx, rx) = async_channel::bounded(1);
             let signal = DragSignal(tx);

@@ -23,7 +23,7 @@ pub(super) use terminals::PeerSessions;
 use dock::DockTarget;
 #[cfg(target_os = "macos")]
 pub(super) use drag::{DragEvent, DragSignal};
-use drag::{DragWatch, DropPlacement};
+use drag::{DragWatch, DropPlacement, TabGesture};
 
 type TabDrag = DockDrag<Page>;
 
@@ -120,12 +120,6 @@ impl Page {
     }
 }
 
-#[derive(Clone)]
-struct DraggedTab {
-    page: Page,
-    source: WindowHandle<Workspace>,
-}
-
 enum WorkspaceWindow {
     Initial,
     Detached {
@@ -143,8 +137,7 @@ pub(super) struct Workspace {
     dock: Entity<DockState<Page>>,
     rename: Option<TabRename>,
     tab_focus: FocusHandle,
-    dragged_tab: Option<TabDrag>,
-    tab_press: Option<TabDrag>,
+    tab_gesture: TabGesture,
     tab_indent: Pixels,
     #[cfg(windows)]
     placing_window: bool,
@@ -226,11 +219,11 @@ impl Workspace {
                 tab_focus.focus(w, cx);
                 observe_window_focus(w, &tab_focus, cx);
                 cx.observe_window_activation(w, |v: &mut Self, w, cx| {
-                    if !w.is_window_active() {
-                        // Window managers briefly change focus while closing the floating window.
-                        if v.drag_watch.is_none() {
-                            v.cancel_tab_drag(w, cx);
-                        }
+                    // A transferred tab can lose focus before its native observer starts.
+                    if !w.is_window_active()
+                        && matches!(v.tab_gesture, TabGesture::Pressed(_) | TabGesture::Dragging(_))
+                    {
+                        v.cancel_tab_drag(w, cx);
                     }
                 })
                 .detach();
@@ -242,8 +235,7 @@ impl Workspace {
                     dock: DockState::new(settings, w, cx),
                     rename: None,
                     tab_focus,
-                    dragged_tab: None,
-                    tab_press: None,
+                    tab_gesture: TabGesture::Idle,
                     tab_indent,
                     #[cfg(windows)]
                     placing_window: !matches!(kind, WorkspaceWindow::Initial),
@@ -403,7 +395,7 @@ impl Workspace {
     }
 
     fn take_tab(&mut self, page: &Page, w: &mut Window, cx: &mut Context<Self>) {
-        self.dragged_tab = None;
+        self.tab_gesture = TabGesture::Idle;
         self.tab_indent = px(0.);
         self.remove_tab(page, w, cx);
     }
@@ -435,7 +427,7 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, page: &Page, ended_on_host: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if !cx.reduce_motion() && self.dragged_tab.is_none() {
+        if !cx.reduce_motion() && self.tab_gesture.dragged().is_none() {
             self.dock.update(cx, |dock, cx| {
                 dock.closing_tab(page, page.icon(cx), page.label(cx), self.active == *page);
             });
@@ -449,10 +441,9 @@ impl Workspace {
         {
             self.tabs.push(Page::Home);
         }
-        if self.dragged_tab.as_ref().is_some_and(|drag| &drag.page == page) {
-            cx.stop_active_drag(w);
+        if self.tab_gesture.page() == Some(page) {
             self.drag_watch = None;
-            self.dragged_tab = None;
+            self.tab_gesture = TabGesture::Idle;
             self.tab_indent = px(0.);
         }
         self.remove_tab(page, w, cx);
@@ -512,11 +503,7 @@ impl Workspace {
         }
     }
 
-    fn tab_bar(&self, ui: Ui, w: &Window, cx: &Context<Self>) -> DockTabs<Page> {
-        let source = w
-            .window_handle()
-            .downcast::<Self>()
-            .expect("workspace root");
+    fn tab_bar(&self, ui: Ui, cx: &Context<Self>) -> DockTabs<Page> {
         let mut strip = DockTabs::new("workspace-tab-list", &self.dock)
             .indent(self.tab_indent)
             .trailing(self.tab_session_launcher(ui, cx));
@@ -530,7 +517,6 @@ impl Workspace {
             let middle_close = page.clone();
             let closing = page.clone();
             let pressed = page.clone();
-            let workspace = cx.weak_entity();
             let close = tab_close_button(
                 ui,
                 cx.listener(move |v, _, w, cx| v.close_tab(&closing, false, w, cx)),
@@ -554,7 +540,9 @@ impl Workspace {
                 })
                 .on_key_down(cx.listener(Self::rename_key))
             } else {
-                tab.tooltip(tooltip(page.label(cx)))
+                tab.when(self.tab_gesture.dragged().is_none(), |t| {
+                    t.tooltip(tooltip(page.label(cx)))
+                })
                     .when(self.active == *page, |tab| tab.track_focus(&self.tab_focus))
                     .when(matches!(page, Page::Terminal { .. }), |tab| {
                         let page = page.clone();
@@ -567,31 +555,21 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |v, e: &MouseDownEvent, w, cx| {
-                            v.drag_watch = None;
-                            v.tab_press = TabDrag::pressed(
+                            v.tab_gesture = TabDrag::pressed(
                                 pressed.clone(),
                                 v.active.clone(),
                                 e.position,
                                 v.dock.read(cx),
-                            );
+                            )
+                            .map_or(TabGesture::Idle, TabGesture::Pressed);
                             v.focus_tab(pressed.clone(), w, cx);
                         }),
-                    )
-                    .on_drag(
-                        DraggedTab {
-                            page: page.clone(),
-                            source,
-                        },
-                        move |drag, _, w, cx| {
-                            let _ = workspace.update(cx, |v, cx| v.begin_tab_drag(drag, w, cx));
-                            cx.new(|_| Empty)
-                        },
                     )
             };
             strip = strip.item(page.clone(), tab);
         }
         strip
-            .on_drag_move::<DraggedTab>(cx.listener(Self::move_tab_drag))
+            .capture_mouse_move(cx.listener(Self::move_tab_drag))
             .capture_any_mouse_up(cx.listener(Self::release_tab))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_tab))
     }
@@ -623,7 +601,7 @@ impl Render for Workspace {
             }
         }
         let ui = Ui::new(window, cx);
-        let tabs = self.tab_bar(ui, window, cx);
+        let tabs = self.tab_bar(ui, cx);
         let panel = self.active_panel(ui, window, cx);
         let title = if cfg!(any(windows, target_os = "macos")) {
             div()
@@ -673,9 +651,14 @@ impl Render for Workspace {
                     cx.stop_propagation();
                 })
             })
-            .tab_drag(self.dragged_tab.as_ref(), |page| {
+            .tab_drag(self.tab_gesture.dragged(), |page| {
                 page.tab(ui, self.dock.read(cx).settings(), true, tab_close(ui), page.label(cx), cx)
             }, cx)
+            .capture_any_mouse_down(cx.listener(|v, e: &MouseDownEvent, w, cx| {
+                if e.button == MouseButton::Left {
+                    v.end_previous_press(w, cx);
+                }
+            }))
             .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" && v.cancel_tab_drag(w, cx) {
                     w.prevent_default();

@@ -54,11 +54,13 @@ impl Workspace {
                     return false;
                 }
                 v.tabs.insert(target.index.min(v.tabs.len()), page.clone());
-                v.dragged_tab = held_grab.map(|offset| TabDrag {
-                    page: page.clone(),
-                    previous_active: page.clone(),
-                    offset,
-                    cursor: target.cursor,
+                v.tab_gesture = held_grab.map_or(TabGesture::Idle, |offset| {
+                    TabGesture::Docked(TabDrag {
+                        page: page.clone(),
+                        previous_active: page.clone(),
+                        offset,
+                        cursor: target.cursor,
+                    })
                 });
                 v.refresh_title(w);
                 v.select(page.clone(), cx);
@@ -73,12 +75,8 @@ impl Workspace {
     }
 
     pub(super) fn resume_docked_tab(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .dragged_tab
-            .as_ref()
-            .is_some_and(|tab| tab.page == page)
-        {
-            self.continue_tab_drag(page, w, cx);
+        if matches!(&self.tab_gesture, TabGesture::Docked(tab) if tab.page == page) {
+            self.continue_tab_drag(w, cx);
         }
     }
 }
