@@ -1,6 +1,6 @@
---- a/example/android/gradle/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java
-+++ b/example/android/gradle/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java
-@@ -14,6 +14,7 @@
+--- a/src/android/java/dev/gpui/mobile/GpuiInputActivity.java
++++ b/src/android/java/dev/gpui/mobile/GpuiInputActivity.java
+@@ -16,6 +16,7 @@
  import android.view.inputmethod.InputConnection;
  import android.view.inputmethod.InputConnectionWrapper;
  import android.view.inputmethod.InputMethodManager;
@@ -8,7 +8,7 @@
  import android.widget.EditText;
  
  /** NativeActivity with a UI-thread InputConnection for multistage IMEs. */
-@@ -51,6 +52,7 @@
+@@ -99,6 +100,7 @@
              }
              input.setInputType(type);
              input.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
@@ -16,7 +16,7 @@
              input.requestFocus();
              InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
              imm.restartInput(input);
-@@ -96,7 +98,7 @@
+@@ -144,7 +146,7 @@
  
          @Override public boolean onKeyDown(int code, KeyEvent event) {
              if (code == KeyEvent.KEYCODE_DEL && getText().length() == 0 && !marked) {
@@ -25,7 +25,7 @@
                  return true;
              }
              return super.onKeyDown(code, event);
-@@ -115,7 +117,7 @@
+@@ -163,7 +165,7 @@
              Editable text = getText();
              boolean composing = BaseInputConnection.getComposingSpanStart(text) >= 0;
              if (composing || marked || text.length() > 0) {
@@ -34,7 +34,7 @@
                          Math.max(0, Selection.getSelectionStart(text)),
                          Math.max(0, Selection.getSelectionEnd(text)));
                  marked = composing;
-@@ -129,7 +131,7 @@
+@@ -177,7 +179,7 @@
  
          @Override public boolean onKeyPreIme(int code, KeyEvent event) {
              if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
@@ -43,7 +43,7 @@
              }
              return super.onKeyPreIme(code, event);
          }
-@@ -138,11 +140,12 @@
+@@ -186,11 +188,12 @@
              InputConnection connection = super.onCreateInputConnection(info);
              if (connection == null) return null;
              final long connectionSession = session;
@@ -59,7 +59,7 @@
                  }
                  @Override public boolean endBatchEdit() {
                      if (connectionSession != session) return false;
-@@ -183,7 +186,7 @@
+@@ -231,7 +234,7 @@
                  @Override public boolean deleteSurroundingText(int before, int after) {
                      if (connectionSession != session) return false;
                      if (getText().length() == 0 && !marked) {
@@ -68,7 +68,7 @@
                          return true;
                      }
                      depth++;
-@@ -193,7 +196,7 @@
+@@ -241,7 +244,7 @@
                  @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
                      if (connectionSession != session) return false;
                      if (getText().length() == 0 && !marked) {
@@ -77,7 +77,7 @@
                          return true;
                      }
                      depth++;
-@@ -216,13 +219,55 @@
+@@ -264,13 +267,55 @@
                      if (connectionSession != session) return false;
                      if (action == EditorInfo.IME_ACTION_DONE) {
                          finishComposingText();
@@ -137,7 +137,9 @@
      private static native void nativeIme(long session, int kind, String text, int start, int end);
 --- a/src/android/text_input.rs
 +++ b/src/android/text_input.rs
-@@ -3,5 +3,6 @@
+@@ -1,7 +1,8 @@
+ //! UI-thread IME events are queued, then applied on GPUI's native thread.
+ 
  use gpui::{
 -    DispatchEventResult, KeyDownEvent, Keystroke, Modifiers, PlatformInput, PlatformInputHandler,
 +    CompositionEdit, DispatchEventResult, KeyDownEvent, Keystroke, Modifiers, PlatformInput,

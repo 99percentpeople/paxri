@@ -2,7 +2,7 @@ use super::Terminal;
 use alacritty_terminal::{grid::Scroll, term::TermMode};
 use gpui::{
     ClipboardItem, Context, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, ScrollWheelEvent, Window,
+    Pixels, Point, ScrollEvent, Window,
 };
 
 use paxri_ui::terminal::mouse::{Cell, Wheel, WheelTarget, report, wheel_input};
@@ -70,7 +70,7 @@ impl Terminal {
         self.touch.handles = false;
         if e.button == MouseButton::Left
             && self.mouse.held == 0
-            && Self::link_modifier_active(e.modifiers)
+            && Self::link_modifier_active(e.modifiers, cx)
             && let Some(link) = self.link_at(e.position, cx)
         {
             self.focus.focus(w, cx);
@@ -133,7 +133,7 @@ impl Terminal {
         if e.button == MouseButton::Left
             && let Some(pending) = self.pending_link.take()
         {
-            if Self::link_modifier_active(e.modifiers)
+            if Self::link_modifier_active(e.modifiers, cx)
                 && self
                     .link_at(e.position, cx)
                     .is_some_and(|current| current.uri == pending.uri)
@@ -225,7 +225,7 @@ impl Terminal {
         }
     }
 
-    pub(super) fn wheel(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn wheel(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.hidden_pointer_at = None;
         let mode = *self.emulator.term.mode();
         let target = self

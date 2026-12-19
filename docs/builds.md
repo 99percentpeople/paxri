@@ -47,7 +47,7 @@ Preparation verifies the archive from the Cargo cache or downloads it from crate
 
 Native tests check the runtime dependency trees of all three desktop executables. The CLI and GUI use the local gateway client. The gateway owns the native transport.
 
-Desktop and Android share the workspace-pinned `gpui-pre` core. Linux desktop builds use the wgpu renderer with the X11 and Wayland backends. Windows uses DirectX and macOS uses Metal. Android keeps its `gpui-mobile` backend. [Shared GPUI patches](../compat/gpui-pre/LOCAL_CHANGES.md)
+Desktop and Android share the workspace-pinned `gpui` core. Linux desktop builds use the wgpu renderer with the X11 and Wayland backends. Windows uses DirectX and macOS uses Metal. Android keeps its `gpui-mobile` backend. [Shared GPUI patches](../compat/gpui/LOCAL_CHANGES.md)
 
 Native CI jobs use `target/ci-native/` on every platform, with separate caches per matrix target. **Native tests** uses a separate cache for Cargo downloads and compiled dependencies. It keeps the test and gateway binaries under the default `target/` directory. Local native packaging accepts `CARGO_TARGET_DIR`. Cargo output and Android build intermediates live under `target/` by default. The Android builder keeps its development keystore and the output of `--unsigned-release` in `target/android/`.
 

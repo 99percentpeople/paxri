@@ -163,7 +163,7 @@ impl Dialog {
                 app_id: Some("paxri".into()),
                 ..Default::default()
             };
-            let result = cx.open_window(options, |w, cx| {
+            let result = cx.open_window_sync(options, |w, cx| {
                 w.set_window_title(title);
                 crate::theme::observe(w);
                 attach(parent, w);

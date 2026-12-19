@@ -286,7 +286,8 @@ impl Terminal {
                 }
             }
             Gesture::Scroll => self.wheel(
-                &ScrollWheelEvent {
+                &ScrollEvent {
+                    source: gpui::ScrollSource::Touch,
                     position: at,
                     delta: ScrollDelta::Pixels(at - from),
                     ..Default::default()

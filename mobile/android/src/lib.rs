@@ -1463,7 +1463,7 @@ fn android_main(android: AndroidApp) {
             move |message| activity_action(&activity, ActivityAction::Toast(message)).is_ok(),
             cx,
         );
-        cx.open_window(WindowOptions::default(), move |window, cx| {
+        cx.open_window_sync(WindowOptions::default(), move |window, cx| {
             theme::observe(window);
             if let Some(error) = settings_error {
                 Toast::show(error, window.window_handle(), cx);

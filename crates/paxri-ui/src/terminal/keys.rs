@@ -186,7 +186,7 @@ pub fn committed_text(text: &str, first: Modifiers, held: Modifiers) -> Vec<u8> 
 
 /// Named keys on a touch keyboard use the same cursor-key mode as a physical keyboard.
 pub fn named_key(name: &str, mods: Modifiers, application_cursor: bool) -> Option<Vec<u8>> {
-    let mut key = Keystroke::parse(name).ok()?;
+    let mut key = Keystroke::parse_with_os(name, gpui::OperatingSystem::Unknown).ok()?;
     key.modifiers = mods;
     let mut bytes = sequence(&key, application_cursor)?;
     if mods.alt && matches!(name, "enter" | "backspace" | "tab" | "escape") {
@@ -206,7 +206,7 @@ mod tests {
         let mut controls = TerminalControls::default();
         let copy = TerminalAction::Copy;
         controls.shortcuts.insert(copy, "Ctrl+K".parse().unwrap());
-        let input = |name: &str, controls: &TerminalControls, screen: &Emulator| {
+        let input = |name: &'static str, controls: &TerminalControls, screen: &Emulator| {
             let key = Keystroke::parse(name).unwrap();
             terminal_input(&key, local_action(&key, controls), screen)
         };

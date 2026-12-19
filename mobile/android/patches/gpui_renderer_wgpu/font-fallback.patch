@@ -1,0 +1,257 @@
+--- a/src/cosmic_text_system.rs
++++ b/src/cosmic_text_system.rs
+@@ -311,6 +311,36 @@
+         })
+     }
+ 
++    fn fallback_weight(&self, fb_id: FontId, family_name: &str, requested: Weight) -> Weight {
++        let mut closest: Option<Weight> = None;
++        for face in self.font_system.db().faces() {
++            if !face.families.iter().any(|(name, _)| name == family_name) {
++                continue;
++            }
++            if face.weight == requested {
++                return requested;
++            }
++            if closest.is_none_or(|best| {
++                face.weight.0.abs_diff(requested.0) < best.0.abs_diff(requested.0)
++            }) {
++                closest = Some(face.weight);
++            }
++        }
++        if let Some(axis) = self
++            .loaded_font(fb_id)
++            .font
++            .as_swash()
++            .variations()
++            .find_by_tag(swash::tag_from_bytes(b"wght"))
++        {
++            let w = requested.0 as f32;
++            if w >= axis.min_value() && w <= axis.max_value() {
++                return requested;
++            }
++        }
++        closest.unwrap_or(requested)
++    }
++
+     fn prewarm_fonts(&mut self, font_ids: &[FontId]) {
+         for &font_id in font_ids {
+             let Some(properties) = self.font_match_properties(font_id) else {
+@@ -321,7 +351,10 @@
+             self.font_system.get_font_matches(&primary_attributes);
+ 
+             for (fallback_id, fallback_name) in &*properties.fallback_chain {
+-                let fallback_attributes = properties.attributes(*fallback_id, fallback_name);
++                let weight = self.fallback_weight(*fallback_id, fallback_name, properties.weight);
++                let fallback_attributes = properties
++                    .attributes(*fallback_id, fallback_name)
++                    .weight(weight);
+                 self.font_system.get_font_matches(&fallback_attributes);
+             }
+         }
+@@ -427,7 +460,7 @@
+             // and emoji fonts often have no Latin glyphs, and they are exactly
+             // what cosmic-text falls back to when the primary font lacks a
+             // glyph.
+-            if font.as_swash().charmap().map('m') == 0
++            if !cfg!(target_os = "android") && font.as_swash().charmap().map('m') == 0
+                 && !allowed_bad_font_names.contains(&postscript_name.as_str())
+             {
+                 continue;
+@@ -709,7 +742,10 @@
+             let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
+                 .fallback_chain
+                 .iter()
+-                .map(|(font_id, family_name)| properties.attributes(*font_id, family_name))
++                .map(|(font_id, family_name)| {
++                    let weight = self.fallback_weight(*font_id, family_name, properties.weight);
++                    properties.attributes(*font_id, family_name).weight(weight)
++                })
+                 .collect();
+ 
+             let spans = if properties.fallback_chain.is_empty() {
+@@ -730,6 +766,7 @@
+                     run.len,
+                     run.font_id,
+                     &properties.fallback_chain,
++                    &|id| loaded_fonts[id.0].has_color_glyphs,
+                     &covers,
+                 )
+             };
+@@ -1050,6 +1087,7 @@
+     run_len: usize,
+     primary: FontId,
+     fallback_chain: &[(FontId, SharedString)],
++    is_color: &impl Fn(FontId) -> bool,
+     covers: &impl Fn(FontId, char) -> bool,
+ ) -> SmallVec<[RunSpan; 4]> {
+     let mut spans = SmallVec::new();
+@@ -1073,7 +1111,17 @@
+     for (grapheme_idx, grapheme) in run_text.grapheme_indices(true) {
+         let abs = run_offset + grapheme_idx;
+         let ch = grapheme.chars().next().unwrap_or('\0');
+-        let next_slot = pick_covering_slot(ch, span_slot, primary, fallback_chain, covers);
++        // An explicit emoji selector (including keycaps), or a default emoji,
++        // must not be captured by a monochrome symbol font earlier in the chain.
++        let emoji = grapheme.contains('\u{fe0f}')
++            || (!grapheme.contains('\u{fe0e}')
++                && icu_properties::CodePointSetData::new::<icu_properties::props::EmojiPresentation>()
++                    .contains(ch));
++        let next_slot = if emoji {
++            fallback_chain.iter().position(|(id, _)| is_color(*id) && covers(*id, ch))
++        } else {
++            None
++        }.or_else(|| pick_covering_slot(ch, primary, fallback_chain, covers));
+         if next_slot == span_slot {
+             continue;
+         }
+@@ -1113,7 +1161,6 @@
+ 
+ fn pick_covering_slot(
+     ch: char,
+-    current: Option<usize>,
+     primary: FontId,
+     fallback_chain: &[(FontId, SharedString)],
+     covers: &impl Fn(FontId, char) -> bool,
+@@ -1123,10 +1170,6 @@
+     }
+     if covers(primary, ch) {
+         return None;
+-    }
+-    let current_id = slot_font_id(current, primary, fallback_chain);
+-    if covers(current_id, ch) {
+-        return current;
+     }
+ 
+     fallback_chain
+@@ -1793,7 +1836,7 @@
+         let fb = chain(&[1, 2]);
+         let covers = |id: FontId, _: char| id == fid(0) || id == fid(1);
+         assert_eq!(
+-            pick_covering_slot('a', Some(0), primary, &fb, &covers),
++            pick_covering_slot('a', primary, &fb, &covers),
+             None
+         );
+     }
+@@ -1803,7 +1846,7 @@
+         let primary = fid(0);
+         let fb = chain(&[1]);
+         let covers = |_: FontId, _: char| true;
+-        assert_eq!(pick_covering_slot('a', None, primary, &fb, &covers), None);
++        assert_eq!(pick_covering_slot('a', primary, &fb, &covers), None);
+     }
+ 
+     #[test]
+@@ -1813,9 +1856,30 @@
+         // only fallback 2 at index 1 covers.
+         let covers = |id: FontId, _: char| id == fid(2);
+         assert_eq!(
+-            pick_covering_slot('字', None, primary, &fb, &covers),
++            pick_covering_slot('字', primary, &fb, &covers),
+             Some(1)
+         );
++    }
++
++    #[test]
++    fn emoji_presentation_precedes_monochrome_coverage() {
++        let text = "1❤❤\u{fe0f}✅✅\u{fe0e}1\u{fe0f}\u{20e3}";
++        let spans = compute_run_spans(text, 0, text.len(), fid(0), &chain(&[1, 2]),
++            &|id| id == fid(2), &|_, _| true);
++        let runs: Vec<_> = spans.iter().map(|span| (&text[span.start..span.end], span.font_id)).collect();
++        assert_eq!(runs, [("1❤", fid(0)), ("❤\u{fe0f}✅", fid(2)), ("✅\u{fe0e}", fid(0)), ("1\u{fe0f}\u{20e3}", fid(2))]);
++    }
++
++    #[test]
++    fn earlier_system_fallback_wins_over_bundled_coverage() {
++        let primary = fid(0);
++        let fb = chain(&[1, 2]);
++        let text = "\u{e0b0}█";
++        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &|_| false, &|id, ch| {
++            id == fid(2) || (id == fid(1) && ch == '█')
++        });
++        let slots: Vec<_> = spans.iter().map(|span| span.slot).collect();
++        assert_eq!(slots, [Some(1), Some(0)]);
+     }
+ 
+     #[test]
+@@ -1826,7 +1890,7 @@
+         // nothing covers. return `None` so the `cosmic-text` built in script
+         // fallback can take over during shaping.
+         assert_eq!(
+-            pick_covering_slot('\u{1F600}', Some(1), primary, &fb, &covers),
++            pick_covering_slot('\u{1F600}', primary, &fb, &covers),
+             None
+         );
+     }
+@@ -1836,7 +1900,7 @@
+         let primary = fid(0);
+         let fb: SmallVec<[(FontId, SharedString); 4]> = SmallVec::new();
+         let covers = |_: FontId, _: char| false;
+-        assert_eq!(pick_covering_slot('a', None, primary, &fb, &covers), None);
++        assert_eq!(pick_covering_slot('a', primary, &fb, &covers), None);
+     }
+ 
+     #[test]
+@@ -1854,7 +1918,7 @@
+         let fb: SmallVec<[(FontId, SharedString); 4]> = SmallVec::new();
+         let covers = |_: FontId, _: char| false;
+         let text = "hello";
+-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
++        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &|_| false, &covers);
+         assert_eq!(spans.as_slice(), &[span(0, text.len(), None, primary)]);
+     }
+ 
+@@ -1871,7 +1935,7 @@
+             }
+         };
+         let text = "a字b";
+-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
++        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &|_| false, &covers);
+         // '字' is 3 bytes so split is at 1 then 4.
+         assert_eq!(
+             spans.as_slice(),
+@@ -1898,7 +1962,7 @@
+         let text = "xx字y";
+         let run_offset = 2;
+         let run_len = text.len() - run_offset;
+-        let spans = compute_run_spans(text, run_offset, run_len, primary, &fb, &covers);
++        let spans = compute_run_spans(text, run_offset, run_len, primary, &fb, &|_| false, &covers);
+         assert_eq!(
+             spans.as_slice(),
+             &[span(2, 5, Some(0), fid(1)), span(5, 6, None, primary)]
+@@ -1921,7 +1985,7 @@
+         };
+         // \u{0905} devanagari short a + \u{0902} candrabindu mark.
+         let text = "\u{0905}\u{0902}";
+-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
++        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &|_| false, &covers);
+         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
+     }
+ 
+@@ -1933,7 +1997,7 @@
+         let covers = |id: FontId, ch: char| id == fid(1) && ch != '\u{200D}';
+         // family zwj sequence woman zwj girl.
+         let text = "\u{1F469}\u{200D}\u{1F467}";
+-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
++        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &|_| false, &covers);
+         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
+     }
+ 
+@@ -1949,7 +2013,7 @@
+             }
+         };
+         let text = "字字字";
+-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
++        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &|_| false, &covers);
+         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
+     }
+ 
+@@ -1958,7 +2022,7 @@
+         let primary = fid(0);
+         let fb = chain(&[1]);
+         let covers = |_: FontId, _: char| true;
+-        let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
++        let spans = compute_run_spans("anything", 3, 0, primary, &fb, &|_| false, &covers);
+         assert!(spans.is_empty());
+     }
+ }

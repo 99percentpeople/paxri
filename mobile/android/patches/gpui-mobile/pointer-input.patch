@@ -1,6 +1,6 @@
 --- a/src/android/jni.rs
 +++ b/src/android/jni.rs
-@@ -455,6 +455,10 @@
+@@ -479,6 +479,10 @@
                                  pointer_count,
                              );
  
@@ -11,7 +11,7 @@
                              // Check if this touch lands on a platform view.
                              //
                              // On Android with NativeActivity, ALL touch events go
-@@ -494,6 +498,32 @@
+@@ -518,6 +522,33 @@
                                  // the event back to the Java view hierarchy where
                                  // the platform view's FrameLayout lives.
                                  return android_activity::InputStatus::Unhandled;
@@ -26,7 +26,8 @@
 +                                    return android_activity::InputStatus::Unhandled;
 +                                }
 +                                let scale = win.scale_factor();
-+                                win.handle_scroll(gpui::ScrollWheelEvent {
++                                win.handle_scroll(gpui::ScrollEvent {
++                                    source: gpui::ScrollSource::Pointer,
 +                                    position: gpui::point(gpui::px(pointer.x() / scale), gpui::px(pointer.y() / scale)),
 +                                    delta: gpui::ScrollDelta::Lines(gpui::point(dx, dy)),
 +                                    modifiers: super::keyboard::android_meta_to_modifiers(motion_event.meta_state().0 as i32),
@@ -46,7 +47,7 @@
                              for i in 0..pointer_count {
 --- a/src/android/window.rs
 +++ b/src/android/window.rs
-@@ -315,7 +315,10 @@
+@@ -373,7 +373,10 @@
  /// system.  On a typical Android device there is exactly one window per app,
  /// but foldable / multi-display devices may have two.
  pub struct AndroidWindow {
@@ -57,7 +58,7 @@
      /// A stable numeric ID derived from the initial native-window pointer.
      id: u64,
      /// Whether the window is currently active (foregrounded).
-@@ -411,6 +414,8 @@
+@@ -470,6 +473,8 @@
  
          Ok(Arc::new(Self {
              state,
@@ -66,7 +67,7 @@
              id,
              active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
              force_render_once: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-@@ -445,6 +450,8 @@
+@@ -505,6 +510,8 @@
  
          Arc::new(Self {
              state,
@@ -75,7 +76,7 @@
              id: ((width as u64) << 32) | (height as u64),
              active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
              force_render_once: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-@@ -827,6 +834,62 @@
+@@ -887,6 +894,62 @@
          }
      }
  
@@ -131,14 +132,14 @@
 +        }
 +    }
 +
-+    pub(super) fn handle_scroll(&self, event: gpui::ScrollWheelEvent) {
-+        self.input_callback.lock()(gpui::PlatformInput::ScrollWheel(event));
++    pub(super) fn handle_scroll(&self, event: gpui::ScrollEvent) {
++        self.input_callback.lock()(gpui::PlatformInput::Scroll(event));
 +    }
 +
      /// Deliver a key event to the registered key callback.
      pub fn handle_key_event(&self, event: AndroidKeyEvent) {
          let cb = {
-@@ -881,6 +944,9 @@
+@@ -941,6 +1004,9 @@
      /// Called by `on_window_focus_changed` in `jni.rs`.
      pub fn set_active(&self, active: bool) {
          use std::sync::atomic::Ordering;
@@ -148,24 +149,24 @@
          let prev = self.active.swap(active, Ordering::Relaxed);
          if prev != active {
              log::info!(
-@@ -1191,8 +1257,6 @@
+@@ -1331,8 +1397,6 @@
      window: Arc<AndroidWindow>,
      display: Option<Rc<dyn PlatformDisplay>>,
      input_handler: Rc<RefCell<Option<PlatformInputHandler>>>,
 -    ime_input_callback:
 -        Arc<Mutex<Box<dyn FnMut(gpui::PlatformInput) -> DispatchEventResult + Send>>>,
      title: String,
- }
- 
-@@ -1203,7 +1267,6 @@
+     /// AccessKit's Android adapter, once `a11y_init` has attached it to the
+     /// activity's content view (see `a11y.rs`).
+@@ -1346,7 +1410,6 @@
              window,
              display,
              input_handler: Rc::new(RefCell::new(None)),
 -            ime_input_callback: Arc::new(Mutex::new(Box::new(|_| DispatchEventResult::default()))),
              title: String::new(),
+             a11y: RefCell::new(None),
          }
-     }
-@@ -1392,7 +1455,7 @@
+@@ -1580,7 +1643,7 @@
  
      fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
          let input_handler = Rc::clone(&self.input_handler);
@@ -174,7 +175,7 @@
          let mut callback = callback;
          let callback: Box<dyn FnMut(RequestFrameOptions)> = Box::new(move |options| {
              super::text_input::drain(&input_handler, &mut **input_callback.lock());
-@@ -1446,8 +1509,8 @@
+@@ -1658,8 +1721,8 @@
          // transmute is safe in practice.
          let send_callback: Box<dyn FnMut(gpui::PlatformInput) -> DispatchEventResult + Send> =
              unsafe { std::mem::transmute(callback) };

@@ -1,0 +1,13 @@
+Base: gpui-macros 0.3.0 162fc413a9240af4af03d54e03eb4d0f27854334243891dbcb53bf4a50662dfe
+
+--- a/src/derive_inspector_reflection.rs
++++ b/src/derive_inspector_reflection.rs
+@@ -166,7 +166,7 @@
+             && let Lit::Str(lit_str) = &expr_lit.lit
+         {
+             let line = lit_str.value();
+-            let line = line.trim_prefix(' ');
++            let line = line.strip_prefix(' ').unwrap_or(&line);
+             doc_lines.push(line.to_string());
+         }
+     }

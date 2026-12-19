@@ -1,0 +1,32 @@
+Base: gpui_renderer_wgpu 0.3.0 4e18c61ed6fc8c58788a14d847138a601f80e35298c7a51c03e5063624ab1a60
+
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -97,6 +97,9 @@
+ optional = true
+ default-features = false
+ 
++[dependencies.icu_properties]
++version = "2"
++
+ [dependencies.itertools]
+ version = "0.14.0"
+ 
+@@ -121,8 +124,16 @@
+     "const_new",
+ ]
+ 
++[dependencies.skrifa]
++version = "0.50"
++
+ [dependencies.swash]
+-version = "0.2.6"
++version = "0.2.11"
++
++[dependencies.tiny-skia]
++version = "0.12"
++default-features = false
++features = ["std", "simd"]
+ 
+ [dependencies.ttf-parser]
+ version = "0.25"

@@ -562,8 +562,8 @@ impl Terminal {
             .grid_position(f32::from(local.x), f32::from(local.y))
     }
 
-    pub(super) fn link_modifier_active(modifiers: Modifiers) -> bool {
-        modifiers == Modifiers::secondary_key()
+    pub(super) fn link_modifier_active(modifiers: Modifiers, cx: &App) -> bool {
+        modifiers == Modifiers::secondary_key(cx)
     }
 
     pub(super) fn link_at(&self, position: Point<Pixels>, cx: &App) -> Option<TerminalLink> {
@@ -581,7 +581,7 @@ impl Terminal {
         modifiers: Modifiers,
         cx: &mut Context<Self>,
     ) {
-        let active = Self::link_modifier_active(modifiers);
+        let active = Self::link_modifier_active(modifiers, cx);
         self.link_modifier = active;
         let next = (active
             && !self.selecting
@@ -838,7 +838,7 @@ impl Render for Terminal {
                     .on_any_mouse_down(cx.listener(Self::mouse_down))
                     .on_mouse_move(cx.listener(Self::mouse_hover))
                     .on_pinch(|event, window, cx| TerminalZoom::apply(Zoom::Pinch(1. + event.delta), window, cx))
-                    .on_scroll_wheel(cx.listener(Self::wheel))
+                    .on_scroll(cx.listener(Self::wheel))
                     .child(screen)
                     .child(Scrollbar::vertical("terminal-history", TerminalHistory(cx.entity())))
                     .when_some(hovered_link, |screen, link| {

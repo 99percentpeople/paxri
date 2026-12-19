@@ -25,7 +25,7 @@ PATCH_SERIES = {
     "gpui-mobile": ("hardware-shortcuts.patch", "frame-pacing.patch", "ime-composition.patch",
                     "activity-recreation.patch", "system-appearance.patch", "pointer-input.patch",
                     "volume-keys.patch"),
-    "gpui-pre-wgpu": ("font-fallback.patch", "batch-glyph-uploads.patch"),
+    "gpui_renderer_wgpu": ("font-fallback.patch", "batch-glyph-uploads.patch"),
 }
 
 
@@ -109,18 +109,21 @@ def main():
         raise SystemExit(f"Update {JVM_DEPENDENCIES.name} for rustls-platform-verifier-android {verifier_version}")
     deps = fetch_dependencies(specs)
     sources = {name: patched_source(crates[name]) for name in PATCH_SERIES}
-    override = "paths = " + json.dumps(list(sources.values()))
+    # Cargo rejects a paths override for a package already in [patch.crates-io].
+    # Apply the Android renderer changes on top of the verified shared patch.
+    overrides = ["--config", "paths = " + json.dumps([sources["gpui-mobile"]]),
+                 "--config", "patch.crates-io.gpui_renderer_wgpu.path = " + json.dumps(sources["gpui_renderer_wgpu"])]
     # Align the extracted native library for both 4 KB and 16 KB page devices.
     linker_flags = ["--", "-C", "link-arg=-Wl,-z,max-page-size=16384"]
     profile = "android-release" if args.unsigned_release else "android-dev"
     for target in (["-p", "paxri-android", "--lib"], ["-p", "paxri-cli", "--bin", "paxri"]):
         rustc_args = [*target, "--locked", "--profile", profile, *linker_flags]
         if os.environ.get("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"):
-            run("cargo", "--config", override, "rustc", "--target", TARGET, *rustc_args)
+            run("cargo", *overrides, "rustc", "--target", TARGET, *rustc_args)
         else:
-            run("cargo", "ndk", "-t", "arm64-v8a", "-P", "29", "rustc", "--config", override, *rustc_args)
+            run("cargo", "ndk", "-t", "arm64-v8a", "-P", "29", "rustc", *overrides, *rustc_args)
     binaries = Path(metadata["target_directory"]) / TARGET / profile
-    host = Path(sources["gpui-mobile"]) / "example/android/gradle/app/src/main"
+    host = Path(sources["gpui-mobile"]) / "src"
     with tempfile.TemporaryDirectory(dir=OUT) as tmp:
         tmp = Path(tmp)
         classes = tmp / "classes"
@@ -147,9 +150,12 @@ def main():
         run(tools / "aapt2", "link", *debug_flags, "-I", platform, "--manifest", APP / "AndroidManifest.xml",
             "--version-name", app_version, "--java", generated, "--extra-packages", "com.google.zxing.client.android",
             "-o", package, *sorted(compiled.glob("*.flat")))
-        java = host / "java/dev/gpui/mobile"
-        support = [java / (name + ".java") for name in
-                   ("GpuiInputActivity", "GpuiPlatformView", "GpuiCamera", "GpuiVideoPlayer", "GpuiClipboard")]
+        java = Path("java/dev/gpui/mobile")
+        support = [host / "android" / java / name for name in ("GpuiInputActivity.java", "GpuiPlatformView.java")]
+        support.extend(host / "packages" / package / java / name for package, name in (
+            ("camera", "GpuiCamera.java"), ("video_player", "GpuiVideoPlayer.java"),
+            ("clipboard", "GpuiClipboard.java"),
+        ))
         classpath = os.pathsep.join(map(str, (platform, scanner_classes, deps["zxing"])))
         run("javac", "-proc:none", "-source", "8", "-target", "8", "-cp", classpath, "-d", classes,
             *support, *sorted(generated.rglob("*.java")), *sorted((APP / "java").rglob("*.java")))

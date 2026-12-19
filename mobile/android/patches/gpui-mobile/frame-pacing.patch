@@ -1,3 +1,197 @@
+--- a/src/android/frame_source.rs
++++ b/src/android/frame_source.rs
+@@ -15,12 +15,12 @@
+ //!    `schedule_frame` (both forwarded here by `AndroidPlatformWindow`), a
+ //!    surface swap or a resume raise it through [`resume`], and software
+ //!    keyboard input raises it from the UI thread through [`wake`].
+-//! 2. The first demand since the last frame asks the vsync thread to post
+-//!    one `AChoreographer` frame callback. When it fires, the vsync thread
+-//!    marks a frame due and wakes the loop's `ALooper`.
++//! 2. Taking a frame posts one callback on the Activity's UI choreographer
++//!    (the native choreographer for embedded hosts). The callback marks a
++//!    tick available after input delivery and wakes the render loop.
+ //! 3. The loop takes the due frame with [`take_frame`] and ticks GPUI once.
+ //!    A frame that left the window dirty (an animation, a fling) re-raises
+-//!    demand from inside the tick, which posts the next callback.
++//!    demand from inside the tick. A spare tick without demand draws nothing.
+ //!
+ //! Between frames the loop blocks on the looper for as long as
+ //! [`poll_timeout`] allows; input and lifecycle commands reach the looper
+@@ -75,7 +75,7 @@
+ }
+ 
+ /// The loop thread's `ALooper`, for [`wake`] from other threads.
+-static MAIN_LOOPER: AtomicPtr<ndk_sys::ALooper> = AtomicPtr::new(ptr::null_mut());
++static MAIN_LOOPER: parking_lot::Mutex<Option<ndk::looper::ForeignLooper>> = parking_lot::Mutex::new(None);
+ 
+ /// The vsync thread's `ALooper`; null while it has no choreographer.
+ static VSYNC_LOOPER: AtomicPtr<ndk_sys::ALooper> = AtomicPtr::new(ptr::null_mut());
+@@ -96,26 +96,24 @@
+ 
+ /// Installs the pacer on the calling thread, which must own an `ALooper`
+ /// (`android-activity`'s native thread, or the host render thread after
+-/// `ALooper_prepare`). Idempotent; spawns the vsync thread on first use.
+-pub(crate) fn install() {
+-    // SAFETY: plain query of the calling thread's looper.
+-    let looper = unsafe { ndk_sys::ALooper_forThread() };
+-    MAIN_LOOPER.store(looper, Ordering::Release);
+-
+-    let has_choreographer = *VSYNC_THREAD.get_or_init(spawn_vsync_thread);
++/// `ALooper_prepare`). The Activity clock delivers input and animation in the same UI traversal.
++pub(crate) fn install(activity_clock: bool) {
++    *MAIN_LOOPER.lock() = ndk::looper::ForeignLooper::for_thread();
++
+     let interval = refresh_interval();
+     PACER.with(|slot| {
+         if slot.borrow().is_some() {
+             return;
+         }
+-        let pacer = if has_choreographer {
+-            FramePacer::with_vsync(
+-                Box::new(|| {
+-                    POST_REQUESTED.store(true, Ordering::Release);
+-                    wake_looper(&VSYNC_LOOPER);
+-                }),
+-                interval,
+-            )
++        let pacer = if activity_clock && post_activity_frame().is_ok() {
++            FramePacer::with_vsync(Box::new(|| {
++                if let Err(error) = post_activity_frame() {
++                    log::warn!("Activity frame callback unavailable: {error}");
++                    post_native_frame();
++                }
++            }))
++        } else if *VSYNC_THREAD.get_or_init(spawn_vsync_thread) {
++            FramePacer::with_vsync(Box::new(post_native_frame))
+         } else {
+             log::warn!("frame_source: no AChoreographer available; pacing by clock");
+             FramePacer::with_clock(interval)
+@@ -141,12 +139,50 @@
+ /// `RequestFrameOptions`.
+ pub(crate) fn take_vsync_signal() -> (Option<Instant>, FrameRequestSource) {
+     let signal_at = LAST_VSYNC_AT.lock().ok().and_then(|mut slot| slot.take());
+-    let source = if VSYNC_THREAD.get().copied().unwrap_or(false) && signal_at.is_some() {
++    let source = if signal_at.is_some() {
+         FrameRequestSource::NativeCallback
+     } else {
+         FrameRequestSource::LocalSchedule
+     };
+     (signal_at, source)
++}
++
++/// Stop asynchronous frame callbacks from waking a destroyed Activity's looper.
++pub(crate) fn uninstall() {
++    MAIN_LOOPER.lock().take();
++    PACER.with(|slot| slot.borrow_mut().take());
++    FRAME_DUE.store(false, Ordering::Release);
++    OFF_THREAD_DEMAND.store(false, Ordering::Release);
++}
++
++// The UI choreographer runs animation callbacks after its input phase.
++fn post_activity_frame() -> Result<(), String> {
++    super::jni::with_env(|env| {
++        let activity = super::jni::activity(env)?;
++        env.call_method(&activity, jni::jni_str!("gpuiPostFrame"), jni::jni_sig!("()V"), &[])
++            .map_err(|err| {
++                env.exception_clear();
++                err.to_string()
++            })?;
++        Ok(())
++    })
++}
++
++fn post_native_frame() {
++    if *VSYNC_THREAD.get_or_init(spawn_vsync_thread) {
++        POST_REQUESTED.store(true, Ordering::Release);
++        wake_looper(&VSYNC_LOOPER);
++    } else {
++        frame_tick();
++    }
++}
++
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeFrameTick(
++    _env: jni::EnvUnowned,
++    _class: jni::objects::JClass,
++) {
++    frame_tick();
+ }
+ 
+ /// Starts the vsync thread and waits until it reports whether it has a
+@@ -207,12 +243,16 @@
+     _frame_time_nanos: std::os::raw::c_long,
+     _data: *mut std::ffi::c_void,
+ ) {
++    frame_tick();
++}
++
++fn frame_tick() {
+     let now = Instant::now();
+     if let Ok(mut slot) = LAST_VSYNC_AT.lock() {
+         *slot = Some(now);
+     }
+     FRAME_DUE.store(true, Ordering::Release);
+-    wake_looper(&MAIN_LOOPER);
++    wake();
+ }
+ 
+ fn wake_looper(looper: &AtomicPtr<ndk_sys::ALooper>) {
+@@ -289,5 +329,7 @@
+ /// the looper's file descriptors (`TEXT_INPUT_DIRTY`, [`schedule_frame`]
+ /// from another thread). A no-op before [`install`].
+ pub(crate) fn wake() {
+-    wake_looper(&MAIN_LOOPER);
+-}
++    if let Some(looper) = MAIN_LOOPER.lock().as_ref() {
++        looper.wake();
++    }
++}
+--- a/src/android/host.rs
++++ b/src/android/host.rs
+@@ -196,7 +196,7 @@
+     );
+     *LOOPER.lock().expect("poisoned") = Some(LooperPtr(looper));
+     log::info!("gpui-main: render thread started, looper={looper:p}");
+-    super::frame_source::install();
++    super::frame_source::install(false);
+ 
+     // The platform must be built **here**: `AndroidDispatcher::new()` captures
+     // `ALooper_forThread()`, and GPUI compares it against the calling thread forever after.
+--- a/src/android/java/dev/gpui/mobile/GpuiInputActivity.java
++++ b/src/android/java/dev/gpui/mobile/GpuiInputActivity.java
+@@ -20,6 +20,20 @@
+ 
+ /** NativeActivity with a UI-thread InputConnection for multistage IMEs. */
+ public class GpuiInputActivity extends NativeActivity {
++    private final android.view.Choreographer frameClock = android.view.Choreographer.getInstance();
++    private final java.util.concurrent.atomic.AtomicBoolean framePending =
++            new java.util.concurrent.atomic.AtomicBoolean();
++    private final android.view.Choreographer.FrameCallback frameCallback = time -> {
++        framePending.set(false);
++        nativeFrameTick();
++    };
++
++    public void gpuiPostFrame() {
++        if (framePending.compareAndSet(false, true)) frameClock.postFrameCallback(frameCallback);
++    }
++
++    private static native void nativeFrameTick();
++
+     private InputProxy input;
+ 
+     /**
+--- a/src/android/jni.rs
++++ b/src/android/jni.rs
+@@ -653,7 +653,8 @@
+     // returned so focus/input events have already been drained.
+     INIT_WINDOW_DONE.store(false, Ordering::Relaxed);
+     // Vsync pacing lives on this thread's looper.
+-    super::frame_source::install();
++    super::frame_source::install(true);
++    let current_platform = platform();
+     let mut iteration: u64 = 0;
+     let mut last_heartbeat = std::time::Instant::now();
+     let mut app_is_active = false;
 --- a/src/frame_pacer.rs
 +++ b/src/frame_pacer.rs
 @@ -5,21 +5,16 @@
@@ -29,7 +223,7 @@
  //!
  //! Without a vsync source (no looper on the thread, tests) the pacer falls
  //! back to a wall clock: demand becomes due one frame interval after the
-@@ -39,15 +34,12 @@
+@@ -50,15 +45,12 @@
  pub(crate) struct FramePacer {
      /// `None` paces by wall clock at `interval`.
      post_vsync: Option<PostVsync>,
@@ -37,7 +231,7 @@
 -    /// next one stops waiting for a vsync, and the spacing of the fallback
 -    /// clock.
 +    /// Frame spacing for the fallback clock.
-     interval: Duration,
+     interval: Cell<Duration>,
 -    /// A vsync callback is posted and has not fired yet.
 -    posted: Cell<bool>,
 -    /// A vsync fired (or the fallback clock ran out) and the frame it owes has
@@ -50,7 +244,7 @@
      /// Fallback only: demand is waiting for this instant.
      fallback_due_at: Cell<Option<Instant>>,
      /// Fallback only: when the previous frame was taken, to space the next.
-@@ -56,14 +48,13 @@
+@@ -67,14 +59,13 @@
  
  impl FramePacer {
      /// A pacer driven by a vsync source: `post_vsync` posts one callback that
@@ -61,25 +255,27 @@
 +    pub(crate) fn with_vsync(post_vsync: PostVsync) -> Self {
          Self {
              post_vsync: Some(post_vsync),
--            interval,
+-            interval: Cell::new(interval),
 -            posted: Cell::new(false),
 -            due: Cell::new(false),
-+            interval: Duration::ZERO,
++            interval: Cell::new(Duration::ZERO),
 +            vsync_ready: Cell::new(true),
 +            wanted: Cell::new(false),
              fallback_due_at: Cell::new(None),
              last_frame_at: Cell::new(None),
          }
-@@ -74,52 +65,38 @@
+@@ -85,8 +76,8 @@
          Self {
              post_vsync: None,
-             interval,
+             interval: Cell::new(interval),
 -            posted: Cell::new(false),
 -            due: Cell::new(false),
 +            vsync_ready: Cell::new(true),
 +            wanted: Cell::new(false),
              fallback_due_at: Cell::new(None),
              last_frame_at: Cell::new(None),
+         }
+@@ -100,43 +91,31 @@
          }
      }
  
@@ -92,10 +288,11 @@
 -        if self.posted.get() || self.due.get() || self.fallback_due_at.get().is_some() {
 -            return;
 -        }
+-        let interval = self.interval.get();
 -        let interval_elapsed = self
 -            .last_frame_at
 -            .get()
--            .is_none_or(|last| now.duration_since(last) >= self.interval);
+-            .is_none_or(|last| now.duration_since(last) >= interval);
 -        match &self.post_vsync {
 -            Some(_) if interval_elapsed => self.due.set(true),
 -            Some(post) => {
@@ -107,7 +304,7 @@
 +            let earliest = self
 +                .last_frame_at
 +                .get()
-+                .map_or(now, |last| last + self.interval);
++                .map_or(now, |last| last + self.interval.get());
 +            self.fallback_due_at.set(Some(earliest.max(now)));
 +        }
 +    }
@@ -122,10 +319,7 @@
 +                return false;
              }
 -            None => {
--                let earliest = self
--                    .last_frame_at
--                    .get()
--                    .map_or(now, |last| last + self.interval);
+-                let earliest = self.last_frame_at.get().map_or(now, |last| last + interval);
 -                self.fallback_due_at.set(Some(earliest.max(now)));
 -            }
 -        }
@@ -148,7 +342,7 @@
              return true;
          }
          match self.fallback_due_at.get() {
-@@ -132,20 +109,16 @@
+@@ -149,20 +128,16 @@
          }
      }
  
@@ -176,7 +370,7 @@
          self.schedule(now);
      }
  
-@@ -154,7 +127,7 @@
+@@ -171,7 +146,7 @@
      /// `None` when only the vsync callback (delivered through the looper) or
      /// an unrelated wakeup can bring work.
      pub(crate) fn poll_timeout(&self, now: Instant) -> Option<Duration> {
@@ -185,7 +379,7 @@
              return Some(Duration::ZERO);
          }
          self.fallback_due_at
-@@ -175,8 +148,7 @@
+@@ -192,8 +167,7 @@
      fn vsync_pacer_after_frame(now: Instant) -> (FramePacer, Rc<Cell<u32>>) {
          let posts = Rc::new(Cell::new(0));
          let counter = Rc::clone(&posts);
@@ -195,7 +389,7 @@
          pacer.schedule(now);
          assert!(pacer.take_frame(now), "the first frame is served at once");
          (pacer, posts)
-@@ -186,8 +158,7 @@
+@@ -203,8 +177,7 @@
      fn first_frame_does_not_wait_for_a_vsync() {
          let posts = Rc::new(Cell::new(0));
          let counter = Rc::clone(&posts);
@@ -205,7 +399,7 @@
          let now = Instant::now();
  
          pacer.schedule(now);
-@@ -198,7 +169,7 @@
+@@ -215,7 +188,7 @@
      }
  
      #[test]
@@ -214,13 +408,14 @@
          let now = Instant::now();
          let (pacer, posts) = vsync_pacer_after_frame(now);
          let now = now + Duration::from_millis(1);
-@@ -218,87 +189,52 @@
+@@ -235,87 +208,52 @@
      }
  
      #[test]
 -    fn vsync_makes_one_frame_due_and_the_next_demand_posts_again() {
--        let now = Instant::now();
--        let (pacer, posts) = vsync_pacer_after_frame(now);
++    fn late_input_uses_the_unused_tick_without_an_idle_draw() {
+         let now = Instant::now();
+         let (pacer, posts) = vsync_pacer_after_frame(now);
 -        let now = now + Duration::from_millis(1);
 -
 -        pacer.schedule(now);
@@ -228,9 +423,6 @@
 -        assert_eq!(pacer.poll_timeout(now), Some(Duration::ZERO));
 -        assert!(pacer.take_frame(now));
 -        assert!(!pacer.take_frame(now), "a vsync owes exactly one frame");
-+    fn late_input_uses_the_unused_tick_without_an_idle_draw() {
-+        let now = Instant::now();
-+        let (pacer, posts) = vsync_pacer_after_frame(now);
 +        let tick = now + Duration::from_micros(8333);
 +        pacer.on_vsync();
 +        assert!(!pacer.take_frame(tick));
@@ -347,170 +539,39 @@
      }
  
      #[test]
---- a/src/android/frame_source.rs
-+++ b/src/android/frame_source.rs
-@@ -15,12 +15,12 @@
- //!    `schedule_frame` (both forwarded here by `AndroidPlatformWindow`), a
- //!    surface swap or a resume raise it through [`resume`], and software
- //!    keyboard input raises it from the UI thread through [`wake`].
--//! 2. The first demand since the last frame asks the vsync thread to post
--//!    one `AChoreographer` frame callback. When it fires, the vsync thread
--//!    marks a frame due and wakes the loop's `ALooper`.
-+//! 2. Taking a frame posts one callback on the Activity's UI choreographer
-+//!    (the native choreographer for embedded hosts). The callback marks a
-+//!    tick available after input delivery and wakes the render loop.
- //! 3. The loop takes the due frame with [`take_frame`] and ticks GPUI once.
- //!    A frame that left the window dirty (an animation, a fling) re-raises
--//!    demand from inside the tick, which posts the next callback.
-+//!    demand from inside the tick. A spare tick without demand draws nothing.
- //!
- //! Between frames the loop blocks on the looper for as long as
- //! [`poll_timeout`] allows; input, main-thread tasks and lifecycle commands
-@@ -42,8 +42,9 @@
-     cell::RefCell,
-     ptr,
-     sync::{
-+        OnceLock,
-         atomic::{AtomicBool, AtomicPtr, Ordering},
--        mpsc, OnceLock,
-+        mpsc,
-     },
-     time::{Duration, Instant},
- };
-@@ -54,10 +55,7 @@
- /// this much latency instead of a frozen app.
- const IDLE_POLL_CAP: Duration = Duration::from_secs(1);
+@@ -349,29 +287,15 @@
+     }
  
--/// The refresh interval the pacer assumes: a frame slower than this stops
--/// waiting for vsyncs, and the clock fallback spaces frames by it. 60 Hz is
--/// the common case; a faster display only makes an overrunning frame wait
--/// one extra vsync before pacing gives way.
-+/// Frame spacing only on devices without a choreographer.
- const REFRESH_INTERVAL: Duration = Duration::from_micros(16_667);
+     #[test]
+-    fn set_interval_adapts_overrun_threshold_and_ignores_zero() {
+-        let now = Instant::now();
+-        let (pacer, posts) = vsync_pacer_after_frame(now);
+-
+-        // Switch from 16 ms (60 Hz) to 8 ms (120 Hz): a 9 ms frame now counts as an overrun.
++    fn refresh_change_does_not_bypass_hardware_vsync() {
++        let now = Instant::now();
++        let (pacer, _) = vsync_pacer_after_frame(now);
+         pacer.set_interval(Duration::from_millis(8));
+         pacer.set_interval(Duration::ZERO);
+         pacer.schedule(now + Duration::from_millis(9));
+-        assert_eq!(
+-            posts.get(),
+-            0,
+-            "overran the 8 ms interval so it is due immediately"
+-        );
+-        assert!(pacer.take_frame(now + Duration::from_millis(9)));
+-
+-        // Switch back to 16 ms (60 Hz): a 9 ms frame now waits for the next vsync.
+-        pacer.set_interval(Duration::from_millis(16));
+-        pacer.schedule(now + Duration::from_millis(18));
+-        assert_eq!(
+-            posts.get(),
+-            1,
+-            "inside the 16 ms interval so it posts a vsync callback"
+-        );
++        assert!(!pacer.take_frame(now + Duration::from_millis(9)));
++        pacer.on_vsync();
++        assert!(pacer.take_frame(now + Duration::from_millis(10)));
+     }
  
- thread_local! {
-@@ -87,31 +85,61 @@
- 
- /// Installs the pacer on the calling thread, which must own an `ALooper`
- /// (`android-activity`'s native thread, or the host render thread after
--/// `ALooper_prepare`). Idempotent; spawns the vsync thread on first use.
--pub(crate) fn install() {
-+/// `ALooper_prepare`). The Activity clock delivers input and animation in the same UI traversal.
-+pub(crate) fn install(activity_clock: bool) {
-     // SAFETY: plain query of the calling thread's looper.
-     let looper = unsafe { ndk_sys::ALooper_forThread() };
-     MAIN_LOOPER.store(looper, Ordering::Release);
- 
--    let has_choreographer = *VSYNC_THREAD.get_or_init(spawn_vsync_thread);
-     PACER.with(|slot| {
-         if slot.borrow().is_some() {
-             return;
-         }
--        let pacer = if has_choreographer {
--            FramePacer::with_vsync(
--                Box::new(|| {
--                    POST_REQUESTED.store(true, Ordering::Release);
--                    wake_looper(&VSYNC_LOOPER);
--                }),
--                REFRESH_INTERVAL,
--            )
-+        let pacer = if activity_clock && post_activity_frame().is_ok() {
-+            FramePacer::with_vsync(Box::new(|| {
-+                if let Err(error) = post_activity_frame() {
-+                    log::warn!("Activity frame callback unavailable: {error}");
-+                    post_native_frame();
-+                }
-+            }))
-+        } else if *VSYNC_THREAD.get_or_init(spawn_vsync_thread) {
-+            FramePacer::with_vsync(Box::new(post_native_frame))
-         } else {
-             log::warn!("frame_source: no AChoreographer available; pacing by clock");
-             FramePacer::with_clock(REFRESH_INTERVAL)
-         };
-         *slot.borrow_mut() = Some(pacer);
-     });
-+}
-+
-+// The UI choreographer runs animation callbacks after its input phase.
-+fn post_activity_frame() -> Result<(), String> {
-+    super::jni::with_env(|env| {
-+        let activity = super::jni::activity(env)?;
-+        env.call_method(&activity, jni::jni_str!("gpuiPostFrame"), jni::jni_sig!("()V"), &[])
-+            .map_err(|err| {
-+                env.exception_clear();
-+                err.to_string()
-+            })?;
-+        Ok(())
-+    })
-+}
-+
-+fn post_native_frame() {
-+    if *VSYNC_THREAD.get_or_init(spawn_vsync_thread) {
-+        POST_REQUESTED.store(true, Ordering::Release);
-+        wake_looper(&VSYNC_LOOPER);
-+    } else {
-+        frame_tick();
-+    }
-+}
-+
-+#[unsafe(no_mangle)]
-+pub extern "system" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeFrameTick(
-+    _env: jni::EnvUnowned,
-+    _class: jni::objects::JClass,
-+) {
-+    frame_tick();
- }
- 
- /// Starts the vsync thread and waits until it reports whether it has a
-@@ -172,6 +200,10 @@
-     _frame_time_nanos: std::os::raw::c_long,
-     _data: *mut std::ffi::c_void,
- ) {
-+    frame_tick();
-+}
-+
-+fn frame_tick() {
-     FRAME_DUE.store(true, Ordering::Release);
-     wake_looper(&MAIN_LOOPER);
- }
---- a/src/android/jni.rs
-+++ b/src/android/jni.rs
-@@ -615,7 +615,7 @@
-     // returned so focus/input events have already been drained.
-     INIT_WINDOW_DONE.store(false, Ordering::Relaxed);
-     // Vsync pacing lives on this thread's looper.
--    super::frame_source::install();
-+    super::frame_source::install(true);
-     let mut iteration: u64 = 0;
-     let mut last_heartbeat = std::time::Instant::now();
-     let mut app_is_active = false;
---- a/src/android/host.rs
-+++ b/src/android/host.rs
-@@ -196,7 +196,7 @@
-     );
-     *LOOPER.lock().expect("poisoned") = Some(LooperPtr(looper));
-     log::info!("gpui-main: render thread started, looper={looper:p}");
--    super::frame_source::install();
-+    super::frame_source::install(false);
- 
-     // The platform must be built **here**: `AndroidDispatcher::new()` captures
-     // `ALooper_forThread()`, and GPUI compares it against the calling thread forever after.
---- a/example/android/gradle/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java
-+++ b/example/android/gradle/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java
-@@ -20,2 +20,16 @@
- public class GpuiInputActivity extends NativeActivity {
-+    private final android.view.Choreographer frameClock = android.view.Choreographer.getInstance();
-+    private final java.util.concurrent.atomic.AtomicBoolean framePending =
-+            new java.util.concurrent.atomic.AtomicBoolean();
-+    private final android.view.Choreographer.FrameCallback frameCallback = time -> {
-+        framePending.set(false);
-+        nativeFrameTick();
-+    };
-+
-+    public void gpuiPostFrame() {
-+        if (framePending.compareAndSet(false, true)) frameClock.postFrameCallback(frameCallback);
-+    }
-+
-+    private static native void nativeFrameTick();
-+
-     private InputProxy input;
+     #[test]

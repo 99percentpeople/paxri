@@ -247,13 +247,6 @@ pub(super) struct SlidingTab<K: 'static> {
     pub now: Instant,
 }
 
-impl<K: Clone + PartialEq + 'static> IntoElement for SlidingTab<K> {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl<K: Clone + PartialEq + 'static> Element for SlidingTab<K> {
     type RequestLayoutState = ();
     type PrepaintState = ();

@@ -41,7 +41,7 @@ def crate_archive(name, version, checksum, offline):
 
 def prepare(patch, configured_path, offline):
     data = patch.read_bytes()
-    header = re.fullmatch(rb"Base: ([a-z0-9-]+) ([0-9.]+) ([0-9a-f]{64})", data.splitlines()[0])
+    header = re.fullmatch(rb"Base: ([a-z0-9_-]+) ([0-9.]+) ([0-9a-f]{64})", data.splitlines()[0])
     if not header:
         raise SystemExit(f"Invalid crate version or SHA-256 in {patch}")
     name, version, checksum = (value.decode() for value in header.groups())

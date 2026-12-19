@@ -1,2 +1,3 @@
 # Unified diffs contain literal context lines. Preserve them on every platform.
 compat/*/*.patch text eol=lf -whitespace
+mobile/android/patches/*/*.patch text eol=lf -whitespace

@@ -640,7 +640,7 @@ impl DropdownContent {
             // Clip and position rows with the handle, without GPUI also applying that delta.
             list = list
                 .overflow_hidden()
-                .on_scroll_wheel(move |event, window, cx| {
+                .on_scroll(move |event, window, cx| {
                     state.update(cx, |menu, cx| {
                         if let Some(trigger) = menu.trigger_bounds {
                             let placement = menu.field_placement(trigger, count, window, cx);
@@ -761,14 +761,6 @@ struct ClampedPopup {
     offset: Point<Pixels>,
     insets: Edges<Pixels>,
     child: AnyElement,
-}
-
-impl IntoElement for ClampedPopup {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for ClampedPopup {

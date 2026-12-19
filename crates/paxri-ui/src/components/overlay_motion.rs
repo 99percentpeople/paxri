@@ -141,13 +141,6 @@ pub(super) struct ScaledOverlay {
     pub anchor: Point<f32>,
 }
 
-impl IntoElement for ScaledOverlay {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for ScaledOverlay {
     type RequestLayoutState = ();
     type PrepaintState = ();

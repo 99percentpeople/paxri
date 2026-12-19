@@ -17,7 +17,7 @@ android_logger = "0.15"
 anyhow = "1"
 async-channel = "2"
 gpui.workspace = true
-gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "5fd54f4554263ae06753e90472c7f2e2ff5d7495", default-features = false, features = ["clipboard"] }
+gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "fc9bd578b6e8966955b5888e8544bb3822b90701", default-features = false, features = ["clipboard"] }
 jni = "0.22"
 iroh = "=1.4.1"
 log = "0.4"

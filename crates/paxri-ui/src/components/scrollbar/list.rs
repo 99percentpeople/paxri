@@ -299,7 +299,7 @@ impl Element for SmoothList {
         let hitbox = prepaint.hitbox.clone();
         let handle = self.handle.clone();
         let line_height = window.line_height();
-        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                 return;
             }
@@ -313,14 +313,6 @@ impl Element for SmoothList {
                 handle.cancel_animation();
             }
         });
-    }
-}
-
-impl IntoElement for SmoothList {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

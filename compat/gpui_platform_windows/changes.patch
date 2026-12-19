@@ -1,92 +1,18 @@
-Base: gpui-pre-windows 0.3.6 27662e65bfcf4445d2cccfad91f1570ec07f4b1b5de98400a9f207fd19c464cf
+Base: gpui_platform_windows 0.3.0 95287a8a84146797f782a341fabb59650cb433cb24c5b02711406c3a5b30b700
 
-diff --git a/Cargo.toml b/Cargo.toml
-index e8617a6..bd881e9 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -197,6 +197,7 @@ features = [
+@@ -186,6 +186,7 @@
+     "Win32_UI_HiDpi",
      "Win32_UI_Input_Ime",
-     "Win32_UI_Input_KeyboardAndMouse",
      "Win32_UI_Input_Pointer",
 +    "Win32_UI_Input_Touch",
-     "Win32_UI_Shell",
-     "Win32_UI_Shell_Common",
-     "Win32_UI_Shell_PropertiesSystem",
-diff --git a/src/directx_renderer.rs b/src/directx_renderer.rs
-index 3f53556..0470e2a 100644
---- a/src/directx_renderer.rs
-+++ b/src/directx_renderer.rs
-@@ -1694,10 +1694,10 @@ pub(crate) mod shader_resources {
-     #[cfg(debug_assertions)]
-     use windows::{
-         Win32::Graphics::Direct3D::{
--            Fxc::{D3DCOMPILE_DEBUG, D3DCOMPILE_SKIP_OPTIMIZATION, D3DCompileFromFile},
-+            Fxc::{D3DCOMPILE_DEBUG, D3DCOMPILE_SKIP_OPTIMIZATION, D3DCompile},
-             ID3DBlob,
-         },
--        core::{HSTRING, PCSTR},
-+        core::PCSTR,
-     };
+ ]
  
-     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-@@ -1796,15 +1796,15 @@ pub(crate) mod shader_resources {
-     #[cfg(debug_assertions)]
-     pub(super) fn build_shader_blob(entry: ShaderModule, target: ShaderTarget) -> Result<ID3DBlob> {
-         unsafe {
--            use windows::Win32::Graphics::{
--                Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
--            };
--
--            let shader_name = if matches!(entry, ShaderModule::EmojiRasterization) {
--                "color_text_raster.hlsl"
--            } else {
--                "shaders.hlsl"
--            };
-+            // A preview executable may run after the build checkout has been removed.
-+            let source = match entry {
-+                ShaderModule::EmojiRasterization => include_str!("color_text_raster.hlsl"),
-+                _ => include_str!("shaders.hlsl"),
-+            }
-+            .replace(
-+                "#include \"alpha_correction.hlsl\"",
-+                include_str!("alpha_correction.hlsl"),
-+            );
- 
-             let entry = format!(
-                 "{}_{}\0",
-@@ -1821,22 +1821,15 @@ pub(crate) mod shader_resources {
- 
-             let mut compile_blob = None;
-             let mut error_blob = None;
--            let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
--                .join(&format!("src/{}", shader_name))
--                .canonicalize()?;
--
-             let entry_point = PCSTR::from_raw(entry.as_ptr());
-             let target_cstr = PCSTR::from_raw(target.as_ptr());
- 
--            // really dirty trick because winapi bindings are unhappy otherwise
--            let include_handler = &std::mem::transmute::<usize, ID3DInclude>(
--                D3D_COMPILE_STANDARD_FILE_INCLUDE as usize,
--            );
--
--            let ret = D3DCompileFromFile(
--                &HSTRING::from(shader_path.to_str().unwrap()),
-+            let ret = D3DCompile(
-+                source.as_ptr().cast(),
-+                source.len(),
-+                PCSTR::null(),
-+                None,
-                 None,
--                include_handler,
-                 entry_point,
-                 target_cstr,
-                 D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION,
-diff --git a/src/events.rs b/src/events.rs
-index f1910b5..32a0c38 100644
+ [target.'cfg(target_os = "windows")'.dependencies.windows-core]
 --- a/src/events.rs
 +++ b/src/events.rs
-@@ -10,13 +10,14 @@ use windows::{
+@@ -10,7 +10,7 @@
          UI::{
              Controls::*,
              HiDpi::*,
@@ -95,22 +21,23 @@ index f1910b5..32a0c38 100644
              WindowsAndMessaging::*,
          },
      },
-     core::PCWSTR,
- };
+@@ -19,6 +19,7 @@
  
+ #[cfg(feature = "d3d11")]
+ use crate::graphics::GraphicsSession;
 +use crate::ime::ImeEndAction;
  use crate::*;
  use gpui::*;
  
-@@ -29,6 +30,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
- pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
- pub(crate) const WM_GPUI_KEYDOWN: u32 = WM_USER + 8;
- pub(crate) const WM_GPUI_END_SESSION: u32 = WM_USER + 9;
-+const WM_GPUI_FINISH_IME: u32 = WM_USER + 10;
+@@ -30,6 +31,7 @@
+ pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED + 1;
+ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
+ pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_DISPLAYS_CHANGED + 1;
++const WM_GPUI_FINISH_IME: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
  
  const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
  
-@@ -149,15 +151,38 @@ impl WindowsWindowInner {
+@@ -148,14 +150,37 @@
              }
              WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
              WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
@@ -120,7 +47,6 @@ index f1910b5..32a0c38 100644
 +            WM_GESTURE => self.handle_gesture(handle, lparam),
              WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
              WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
-             WM_GPUI_KEYDOWN => self.handle_keydown_msg(wparam, lparam),
              WM_CHAR => self.handle_char_msg(wparam),
 -            WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
 +            WM_IME_CHAR => {
@@ -149,9 +75,9 @@ index f1910b5..32a0c38 100644
 -            WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
 +            WM_INPUTLANGCHANGE => self.handle_input_language_changed(handle, HKL(lparam.0 as _)),
              WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
-             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
-             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
-@@ -476,8 +501,9 @@ impl WindowsWindowInner {
+             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
+             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
+@@ -473,8 +498,9 @@
  
      fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
          let input = self.parse_char_message(wparam)?;
@@ -162,7 +88,7 @@ index f1910b5..32a0c38 100644
          });
  
          Some(0)
-@@ -609,6 +635,98 @@ impl WindowsWindowInner {
+@@ -607,6 +633,98 @@
          if handled { Some(0) } else { Some(1) }
      }
  
@@ -261,13 +187,10 @@ index f1910b5..32a0c38 100644
      fn handle_mouse_horizontal_wheel_msg(
          &self,
          handle: HWND,
-@@ -726,55 +844,112 @@ impl WindowsWindowInner {
+@@ -725,55 +843,112 @@
          }
      }
  
--    fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
--        let ctx = ImeContext::get(handle)?;
--        self.handle_ime_composition_inner(*ctx, lparam)
 +    fn handle_ime_notify(&self, handle: HWND, notification: u32) -> Option<isize> {
 +        if matches!(notification, IMN_SETCONVERSIONMODE | IMN_SETOPENSTATUS) {
 +            let ctx = ImeContext::get(handle)?;
@@ -307,13 +230,8 @@ index f1910b5..32a0c38 100644
 +        let mut pending = self.state.pending_ime_end.get();
 +        pending.clear();
 +        self.state.pending_ime_end.set(pending);
-     }
- 
--    fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
--        let lparam = lparam.0 as u32;
--        if lparam == 0 {
--            // Japanese IME may send this message with lparam = 0, which indicates that
--            // there is no composition string.
++    }
++
 +    fn finish_ime(&self, handle: HWND, ticket: usize) -> Option<isize> {
 +        let mut pending = self.state.pending_ime_end.get();
 +        let action = pending.take(ticket);
@@ -321,13 +239,7 @@ index f1910b5..32a0c38 100644
 +        if let Some(action) = action
 +            && unsafe { GetFocus() } == handle
 +        {
-             self.with_input_handler(|input_handler| {
--                input_handler.replace_text_in_range(None, "");
--            })?;
--            Some(0)
--        } else {
--            if lparam & GCS_RESULTSTR.0 > 0 {
--                let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
++            self.with_input_handler(|input_handler| {
 +                let text = action.commit_text(|| {
 +                    let marked = input_handler.marked_text_range()?;
 +                    input_handler.text_for_range(marked, &mut None)
@@ -340,14 +252,29 @@ index f1910b5..32a0c38 100644
 +        Some(0)
 +    }
 +
-+    fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+     fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
 +        let flags = lparam.0 as u32;
 +        if flags == 0 {
 +            self.defer_ime_end(handle, ImeEndAction::Cancel);
 +            return Some(0);
 +        }
 +
-+        let ctx = ImeContext::get(handle)?;
+         let ctx = ImeContext::get(handle)?;
+-        self.handle_ime_composition_inner(*ctx, lparam)
+-    }
+-
+-    fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
+-        let lparam = lparam.0 as u32;
+-        if lparam == 0 {
+-            // Japanese IME may send this message with lparam = 0, which indicates that
+-            // there is no composition string.
+-            self.with_input_handler(|input_handler| {
+-                input_handler.replace_text_in_range(None, "");
+-            })?;
+-            Some(0)
+-        } else {
+-            if lparam & GCS_RESULTSTR.0 > 0 {
+-                let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
 +        if flags & GCS_RESULTSTR.0 != 0 {
 +            let result = parse_ime_composition_string(*ctx, GCS_RESULTSTR)?;
 +            if result.is_empty() {
@@ -373,7 +300,6 @@ index f1910b5..32a0c38 100644
 -                            comp_string.len()
 -                        };
 -                        pos..pos
--                    });
 +        }
 +        if flags & GCS_COMPSTR.0 != 0 {
 +            let comp = parse_ime_composition_string(*ctx, GCS_COMPSTR)?;
@@ -390,16 +316,17 @@ index f1910b5..32a0c38 100644
 +                    };
 +                    pos..pos
 +                });
-                 self.with_input_handler(|input_handler| {
++                self.with_input_handler(|input_handler| {
++                    input_handler.apply_composition(CompositionEdit::Preedit {
++                        text: &String::from_utf16_lossy(&comp),
++                        selection: caret,
+                     });
+-                self.with_input_handler(|input_handler| {
 -                    input_handler.replace_and_mark_text_in_range(
 -                        None,
 -                        &String::from_utf16_lossy(&comp_string),
 -                        caret_pos,
 -                    );
-+                    input_handler.apply_composition(CompositionEdit::Preedit {
-+                        text: &String::from_utf16_lossy(&comp),
-+                        selection: caret,
-+                    });
                  })?;
              }
 -            if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 {
@@ -408,12 +335,13 @@ index f1910b5..32a0c38 100644
 -
 -            // currently, we don't care other stuff
 -            None
-         }
+-        }
++        }
 +        (flags & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) != 0).then_some(0)
      }
  
      fn handle_calc_client_size(
-@@ -1252,7 +1427,13 @@ impl WindowsWindowInner {
+@@ -1267,7 +1442,13 @@
          Some(0)
      }
  
@@ -428,21 +356,16 @@ index f1910b5..32a0c38 100644
          unsafe {
              PostMessageW(
                  Some(self.platform_window_handle),
-diff --git a/src/gpui_windows.rs b/src/gpui_windows.rs
-index e7a45a0..c499b5c 100644
---- a/src/gpui_windows.rs
-+++ b/src/gpui_windows.rs
-@@ -11,6 +11,7 @@ mod directx_renderer;
- mod dispatcher;
+--- a/src/gpui_platform_windows.rs
++++ b/src/gpui_platform_windows.rs
+@@ -9,6 +9,7 @@
  mod display;
  mod events;
+ mod graphics;
 +mod ime;
  mod keyboard;
  mod platform;
  mod system_notifications;
-diff --git a/src/ime.rs b/src/ime.rs
-new file mode 100644
-index 0000000..8e2f6e4
 --- /dev/null
 +++ b/src/ime.rs
 @@ -0,0 +1,99 @@
@@ -545,27 +468,25 @@ index 0000000..8e2f6e4
 +        assert_eq!(CommitAscii.commit_text(|| None), None);
 +    }
 +}
-diff --git a/src/window.rs b/src/window.rs
-index 73f56d7..72f5b12 100644
 --- a/src/window.rs
 +++ b/src/window.rs
-@@ -29,6 +29,7 @@ use windows::{
- };
+@@ -30,6 +30,7 @@
  
  use crate::direct_manipulation::DirectManipulationHandler;
+ use crate::graphics::{GraphicsRenderer, GraphicsSession};
 +use crate::ime::PendingImeEnd;
  use crate::*;
  use gpui::*;
  
-@@ -56,6 +57,7 @@ pub struct WindowsWindowState {
-     pub callbacks: Callbacks,
+@@ -60,6 +61,7 @@
+     pub frame_signal: Arc<PlatformFrameSignal>,
      pub input_handler: Cell<Option<PlatformInputHandler>>,
      pub ime_enabled: Cell<bool>,
 +    pub(crate) pending_ime_end: Cell<PendingImeEnd>,
      pub pending_surrogate: Cell<Option<u16>>,
      pub last_reported_modifiers: Cell<Option<Modifiers>>,
      pub last_reported_capslock: Cell<Option<Capslock>>,
-@@ -78,6 +80,8 @@ pub struct WindowsWindowState {
+@@ -82,6 +84,8 @@
      /// Shared with [`WindowsPlatformState::cursor_visible`].
      pub cursor_visible: Arc<AtomicBool>,
      pub nc_button_pressed: Cell<Option<u32>>,
@@ -573,16 +494,16 @@ index 73f56d7..72f5b12 100644
 +    pub pinch_distance: Cell<Option<u32>>,
  
      pub display: Cell<WindowsDisplay>,
-     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
-@@ -170,6 +174,7 @@ impl WindowsWindowState {
-             callbacks,
+     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
+@@ -176,6 +180,7 @@
+             frame_signal: Arc::new(PlatformFrameSignal::new()),
              input_handler: Cell::new(input_handler),
              ime_enabled: Cell::new(true),
 +            pending_ime_end: Cell::default(),
              pending_surrogate: Cell::new(pending_surrogate),
              last_reported_modifiers: Cell::new(last_reported_modifiers),
              last_reported_capslock: Cell::new(last_reported_capslock),
-@@ -181,6 +186,8 @@ impl WindowsWindowState {
+@@ -187,6 +192,8 @@
              current_cursor: Cell::new(current_cursor),
              cursor_visible,
              nc_button_pressed: Cell::new(nc_button_pressed),
@@ -591,13 +512,13 @@ index 73f56d7..72f5b12 100644
              display: Cell::new(display),
              fullscreen: Cell::new(fullscreen),
              initial_placement: Cell::new(initial_placement),
-@@ -863,6 +870,23 @@ impl PlatformWindow for WindowsWindow {
+@@ -886,6 +893,23 @@
              .detach();
      }
  
 +    fn activate_from_launcher(&self, _token: &str) {
-+        let window = self.0.clone();
-+        self.0.executor.spawn(async move {
++        let window = self.inner.clone();
++        self.inner.executor.spawn(async move {
 +            // ShowWindow can send activation messages back to GPUI. Run after the current update.
 +            unsafe {
 +                let owner = GetAncestor(window.hwnd, GA_ROOTOWNER);

@@ -24,9 +24,12 @@ const WINDOW: Duration = Duration::from_secs(60);
 // Coalesce incidental status events while allowing normal IPC jitter between one-second ticks.
 const MIN_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_LINE_GAP: Duration = Duration::from_secs(5);
-const CHART_STROKE: StrokeOptions = StrokeOptions::DEFAULT
-    .with_line_width(1.4)
-    .with_line_join(LineJoin::Round);
+const CHART_STROKE: StrokeOptions = StrokeOptions {
+    line_width: 1.4,
+    line_cap: LineCap::Butt,
+    line_join: LineJoin::Round,
+    miter_limit: 4.0,
+};
 
 #[derive(Hash, PartialEq, Eq)]
 enum ConnectionId {

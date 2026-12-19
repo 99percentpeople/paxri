@@ -6,9 +6,9 @@ import sys
 TRANSPORT = {"paxri-native", "iroh", "iroh-relay", "noq", "turn"}
 FORBIDDEN = {
     "paxri-control": TRANSPORT | {"paxri-ipc", "interprocess", "yamux"},
-    "paxri-cli": TRANSPORT | {"gpui-pre"},
+    "paxri-cli": TRANSPORT | {"gpui"},
     "paxri-gui": TRANSPORT | {"paxri-cli"},
-    "paxri-gateway": {"paxri-cli", "paxri-client", "gpui-pre"},
+    "paxri-gateway": {"paxri-cli", "paxri-client", "gpui"},
 }
 
 subprocess.run([sys.executable, Path(__file__).resolve().parents[1] / "compat/prepare.py"], check=True)

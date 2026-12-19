@@ -197,7 +197,7 @@ impl Workspace {
                 tab_indent
             }
         };
-        cx.open_window(options, move |w, cx| {
+        cx.open_window_sync(options, move |w, cx| {
             w.set_window_title(&title);
             theme::observe(w);
             #[cfg(target_os = "macos")]
@@ -628,7 +628,7 @@ impl Render for Workspace {
                         return;
                     }
                     let key = &event.keystroke;
-                    let shortcut = Modifiers::secondary_key();
+                    let shortcut = Modifiers::secondary_key(cx);
                     if key.modifiers == shortcut && key.key.eq_ignore_ascii_case("f") {
                         if let Some(primary) = searches.first() {
                             primary.read(cx).focus_handle(cx).focus(window, cx);

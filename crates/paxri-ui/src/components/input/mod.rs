@@ -298,7 +298,7 @@ impl<const MULTILINE: bool> TextInput<MULTILINE> {
 
     fn number_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -700,7 +700,7 @@ impl<const MULTILINE: bool> Render for TextInput<MULTILINE> {
             .when(MULTILINE, |field| {
                 field
                     .h(px(90.))
-                    .on_scroll_wheel(cx.listener(|v, e: &ScrollWheelEvent, _, cx| {
+                    .on_scroll(cx.listener(|v, e: &ScrollEvent, _, cx| {
                         let Some(layout) = &v.layout else { return };
                         let next = (v.scroll.y - e.delta.pixel_delta(layout.height).y)
                             .clamp(px(0.), layout.max_scroll_y());
@@ -772,7 +772,7 @@ impl<const MULTILINE: bool> Render for TextInput<MULTILINE> {
             )
             .when_some(self.number, |frame, (_, unit)| {
                 let frame = frame
-                    .on_scroll_wheel(cx.listener(Self::number_wheel))
+                    .on_scroll(cx.listener(Self::number_wheel))
                     .child(ui.caption(unit).flex_none().whitespace_nowrap())
                     .child(
                         div()
