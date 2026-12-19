@@ -107,13 +107,14 @@ impl Dashboard {
             original_enabled: rule.is_none_or(paxri_control::ForwardStatus::enabled),
             original_direction: direction,
             peer: peer.clone(),
-            listen: Input::new(rule.map_or("", |r| &r.listen), "8080", cx),
-            target: Input::new(rule.map_or("", |r| &r.target), "3000 or host:port", cx),
+            listen: Input::new(rule.map_or("", |r| &r.listen), forwarding::LISTEN_HINT, cx),
+            target: Input::new(rule.map_or("", |r| &r.target), forwarding::TARGET_HINT, cx),
             direction,
         };
         let focus = form.listen.read(cx).focus_handle(cx);
         let model = cx.new(|cx| {
             cx.observe(&form.dashboard, |_, _, cx| cx.notify()).detach();
+            forwarding::watch_port_defaults(&form.listen, &form.target, |f: &RuleForm| f.rule_id.is_none(), cx);
             form
         });
         Dialog::open(
@@ -125,7 +126,7 @@ impl Dashboard {
             } else {
                 "New forwarding rule"
             },
-            size(px(520.), px(376.)),
+            size(px(520.), px(422.)),
             model,
             Some(focus),
             RuleForm::render_form,
@@ -141,6 +142,7 @@ impl RuleForm {
         let (listen, target) = match parse_endpoints(
             self.listen.read(cx).text(),
             self.target.read(cx).text(),
+            self.rule_id.is_none(),
         ) {
             Ok(endpoints) => endpoints,
             Err(error) => return Dialog::show_error(window, error, cx),
@@ -150,6 +152,12 @@ impl RuleForm {
         let moving_remote = self.owner.as_deref().is_some_and(|owner| owner != self.peer);
         let creating = self.rule_id.is_none() || moving_remote;
         let protocol = protocol_for_save(self.protocol, self.original_protocol, creating);
+        if listen.is_group()
+            && let Some(status) = &self.dashboard.read(cx).status
+            && let Err(error) = status.check_multi_port_forwards()
+        {
+            return Dialog::show_error(window, error.to_string(), cx);
+        }
         if let Some(protocol) = protocol
             && let Some(status) = &self.dashboard.read(cx).status
             && let Err(error) = status.check_forward_protocol(protocol)
@@ -276,7 +284,8 @@ impl RuleForm {
                 form_row()
                     .child(ui.labeled(listen_label, self.listen.clone()))
                     .child(ui.labeled(target_label, self.target.clone())),
-            );
+            )
+            .child(ui.caption(forwarding::port_help(self.rule_id.is_none())));
         DialogContent::new(body, "Cancel").action(
             ui.button(
                 Primary,

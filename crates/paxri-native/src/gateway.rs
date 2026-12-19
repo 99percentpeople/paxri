@@ -272,6 +272,12 @@ impl NativeTransport {
         Ok(advertised[&id].capabilities)
     }
 
+    pub async fn require_multi_port_forwards(&self, session: &impl PeerSession) -> Result<()> {
+        ensure!(self.forward_capabilities(session).await?.multi_port_forwards,
+            "Update the gateway that stores the rule to use port lists and ranges");
+        Ok(())
+    }
+
     pub async fn require_paused_forward_creation(&self, session: &impl PeerSession) -> Result<()> {
         ensure!(self.forward_capabilities(session).await?.create_paused_forwards,
             "Update the destination gateway to move a paused forwarding rule");

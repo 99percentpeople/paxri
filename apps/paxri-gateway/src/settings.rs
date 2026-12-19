@@ -173,7 +173,7 @@ impl SettingsFile {
                 } else {
                     rule.remove("direction");
                 }
-                rule.insert("target", value(&forward.target));
+                rule.insert("target", value(forward.target.to_string()));
             }
             Command::RemoveForward { id, .. } => {
                 ensure!(
@@ -187,12 +187,15 @@ impl SettingsFile {
             _ => anyhow::bail!("Expected a settings change"),
         }
         let (text, config) = checked_document(doc)?;
-        if matches!(change, Command::SaveForward { edit: false, .. }) {
-            let max_forwards = config.gateway.limits.max_forwards;
-            ensure!(
-                config.forwards.len() <= max_forwards,
-                "Forwarding rule limit reached ({max_forwards}). Remove an existing rule first."
-            );
+        if let Command::SaveForward { id, edit, rule, .. } = change {
+            let limit = config.gateway.limits.max_forwards;
+            let count: usize = config.forwards.values().map(|r| r.listen.port_count()).sum();
+            if count > limit {
+                // An existing profile may already exceed a lowered limit. Allow shrinking it.
+                let growing = !edit || rule.listen.port_count() > paxri_config::parse(&self.text)
+                    .map_err(anyhow::Error::msg)?.forwards[id].listen.port_count();
+                ensure!(!growing, "Forwarding port limit exceeded ({count} requested, limit {limit})");
+            }
         }
         Ok((text, config))
     }
@@ -341,7 +344,7 @@ mod tests {
                 direction: Direction::Local,
                 listen: "[::1]:0".parse()?,
                 peer: "lab".into(),
-                target: "localhost:8080".into(),
+                target: "localhost:8080".parse()?,
             },
         };
         let (text, cfg) = file.prepare(&rule)?;
@@ -353,11 +356,11 @@ mod tests {
         if let Command::SaveForward { edit, rule, .. } = &mut rule {
             *edit = true;
             rule.name = Some("SSH".into());
-            rule.target = "22".into();
+            rule.target = "22".parse()?;
         }
         let (text, cfg) = file.prepare(&rule)?;
         assert_eq!(cfg.forwards["web-ui"].name.as_deref(), Some("SSH"));
-        assert_eq!(cfg.forwards["web-ui"].target, "127.0.0.1:22");
+        assert_eq!(cfg.forwards["web-ui"].target.to_string(), "127.0.0.1:22");
         file.persist(text)?;
         for name in [Some("Lab PC".to_owned()), None] {
             let (text, cfg) = file.prepare(&Command::SetDeviceName { name: name.clone() })?;
@@ -379,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn save_forward_enforces_max_forwards_only_on_creation() -> Result<()> {
+    fn save_forward_enforces_max_forwards_on_creation_and_expansion() -> Result<()> {
         let id = "ab".repeat(32);
         let mut file = SettingsFile {
             path: PathBuf::new(),
@@ -397,7 +400,7 @@ mod tests {
                 direction: Direction::Local,
                 listen: "127.0.0.1:0".parse()?,
                 peer: "lab".into(),
-                target: "127.0.0.1:8080".into(),
+                target: "127.0.0.1:8080".parse()?,
             },
         })?;
         file.text = text;
@@ -411,10 +414,24 @@ mod tests {
                 direction: Direction::Local,
                 listen: "127.0.0.1:0".parse()?,
                 peer: "lab".into(),
-                target: "127.0.0.1:8081".into(),
+                target: "127.0.0.1:8081".parse()?,
             },
         });
         assert!(overflow.is_err());
+        let expanded = file.prepare(&Command::SaveForward {
+            id: "r1".into(),
+            expected_peer: None,
+            edit: true,
+            rule: paxri_config::Forward {
+                protocol: None,
+                name: None,
+                direction: Direction::Local,
+                listen: "8000-8001".parse()?,
+                peer: "lab".into(),
+                target: "8080,8081".parse()?,
+            },
+        });
+        assert!(expanded.unwrap_err().to_string().contains("port limit"));
         assert!(
             file.prepare(&Command::SaveForward {
                 id: "r1".into(),
@@ -426,7 +443,7 @@ mod tests {
                     direction: Direction::Local,
                     listen: "127.0.0.1:0".parse()?,
                     peer: "lab".into(),
-                    target: "127.0.0.1:8082".into(),
+                    target: "127.0.0.1:8082".parse()?,
                 },
             })
             .is_ok()

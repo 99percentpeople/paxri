@@ -96,6 +96,7 @@ impl Gateway {
             peer_presence: true,
             udp_forwarding: true,
             dual_forwarding: true,
+            multi_port_forwards: true,
             ipc_transport: Some(IpcTransport::Socket),
             session_keep_alive: *self.terminals.session_keep_alive.borrow(),
             device_id: transport.id(),
@@ -312,6 +313,9 @@ impl Gateway {
             Command::ManagePeerForward { owner, action } => {
                 let id = id(&owner)?;
                 let session = transport.online_session(&id)?;
+                if action.requests_multiple_ports() {
+                    transport.require_multi_port_forwards(&session).await?;
+                }
                 if let Some(protocol) = action.requested_protocol() {
                     transport.require_forward_protocol(&session, protocol).await?;
                 }

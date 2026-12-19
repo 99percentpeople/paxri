@@ -1,9 +1,10 @@
 //! Only forwarding operations are accepted on a peer management stream.
 use super::{Direction, ForwardProtocol, ForwardStatus, encode_frame, read, write, write_frame};
 use anyhow::{Context, Result};
+use paxri_config::{ListenPorts, TargetPorts};
 use paxri_core::{PeerSession, StreamKind, request::{self, QueryTransport}};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub type Rules = BTreeMap<String, ForwardStatus>;
@@ -29,8 +30,8 @@ pub enum PeerForward {
         protocol: Option<ForwardProtocol>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
-        listen: SocketAddr,
-        target: String,
+        listen: ListenPorts,
+        target: TargetPorts,
         direction: Direction,
     },
     Edit {
@@ -39,8 +40,8 @@ pub enum PeerForward {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
-        listen: SocketAddr,
-        target: String,
+        listen: ListenPorts,
+        target: TargetPorts,
         direction: Direction,
     },
     SetEnabled {
@@ -53,6 +54,10 @@ pub enum PeerForward {
 }
 
 impl PeerForward {
+    pub fn requests_multiple_ports(&self) -> bool {
+        matches!(self, Self::Create { listen, .. } | Self::Edit { listen, .. } if listen.is_group())
+    }
+
     pub fn requested_protocol(&self) -> Option<ForwardProtocol> {
         match self {
             Self::Create { protocol, .. } | Self::Edit { protocol, .. } => *protocol,

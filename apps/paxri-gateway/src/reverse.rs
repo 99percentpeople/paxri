@@ -1,16 +1,15 @@
 use crate::STREAM_TIMEOUT;
 use anyhow::{Context, Result, ensure};
-use paxri_config::{ForwardProtocol, SocketProtocol};
+use paxri_config::{Forward, ForwardProtocol, ListenPorts, SocketProtocol, TargetPorts};
 use std::{
     collections::BTreeMap,
-    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{oneshot, watch},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time::{sleep, timeout},
 };
 use paxri_core::{
@@ -117,13 +116,13 @@ impl Routes {
 
 #[derive(Clone, Default)]
 pub struct BindingState {
-    pub address: Option<SocketAddr>,
+    pub address: Option<String>,
     pub error: Option<String>,
 }
 
 pub struct RemoteForward {
     state: watch::Receiver<BindingState>,
-    target: watch::Sender<String>,
+    targets: Vec<watch::Sender<String>>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -131,14 +130,14 @@ pub struct RemoteForward {
 impl RemoteForward {
     pub fn start(
         transport: Arc<NativeTransport>,
-        peer: String,
-        listen: SocketAddr,
-        protocol: ForwardProtocol,
-        target: String,
+        rule: &Forward,
         routes: Routes,
     ) -> Self {
+        let peer = rule.peer.clone();
+        let listen = rule.listen.clone();
+        let protocol = rule.protocol();
         let (state_tx, state) = watch::channel(BindingState::default());
-        let (target_tx, targets) = watch::channel(target);
+        let (target_tx, targets): (Vec<_>, Vec<_>) = rule.target.iter().cloned().map(watch::channel).unzip();
         let (stop_tx, mut stop) = oneshot::channel();
         let task = tokio::spawn(async move {
             let mut phases = transport.subscribe_phase_changes();
@@ -190,25 +189,23 @@ impl RemoteForward {
                 let bound = tokio::select! {
                     biased;
                     _ = &mut stop => break,
-                    result = bind(&transport, session, listen, protocol, &routes, &targets) => result,
+                    result = bind(&transport, session, &listen, protocol, &routes, &targets) => result,
                 };
                 let error = match bound {
-                    Ok((mut control, bound, _registration)) => {
+                    Ok((mut controls, bound)) => {
                         delay = 1;
                         state_tx.send_replace(BindingState {
                             address: Some(bound),
                             error: None,
                         });
-                        tokio::select! {
+                        let error = tokio::select! {
                             biased;
-                            _ = &mut stop => {
-                                // The peer acknowledges the FIN after releasing the listening socket.
-                                let _ = control.shutdown().await;
-                                let _ = timeout(Duration::from_secs(2), control.read_u8()).await;
-                                break;
-                            }
-                            _ = control.read_u8() => anyhow::anyhow!("Peer closed the listener"),
-                        }
+                            _ = &mut stop => None,
+                            error = controls.failure() => Some(error),
+                        };
+                        controls.shutdown().await;
+                        let Some(error) = error else { break };
+                        error
                     }
                     Err(error) => error,
                 };
@@ -230,7 +227,7 @@ impl RemoteForward {
         });
         Self {
             state,
-            target: target_tx,
+            targets: target_tx,
             stop: stop_tx,
             task,
         }
@@ -239,12 +236,14 @@ impl RemoteForward {
     pub fn state(&self) -> BindingState {
         self.state.borrow().clone()
     }
-    pub fn set_target(&self, target: String) {
-        self.target.send_if_modified(|current| {
-            if current == &target { return false; }
-            *current = target;
-            true
-        });
+    pub fn set_targets(&self, targets: &TargetPorts) {
+        for (sender, target) in self.targets.iter().zip(targets.iter()) {
+            sender.send_if_modified(|current| {
+                if current == target { return false; }
+                current.clone_from(target);
+                true
+            });
+        }
     }
     pub async fn stop(self) {
         let _ = self.stop.send(());
@@ -252,25 +251,82 @@ impl RemoteForward {
     }
 }
 
+struct Controls {
+    tasks: JoinSet<Result<()>>,
+    close: watch::Sender<()>,
+}
+
+impl Controls {
+    async fn failure(&mut self) -> anyhow::Error {
+        match self.tasks.join_next().await {
+            Some(Ok(Err(error))) => error,
+            Some(Err(error)) => error.into(),
+            _ => anyhow::anyhow!("Peer closed the listener"),
+        }
+    }
+
+    async fn shutdown(mut self) {
+        drop(self.close);
+        // A failed bind can leave other requests waiting for a reply. Bound the
+        // entire drain, then let JoinSet cancel any outstanding requests.
+        let _ = timeout(Duration::from_secs(2), async {
+            while self.tasks.join_next().await.is_some() {}
+        }).await;
+    }
+}
+
+/// Each port uses the existing single-port control stream and its own route ID. Share
+/// a deadline and retry loop so a failed port never leaves a partially active rule.
 async fn bind(
     transport: &NativeTransport,
     session: NativeSession,
-    listen: SocketAddr,
+    listen: &ListenPorts,
     protocol: ForwardProtocol,
     routes: &Routes,
-    targets: &watch::Receiver<String>,
-) -> Result<(
-    <NativeSession as PeerSession>::Stream,
-    SocketAddr,
-    Registration,
-)> {
+    targets: &[watch::Receiver<String>],
+) -> Result<(Controls, String)> {
     timeout(STREAM_TIMEOUT, async {
         transport.require_forward_protocol(&session, protocol).await?;
-        let guard = routes.register(session.peer_id(), Target::Port(protocol, targets.clone()))?;
-        let mut stream = session.open(StreamKind::Listen).await?;
-        let (mut rx, mut tx) = tokio::io::split(&mut stream);
-        let bound = wire::request(&mut tx, &mut rx, listen, guard.id, protocol).await?;
-        Ok((stream, bound, guard))
+        let (close, _) = watch::channel(());
+        let mut controls = Controls { tasks: JoinSet::new(), close };
+        let (ready, mut bound) = tokio::sync::mpsc::channel(listen.port_count());
+        for (&address, target) in listen.iter().zip(targets) {
+            let guard = routes.register(session.peer_id(), Target::Port(protocol, target.clone()))?;
+            let mut closing = controls.close.subscribe();
+            let session = session.clone();
+            let ready = ready.clone();
+            controls.tasks.spawn(async move {
+                let mut stream = session.open(StreamKind::Listen).await?;
+                let (mut rx, mut tx) = tokio::io::split(&mut stream);
+                let actual = wire::request(&mut tx, &mut rx, address, guard.id, protocol).await
+                    .with_context(|| format!("Remote listener {address}"))?;
+                ready.send(actual).await?;
+                tokio::select! {
+                    _ = closing.changed() => {
+                        // The peer acknowledges the FIN after releasing the listening socket.
+                        let _ = stream.shutdown().await;
+                        let _ = stream.read_u8().await;
+                    }
+                    _ = stream.read_u8() => anyhow::bail!("Peer closed listener {address}"),
+                }
+                drop(guard);
+                anyhow::Ok(())
+            });
+        }
+        let mut label = listen.to_string();
+        for _ in listen.iter() {
+            tokio::select! {
+                biased;
+                error = controls.failure() => {
+                    controls.shutdown().await;
+                    return Err(error);
+                }
+                Some(actual) = bound.recv() => {
+                    if !listen.is_group() { label = actual.to_string(); }
+                }
+            }
+        }
+        Ok((controls, label))
     })
     .await
     .context("Remote listener request timed out")?

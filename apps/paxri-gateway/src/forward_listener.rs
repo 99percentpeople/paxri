@@ -1,9 +1,11 @@
+use crate::{Gateway, Listener};
+use anyhow::{Context, Result};
 use paxri_config::{Forward, ForwardProtocol, SocketProtocol};
 use paxri_core::{PeerSession, Transport, reverse::PortListeners, tuning::LISTENER_RETRY_DELAY};
 use paxri_native::gateway::NativeTransport;
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::{Mutex, Semaphore, watch},
     task::JoinHandle,
 };
 
@@ -14,25 +16,25 @@ struct Destination {
     required_protocol: ForwardProtocol,
 }
 
-impl From<&Forward> for Destination {
-    fn from(rule: &Forward) -> Self {
+impl Destination {
+    fn new(rule: &Forward, target: &str) -> Self {
         Self {
             peer: rule.peer.clone(),
-            target: rule.target.clone(),
+            target: target.to_owned(),
             required_protocol: rule.peer_protocol(),
         }
     }
 }
 
-pub(super) struct LocalListener {
-    pub address: SocketAddr,
+struct LocalListener {
+    address: SocketAddr,
     route: watch::Sender<Destination>,
     tasks: BTreeMap<SocketProtocol, JoinHandle<()>>,
 }
 
 impl LocalListener {
-    pub fn new(address: SocketAddr, rule: &Forward) -> Self {
-        let (route, _) = watch::channel(Destination::from(rule));
+    fn new(address: SocketAddr, rule: &Forward, target: &str) -> Self {
+        let (route, _) = watch::channel(Destination::new(rule, target));
         Self {
             address,
             route,
@@ -40,8 +42,8 @@ impl LocalListener {
         }
     }
 
-    pub fn update_destination(&self, rule: &Forward) {
-        let next = Destination::from(rule);
+    fn update_destination(&self, rule: &Forward, target: &str) {
+        let next = Destination::new(rule, target);
         self.route.send_if_modified(|route| {
             if *route == next {
                 return false;
@@ -51,7 +53,7 @@ impl LocalListener {
         });
     }
 
-    pub fn add_sockets(
+    fn add_sockets(
         &mut self,
         sockets: PortListeners,
         transport: &Arc<NativeTransport>,
@@ -146,15 +148,142 @@ impl LocalListener {
         }
     }
 
-    pub fn remove_unused(&mut self, protocol: ForwardProtocol) -> Vec<JoinHandle<()>> {
+    fn remove_unused(&mut self, protocol: ForwardProtocol) -> Vec<JoinHandle<()>> {
         self.tasks
             .extract_if(.., |p, _| !protocol.sockets().contains(p))
             .map(|(_, task)| task)
             .collect()
     }
 
-    pub async fn stop(mut self) {
-        stop_tasks(std::mem::take(&mut self.tasks).into_values()).await;
+    fn into_tasks(mut self) -> impl Iterator<Item = JoinHandle<()>> {
+        std::mem::take(&mut self.tasks).into_values()
+    }
+}
+
+/// One entry per listen port, always in the rule's order (including after a reorder).
+#[derive(Default)]
+pub(super) struct LocalGroup(Vec<LocalListener>);
+
+impl LocalGroup {
+    pub fn bound(&self, rule: &Forward) -> String {
+        if rule.listen.is_group() { rule.listen.to_string() } else { self.0[0].address.to_string() }
+    }
+
+    pub async fn stop(self) {
+        stop_tasks(self.0.into_iter().flat_map(LocalListener::into_tasks)).await;
+    }
+
+    pub fn install(
+        &mut self,
+        rule: &Forward,
+        sockets: Vec<PortListeners>,
+        gateway: &Gateway,
+    ) -> Vec<JoinHandle<()>> {
+        let mut old: BTreeMap<_, _> = self.0.drain(..).map(|l| (l.address, l)).collect();
+        let mut retired = Vec::new();
+        for (sockets, target) in sockets.into_iter().zip(rule.target.iter()) {
+            let mut listener = if let Some(mut kept) = old.remove(&sockets.address) {
+                kept.update_destination(rule, target);
+                retired.extend(kept.remove_unused(rule.protocol()));
+                kept
+            } else {
+                LocalListener::new(sockets.address, rule, target)
+            };
+            listener.add_sockets(sockets, &gateway.transport, &gateway.streams);
+            self.0.push(listener);
+        }
+        retired.extend(old.into_values().flat_map(LocalListener::into_tasks));
+        retired
+    }
+}
+
+/// Snapshot the addresses and protocol tasks to reserve without holding the gateway lock.
+/// An empty protocol list represents a port we can keep unchanged.
+pub(super) struct BindPlan(Vec<(SocketAddr, Vec<SocketProtocol>)>);
+
+impl BindPlan {
+    pub fn new(rule: &Forward, current: Option<(&LocalGroup, &Forward)>) -> Self {
+        let ports = rule.listen.iter().map(|&requested| {
+            let mut address = requested;
+            let mut missing = rule.protocol().sockets().to_vec();
+            if let Some((group, prior)) = current {
+                if requested.port() == 0 && prior.listen == rule.listen {
+                    address = group.0[0].address;
+                }
+                if group.0.iter().any(|l| l.address == address) {
+                    missing.retain(|p| !prior.protocol().sockets().contains(p));
+                }
+            }
+            (address, missing)
+        }).collect();
+        Self(ports)
+    }
+
+    async fn try_bind(&self, name: &str) -> Result<Vec<PortListeners>, (SocketAddr, anyhow::Error)> {
+        let mut sockets = Vec::with_capacity(self.0.len());
+        for (address, protocols) in &self.0 {
+            sockets.push(PortListeners::bind(*address, protocols).await
+                .with_context(|| format!("bind forward {name} at {address}"))
+                .map_err(|e| (*address, e))?);
+        }
+        Ok(sockets)
+    }
+
+    pub async fn bind(&self, name: &str) -> Result<Vec<PortListeners>> {
+        self.try_bind(name).await.map_err(|(_, e)| e)
+    }
+
+    /// Switching between a wildcard and an interface may require releasing our own
+    /// sockets first. With one IP per rule, no old socket is reused in that case.
+    pub async fn reserve(&self, gateway: &Mutex<Gateway>, name: &str) -> Result<Reservation> {
+        let (failed, error) = match self.try_bind(name).await {
+            Ok(sockets) => return Ok(Reservation { sockets, restore: None }),
+            Err((address, e)) if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) => (address, e),
+            Err((_, e)) => return Err(e),
+        };
+        let (old, restore) = {
+            let mut g = gateway.lock().await;
+            let Some(Listener::Local(group)) = g.listeners.get(name) else { return Err(error) };
+            let prior = &g.config.forwards[name];
+            let overlap = group.0.iter().any(|l| l.address.ip() != failed.ip() && l.address.port() == failed.port())
+                && self.0.iter().any(|(address, protocols)| {
+                    *address == failed && protocols.iter().any(|p| prior.protocol().sockets().contains(p))
+                });
+            if !overlap { return Err(error); }
+            let restore = Self(group.0.iter().map(|l| (l.address, prior.protocol().sockets().to_vec())).collect());
+            (g.listeners.remove(name).unwrap(), restore)
+        };
+        old.stop().await;
+        match self.bind(name).await {
+            Ok(sockets) => Ok(Reservation { sockets, restore: Some(restore) }),
+            Err(e) => {
+                restore.restore(gateway, name).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn restore(self, gateway: &Mutex<Gateway>, name: &str) {
+        let bound = self.bind(name).await;
+        let mut g = gateway.lock().await;
+        let listener = match bound {
+            Ok(sockets) => g.start_listener(sockets, &g.config.forwards[name]),
+            Err(e) => Listener::Failed(format!("Restoring forward: {e:#}")),
+        };
+        g.listeners.insert(name.to_owned(), listener);
+    }
+}
+
+pub(super) struct Reservation {
+    pub sockets: Vec<PortListeners>,
+    restore: Option<BindPlan>,
+}
+
+impl Reservation {
+    pub async fn rollback(self, gateway: &Mutex<Gateway>, name: &str) {
+        drop(self.sockets);
+        if let Some(plan) = self.restore { plan.restore(gateway, name).await; }
     }
 }
 

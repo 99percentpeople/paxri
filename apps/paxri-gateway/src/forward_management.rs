@@ -208,6 +208,9 @@ pub(super) async fn change(
 ) -> Result<Status> {
     let transport = gateway.lock().await.transport.clone();
     let session = transport.online_session(owner)?;
+    if action.requests_multiple_ports() {
+        transport.require_multi_port_forwards(&session).await?;
+    }
     if let Some(protocol) = action.requested_protocol() { transport.require_forward_protocol(&session, protocol).await?; }
     if matches!(action, PeerForward::Create { paused: true, .. }) {
         transport.require_paused_forward_creation(&session).await?;
@@ -226,7 +229,8 @@ pub(crate) fn peer_forward_count(config: &paxri_config::Config, endpoint_id: &st
                 .get(&existing.peer)
                 .is_some_and(|p| p.endpoint_id.eq_ignore_ascii_case(endpoint_id))
         })
-        .count()
+        .map(|rule| rule.listen.port_count())
+        .sum()
 }
 
 #[cfg(test)]
@@ -242,7 +246,7 @@ mod tests {
 version = 1
 [gateway.limits]
 max_forwards = 10
-max_forwards_per_peer = 2
+max_forwards_per_peer = 3
 [peers.a1]
 endpoint_id = '{id_a}'
 [peers.a2]
@@ -250,9 +254,9 @@ endpoint_id = '{id_a}'
 [peers.b]
 endpoint_id = '{id_b}'
 [forwards.r1]
-listen = '127.0.0.1:0'
+listen = '127.0.0.1:9000-9001'
 peer = 'a1'
-target = '127.0.0.1:8080'
+target = '127.0.0.1:8080,8081'
 [forwards.r2]
 listen = '127.0.0.1:0'
 peer = 'a2'
@@ -264,9 +268,9 @@ target = '127.0.0.1:8082'
 "
         ))
         .unwrap();
-        assert_eq!(peer_forward_count(&cfg, &id_a.to_uppercase()), 2);
+        assert_eq!(peer_forward_count(&cfg, &id_a.to_uppercase()), 3);
         assert_eq!(peer_forward_count(&cfg, &id_b), 1);
-        assert_eq!(cfg.gateway.limits.effective_max_forwards_per_peer(), 2);
+        assert_eq!(cfg.gateway.limits.effective_max_forwards_per_peer(), 3);
         assert!(peer_forward_count(&cfg, &id_a) >= cfg.gateway.limits.effective_max_forwards_per_peer());
     }
 }

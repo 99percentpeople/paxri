@@ -267,7 +267,7 @@ async fn lost_forward_create_reply_is_reported_once_and_rejection_is_definitive(
             name: None,
             direction: Direction::Local,
             listen: "127.0.0.1:0".parse()?,
-            target: "80".into(),
+            target: "80".parse()?,
         };
         let change =
             tokio::spawn(

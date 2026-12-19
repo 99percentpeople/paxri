@@ -24,7 +24,7 @@ pub(super) fn capabilities() -> paxri_config::DeviceCapabilities {
     #[cfg(windows)]
     let shell = exec && windows::has_shell();
     let forwarding = cfg!(unix) && shell && crate::account::is_standard_user().unwrap_or(false);
-    paxri_config::DeviceCapabilities { shell, exec, managed_terminals: shell, shell_selection: shell, terminal_heartbeat: shell, terminal_forwarding: forwarding, forward_rules: Some(true), create_forward_rules: true, create_paused_forwards: true, udp_forwarding: true, dual_forwarding: true, ..Default::default() }
+    paxri_config::DeviceCapabilities { shell, exec, managed_terminals: shell, shell_selection: shell, terminal_heartbeat: shell, terminal_forwarding: forwarding, forward_rules: Some(true), create_forward_rules: true, create_paused_forwards: true, multi_port_forwards: true, udp_forwarding: true, dual_forwarding: true, ..Default::default() }
 }
 
 pub(super) async fn watch_capabilities(transport: Arc<paxri_native::gateway::NativeTransport>) {

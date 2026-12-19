@@ -199,6 +199,9 @@ impl Client {
         &self, peer_id: &str, action: &paxri_control::PeerForward,
     ) -> Result<gateway::NativeSession> {
         let session = self.transport.online_session(peer_id)?;
+        if action.requests_multiple_ports() {
+            self.transport.require_multi_port_forwards(&session).await?;
+        }
         if let Some(protocol) = action.requested_protocol() {
             self.transport.require_forward_protocol(&session, protocol).await?;
         }

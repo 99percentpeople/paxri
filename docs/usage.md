@@ -195,6 +195,25 @@ paxri forward list
 
 Open `http://127.0.0.1:8080` locally to reach port 3000 on `home`. The reverse rule listens on `home` and reaches port 5000 here. The DNS rule forwards TCP and UDP on the same port. Use `--protocol udp` for UDP alone. Editing without `--protocol` preserves the existing protocol.
 
+Choose the direction based on where the client connects, not where most of the data comes from. Both directions carry replies. For example, if a player on a phone connects to a streaming server on a PC, set up **Forward** on the phone or **Reverse** on the PC. Use only one of these. Include the server’s UDP media ports as well as its TCP control ports.
+
+When adding a rule, fill in either **Listen** or **Target** to use the same ports on both devices. The empty field previews the matching ports on `127.0.0.1`. Type over the preview to use a different address or different ports. On the command line, omit either `--listen` or `--target`:
+
+```sh
+paxri forward add media --peer home --protocol udp --listen 47998-48000
+paxri forward add sites --peer home --target server.local:8080,8443
+```
+
+The second rule listens on `127.0.0.1:8080,8443`. Only the ports are copied, never the host. Specify both sides when editing a rule, requesting an automatic listen port (`0`) or forwarding several ports to the same target port.
+
+To map different ports, use `-` for an inclusive range and `,` to separate ports or ranges. The two sides must contain the same number of ports. Paxri pairs them in the order you enter them.
+
+```sh
+paxri forward add apps --peer home --listen 8000-8002,9000 --target 3000-3002,5000
+```
+
+This rule sends `8000` to `3000`, `8001` to `3001`, `8002` to `3002` and `9000` to `5000`. To specify a host, put it before the whole list, as in `server.local:3000-3002,5000`. You can search for `8001` in **Port forwarding** even though it is inside a range. Editing, pausing, resuming or removing the rule affects all four ports.
+
 A rule belongs to the gateway that created it. Both devices can edit, pause, resume or remove it. To pause a rule owned by another device, run `paxri forward pause web --owner laptop`. Locally stored rules remain visible when the peer is offline. Refresh the list after a lost reply before repeating a change.
 
 ## Connection details

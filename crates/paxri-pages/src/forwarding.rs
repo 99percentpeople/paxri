@@ -1,12 +1,22 @@
 use crate::directory::{DeviceOption, ListFilters, contains_terms};
 use gpui::{prelude::*, *};
-use paxri_config::DevicePlatform;
+use paxri_config::{DevicePlatform, ListenPorts, TargetPorts};
 use paxri_control::{Direction, ForwardProtocol, ForwardStatus};
 use paxri_ui::components::{
-    DropdownContent, FilterToolbar, Icon, Select, Ui, list_title, single_line, tooltip,
+    DropdownContent, FilterToolbar, Icon, Select, Ui, input::Input, list_title, single_line, tooltip,
 };
 use paxri_ui::theme::{BADGE_RADIUS, BUTTON_HEIGHT, SPACE_2, SPACE_3, TextRole, TypographyExt};
-use std::net::SocketAddr;
+
+pub const LISTEN_HINT: &str = "8080 or IP:ports";
+pub const TARGET_HINT: &str = "3000 or host:ports";
+
+pub fn port_help(new_rule: bool) -> &'static str {
+    if new_rule {
+        "Leave either side blank to use the same ports on 127.0.0.1. To map different ports, enter both sides in order, e.g. 8000-8002,9000 → 3000-3002,5000."
+    } else {
+        "Enter the same number of ports on both sides. Ports are paired in order, e.g. 8000-8002,9000 → 3000-3002,5000."
+    }
+}
 
 pub const NARROW_WIDTH: Pixels = px(700.);
 
@@ -71,10 +81,11 @@ impl ForwardFilters {
             Direction::Remote => "reverse",
         };
         let label = rule.display_name(id);
+        let ports = range_search_terms(&rule.listen, &rule.target);
         contains_terms(
             query,
             format!(
-                "{id} {label} {display_name} {} {} {} {} {direction} {state} {} {}",
+                "{id} {label} {display_name} {} {} {} {} {direction} {state} {} {} {ports}",
                 rule.peer,
                 rule.listen,
                 rule.bound.as_deref().unwrap_or(""),
@@ -206,11 +217,54 @@ pub fn device_select(
     devices
 }
 
-pub fn parse_endpoints(listen: &str, target: &str) -> Result<(SocketAddr, String), String> {
-    Ok((
-        paxri_control::listen_address(listen.trim())?,
-        paxri_control::forward_target(target.trim())?,
-    ))
+pub fn parse_endpoints(listen: &str, target: &str, new_rule: bool) -> Result<(ListenPorts, TargetPorts), String> {
+    let (listen, target) = (listen.trim(), target.trim());
+    if !new_rule && (listen.is_empty() || target.is_empty()) {
+        return Err("Enter both listen and target ports when editing a rule".into());
+    }
+    let listen = (!listen.is_empty()).then(|| listen.parse()).transpose().map_err(|e| format!("Listen: {e}"))?;
+    let target = (!target.is_empty()).then(|| target.parse()).transpose().map_err(|e| format!("Target: {e}"))?;
+    paxri_config::resolve_forward_ports(listen, target)
+}
+
+fn port_hints(listen: &str, target: &str, new_rule: bool) -> (Option<String>, Option<String>) {
+    let (listen, target) = (listen.trim(), target.trim());
+    if new_rule && listen.is_empty() != target.is_empty()
+        && let Ok((l, t)) = parse_endpoints(listen, target, true)
+    {
+        return (listen.is_empty().then(|| l.to_string()), target.is_empty().then(|| t.to_string()));
+    }
+    (None, None)
+}
+
+/// Show the inferred endpoint without writing into the text buffer. Clearing an
+/// override resumes the preview, and editing the other side never overwrites it.
+pub fn watch_port_defaults<T: 'static>(
+    listen: &Entity<Input>, target: &Entity<Input>, new_rule: fn(&T) -> bool, cx: &mut Context<T>,
+) {
+    for input in [listen, target] {
+        let (listen, target) = (listen.downgrade(), target.downgrade());
+        cx.observe(input, move |form, _, cx| {
+            let (Some(listen), Some(target)) = (listen.upgrade(), target.upgrade()) else { return };
+            let (l, t) = port_hints(listen.read(cx).text(), target.read(cx).text(), new_rule(form));
+            listen.update(cx, |input, cx| input.set_placeholder(l.as_deref().unwrap_or(LISTEN_HINT), cx));
+            target.update(cx, |input, cx| input.set_placeholder(t.as_deref().unwrap_or(TARGET_HINT), cx));
+        }).detach();
+    }
+}
+
+// The displayed range omits intermediate ports. Keep them searchable, too.
+fn range_search_terms(listen: &str, target: &str) -> String {
+    use std::fmt::Write;
+    let mut terms = String::new();
+    if [listen, target].iter().any(|s| s.rsplit(':').next().is_some_and(|ports| ports.contains('-')))
+        && let Ok((listen, target)) = parse_endpoints(listen, target, false)
+    {
+        for (address, dest) in listen.iter().zip(target.iter()) {
+            let _ = write!(terms, "{address} {dest} ");
+        }
+    }
+    terms
 }
 
 /// Choose the optional protocol field for a forwarding create/edit request.
@@ -593,7 +647,7 @@ mod tests {
     use super::{
         Direction, ForwardProtocol, ForwardRowState, ForwardStatus, compact_endpoint, compact_narrow_route,
         direction_help, direction_summary, endpoint_labels, needs_pause_before_move, parse_endpoints,
-        protocol_for_save,
+        port_hints, protocol_for_save, range_search_terms,
     };
 
     #[test]
@@ -670,10 +724,29 @@ mod tests {
         let help = direction_help("Lab");
         assert!(help.contains("Forward: Opens a new port on this device"));
         assert!(help.contains("\nReverse: Opens a new port on Lab"));
-        let (listen, target) = parse_endpoints(" 8080 ", " 3000 ").unwrap();
-        assert_eq!(listen.port(), 8080);
-        assert_eq!(target, "127.0.0.1:3000");
-        assert!(parse_endpoints("bad", "3000").is_err());
+        let (listen, target) = parse_endpoints(" 8080 ", " 3000 ", false).unwrap();
+        assert_eq!(listen.to_string(), "127.0.0.1:8080");
+        assert_eq!(target.to_string(), "127.0.0.1:3000");
+        assert!(parse_endpoints("bad", "3000", true).is_err());
+        assert!(parse_endpoints("8000-8002,9000", "3000-3002", true).is_err());
+        let ports = range_search_terms("8000-8002,9000", "dev-box:3000-3002,5000");
+        assert!(ports.contains("127.0.0.1:8001 dev-box:3001"));
+    }
+
+    #[test]
+    fn new_rule_previews_match_saved_ports_and_never_replace_explicit_values() {
+        let input = " [::1]:9000,8000-8002 ";
+        let expected = "127.0.0.1:9000,8000-8002";
+        assert_eq!(port_hints(input, "", true), (None, Some(expected.into())));
+        assert_eq!(port_hints("", input, true), (Some(expected.into()), None));
+        assert_eq!(parse_endpoints(input, "  ", true).unwrap().1.to_string(), expected);
+        assert_eq!(parse_endpoints("", input, true).unwrap().0.to_string(), expected);
+        assert_eq!(port_hints(input, "3000-3003", true), (None, None));
+        assert_eq!(port_hints("0", "", true), (None, None));
+        assert_eq!(port_hints(input, "", false), (None, None));
+        assert!(parse_endpoints("", " ", true).is_err());
+        assert!(parse_endpoints(input, "", false).is_err());
+        assert!(parse_endpoints("", input, false).is_err());
     }
 
     #[test]

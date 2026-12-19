@@ -338,9 +338,11 @@ pub(super) struct RuleForm {
 
 impl RuleForm {
     pub(super) fn new(cx: &mut Context<Mobile>) -> Self {
+        let inputs = ["e.g. web (optional)", forwarding::LISTEN_HINT, forwarding::TARGET_HINT]
+            .map(|placeholder| Input::setting(placeholder, cx));
+        forwarding::watch_port_defaults(&inputs[1], &inputs[2], |m: &Mobile| m.rule_form.existing.is_none(), cx);
         Self {
-            inputs: ["e.g. web (optional)", "8080 or IP:port", "3000 or host:port"]
-                .map(|placeholder| Input::setting(placeholder, cx)),
+            inputs,
             existing: None,
             original_owner: None,
             original_enabled: true,
@@ -354,7 +356,9 @@ impl RuleForm {
 
     fn save_action(&self, moving: bool, cx: &App) -> Result<PeerForward, String> {
         let [name, listen, target] = &self.inputs;
-        let (listen, target) = parse_endpoints(listen.read(cx).text(), target.read(cx).text())?;
+        let (listen, target) = parse_endpoints(
+            listen.read(cx).text(), target.read(cx).text(), self.existing.is_none(),
+        )?;
         let direction = self.direction;
         let creating = self.existing.is_none() || moving;
         let protocol = protocol_for_save(self.protocol, self.original_protocol, creating);
@@ -698,6 +702,7 @@ impl Mobile {
         fields.field(target_label, target.clone());
         let mut page = Self::settings_column()
             .child(fields.render_rows(ui))
+            .child(ui.caption(forwarding::port_help(form.existing.is_none())).px_1())
             .child(ui.caption(direction_summary(form.direction, peer_name)).px_1());
         if form.saving {
             page = page.child(ui.caption("Saving…").px_1());

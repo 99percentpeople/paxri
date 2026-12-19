@@ -24,8 +24,8 @@ Network settings belong in `[network]` and `[network.turn]`. Existing profiles u
 | `gateway.screen_off_keep_alive` | Hold CPU and low-latency Wi-Fi locks while the embedded mobile gateway runs so screen-off does not drop connections (default `true`) |
 | `gateway.limits.max_peers` | Maximum paired devices allowed when adding new pairings (default `64`, range `1`–`256`) |
 | `gateway.limits.max_terminal_sessions` | Maximum concurrent hosted terminal and command sessions (default `16`, range `1`–`128`; takes effect on gateway restart) |
-| `gateway.limits.max_forwards` | Maximum forwarding rules stored in this node’s configuration when creating new rules (default `64`, range `1`–`256`) |
-| `gateway.limits.max_forwards_per_peer` | Maximum forwarding rules a paired peer can create via type 7 rule management, capped by `max_forwards` (default `32`, range `1`–`256`) |
+| `gateway.limits.max_forwards` | Maximum total listen ports when adding or expanding rules (default `64`, range `1`–`256`) |
+| `gateway.limits.max_forwards_per_peer` | Maximum total listen ports for one paired device when it adds or expands rules remotely, capped by `max_forwards` (default `32`, range `1`–`256`) |
 | `gateway.limits.max_reverse_listeners` | Maximum active peer-requested TCP and UDP listeners accepted on type 4 streams (default `64`, range `1`–`256`; takes effect on gateway restart) |
 | `gateway.limits.max_concurrent_streams` | Maximum concurrent application streams per direction (default `256`, range `1`–`1024`; takes effect on gateway restart) |
 | `gui.controls.shortcuts.copy` | Custom copy shortcut, for example `"Ctrl+K"` |
@@ -59,7 +59,7 @@ Network settings belong in `[network]` and `[network.turn]`. Existing profiles u
 | `forwards.<id>.listen`, `direction` | Listen address and `local` (default) or `remote` |
 | `forwards.<id>.peer` | Paired device that owns the other end |
 | `forwards.<id>.protocol` | `tcp` (default), `udp` or `both` |
-| `forwards.<id>.target` | Destination host and port, or a loopback port |
+| `forwards.<id>.target` | Destination host and ports, or loopback ports |
 
 Paxri ignores the retired pixel settings `line_height` and `letter_spacing`. A missing `line_height_ratio` uses 1.2 and a missing `cell_width_ratio` uses 0.6. Changing the font size leaves both ratios unchanged.
 
@@ -92,7 +92,19 @@ Desktop and Android use the same database format. On first open, an existing pro
 
 ## Forwarding rules
 
-A listener can bind to loopback, a particular interface, `0.0.0.0` or `[::]`. Port zero asks the OS for an available port. A bare port in the GUI or CLI uses IPv4 loopback. Each receiving (listening) host enforces unique non-zero listen ports per protocol, while the same source/target port can be forwarded to any number of receiving devices (or distinct listen ports) in either direction.
+A listener can bind to loopback, a particular interface, `0.0.0.0` or `[::]`. A bare port or list uses IPv4 loopback. Listen port `0` asks the OS for an available port and must appear alone. Each listening host enforces unique non-zero listen ports per protocol. Target ports can repeat.
+
+Specify both `listen` and `target` in the file. When you [add a rule](usage.md#port-forwarding) in the app or CLI and omit one side, Paxri fills it in before saving. Use one address per side and separate ports or inclusive ranges with commas. The two lists must have the same length after expansion. Paxri matches ports in order, without sorting them.
+
+```toml
+[forwards.apps]
+peer = "home"
+listen = "127.0.0.1:8000-8002,9000"
+target = "[::1]:3000-3002,5000"
+protocol = "both"
+```
+
+This is one rule with four port mappings. It counts as four ports against the forwarding limits. For reverse rules the listening peer also applies `max_reverse_listeners` to each socket, two per port for `both`. Update the gateway that stores the rule before using lists or ranges. Older versions cannot load a profile containing them.
 
 Both endpoints can manage a forwarding rule. The creating gateway stores each rule under a unique key in `[forwards.<id>]` (auto-generated as 8 hex digits when created from the GUI or Android) with an optional, non-unique `name` display label. Use `paxri forward list` to see the rule ID, display name, storage owner, protocol, direction from this device, actual bound port, target and state.
 

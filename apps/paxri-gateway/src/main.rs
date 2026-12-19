@@ -14,7 +14,7 @@ mod probe;
 mod temporary;
 mod forward_management;
 mod forward_listener;
-use forward_listener::LocalListener;
+use forward_listener::{BindPlan, LocalGroup};
 mod platforms;
 mod settings;
 use settings::SettingsFile;
@@ -74,17 +74,17 @@ struct Options {
 }
 
 enum Listener {
-    Local(LocalListener),
+    Local(LocalGroup),
     Remote(RemoteForward),
     Blocked,
     Failed(String),
 }
 
 impl Listener {
-    fn state(&self) -> BindingState {
+    fn state(&self, rule: &Forward) -> BindingState {
         match self {
             Self::Local(l) => BindingState {
-                address: Some(l.address),
+                address: Some(l.bound(rule)),
                 error: None,
             },
             Self::Remote(r) => r.state(),
@@ -102,13 +102,6 @@ impl Listener {
         match self {
             Self::Local(l) => l.stop().await,
             Self::Remote(r) => r.stop().await,
-            Self::Failed(_) | Self::Blocked => {}
-        }
-    }
-    fn update_destination(&self, rule: &Forward) {
-        match self {
-            Self::Local(l) => l.update_destination(rule),
-            Self::Remote(r) => r.set_target(rule.target.clone()),
             Self::Failed(_) | Self::Blocked => {}
         }
     }
@@ -381,7 +374,7 @@ impl Gateway {
                 Ok(())
             }
             Plan::BindLocal(rule) => {
-                let socket = Self::bind(name, &rule).await?;
+                let sockets = BindPlan::new(&rule, None).bind(name).await?;
                 let mut g = gateway.lock().await;
                 if g.config.forwards.get(name) == Some(&rule)
                     && !g
@@ -389,7 +382,7 @@ impl Gateway {
                         .get(name)
                         .is_some_and(|listener| !matches!(listener, Listener::Failed(_) | Listener::Blocked))
                 {
-                    let listener = g.start_listener(socket, &rule);
+                    let listener = g.start_listener(sockets, &rule);
                     g.listeners.insert(name.to_owned(), listener);
                 }
                 Ok(())
@@ -410,28 +403,14 @@ impl Gateway {
         }
     }
 
-    async fn bind(name: &str, rule: &Forward) -> Result<PortListeners> {
-        let socket = PortListeners::bind(rule.listen, rule.protocol().sockets())
-            .await
-            .with_context(|| format!("bind forward {name} at {}", rule.listen))?;
-        Ok(socket)
-    }
-
     fn remote_listener(&self, rule: &Forward) -> Listener {
-        Listener::Remote(RemoteForward::start(
-            self.transport.clone(),
-            rule.peer.clone(),
-            rule.listen,
-            rule.protocol(),
-            rule.target.clone(),
-            self.reverse_routes.clone(),
-        ))
+        Listener::Remote(RemoteForward::start(self.transport.clone(), rule, self.reverse_routes.clone()))
     }
 
-    fn start_listener(&self, sockets: PortListeners, rule: &Forward) -> Listener {
-        let mut local = LocalListener::new(sockets.address, rule);
-        local.add_sockets(sockets, &self.transport, &self.streams);
-        Listener::Local(local)
+    fn start_listener(&self, sockets: Vec<PortListeners>, rule: &Forward) -> Listener {
+        let mut group = LocalGroup::default();
+        group.install(rule, sockets, self);
+        Listener::Local(group)
     }
 
     fn generate_forward_id(&self) -> Result<String> {
@@ -461,7 +440,7 @@ impl Gateway {
             other => other,
         };
         let _io = lock_config_io(gateway).await;
-        let (path, base_text, next_text, config, replace, bind_plan) = {
+        let (path, base_text, next_text, config, start_remote, bind_plan) = {
             let g = gateway.lock().await;
             // Store the configured alias while holding the same lock as the settings write.
             if let Command::SaveForward {
@@ -491,20 +470,7 @@ impl Gateway {
                 };
                 g.check_forward_access(alias, id)?;
             }
-            if let Some(endpoint_id) = requester
-                && let Command::SaveForward {
-                    edit: false,
-                    ..
-                } = &change
-            {
-                let limit = g.config.gateway.limits.effective_max_forwards_per_peer();
-                let count =
-                    forward_management::peer_forward_count(&g.config, endpoint_id);
-                anyhow::ensure!(
-                    count < limit,
-                    "Forwarding rule limit for this device reached ({limit}). Remove an existing rule first."
-                );
-            }
+
             if let Command::SaveForward {
                 id,
                 edit: false,
@@ -515,7 +481,7 @@ impl Gateway {
                 *id = g.generate_forward_id()?;
             }
             let (text, config) = g.file.prepare(&change)?;
-            let mut replace = false;
+            let mut start_remote = false;
             let mut bind_plan = None;
             if let Command::SaveForward { id, edit, .. } = &change {
                 let rule = &config.forwards[id];
@@ -529,31 +495,31 @@ impl Gateway {
                     "direct-only forwarding to {} requires a peer ticket",
                     rule.peer
                 );
-                replace = (!edit && !paused)
-                    || g.listeners.get(id).is_some_and(|old| {
-                        if matches!(old, Listener::Failed(_) | Listener::Blocked) {
-                            return true;
+                let prior = g.config.forwards.get(id);
+                if let Some(endpoint_id) = requester
+                    && rule.listen.port_count() > prior.map_or(0, |r| r.listen.port_count())
+                {
+                    let limit = config.gateway.limits.effective_max_forwards_per_peer();
+                    let count = forward_management::peer_forward_count(&config, endpoint_id);
+                    anyhow::ensure!(count <= limit,
+                        "Forwarding port limit for this device exceeded ({count} requested, limit {limit})");
+                }
+                let current = g.listeners.get(id);
+                if (!edit && !paused) || current.is_some() {
+                    match rule.direction {
+                        Direction::Local => {
+                            let reuse = match current {
+                                Some(Listener::Local(group)) => Some((group, &g.config.forwards[id])),
+                                _ => None,
+                            };
+                            bind_plan = Some((id.clone(), BindPlan::new(rule, reuse)));
                         }
-                        let prior = &g.config.forwards[id];
-                        prior.protocol() != rule.protocol() || prior.direction != rule.direction
-                            || match rule.direction {
-                                Direction::Remote => {
-                                    prior.peer != rule.peer || prior.listen != rule.listen
-                                }
-                                Direction::Local => {
-                                    prior.listen != rule.listen
-                                        && old.state().address != Some(rule.listen)
-                                }
-                            }
-                    });
-                if replace && rule.direction == Direction::Local {
-                    let reusable = match g.listeners.get(id) {
-                        Some(Listener::Local(old)) if old.address == rule.listen || g.config.forwards[id].listen == rule.listen => {
-                            Some((old.address, g.config.forwards[id].protocol()))
+                        Direction::Remote => {
+                            start_remote = !matches!(current, Some(Listener::Remote(_))) || prior.is_none_or(|old| {
+                                old.protocol() != rule.protocol() || old.peer != rule.peer || old.listen != rule.listen
+                            });
                         }
-                        _ => None,
-                    };
-                    bind_plan = Some((id.clone(), *edit, rule.clone(), reusable));
+                    }
                 }
             }
             (
@@ -561,79 +527,20 @@ impl Gateway {
                 g.file.text.clone(),
                 text,
                 config,
-                replace,
+                start_remote,
                 bind_plan,
             )
         };
-        // Reserve any new port outside gateway.lock(). The active rule survives a bind or disk error.
-        let mut socket = None;
-        let mut additions = None;
-        let mut released_local = None;
-        if let Some((id, _, rule, Some((address, prior)))) = &bind_plan {
-            let missing: Vec<_> = rule.protocol().sockets().iter().copied()
-                .filter(|p| !prior.sockets().contains(p)).collect();
-            additions = Some(PortListeners::bind(*address, &missing).await
-                .with_context(|| format!("bind forward {id} at {address}"))?);
-        } else if let Some((id, edit, rule, _)) = bind_plan {
-            socket = Some(match Self::bind(&id, &rule).await {
-                Ok(bound) => bound,
-                Err(err)
-                    if edit
-                        && err
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
-                {
-                    let same_port_old = {
-                        let mut g = gateway.lock().await;
-                        let matches_same_port = matches!(
-                            g.listeners.get(&id),
-                            Some(Listener::Local(old))
-                                if old.address.port() == rule.listen.port()
-                                    && rule.protocol().sockets().iter().any(|p| g.config.forwards[&id].protocol().sockets().contains(p))
-                        );
-                        if matches_same_port {
-                            let prior_rule = g.config.forwards[&id].clone();
-                            let old = g.listeners.remove(&id).expect("local listener");
-                            let prior_addr = old.state().address.unwrap_or(prior_rule.listen);
-                            Some((old, prior_rule, prior_addr))
-                        } else {
-                            None
-                        }
-                    };
-                    let Some((old, prior_rule, prior_addr)) = same_port_old else {
-                        return Err(err);
-                    };
-                    // Rebinding the same port on a different interface (e.g. 127.0.0.1 -> 0.0.0.0)
-                    // must release this rule's own listener first, restoring it on failure.
-                    old.stop().await;
-                    match Self::bind(&id, &rule).await {
-                        Ok(bound) => {
-                            released_local = Some((id.clone(), prior_rule, prior_addr));
-                            bound
-                        }
-                        Err(retry_err) => {
-                            if let Ok(restored) = PortListeners::bind(prior_addr, prior_rule.protocol().sockets()).await {
-                                let mut g = gateway.lock().await;
-                                let listener = g.start_listener(restored, &prior_rule);
-                                g.listeners.insert(id.clone(), listener);
-                            }
-                            return Err(retry_err);
-                        }
-                    }
-                }
-                Err(err) => return Err(err),
-            });
-        }
+        // Reserve the entire set before saving. A failed bind must not change the live routes.
+        let reservation = match bind_plan {
+            Some((id, plan)) => Some(plan.reserve(gateway, &id).await?),
+            None => None,
+        };
         let saved = match Self::persist_file(path, base_text, next_text).await {
             Ok(saved) => saved,
             Err(err) => {
-                drop(socket);
-                if let Some((old_id, prior_rule, prior_addr)) = released_local
-                    && let Ok(restored) = PortListeners::bind(prior_addr, prior_rule.protocol().sockets()).await
-                {
-                    let mut g = gateway.lock().await;
-                    let listener = g.start_listener(restored, &prior_rule);
-                    g.listeners.insert(old_id, listener);
+                if let Some(reservation) = reservation && let Command::SaveForward { id, .. } = &change {
+                    reservation.rollback(gateway, id).await;
                 }
                 return Err(err);
             }
@@ -659,23 +566,21 @@ impl Gateway {
                 }
                 Command::SaveForward { id, .. } => {
                     let rule = &config.forwards[&id];
-                    if let Some(additions) = additions {
-                        let transport = g.transport.clone();
-                        let slots = g.streams.clone();
-                        let listener = g.listeners.get_mut(&id).expect("serialized local listener edit");
-                        listener.update_destination(rule);
-                        let Listener::Local(local) = listener else { unreachable!("local bind plan") };
-                        retired = local.remove_unused(rule.protocol());
-                        local.add_sockets(additions, &transport, &slots);
-                    } else if replace {
-                        to_stop = g.listeners.remove(&id);
-                        let listener = match socket {
-                            Some(socket) => g.start_listener(socket, rule),
-                            None => g.remote_listener(rule),
+                    if let Some(reservation) = reservation {
+                        let mut group = match g.listeners.remove(&id) {
+                            Some(Listener::Local(group)) => group,
+                            old => {
+                                to_stop = old;
+                                LocalGroup::default()
+                            }
                         };
-                        g.listeners.insert(id, listener);
-                    } else if let Some(listener) = g.listeners.get(&id) {
-                        listener.update_destination(rule);
+                        retired = group.install(rule, reservation.sockets, &g);
+                        g.listeners.insert(id, Listener::Local(group));
+                    } else if start_remote {
+                        let listener = g.remote_listener(rule);
+                        to_stop = g.listeners.insert(id, listener);
+                    } else if let Some(Listener::Remote(listener)) = g.listeners.get(&id) {
+                        listener.set_targets(&rule.target);
                     }
                 }
                 Command::RemoveForward { id, .. } => {
@@ -732,6 +637,7 @@ impl Gateway {
             desktop_lifetime: self.user_managed,
             udp_forwarding: true,
             dual_forwarding: true,
+            multi_port_forwards: true,
             adaptive_proxy_bypass: true,
             allow_multi_interface: Some(native.allow_multi_interface),
             network_log: true,
@@ -808,17 +714,17 @@ impl Gateway {
                 let state = self
                     .listeners
                     .get(name)
-                    .map(Listener::state)
+                    .map(|listener| listener.state(rule))
                     .unwrap_or_default();
                 let enabled = self.listeners.contains_key(name);
                 let status = ForwardStatus {
                     protocol: rule.protocol(),
                     name: rule.name.clone(),
                     listen: rule.listen.to_string(),
-                    bound: state.address.map(|a| a.to_string()),
+                    bound: state.address,
                     peer: rule.peer.clone(),
                     direction: rule.direction,
-                    target: rule.target.clone(),
+                    target: rule.target.to_string(),
                     enabled: Some(enabled),
                     error: state.error.or_else(|| {
                         if !enabled { return None; }

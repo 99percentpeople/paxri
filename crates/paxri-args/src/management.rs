@@ -1,6 +1,5 @@
 use clap::{Args, Subcommand};
-use paxri_config::{ForwardProtocol, forward_target, listen_address};
-use std::net::SocketAddr;
+use paxri_config::{ForwardProtocol, ListenPorts, TargetPorts};
 
 #[derive(Subcommand)]
 pub enum ForwardAction {
@@ -9,8 +8,12 @@ pub enum ForwardAction {
         #[arg(long)]
         json: bool,
     },
+    /// Add a rule. Omit either endpoint to use the same ports on 127.0.0.1
     #[cfg_attr(target_os = "android", command(hide = true))]
+    #[command(group(clap::ArgGroup::new("ports").args(["listen", "target"]).multiple(true).required(true)))]
     Add(Rule),
+    /// Edit a rule. Specify both listen and target ports
+    #[command(mut_arg("listen", |a| a.required(true)), mut_arg("target", |a| a.required(true)))]
     Edit(Rule),
     Remove {
         id: String,
@@ -33,16 +36,16 @@ pub struct Rule {
     /// Paired device name, full ID or unique ID prefix
     #[arg(long)]
     pub peer: Option<String>,
-    /// Listening IP and port, or a loopback port
-    #[arg(long, value_parser = listen_address)]
-    pub listen: SocketAddr,
+    /// Listening ports, optionally prefixed by IP: (default loopback), e.g. 8000-8002,9000
+    #[arg(long)]
+    pub listen: Option<ListenPorts>,
     /// Listen on the peer and forward to a target on this device
     #[arg(long)]
     pub remote: bool,
-    /// Destination host:port, or a loopback port
-    #[arg(long, value_parser = forward_target)]
-    pub target: String,
-    /// Listen with tcp, udp or both on one port. New rules default to tcp. Edits keep the current protocol when omitted
+    /// Matching ports in order, optionally prefixed by host: (default loopback), e.g. 3000-3002,5000
+    #[arg(long)]
+    pub target: Option<TargetPorts>,
+    /// Listen with tcp, udp or both on each port. New rules default to tcp. Edits keep the current protocol when omitted
     #[arg(long, value_name = "tcp|udp|both")]
     pub protocol: Option<ForwardProtocol>,
 }

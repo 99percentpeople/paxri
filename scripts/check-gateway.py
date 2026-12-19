@@ -1388,6 +1388,28 @@ def check_udp_forwards(root, call, rule_state, tcp_listeners, tcp_reverse):
                 call("first", "forward", "remove", "ipv6")
                 print("PASS: IPv6 UDP listener and target")
 
+                # The two test gateways share a machine. Use different loopback addresses
+                # to exercise a real same-port mapping without connecting back to itself.
+                for option, flags, client, service in [
+                    ("--listen", [], ipv6_client, target),
+                    ("--target", ["--remote"], first, ipv6_target),
+                ]:
+                    port = service.getsockname()[1]
+                    call("first", "forward", "add", "same-port", "--peer", "host", "--protocol", "udp",
+                         *flags, option, f"[::1]:{port}")
+                    rule = rule_state("first", "same-port", lambda r: r["bound"])
+                    assert endpoint(rule["target"]) == service.getsockname()[:2]
+                    dest = endpoint(rule["bound"])
+                    assert dest == (client.getsockname()[0], port)
+                    client.sendto(b"ping", dest)
+                    data, sender = service.recvfrom(64)
+                    assert data == b"ping"
+                    service.sendto(b"reply", sender)
+                    data, sender = client.recvfrom(64)
+                    assert data == b"reply" and sender[:2] == dest
+                    call("first", "forward", "remove", "same-port")
+                print("PASS: listen-only forward and target-only reverse with matching ports on loopback")
+
         args = ["--protocol", "udp", "--peer", "host", "--listen", "0", "--target", target_port]
         call("unpaired", "forward", "add", "udp-denied", *args)
         denied = rule_state("unpaired", "udp-denied", lambda r: r["bound"])["bound"]
@@ -1654,6 +1676,141 @@ def check_dual_forwards(root, call, rule_state, tcp_target):
     print("PASS: one dual rule for simultaneous TCP and UDP, ephemeral port, both directions, peer management, rollback and live protocol edits")
 
 
+def check_port_groups(root, call, rule_state):
+    ip = "127.0.0.1"
+
+    def reserve(count):
+        # Find consecutive ports free on both transports without assuming a fixed test range.
+        for _ in range(40):
+            with contextlib.ExitStack() as pool:
+                try:
+                    pairs = []
+                    for i in range(count):
+                        tcp = pool.enter_context(socket.socket())
+                        tcp.bind((ip, base + i if i else 0))
+                        if not i:
+                            base = tcp.getsockname()[1]
+                            if base + count > 65536:
+                                break
+                        udp = pool.enter_context(socket.socket(type=socket.SOCK_DGRAM))
+                        udp.bind((ip, base + i))
+                        pairs.append((tcp, udp))
+                    else:
+                        return base, pairs, pool.pop_all()
+                except OSError:
+                    continue
+        raise AssertionError("No consecutive TCP/UDP test ports available")
+
+    for option, flags in [("--listen", []), ("--target", ["--remote"])]:
+        base, _, listeners = reserve(3)
+        listeners.close()
+        ports = f"{base + 2},{base}-{base + 1}"
+        args = ["same-ports", "--peer", "host", *flags, option, ports]
+        call("first", "forward", "add", *args)
+        state = rule_state("first", "same-ports", lambda r: r["bound"])
+        assert state["bound"] == state["listen"] == state["target"] == f"{ip}:{ports}"
+        try:
+            call("first", "forward", "edit", *args)
+            raise AssertionError("An edit silently filled a missing endpoint")
+        except subprocess.CalledProcessError as e:
+            assert e.returncode == 2 and ("--target" if option == "--listen" else "--listen") in e.stderr
+        call("first", "forward", "remove", "same-ports")
+    print("PASS: either endpoint can supply a range and list on creation, but not on edit")
+
+    target, pairs, servers = reserve(3)
+    with servers:
+        for tcp, udp in pairs:
+            tcp.listen()
+            tcp.settimeout(6)
+            udp.settimeout(6)
+
+        def exchange(ports, order):
+            assert len(ports) == len(order)
+            for port, index in zip(ports, order):
+                endpoint = (ip, port)
+                tcp, udp = pairs[index]
+                with socket.create_connection(endpoint, timeout=6) as client, tcp.accept()[0] as service:
+                    client.sendall(b"test")
+                    client.shutdown(socket.SHUT_WR)
+                    with service.makefile("rb") as reader:
+                        assert reader.read() == b"test"
+                    service.sendall(b"ok")
+                    with client.makefile("rb") as reader:
+                        assert reader.read(2) == b"ok"
+                with socket.socket(type=socket.SOCK_DGRAM) as client:
+                    client.settimeout(6)
+                    client.sendto(b"ping", endpoint)
+                    packet, source = udp.recvfrom(32)
+                    assert packet == b"ping"
+                    udp.sendto(b"video", source)
+                    assert client.recvfrom(32) == (b"video", endpoint)
+
+        for reverse in (False, True):
+            base, _, listeners = reserve(4)
+            listeners.close()
+            ports = [base + 2, base, base + 1]
+            listen = f"{ports[0]},{base}-{base + 1}"
+            dest = f"{target}-{target + 2}"
+            rule = "group-reverse" if reverse else "group-local"
+            flags = ["--remote"] if reverse else []
+            args = ["--peer", "host", *flags, "--protocol", "both", "--listen", listen, "--target", dest]
+            with socket.socket(type=socket.SOCK_DGRAM) as occupied:
+                occupied.bind((ip, ports[-1]))
+                if reverse:
+                    call("first", "forward", "add", rule, *args)
+                    rule_state("first", rule, lambda r: r["error"] and not r["bound"])
+                else:
+                    try:
+                        call("first", "forward", "add", rule, *args)
+                        raise AssertionError("Saved a partially bound port group")
+                    except subprocess.CalledProcessError as e:
+                        assert str(ports[-1]) in e.stderr, e.stderr
+                    assert rule not in json.loads(call("first", "status", "--json"))["forwards"]
+                with socket.socket(type=socket.SOCK_DGRAM) as released:
+                    released.bind((ip, ports[0]))
+            if not reverse:
+                call("first", "forward", "add", rule, *args)
+            rule_state("first", rule, lambda r: r["bound"] == f"{ip}:{listen}" and not r["error"])
+            shared = json.loads(call("host", "forward", "list", "--json"))["peers"]["rules"]["first"]
+            assert shared[rule]["target"] == f"{ip}:{dest}" and shared[rule]["listen"] == f"{ip}:{listen}"
+            assert (root / "first.toml").read_text().count(f"[forwards.{rule}]") == 1
+            exchange(ports, [0, 1, 2])
+
+            # Keep two ports, reorder them, replace one, and change the target order from the peer.
+            edited = f"{base + 1}-{base + 2},{base + 3}"
+            new_dest = f"{target + 2},{target},{target + 1}"
+            edit = ["forward", "edit", rule, "--owner", "first", "--listen", edited, "--target", new_dest]
+            if not reverse:
+                edit.append("--remote")
+                with socket.socket(type=socket.SOCK_DGRAM) as busy:
+                    busy.bind((ip, base + 3))
+                    try:
+                        call("host", *edit)
+                        raise AssertionError("A failed group edit changed the existing mappings")
+                    except subprocess.CalledProcessError as e:
+                        assert "bind forward" in e.stderr, e.stderr
+                    exchange(ports, [0, 1, 2])
+            call("host", *edit)
+            rule_state("first", rule, lambda r: r["bound"] == f"{ip}:{edited}" and r["protocol"] == "both")
+            exchange(range(base + 1, base + 4), [2, 0, 1])
+            call("host", "forward", "pause", rule, "--owner", "first")
+            # A peer cannot bypass its default 32-port quota by growing a paused rule.
+            try:
+                call("host", "forward", "edit", rule, "--owner", "first", "--listen", "15000-15032",
+                     "--target", "15000-15032")
+                raise AssertionError("A peer expanded its rule beyond the limit")
+            except subprocess.CalledProcessError as e:
+                assert "port limit for this device" in e.stderr, e.stderr
+            for port in range(base, base + 4):
+                with socket.socket(type=socket.SOCK_DGRAM) as free:
+                    free.bind((ip, port))
+            call("first", "forward", "resume", rule)
+            rule_state("first", rule, lambda r: r["bound"] == f"{ip}:{edited}")
+            exchange(range(base + 1, base + 4), [2, 0, 1])
+            call("first", "forward", "remove", rule)
+    print("PASS: single-record ranges and lists, ordered TCP/UDP in both directions, rollback, retry, peer edit and pause/resume")
+
+
 def check_paused_forward_creation(root, call, rule_state, target):
     for peer_request in (False, True):
         for direction in ("local", "remote"):
@@ -1712,6 +1869,7 @@ def check_shared_forwards(root, call, start, rule_state, target_port):
     assert greeting(listeners["unpaired"]) == b"", "Unpaired identity could reach a local target"
     check_udp_forwards(root, call, rule_state, listeners, reverse)
     check_dual_forwards(root, call, rule_state, target_port)
+    check_port_groups(root, call, rule_state)
     if os.name != "nt":
         check_paused_forward_creation(root, call, rule_state, address)
     call("unpaired", "forward", "add", "push", "--remote", "--peer", "host", "--listen", "0", "--target", address)

@@ -323,6 +323,9 @@ pub struct Status {
     /// The local gateway accepts forwarding rules that listen on both socket types.
     #[serde(default)]
     pub dual_forwarding: bool,
+    /// The local gateway understands port ranges and lists in forwarding rules.
+    #[serde(default)]
+    pub multi_port_forwards: bool,
     /// The local gateway can compare system and bypass routes.
     #[serde(default)]
     pub adaptive_proxy_bypass: bool,
@@ -490,6 +493,11 @@ impl Status {
             }
         }
         self
+    }
+
+    pub fn check_multi_port_forwards(&self) -> Result<()> {
+        ensure!(self.multi_port_forwards, "Update the local gateway to use port lists and ranges");
+        Ok(())
     }
 
     pub fn check_forward_protocol(&self, protocol: ForwardProtocol) -> Result<()> {

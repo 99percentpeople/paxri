@@ -13,6 +13,8 @@ pub mod shell;
 pub mod shortcuts;
 pub mod peer_id;
 pub mod permissions;
+mod ports;
+pub use ports::{ListenPorts, TargetPorts, resolve_forward_ports};
 pub mod startup;
 pub mod turn;
 pub mod nodes;
@@ -197,6 +199,8 @@ pub struct DeviceCapabilities {
     pub udp_forwarding: bool,
     /// Accepts rules and reverse listeners combining TCP and UDP on one port.
     pub dual_forwarding: bool,
+    /// Accepts port lists and ranges when creating or editing a stored rule.
+    pub multi_port_forwards: bool,
     /// Negotiates a passive, load-driven auxiliary connection for eligible data streams.
     pub bulk_paths: bool,
     /// Can negotiate a private TURN candidate on an admitted session.
@@ -347,14 +351,14 @@ impl std::str::FromStr for ForwardProtocol {
 pub struct Forward {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    pub listen: SocketAddr,
+    pub listen: ListenPorts,
     pub peer: String,
     #[serde(default)]
     pub direction: Direction,
     /// Omitted in legacy TCP rules. An edit that omits this field keeps the stored protocol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<ForwardProtocol>,
-    pub target: String,
+    pub target: TargetPorts,
 }
 
 impl Forward {
@@ -451,7 +455,7 @@ pub fn parse(input: &str) -> Result<Config, String> {
         Remote(String),
     }
     let mut seen_ports = std::collections::BTreeSet::new();
-    for (id, forward) in &mut config.forwards {
+    for (id, forward) in &config.forwards {
         if let Some(name) = &forward.name
             && (name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control))
         {
@@ -465,13 +469,12 @@ pub fn parse(input: &str) -> Result<Config, String> {
                 forward.peer
             ));
         };
-        forward.target = forward_target(&forward.target).map_err(|e| format!("forwards.{id}: {e}"))?;
-        let port = forward.listen.port();
-        if port != 0 {
-            let host = match forward.direction {
-                Direction::Local => ListenHost::Local,
-                Direction::Remote => ListenHost::Remote(peer.endpoint_id.to_ascii_lowercase()),
-            };
+        forward.listen.check_target(&forward.target).map_err(|e| format!("forwards.{id}: {e}"))?;
+        let host = match forward.direction {
+            Direction::Local => ListenHost::Local,
+            Direction::Remote => ListenHost::Remote(peer.endpoint_id.to_ascii_lowercase()),
+        };
+        for port in forward.listen.iter().map(SocketAddr::port).filter(|&port| port != 0) {
             if forward.protocol().sockets().iter().any(|&protocol| !seen_ports.insert((host.clone(), protocol, port))) {
                 return Err(match forward.direction {
                     Direction::Local => format!(

@@ -10,7 +10,7 @@ fn documented_address_forward_requires_only_a_pairing() {
     let forward = &laptop.forwards["home-web"];
     assert_eq!(forward.protocol(), paxri_config::ForwardProtocol::Tcp);
     assert_eq!(forward.peer, "home");
-    assert_eq!(forward.target, "127.0.0.1:3000");
+    assert_eq!(forward.target.to_string(), "127.0.0.1:3000");
 }
 
 #[test]
@@ -20,7 +20,7 @@ fn both_directions_validate_tcp_addresses() {
         for target in ["3000", "localhost:3000", "[::1]:3000"] {
             let cfg = parse(&source.replace("127.0.0.1:3000", target)).unwrap();
             assert_eq!(
-                cfg.forwards["home-web"].target,
+                cfg.forwards["home-web"].target.to_string(),
                 paxri_config::tcp_target(target).unwrap()
             );
         }
@@ -57,6 +57,7 @@ fn forwarding_discovery_respects_advertised_support_and_legacy_peers() {
     let legacy: DeviceCapabilities = serde_json::from_str(r#"{"shell":false,"exec":false}"#).unwrap();
     assert!(!legacy.udp_forwarding);
     assert!(!legacy.dual_forwarding);
+    assert!(!legacy.multi_port_forwards);
     for capabilities in [None, Some(legacy)] {
         assert!(Windows.supports_forward_rules(capabilities));
         assert!(Unknown.supports_forward_rules(capabilities));
