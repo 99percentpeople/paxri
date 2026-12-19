@@ -92,6 +92,8 @@ lto = "thin"
 strip = "symbols"
 
 [patch.crates-io]
+# Keep emoji sequences in a single wide terminal cell, including across PTY reads.
+alacritty_terminal = { path = "compat/.sources/alacritty_terminal-12b14e1c6dc59669" }
 # GPUI core patches shared by desktop and Android, plus native desktop fixes.
 gpui = { path = "compat/.sources/gpui-ddfeef272b5c2a2c" }
 gpui-macros = { path = "compat/.sources/gpui-macros-8dbf8058d54d5a77" }

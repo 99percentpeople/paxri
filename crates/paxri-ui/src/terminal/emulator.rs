@@ -629,6 +629,97 @@ mod tests {
     }
 
     #[test]
+    fn emoji_promotion_wraps_and_reflows_like_a_wide_character() {
+        for cluster in ["🇸", "🇨🇳", "❤️", "1️⃣", "☝🏽"] {
+            let mut em = Emulator::new(grid(3, 4));
+            let text = format!("abc{cluster}!");
+            em.process(text.as_bytes());
+            assert_eq!(em.term.grid().cursor.point, Point::new(Line(1), Column(3)));
+            let margin = Point::new(Line(0), Column(3));
+            assert!(em.term.grid()[margin].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER));
+            assert_eq!(em.text_between(margin, margin), "");
+            let spacer = Point::new(Line(1), Column(1));
+            assert_eq!(em.text_between(spacer, spacer), cluster);
+            assert_eq!(em.visible_text(), text);
+            em.resize(grid(3, 10));
+            assert_eq!(buffer_text(&em), text);
+            em.resize(grid(3, 4));
+            assert_eq!(buffer_text(&em), text);
+        }
+    }
+
+    #[test]
+    fn joined_emoji_do_not_wrap_twice_or_overwrite_the_next_character() {
+        let mut em = Emulator::new(grid(3, 4));
+        em.process("ab👩🏽‍💻".as_bytes());
+        assert!(em.term.grid().cursor.input_needs_wrap);
+        em.process(b"c\x1b[6n");
+        assert_eq!(em.finish_batch(), b"\x1b[2;2R");
+        assert_eq!(em.visible_text(), "ab👩🏽‍💻c");
+
+        let mut em = Emulator::new(grid(2, 16));
+        em.process("abc\r\x1b[4h🇨🇳❤️\x1b[4l\x1b[6n".as_bytes());
+        assert_eq!(em.finish_batch(), b"\x1b[1;5R");
+        assert_eq!(em.visible_text(), "🇨🇳❤️abc");
+        em.process(b"\x1b[1;2HX");
+        assert_eq!(em.visible_text(), " X❤️abc");
+    }
+
+    #[test]
+    fn text_variants_and_combining_marks_stay_narrow() {
+        let mut em = Emulator::new(grid(2, 20));
+        let text = "❤\u{fe0e}e\u{301}A\u{fe0f}A\u{200d}B";
+        em.process(text.as_bytes());
+        assert_eq!(em.term.grid().cursor.point.column, Column(5));
+        assert_eq!(em.visible_text(), text);
+    }
+
+    #[test]
+    fn regional_indicators_are_wide_immediately_and_pair_from_the_left() {
+        let mut em = Emulator::new(grid(2, 12));
+        for (part, column) in [("|🇸", 3), ("|🇨", 6), ("🇳", 6), ("🇯", 8), ("🇵", 8), ("🇺|", 11)] {
+            em.process(part.as_bytes());
+            assert!(em.finish_batch().is_empty());
+            assert_eq!(em.term.grid().cursor.point.column, Column(column));
+        }
+        assert_eq!(em.visible_text(), "|🇸|🇨🇳🇯🇵🇺|");
+        for (col, text) in [(2, "🇸"), (5, "🇨🇳"), (7, "🇯🇵"), (9, "🇺")] {
+            let point = Point::new(Line(0), Column(col));
+            assert_eq!(em.text_between(point, point), text);
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_joiner_combines_adjacent_emoji_across_reads() {
+        for (unit, end) in [("👩🏽\u{200d}💻", 9), ("👩🏽💻", 17)] {
+            let mut em = Emulator::new(grid(2, 24));
+            let row = format!("|{}|", unit.repeat(4));
+            for byte in row.bytes() {
+                em.process(&[byte]);
+                assert!(em.finish_batch().is_empty());
+            }
+            assert_eq!(em.visible_text(), row);
+            assert_eq!(em.term.grid()[Line(0)][Column(end)].c, '|');
+            assert_eq!(em.term.grid().cursor.point.column, Column(end + 1));
+        }
+    }
+
+    #[test]
+    fn overwriting_an_emoji_does_not_restore_its_previous_base() {
+        // Moving to the same column by backspace or absolute positioning must
+        // give the same result, even when the replacement starts with a modifier.
+        for movement in ["\x08\x08", "\r", "\x1b[1G"] {
+            for replacement in ["AB", "🏽!", "🏽‍💻", "👨🏽‍💻"] {
+                let mut em = Emulator::new(grid(2, 16));
+                em.process("👩🏽".as_bytes());
+                em.process(movement.as_bytes());
+                em.process(replacement.as_bytes());
+                assert_eq!(em.visible_text(), replacement);
+            }
+        }
+    }
+
+    #[test]
     fn osc52_copies_live_utf8_without_answering_reads_or_repeating_history() {
         let mut em = Emulator::new(grid(4, 20));
         em.process(b"\x1b]52;c;b2xk\x07");

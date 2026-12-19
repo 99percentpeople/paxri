@@ -1,0 +1,163 @@
+Base: alacritty_terminal 0.26.0 bda177466b9524d59f1b12f0dd30b68696788e9992a7e959021c4a0ed96fcf59
+
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -55,6 +55,9 @@
+ 
+ [dependencies.home]
+ version = "0.5.5"
++
++[dependencies.icu_properties]
++version = "2"
+ 
+ [dependencies.libc]
+ version = "0.2"
+--- a/src/term/mod.rs
++++ b/src/term/mod.rs
+@@ -28,6 +28,7 @@
+ 
+ pub mod cell;
+ pub mod color;
++pub mod emoji;
+ pub mod search;
+ 
+ /// Minimum number of columns.
+@@ -979,6 +980,26 @@
+         self.damage_cursor();
+     }
+ 
++    /// Return the adjacent base cell only for a continuation of an emoji. The grid
++    /// is the source of truth even when a sequence arrives in separate PTY reads.
++    fn emoji_base(&self, c: char) -> Option<Point> {
++        let mut point = self.grid.cursor.point;
++        if !self.grid.cursor.input_needs_wrap {
++            point.column.0 = point.column.0.checked_sub(1)?;
++        }
++        let spacer = self.grid[point].flags.contains(Flags::WIDE_CHAR_SPACER);
++        if spacer {
++            point.column.0 = point.column.0.checked_sub(1)?;
++        }
++        let cell = &self.grid[point];
++        if spacer != cell.flags.contains(Flags::WIDE_CHAR) {
++            return None;
++        }
++
++        let tail = cell.zerowidth().unwrap_or_default();
++        emoji::joins(cell.c, tail.iter().copied(), c).then_some(point)
++    }
++
+     /// Write `c` to the cell at the cursor position.
+     #[inline(always)]
+     fn write_at_cursor(&mut self, c: char) {
+@@ -1061,10 +1082,28 @@
+     #[inline(never)]
+     fn input(&mut self, c: char) {
+         // Number of cells the char will occupy.
+-        let width = match c.width() {
++        let mut width = match emoji::width(c) {
+             Some(width) => width,
+             None => return,
+         };
++
++        // One shaped emoji occupies one wide cell and its spacer. Grow a narrow
++        // prefix through the normal wide-character path, including margin wrap.
++        let mut prefix = None;
++        if !c.is_ascii() && let Some(point) = self.emoji_base(c) {
++            if self.grid[point].flags.contains(Flags::WIDE_CHAR) {
++                self.grid[point].push_zerowidth(c);
++                return;
++            }
++            if self.columns() >= 2
++                && (point.column != self.last_column() || self.mode.contains(TermMode::LINE_WRAP))
++            {
++                prefix = Some(mem::take(&mut self.grid[point]));
++                self.grid.cursor.point = point;
++                self.grid.cursor.input_needs_wrap = false;
++                width = 2;
++            }
++        }
+ 
+         // Handle zero-width characters.
+         if width == 0 {
+@@ -1093,7 +1132,10 @@
+         let columns = self.columns();
+         if self.mode.contains(TermMode::INSERT) && self.grid.cursor.point.column + width < columns {
+             let line = self.grid.cursor.point.line;
+-            let col = self.grid.cursor.point.column;
++            // The first column of a promoted prefix was already inserted.
++            let occupied = usize::from(prefix.is_some());
++            let col = self.grid.cursor.point.column + occupied;
++            let width = width - occupied;
+             let row = &mut self.grid[line][..];
+ 
+             for col in (col.0..(columns - width)).rev() {
+@@ -1122,6 +1164,11 @@
+             self.grid.cursor.template.flags.insert(Flags::WIDE_CHAR);
+             self.write_at_cursor(c);
+             self.grid.cursor.template.flags.remove(Flags::WIDE_CHAR);
++            if let Some(mut base) = prefix {
++                base.flags.insert(Flags::WIDE_CHAR);
++                base.push_zerowidth(c);
++                *self.grid.cursor_cell() = base;
++            }
+ 
+             // Write spacer to cell following the wide glyph.
+             self.grid.cursor.point.column += 1;
+--- /dev/null
++++ b/src/term/emoji.rs
+@@ -0,0 +1,55 @@
++//! Emoji widths shared by the streaming grid and the input method preview.
++
++use icu_properties::CodePointSetData;
++use icu_properties::props::{Emoji, EmojiModifierBase, ExtendedPictographic};
++use unicode_width::UnicodeWidthChar;
++
++const RI: std::ops::RangeInclusive<char> = '\u{1f1e6}'..='\u{1f1ff}';
++const TONES: std::ops::RangeInclusive<char> = '\u{1f3fb}'..='\u{1f3ff}';
++const VS16: char = '\u{fe0f}';
++const ZWJ: char = '\u{200d}';
++
++pub(super) fn width(c: char) -> Option<usize> {
++    // A lone regional indicator is itself a presentation emoji. The second
++    // indicator joins the first without advancing, even across PTY reads.
++    if RI.contains(&c) { Some(2) } else { c.width() }
++}
++
++pub(super) fn joins(base: char, mut tail: impl DoubleEndedIterator<Item = char>, c: char) -> bool {
++    if RI.contains(&c) {
++        RI.contains(&base) && tail.next().is_none()
++    } else if c == VS16 {
++        tail.next().is_none() && CodePointSetData::new::<Emoji>().contains(base)
++    } else if TONES.contains(&c) {
++        let last = match tail.next_back() {
++            Some(VS16) => tail.next_back(),
++            last => last,
++        };
++        CodePointSetData::new::<EmojiModifierBase>().contains(last.unwrap_or(base))
++    } else if tail.next_back() == Some(ZWJ) {
++        let pictographs = CodePointSetData::new::<ExtendedPictographic>();
++        pictographs.contains(base) && pictographs.contains(c)
++    } else {
++        false
++    }
++}
++
++/// Return the first grid cell of an emoji grapheme. A malformed sequence can
++/// contain more than one printable cell, e.g. a skin tone after a laptop.
++/// Non-emoji graphemes retain the caller's normal shaping and width rules.
++pub fn first_cell(grapheme: &str) -> Option<(&str, usize)> {
++    let mut chars = grapheme.char_indices();
++    let (_, base) = chars.next()?;
++    if !CodePointSetData::new::<Emoji>().contains(base) {
++        return None;
++    }
++    let mut columns = width(base)?;
++    for (i, c) in chars {
++        if joins(base, grapheme[base.len_utf8()..i].chars(), c) {
++            columns = 2;
++        } else if c.width() != Some(0) {
++            return Some((&grapheme[..i], columns));
++        }
++    }
++    Some((grapheme, columns))
++}

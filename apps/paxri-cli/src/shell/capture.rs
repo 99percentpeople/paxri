@@ -87,4 +87,12 @@ mod tests {
         assert!(term.replies(b"\x1b[5;7Hxy\x1b[").is_empty());
         assert_eq!(term.replies(b"6n"), b"\x1b[5;9R");
     }
+
+    #[test]
+    fn redirected_cursor_counts_emoji_clusters_like_the_gui() {
+        let mut term = RedirectedTerminal::new(Size { rows: 24, cols: 80 });
+        assert_eq!(term.replies("🇨\x1b[6n".as_bytes()), b"\x1b[1;3R");
+        assert_eq!(term.replies("🇳🇺🇸❤️👩🏽‍💻\x1b[6n".as_bytes()), b"\x1b[1;9R");
+        assert_eq!(term.replies(b"\x08\x08\x1b[6n"), b"\x1b[1;7R");
+    }
 }

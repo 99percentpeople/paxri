@@ -4,7 +4,7 @@ use crate::theme::{self, TerminalAppearance, fonts::CellSize};
 use alacritty_terminal::{
     grid::Dimensions,
     index::Point as GridPoint,
-    term::{TermMode, cell::Flags},
+    term::{TermMode, cell::Flags, emoji},
     vte::ansi::{CursorShape, CursorStyle},
 };
 use gpui::{App, Bounds, Pixels, Point, Window, point, px, size};
@@ -21,6 +21,30 @@ pub fn default_style(appearance: &TerminalAppearance) -> CursorStyle {
         },
         blinking: appearance.blink_cursor,
     }
+}
+
+// Keep the input method on the same grid as committed text. A Unicode grapheme
+// may contain several terminal cells when its emoji components cannot combine.
+fn preedit_cells(text: &str) -> impl Iterator<Item = (usize, &str, usize)> {
+    text.grapheme_indices(true).flat_map(|(mut start, mut rest)| {
+        std::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            let (glyph, columns) = emoji::first_cell(rest).unwrap_or_else(|| (rest, rest.width()));
+            let cell = (start, glyph, columns);
+            start += glyph.len();
+            rest = &rest[glyph.len()..];
+            Some(cell)
+        })
+    })
+}
+
+fn columns_before(text: &str, byte: usize) -> usize {
+    preedit_cells(text)
+        .take_while(|(start, glyph, _)| start + glyph.len() <= byte)
+        .map(|(_, _, width)| width)
+        .sum()
 }
 
 #[derive(Clone, Copy)]
@@ -40,7 +64,7 @@ impl CursorCell {
     pub(super) fn composition(screen: &Emulator, text: &str) -> Option<Self> {
         let mut cell = Self::at_input(screen)?;
         let columns = screen.term.columns();
-        let width = text.width().clamp(1, columns);
+        let width = columns_before(text, text.len()).clamp(1, columns);
         cell.point.column.0 = cell.point.column.0.min(columns - width);
         cell.width = width as u16;
         Some(cell)
@@ -129,20 +153,20 @@ impl Preedit {
         let cell = screen.font.cell;
         let mut start = 0;
         let mut end = self.text.len();
-        if self.text.width() > usize::from(span.width) {
+        if columns_before(&self.text, end) > usize::from(span.width) {
             // Show the portion around the IME caret without splitting wide glyphs or emoji.
             let caret = byte_at_utf16(&self.text, self.selection.end);
-            let mut width = self.text[..caret].width();
-            for (byte, glyph) in self.text.grapheme_indices(true) {
+            let mut width = columns_before(&self.text, caret);
+            for (byte, glyph, columns) in preedit_cells(&self.text) {
                 if width <= usize::from(span.width) {
                     break;
                 }
-                width = width.saturating_sub(glyph.width());
+                width = width.saturating_sub(columns);
                 start = byte + glyph.len();
             }
             let mut width = 0;
-            for (byte, glyph) in self.text[start..].grapheme_indices(true) {
-                width += glyph.width();
+            for (byte, _, columns) in preedit_cells(&self.text[start..]) {
+                width += columns;
                 if width > usize::from(span.width) {
                     end = start + byte;
                     break;
@@ -177,18 +201,17 @@ impl PreeditLayout<'_> {
     /// Keep narrow text together for shaping and give each fullwidth cluster its own columns.
     pub(super) fn runs(&self) -> impl Iterator<Item = (&str, Range<usize>, bool)> {
         let text = self.text;
-        let mut glyphs = text.grapheme_indices(true).peekable();
+        let mut glyphs = preedit_cells(text).peekable();
         let mut column = 0;
         std::iter::from_fn(move || {
-            let (start, glyph) = glyphs.next()?;
-            let width = glyph.width();
+            let (start, glyph, width) = glyphs.next()?;
             let first = column;
             column += width;
             let mut end = start + glyph.len();
             if width <= 1 {
-                while let Some((byte, glyph)) = glyphs.next_if(|(_, glyph)| glyph.width() <= 1) {
+                while let Some((byte, glyph, cells)) = glyphs.next_if(|&(_, _, cells)| cells <= 1) {
                     end = byte + glyph.len();
-                    column += glyph.width();
+                    column += cells;
                 }
             }
             Some((&text[start..end], first..column, width > 1))
@@ -200,10 +223,9 @@ impl PreeditLayout<'_> {
         let byte = byte_at_utf16(self.text, offset.saturating_sub(self.first_utf16));
         let mut column = 0;
         let mut width = 1;
-        for (index, glyph) in self.text.grapheme_indices(true) {
-            let cells = glyph.width();
+        for (index, glyph, cells) in preedit_cells(self.text) {
             if byte < index + glyph.len() || column + cells >= self.available {
-                width = cells.max(1);
+                width = cells.clamp(1, 2);
                 break;
             }
             column += cells;
@@ -220,7 +242,7 @@ impl PreeditLayout<'_> {
     pub fn bounds_for_range(&self, range: Range<usize>) -> Bounds<Pixels> {
         let x = |offset: usize| {
             let byte = byte_at_utf16(self.text, offset.saturating_sub(self.first_utf16));
-            px(self.text[..byte].width() as f32 * self.cell.width)
+            px(columns_before(self.text, byte) as f32 * self.cell.width)
         };
         let right = px(f32::from(self.columns) * self.cell.width);
         let stroke = px(1.5).min(right);
@@ -375,6 +397,45 @@ mod tests {
         check(&screen, 6, 6., 1.);
         screen.process(b"\x1b[1;8H");
         check(&screen, 6, 6., 2.);
+    }
+
+    #[test]
+    fn emoji_keep_the_same_columns_during_composition_and_after_commit() {
+        let mut screen = Emulator::new(GridSize { rows: 2, cols: 16 });
+        let mut marked = Preedit::default();
+        marked.replace(None, "🇨🇳🇯🇵🇸❤️👩🏽‍💻", None);
+        let layout = marked.layout(&screen, point(px(0.), px(0.))).unwrap();
+        assert_eq!(layout.runs().collect::<Vec<_>>(), [
+            ("🇨🇳", 0..2, true), ("🇯🇵", 2..4, true), ("🇸", 4..6, true),
+            ("❤️", 6..8, true), ("👩🏽‍💻", 8..10, true),
+        ]);
+        assert_eq!(layout.bounds_for_range(10..10).origin.x, px(6. * screen.font.cell.width));
+        screen.process(marked.text.as_bytes());
+        assert_eq!(CursorCell::visible(&screen).unwrap().point.column.0, usize::from(layout.columns));
+        screen.process(b"\x1b[1;4H");
+        let cursor = CursorCell::visible(&screen).unwrap();
+        assert_eq!((cursor.point.column, cursor.width), (Column(2), 2));
+    }
+
+    #[test]
+    fn broken_emoji_sequences_do_not_stretch_the_ime_caret() {
+        let mut screen = Emulator::new(GridSize { rows: 2, cols: 20 });
+        let mut marked = Preedit::default();
+        // A laptop cannot take a skin tone. These seven printable symbols are
+        // one Unicode grapheme, but not one eight-column cursor target.
+        marked.replace(None, "💻🏽‍💻🏽‍💻🏽‍💻", None);
+        let layout = marked.layout(&screen, point(px(0.), px(0.))).unwrap();
+        let cell = px(screen.font.cell.width);
+        assert_eq!(layout.columns, 14);
+        assert_eq!(layout.runs().count(), 7);
+        for (index, offset) in [0, 2, 5, 7, 10, 12, 15].into_iter().enumerate() {
+            let caret = layout.caret_cell(offset);
+            assert_eq!(caret.origin.x, cell * (2 * index) as f32);
+            assert_eq!(caret.size.width, cell * 2.);
+        }
+        screen.process(marked.text.as_bytes());
+        assert_eq!(screen.term.grid().cursor.point.column, Column(14));
+        assert_eq!(screen.visible_text(), marked.text);
     }
 
     #[test]

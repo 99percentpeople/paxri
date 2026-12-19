@@ -602,6 +602,32 @@ mod tests {
     }
 
     #[test]
+    fn flags_and_emoji_shape_as_individual_two_column_clusters() {
+        let mut em = Emulator::new(super::super::emulator::GridSize { rows: 2, cols: 40 });
+        let clusters = [
+            "🇨🇳", "🇯🇵", "🇩🇪", "🇺🇸", "🇸", "😀", "🇨🇳", "✅", "❤️", "⚠️", "1️⃣", "👍🏽", "👩🏽‍💻", "👨‍👩‍👧‍👦",
+        ];
+        let input = format!("|{}|", clusters.concat());
+        // Neither UTF-8 nor a grapheme is guaranteed to fit in a single PTY read.
+        for byte in input.bytes() {
+            em.process(&[byte]);
+            assert!(em.finish_batch().is_empty());
+        }
+        let line = &em.term.grid()[em.view_line(0)];
+        for (index, expected) in clusters.iter().enumerate() {
+            let start = Column(1 + index * 2);
+            assert!(matches!(GlyphSource::for_cell(&line[start]), GlyphSource::WideText), "{expected}");
+            assert!(line[start + 1].flags.contains(Flags::WIDE_CHAR_SPACER));
+            let mut text = String::new();
+            append_glyph(&mut text, &line[start]);
+            append_glyph(&mut text, &line[start + 1]);
+            assert_eq!(&text, expected);
+        }
+        assert_eq!(line[Column(1 + 2 * clusters.len())].c, '|');
+        assert_eq!(em.visible_text(), input);
+    }
+
+    #[test]
     fn concealed_cells_keep_their_position_without_painting_combining_marks() {
         let mut em = Emulator::new(super::super::emulator::GridSize { rows: 1, cols: 4 });
         em.process("A\x1b[8me\u{301}\x1b[28mB".as_bytes());
