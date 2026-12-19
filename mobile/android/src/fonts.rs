@@ -26,67 +26,6 @@ fn family_name(bytes: &[u8], collection_index: u32) -> Option<String> {
     None
 }
 
-fn font_tables(bytes: &[u8]) -> Option<Vec<[u8; 4]>> {
-    if bytes.len() < 12 {
-        return None;
-    }
-    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
-    let end = 12usize.checked_add(num_tables.checked_mul(16)?)?;
-    if bytes.len() < end {
-        return None;
-    }
-    let mut tags = Vec::with_capacity(num_tables);
-    for i in 0..num_tables {
-        let off = 12 + i * 16;
-        tags.push([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-    }
-    Some(tags)
-}
-
-fn colr_version(bytes: &[u8]) -> Option<u16> {
-    if bytes.len() < 12 {
-        return None;
-    }
-    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
-    let end = 12usize.checked_add(num_tables.checked_mul(16)?)?;
-    if bytes.len() < end {
-        return None;
-    }
-    for i in 0..num_tables {
-        let off = 12 + i * 16;
-        if &bytes[off..off + 4] == b"COLR" {
-            let table_off = u32::from_be_bytes([
-                bytes[off + 8],
-                bytes[off + 9],
-                bytes[off + 10],
-                bytes[off + 11],
-            ]) as usize;
-            let version = bytes.get(table_off..table_off + 2)?;
-            return Some(u16::from_be_bytes([version[0], version[1]]));
-        }
-    }
-    None
-}
-
-/// swash renders CBDT/CBLC, sbix, and COLR v0 color emoji, but not COLR v1.
-fn supports_swash_color_emoji(bytes: &[u8]) -> bool {
-    let Some(tags) = font_tables(bytes) else {
-        return false;
-    };
-    if tags.iter().any(|t| t == b"CBDT" || t == b"sbix") {
-        return true;
-    }
-    colr_version(bytes) == Some(0)
-}
-
-fn is_unsupported_colr_v1_emoji(bytes: &[u8]) -> bool {
-    let Some(tags) = font_tables(bytes) else {
-        return false;
-    };
-    let has_bitmap = tags.iter().any(|t| t == b"CBDT" || t == b"sbix");
-    !has_bitmap && colr_version(bytes).is_some_and(|v| v >= 1)
-}
-
 fn load_font_file(
     path: &std::path::Path,
     index: u32,
@@ -98,10 +37,6 @@ fn load_font_file(
         return family_name(bytes, index);
     }
     let bytes = fs::read(path).ok()?;
-    if is_unsupported_colr_v1_emoji(&bytes) {
-        loaded.insert(path.to_owned());
-        return None;
-    }
     let name = family_name(&bytes, index)?;
     loaded.insert(path.to_owned());
     if !existing.iter().any(|known| known == &name) {
@@ -125,42 +60,43 @@ fn matched_family(
     )
 }
 
-fn resolve_color_emoji_family(
+fn resolve_color_emoji_families(
     matcher: &mut FontMatcher,
     existing: &[String],
     files: &mut HashMap<PathBuf, Vec<u8>>,
     loaded: &mut HashSet<PathBuf>,
-) -> Option<String> {
-    let mut emoji_units = [0u16; 2];
-    let units = '😀'.encode_utf16(&mut emoji_units);
-    let matched = matcher.match_font(c"sans-serif", units, None);
-    let mut candidates = vec![(matched.path().to_owned(), matched.collection_index() as u32)];
-    for fallback_path in [
-        "/system/fonts/SamsungColorEmoji.ttf",
-        "/system/fonts/NotoColorEmojiLegacy.ttf",
-        "/system/fonts/NotoColorEmoji.ttf",
+) -> Vec<String> {
+    // Some Android releases split the regional indicators into a separate bitmap font.
+    let mut families = Vec::new();
+    for (sample, fallbacks) in [
+        ("😀", &["SamsungColorEmoji.ttf", "NotoColorEmoji.ttf", "NotoColorEmojiLegacy.ttf"][..]),
+        ("🇨🇳", &["NotoColorEmojiFlags.ttf"][..]),
     ] {
-        let path = PathBuf::from(fallback_path);
-        if !candidates.iter().any(|(existing_path, _)| existing_path == &path) {
-            candidates.push((path, 0));
+        let units: Vec<_> = sample.encode_utf16().collect();
+        let matched = matcher.match_font(c"sans-serif", &units, None);
+        let first = (matched.path().to_owned(), matched.collection_index() as u32);
+        let candidates = fallbacks.iter().map(|name| (PathBuf::from("/system/fonts").join(name), 0));
+        for (path, index) in std::iter::once(first).chain(candidates) {
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let Ok(face) = FontFile::parse(&bytes, index) else { continue };
+            let tables = face.tables();
+            if (tables.colr.is_none() && tables.cbdt.is_none() && tables.sbix.is_none())
+                || !sample.chars().all(|ch| face.glyph_index(ch).is_some())
+            {
+                continue;
+            }
+            let Some(name) = family_name(&bytes, index) else { continue };
+            loaded.insert(path.clone());
+            if !existing.contains(&name) {
+                files.entry(path).or_insert(bytes);
+            }
+            if !families.contains(&name) {
+                families.push(name);
+            }
+            break;
         }
     }
-    for (path, index) in candidates {
-        let Ok(bytes) = fs::read(&path) else { continue };
-        if !supports_swash_color_emoji(&bytes) {
-            loaded.insert(path);
-            continue;
-        }
-        let Some(name) = family_name(&bytes, index) else {
-            continue;
-        };
-        loaded.insert(path.clone());
-        if !existing.iter().any(|known| known == &name) {
-            files.insert(path, bytes);
-        }
-        return Some(name);
-    }
-    None
+    families
 }
 
 fn noto_cjk_for_locales(locales: &str) -> Option<&'static str> {
@@ -239,7 +175,7 @@ pub(super) fn init(cx: &mut App) -> GpuiFont {
         .as_deref()
         .and_then(noto_cjk_for_locales)
         .map(str::to_owned);
-    let color_emoji = resolve_color_emoji_family(
+    let color_emoji = resolve_color_emoji_families(
         &mut matcher,
         &existing,
         &mut system_files,
@@ -281,7 +217,7 @@ pub(super) fn init(cx: &mut App) -> GpuiFont {
             if remaining.len() == console.len() {
                 preferred = Some(name.clone());
             }
-            if Some(name.as_str()) != color_emoji.as_deref()
+            if !color_emoji.contains(&name)
                 && !cjk_families.contains(&name.as_str())
                 && !system_families.contains(&name)
             {
@@ -323,13 +259,15 @@ pub(super) fn init(cx: &mut App) -> GpuiFont {
     let mut ui_fallbacks = Vec::new();
     push_unique(&mut ui_fallbacks, cjk_ui.clone(), &available);
     push_unique(&mut ui_fallbacks, noto_cjk.clone(), &available);
-    push_unique(&mut ui_fallbacks, color_emoji.clone(), &available);
 
     let mut mono_cjk_fallbacks = Vec::new();
     push_unique(&mut mono_cjk_fallbacks, cjk_mono, &available);
     push_unique(&mut mono_cjk_fallbacks, cjk_ui, &available);
     push_unique(&mut mono_cjk_fallbacks, noto_cjk, &available);
-    push_unique(&mut mono_cjk_fallbacks, color_emoji.clone(), &available);
+    for family in &color_emoji {
+        push_unique(&mut ui_fallbacks, Some(family.clone()), &available);
+        push_unique(&mut mono_cjk_fallbacks, Some(family.clone()), &available);
+    }
 
     log::info!(
         "Android fonts: locales={:?} ui={:?} ui_fallbacks={:?} mono_default={:?} mono_cjk={:?} emoji={:?}",
@@ -390,7 +328,6 @@ pub(super) fn init(cx: &mut App) -> GpuiFont {
             let path = matched.path();
             if loaded.insert(path.to_owned())
                 && let Ok(bytes) = fs::read(path)
-                && !is_unsupported_colr_v1_emoji(&bytes)
             {
                 fonts.push(Cow::Owned(bytes));
             }
