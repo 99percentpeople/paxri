@@ -1,6 +1,6 @@
 # Android GPUI patches
 
-Each directory is named after the Cargo package it modifies. The Android build applies these platform patches to a copy of the locked upstream source. Rust and Java both build from the patched copy of `gpui-mobile`. The [shared GPUI core](../../../compat/gpui/LOCAL_CHANGES.md) handles touch scrolling. The Android renderer patches apply on top of the [shared wgpu renderer](../../../compat/gpui_renderer_wgpu/LOCAL_CHANGES.md). [Build script](../build.py) · [Dependency lockfile](../../../Cargo.lock)
+Each directory is named after the Cargo package it modifies. The Android build applies these platform patches to a copy of the locked upstream source. Rust and Java both build from the patched copy of `gpui-mobile`. The [shared GPUI core](../../../compat/gpui/LOCAL_CHANGES.md) handles touch scrolling. The Android renderer patches apply on top of the [shared COLR v1 renderer](../../../compat/gpui_renderer_wgpu/LOCAL_CHANGES.md). [Build script](../build.py) · [Dependency lockfile](../../../Cargo.lock)
 
 | Package | Patch | Purpose |
 | --- | --- | --- |

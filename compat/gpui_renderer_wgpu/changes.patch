@@ -30,3 +30,368 @@ Base: gpui_renderer_wgpu 0.3.0 4e18c61ed6fc8c58788a14d847138a601f80e35298c7a51c0
  
  [dependencies.ttf-parser]
  version = "0.25"
+--- a/src/cosmic_text_system.rs
++++ b/src/cosmic_text_system.rs
+@@ -1,3 +1,5 @@
++mod colr;
++
+ use anyhow::{Context as _, Ok, Result};
+ use cosmic_text::{
+     Attrs, AttrsList, Ellipsize, Family, Font as CosmicTextFont,
+@@ -526,6 +528,16 @@
+             params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
+         );
+ 
++        let glyph_id: u16 = params.glyph_id.0.try_into()?;
++        if params.is_emoji
++            && let Some(face) = self.font_system.db().face(loaded_font.font.id())
++            && let Some(image) = colr::render(
++                font_ref.data, face.index, glyph_id, pixel_size * params.scale_factor, subpixel_offset,
++            )
++        {
++            return Ok(Some(image));
++        }
++
+         let mut scaler = self
+             .swash_scale_context
+             .builder(font_ref)
+@@ -553,7 +565,6 @@
+             renderer.format(Format::Alpha).offset(subpixel_offset);
+         }
+ 
+-        let glyph_id: u16 = params.glyph_id.0.try_into()?;
+         Ok(renderer.render(&mut scaler, glyph_id))
+     }
+ 
+--- /dev/null
++++ b/src/cosmic_text_system/colr.rs
+@@ -0,0 +1,329 @@
++//! Rasterize COLR v1 paint graphs into the same straight RGBA images as Swash.
++use skrifa::{
++    FontRef, GlyphId, MetadataProvider,
++    color::{self, Brush, ColorGlyphFormat, ColorPainter, CompositeMode, Extend},
++    instance::{LocationRef, Size},
++    outline::{DrawSettings, OutlinePen},
++    raw::types::BoundingBox,
++};
++use swash::{
++    scale::{
++        Source,
++        image::{Content, Image},
++    },
++    zeno::{Placement, Vector},
++};
++use tiny_skia::{
++    BlendMode, Color, FillRule, GradientStop, LinearGradient, Mask, Paint, Path, PathBuilder,
++    Pixmap, PixmapPaint, Point, RadialGradient, Rect, Shader, SpreadMode, SweepGradient, Transform,
++};
++
++pub(super) fn render(
++    data: &[u8],
++    index: u32,
++    glyph: u16,
++    pixels: f32,
++    offset: Vector,
++) -> Option<Image> {
++    let font = FontRef::from_index(data, index).ok()?;
++    let glyph = font
++        .color_glyphs()
++        .get_with_format(GlyphId::new(glyph.into()), ColorGlyphFormat::ColrV1)?;
++    let location = LocationRef::default();
++    let size = Size::new(pixels);
++    let metrics = font.metrics(size, location);
++    let bounds = glyph.bounding_box(location, size).or(metrics.bounds)?;
++    let scale = pixels / f32::from(metrics.units_per_em);
++    let left = (bounds.x_min + offset.x).floor();
++    let top = (bounds.y_max + offset.y).ceil();
++    let width = ((bounds.x_max + offset.x).ceil() - left) as u32;
++    let height = (top - (bounds.y_min + offset.y).floor()) as u32;
++    if !scale.is_finite() || scale <= 0.0 || width > 2048 || height > 2048 {
++        return None;
++    }
++    let palettes = font.color_palettes();
++    let palette = palettes.get(0)?;
++    let mut painter = Painter {
++        font,
++        colors: palette.colors(),
++        // Font coordinates are y-up. Image coordinates are relative to the top-left pixel.
++        transform: Transform::from_row(scale, 0., 0., -scale, offset.x - left, top - offset.y),
++        transforms: Vec::new(),
++        clips: Vec::new(),
++        layers: Vec::new(),
++        canvas: Pixmap::new(width, height)?,
++        failed: false,
++    };
++    glyph.paint(location, &mut painter).ok()?;
++    if painter.failed || painter.canvas.pixels().iter().all(|p| p.alpha() == 0) {
++        return None;
++    }
++    Some(Image {
++        placement: Placement {
++            left: left as i32,
++            top: top as i32,
++            width,
++            height,
++        },
++        source: Source::ColorOutline(0),
++        content: Content::Color,
++        data: painter.canvas.take_demultiplied(),
++    })
++}
++
++struct Painter<'a> {
++    font: FontRef<'a>,
++    colors: &'a [color::Color],
++    transform: Transform,
++    transforms: Vec<Transform>,
++    clips: Vec<Mask>,
++    layers: Vec<(Pixmap, BlendMode)>,
++    canvas: Pixmap,
++    failed: bool,
++}
++
++impl Painter<'_> {
++    // Bound temporary storage independently of the paint graph's recursion limit.
++    fn can_push(&self) -> bool {
++        !self.failed
++            && (self.layers.len() + self.clips.len() + 1) * self.canvas.data().len()
++                <= 32 * 1024 * 1024
++    }
++
++    fn clip(&mut self, path: Option<Path>) {
++        if !self.can_push() {
++            self.failed = true;
++            return;
++        }
++        let mut mask = Mask::new(self.canvas.width(), self.canvas.height()).unwrap();
++        if let Some(path) = path {
++            mask.fill_path(&path, FillRule::Winding, true, self.transform);
++            if let Some(parent) = self.clips.last() {
++                for (a, b) in mask.data_mut().iter_mut().zip(parent.data()) {
++                    *a = ((u16::from(*a) * u16::from(*b) + 127) / 255) as u8;
++                }
++            }
++        }
++        self.clips.push(mask);
++    }
++
++    fn color(&self, index: u16, alpha: f32) -> Option<Color> {
++        // 0xffff denotes the foreground, not a CPAL entry. Like Swash use black.
++        let mut c = if index == u16::MAX {
++            Color::BLACK
++        } else {
++            let c = self.colors.get(usize::from(index))?;
++            Color::from_rgba8(c.red, c.green, c.blue, c.alpha)
++        };
++        c.set_alpha(c.alpha() * alpha);
++        Some(c)
++    }
++
++    fn shader(&self, brush: Brush<'_>) -> Option<Shader<'static>> {
++        let stops = |stops: &[color::ColorStop]| {
++            stops
++                .iter()
++                .map(|s| {
++                    Some(GradientStop::new(
++                        s.offset,
++                        self.color(s.palette_index, s.alpha)?,
++                    ))
++                })
++                .collect::<Option<Vec<_>>>()
++        };
++        let spread = |mode| match mode {
++            Extend::Repeat => SpreadMode::Repeat,
++            Extend::Reflect => SpreadMode::Reflect,
++            _ => SpreadMode::Pad,
++        };
++        match brush {
++            Brush::Solid {
++                palette_index,
++                alpha,
++            } => Some(Shader::SolidColor(self.color(palette_index, alpha)?)),
++            Brush::LinearGradient {
++                p0,
++                p1,
++                color_stops,
++                extend,
++            } => LinearGradient::new(
++                Point::from_xy(p0.x, p0.y),
++                Point::from_xy(p1.x, p1.y),
++                stops(color_stops)?,
++                spread(extend),
++                self.transform,
++            ),
++            Brush::RadialGradient {
++                c0,
++                r0,
++                c1,
++                r1,
++                color_stops,
++                extend,
++            } => RadialGradient::new(
++                Point::from_xy(c0.x, c0.y),
++                r0,
++                Point::from_xy(c1.x, c1.y),
++                r1,
++                stops(color_stops)?,
++                spread(extend),
++                self.transform,
++            ),
++            Brush::SweepGradient {
++                c0,
++                start_angle,
++                end_angle,
++                color_stops,
++                extend,
++            } => SweepGradient::new(
++                Point::from_xy(c0.x, -c0.y),
++                start_angle,
++                end_angle,
++                stops(color_stops)?,
++                spread(extend),
++                self.transform.pre_scale(1., -1.),
++            ),
++        }
++    }
++}
++
++impl ColorPainter for Painter<'_> {
++    fn push_transform(&mut self, t: color::Transform) {
++        self.transforms.push(self.transform);
++        self.transform = self
++            .transform
++            .pre_concat(Transform::from_row(t.xx, t.yx, t.xy, t.yy, t.dx, t.dy));
++    }
++
++    fn pop_transform(&mut self) {
++        if let Some(previous) = self.transforms.pop() {
++            self.transform = previous;
++        }
++    }
++
++    fn push_clip_glyph(&mut self, id: GlyphId) {
++        let mut pen = Pen(PathBuilder::new());
++        let settings = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
++        let Some(outline) = self.font.outline_glyphs().get(id) else {
++            self.failed = true;
++            return;
++        };
++        if outline.draw(settings, &mut pen).is_err() {
++            self.failed = true;
++            return;
++        }
++        self.clip(pen.0.finish());
++    }
++
++    fn push_clip_box(&mut self, b: BoundingBox<f32>) {
++        self.clip(Rect::from_ltrb(b.x_min, b.y_min, b.x_max, b.y_max).map(PathBuilder::from_rect));
++    }
++
++    fn pop_clip(&mut self) {
++        self.clips.pop();
++    }
++
++    fn fill(&mut self, brush: Brush<'_>) {
++        if self.failed {
++            return;
++        }
++        let Some(shader) = self.shader(brush) else {
++            self.failed = true;
++            return;
++        };
++        let paint = Paint {
++            shader,
++            ..Paint::default()
++        };
++        let rect = Rect::from_xywh(
++            0.,
++            0.,
++            self.canvas.width() as f32,
++            self.canvas.height() as f32,
++        )
++        .unwrap();
++        self.canvas
++            .fill_rect(rect, &paint, Transform::identity(), self.clips.last());
++    }
++
++    fn push_layer(&mut self, mode: CompositeMode) {
++        if !self.can_push() {
++            self.failed = true;
++            return;
++        }
++        let next = Pixmap::new(self.canvas.width(), self.canvas.height()).unwrap();
++        self.layers
++            .push((std::mem::replace(&mut self.canvas, next), blend(mode)));
++    }
++
++    fn pop_layer(&mut self) {
++        if let Some((mut dst, blend_mode)) = self.layers.pop() {
++            let paint = PixmapPaint {
++                blend_mode,
++                ..Default::default()
++            };
++            dst.draw_pixmap(
++                0,
++                0,
++                self.canvas.as_ref(),
++                &paint,
++                Transform::identity(),
++                None,
++            );
++            self.canvas = dst;
++        }
++    }
++}
++
++fn blend(mode: CompositeMode) -> BlendMode {
++    use CompositeMode as C;
++    match mode {
++        C::Clear => BlendMode::Clear,
++        C::Src => BlendMode::Source,
++        C::Dest => BlendMode::Destination,
++        C::DestOver => BlendMode::DestinationOver,
++        C::SrcIn => BlendMode::SourceIn,
++        C::DestIn => BlendMode::DestinationIn,
++        C::SrcOut => BlendMode::SourceOut,
++        C::DestOut => BlendMode::DestinationOut,
++        C::SrcAtop => BlendMode::SourceAtop,
++        C::DestAtop => BlendMode::DestinationAtop,
++        C::Xor => BlendMode::Xor,
++        C::Plus => BlendMode::Plus,
++        C::Screen => BlendMode::Screen,
++        C::Overlay => BlendMode::Overlay,
++        C::Darken => BlendMode::Darken,
++        C::Lighten => BlendMode::Lighten,
++        C::ColorDodge => BlendMode::ColorDodge,
++        C::ColorBurn => BlendMode::ColorBurn,
++        C::HardLight => BlendMode::HardLight,
++        C::SoftLight => BlendMode::SoftLight,
++        C::Difference => BlendMode::Difference,
++        C::Exclusion => BlendMode::Exclusion,
++        C::Multiply => BlendMode::Multiply,
++        C::HslHue => BlendMode::Hue,
++        C::HslSaturation => BlendMode::Saturation,
++        C::HslColor => BlendMode::Color,
++        C::HslLuminosity => BlendMode::Luminosity,
++        _ => BlendMode::SourceOver,
++    }
++}
++
++struct Pen(PathBuilder);
++impl OutlinePen for Pen {
++    fn move_to(&mut self, x: f32, y: f32) {
++        self.0.move_to(x, y);
++    }
++    fn line_to(&mut self, x: f32, y: f32) {
++        self.0.line_to(x, y);
++    }
++    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
++        self.0.quad_to(cx, cy, x, y);
++    }
++    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
++        self.0.cubic_to(x1, y1, x2, y2, x, y);
++    }
++    fn close(&mut self) {
++        self.0.close();
++    }
++}

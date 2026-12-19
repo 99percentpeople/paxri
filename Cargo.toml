@@ -97,7 +97,7 @@ gpui = { path = "compat/.sources/gpui-ddfeef272b5c2a2c" }
 gpui-macros = { path = "compat/.sources/gpui-macros-8dbf8058d54d5a77" }
 gpui_platform_linux = { path = "compat/.sources/gpui_platform_linux-2913b9a716f17263" }
 gpui_platform_windows = { path = "compat/.sources/gpui_platform_windows-21761f9254e458d0" }
-gpui_renderer_wgpu = { path = "compat/.sources/gpui_renderer_wgpu-980f8e758b1bc147" }
+gpui_renderer_wgpu = { path = "compat/.sources/gpui_renderer_wgpu-b047fe4f5917292c" }
 # See compat/iroh/LOCAL_CHANGES.md for the native endpoint extensions.
 iroh = { path = "compat/.sources/iroh-4e1ca171154f0bfb" }
 iroh-relay = { path = "compat/.sources/iroh-relay-0594eb31bb9d8f58" }
