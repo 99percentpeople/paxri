@@ -55,7 +55,7 @@ Native CI jobs use `target/ci-native/` on every platform, with separate caches p
 
 Every push to `main` runs the native tests and builds the desktop archives, Android APK, and Docker images in one workflow. After all jobs succeed, the `dev` prerelease publishes the packages, their checksums, and the Compose files for the same commit. Pull requests run the native tests and build the Android APK. [Dev build](../../../releases/tag/dev)
 
-Different commits can build concurrently. Rebuilds of the same commit on the same ref queue together because they share image tags. Each successful main build publishes a multi-platform image tagged with its commit. Updates to the dev prerelease and its Docker tag run one at a time. A build that finishes after a newer commit has been published keeps its commit image and skips those updates.
+Different commits can build concurrently. Rebuilds of the same commit on the same ref queue together because they share image tags. Each successful main build publishes a multi-platform image tagged with its commit. Updates to the dev prerelease and its Docker tag run one at a time. A build that finishes after a newer commit or a later build has been published keeps its commit image and skips those updates.
 
 The workflow manages all attachments on the `dev` prerelease. It verifies every current file against its SHA-256 digest, updates the release, then deletes attachments absent from the new build. Retrying a run resumes an interrupted cleanup.
 
@@ -83,7 +83,11 @@ The workflow checks the nine packages, Compose file, commit and manifest. It upl
 
 The `dev` and stable publication jobs sign `update.json` with the Ed25519 private key in the `update-signing` environment secret `PAXRI_UPDATE_SIGNING_KEY`. Limit that environment to the `main` branch. Store a separate secure backup of the PEM file. Only the [public key](../crates/paxri-update/public-key.hex) belongs in Git. Keep the same key across versions so installed apps can verify subsequent updates.
 
-The [signing script](../packaging/update_manifest.py) checks each application package against the build checksums. Its signature covers the channel, workspace version, Build run ID and each filename, length and digest. The client verifies the exact UTF-8 payload before parsing it. The app reads `latest/download/update.json` for **Stable** and `download/dev/update.json` for **Dev**. It rejects a signed manifest from the other channel. Stable downloads use a versioned tag. Dev builds use the original Build run ID embedded as `PAXRI_BUILD_NUMBER` to distinguish builds of the same version. A stable update must increase the version. A dev update must increase the build number without decreasing the version.
+The [signing script](../packaging/update_manifest.py) checks each application package against the build checksums. Its signature covers the channel, workspace version, Build run ID and each filename, length and digest. The client verifies the exact UTF-8 payload before parsing it. The app reads `latest/download/update.json` for **Stable** and `download/dev/update.json` for **Dev**. It rejects a signed manifest from the other channel. Stable downloads use a versioned tag and must increase the app version.
+
+**Dev** uses the **Build** run’s `created_at` time, not the commit date or the time a job finishes. CI converts it to Unix seconds once, embeds it as `PAXRI_BUILD_TIMESTAMP` in desktop and Android builds and signs it as `timestamp` in the dev manifest. All platforms and retries of the same run use the same time. The `build` field still carries the original run ID for older clients. New clients ignore dev manifests without `timestamp`.
+
+A dev update must have a later timestamp and must not lower the app version. A source build without `PAXRI_BUILD_TIMESTAMP` requires a higher app version. The dev publisher verifies the previous manifest’s signature before comparing timestamps. At the same timestamp, only a retry of the original run can finish publication.
 
 Build previews and tests have no access to the production key. The packaging tests use an ephemeral Ed25519 key. Run `python3 -m unittest discover -s packaging -p 'test_*.py'` on Linux with OpenSSL 3 and `cargo test --locked -p paxri-update --lib` to check signing, verification and rollback.
 

@@ -5965,6 +5965,7 @@ name = "paxri-update"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "ed25519-dalek",
  "hex",
  "paxri-config",

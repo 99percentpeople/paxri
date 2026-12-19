@@ -1,5 +1,6 @@
 //! Verify a channel-specific release before offering it. Never follow a URL from a manifest.
 use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Datelike, Utc};
 use ed25519_dalek::{Signature, VerifyingKey};
 use paxri_config::gui::UpdateChannel;
 use reqwest::{Client, StatusCode};
@@ -15,12 +16,22 @@ use std::{
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const BUILD: Option<&str> = option_env!("PAXRI_BUILD_NUMBER");
+const BUILD_TIMESTAMP: Option<&str> = option_env!("PAXRI_BUILD_TIMESTAMP");
 const RELEASES: &str = "https://github.com/99percentpeople/paxri/releases";
 const PUBLIC_KEY: &str = include_str!("../public-key.hex");
 const MAX_MANIFEST: usize = 32 * 1024;
 const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
 const DOWNLOAD_PREFIX: &str = ".paxri-download-";
+
+fn build_time(seconds: i64) -> Result<DateTime<Utc>> {
+    DateTime::from_timestamp_secs(seconds)
+        .filter(|time| seconds > 0 && time.year() <= 9999)
+        .context("Invalid build timestamp")
+}
+
+pub fn installed_build_time() -> Option<DateTime<Utc>> {
+    build_time(BUILD_TIMESTAMP?.parse().ok()?).ok()
+}
 
 pub fn package() -> Option<&'static str> {
     match (
@@ -51,6 +62,7 @@ struct Manifest {
     channel: UpdateChannel,
     version: String,
     build: u64,
+    timestamp: Option<i64>,
     packages: BTreeMap<String, Package>,
 }
 
@@ -65,16 +77,16 @@ pub struct Release {
     pub version: String,
     pub build: u64,
     pub channel: UpdateChannel,
+    timestamp: Option<DateTime<Utc>>,
     asset: Package,
     name: &'static str,
 }
 
 impl Release {
     pub fn label(&self) -> String {
-        if self.channel == UpdateChannel::Dev {
-            format!("dev #{}", self.build)
-        } else {
-            self.version.clone()
+        match self.timestamp {
+            Some(time) => format!("dev {time}"),
+            None => self.version.clone(),
         }
     }
 
@@ -93,7 +105,7 @@ fn parse(
     channel: UpdateChannel,
     key: &str,
     installed: &str,
-    build: u64,
+    installed_timestamp: Option<&str>,
 ) -> Result<Option<Release>> {
     ensure!(data.len() <= MAX_MANIFEST, "Oversized update manifest");
     let envelope: Envelope = serde_json::from_slice(data).context("Invalid update manifest")?;
@@ -117,14 +129,24 @@ fn parse(
         version.pre.is_empty() && version.build.is_empty() && manifest.build > 0,
         "Invalid release version"
     );
-    if version < installed
-        || match channel {
-            UpdateChannel::Stable => version == installed,
-            UpdateChannel::Dev => manifest.build <= build,
+    let timestamp = match channel {
+        UpdateChannel::Stable if version > installed => None,
+        UpdateChannel::Dev if version >= installed => {
+            // Legacy manifests have only a run ID, which is not a timestamp.
+            let Some(seconds) = manifest.timestamp else { return Ok(None) };
+            let candidate = build_time(seconds)?;
+            let newer = match installed_timestamp {
+                Some(value) => candidate > build_time(value.parse()?)?,
+                // A source build has no known position within its version.
+                None => version > installed,
+            };
+            if !newer {
+                return Ok(None);
+            }
+            Some(candidate)
         }
-    {
-        return Ok(None);
-    }
+        _ => return Ok(None),
+    };
     let name = package().context("No package for this platform")?;
     let asset = manifest
         .packages
@@ -139,6 +161,7 @@ fn parse(
         version: manifest.version,
         build: manifest.build,
         channel,
+        timestamp,
         asset,
         name,
     }))
@@ -176,8 +199,7 @@ pub async fn check(channel: UpdateChannel) -> Result<Option<Release>> {
         );
         data.extend_from_slice(&chunk);
     }
-    let build = BUILD.unwrap_or("0").parse()?;
-    parse(&data, channel, PUBLIC_KEY, VERSION, build)
+    parse(&data, channel, PUBLIC_KEY, VERSION, BUILD_TIMESTAMP)
 }
 
 /// Keep the download private and remove it when the user changes channels or exits.
@@ -290,14 +312,17 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
     use serde_json::json;
 
-    fn fixture(channel: &str, version: &str, number: u64) -> (Vec<u8>, String) {
+    fn fixture(channel: &str, version: &str, run_id: u64, timestamp: Option<i64>) -> (Vec<u8>, String) {
         // Deliberately unrelated to the production key.
         let key = SigningKey::from_bytes(&[7; 32]);
-        let payload = json!({
-            "schema": 1, "channel": channel, "build": number, "version": version,
+        let mut payload = json!({
+            "schema": 1, "channel": channel, "build": run_id, "version": version,
             "packages": { (package().unwrap()): { "size": 3, "sha256": hex::encode(Sha256::digest(b"abc")) } }
-        })
-        .to_string();
+        });
+        if let Some(seconds) = timestamp {
+            payload["timestamp"] = json!(seconds);
+        }
+        let payload = payload.to_string();
         let sig: Signature = key.sign(payload.as_bytes());
         (
             json!({"payload": payload, "signature": hex::encode(sig.to_bytes())})
@@ -309,41 +334,68 @@ mod tests {
 
     #[test]
     fn verifies_before_trusting_metadata_and_pins_the_download() {
-        let (data, key) = fixture("stable", "0.10.0", 5);
-        let item = parse(&data, Stable, &key, "0.9.0", 4).unwrap().unwrap();
+        let (data, key) = fixture("stable", "0.10.0", 5, None);
+        let item = parse(&data, Stable, &key, "0.9.0", Some("6")).unwrap().unwrap();
         assert_eq!(
             item.url(),
             format!("{RELEASES}/download/v0.10.0/{}", package().unwrap())
         );
-        assert!(parse(&data, Dev, &key, "0.9.0", 4).is_err());
-        assert!(parse(&data, Stable, PUBLIC_KEY, "0.9.0", 4).is_err());
+        assert!(parse(&data, Dev, &key, "0.9.0", None).is_err());
+        assert!(parse(&data, Stable, PUBLIC_KEY, "0.9.0", None).is_err());
         let changed = String::from_utf8(data).unwrap().replace("0.10.0", "0.11.0");
-        assert!(parse(changed.as_bytes(), Stable, &key, "0.9.0", 4).is_err());
-        assert!(parse(&vec![0; MAX_MANIFEST + 1], Stable, &key, "0.9.0", 4).is_err());
+        assert!(parse(changed.as_bytes(), Stable, &key, "0.9.0", None).is_err());
+        assert!(parse(&vec![0; MAX_MANIFEST + 1], Stable, &key, "0.9.0", None).is_err());
     }
 
     #[test]
-    fn stable_and_dev_never_offer_an_older_build() {
-        let (stable, key) = fixture("stable", "0.1.0", 3);
-        assert!(parse(&stable, Stable, &key, "0.1.0", 2).unwrap().is_none());
-        let (dev, _) = fixture("dev", "0.1.0", 3);
-        assert!(parse(&dev, Stable, &key, "0.0.1", 2).is_err());
-        let item = parse(&dev, Dev, &key, "0.1.0", 2).unwrap().unwrap();
+    fn stable_requires_a_higher_release_version() {
+        let (stable, key) = fixture("stable", "0.1.0", 3, None);
+        assert!(parse(&stable, Stable, &key, "0.1.0", Some("2")).unwrap().is_none());
+        assert!(parse(&stable, Stable, &key, "0.2.0", None).unwrap().is_none());
+        let (beta, _) = fixture("stable", "0.2.0-beta", 4, None);
+        assert!(parse(&beta, Stable, &key, "0.1.0", None).is_err());
+    }
+
+    #[test]
+    fn dev_orders_by_signed_timestamp_not_run_id() {
+        let (dev, key) = fixture("dev", "0.1.0", 50_000_000_000, Some(1_797_661_800));
+        assert!(parse(&dev, Stable, &key, "0.0.1", None).is_err());
+        let item = parse(&dev, Dev, &key, "0.1.0", Some("1797661799")).unwrap().unwrap();
+        assert_eq!(item.label(), "dev 2026-12-19 06:30:00 UTC");
         assert_eq!(
             item.url(),
             format!("{RELEASES}/download/dev/{}", package().unwrap())
         );
-        assert!(parse(&dev, Dev, &key, "0.1.0", 3).unwrap().is_none());
-        assert!(parse(&dev, Dev, &key, "0.1.0", 4).unwrap().is_none());
-        assert!(parse(&dev, Dev, &key, "0.2.0", 2).unwrap().is_none());
-        let (beta, _) = fixture("stable", "0.2.0-beta", 4);
-        assert!(parse(&beta, Stable, &key, "0.1.0", 2).is_err());
+        for (version, time) in [
+            ("0.1.0", "1797661800"), ("0.1.0", "1797661801"),
+            ("0.0.1", "1797661801"), ("0.2.0", "1797661799"),
+        ] {
+            assert!(parse(&dev, Dev, &key, version, Some(time)).unwrap().is_none());
+        }
+        let (next, _) = fixture("dev", "0.1.0", 1, Some(1_797_661_801));
+        assert!(parse(&next, Dev, &key, "0.1.0", Some("1797661800")).unwrap().is_some());
+        let changed = String::from_utf8(dev).unwrap().replace("1797661800", "1797661802");
+        assert!(parse(changed.as_bytes(), Dev, &key, "0.1.0", Some("1797661801")).is_err());
+    }
+
+    #[test]
+    fn dev_does_not_guess_missing_or_invalid_build_times() {
+        let (legacy, key) = fixture("dev", "0.1.0", 50_000_000_000, None);
+        assert!(parse(&legacy, Dev, &key, "0.1.0", Some("1797661800")).unwrap().is_none());
+        for bad in [0, -1, 1_797_661_800_000, i64::MAX] {
+            let (invalid, _) = fixture("dev", "0.1.0", 123, Some(bad));
+            assert!(parse(&invalid, Dev, &key, "0.1.0", None).is_err());
+        }
+        let (dev, _) = fixture("dev", "0.1.0", 123, Some(1_797_661_800));
+        assert!(parse(&dev, Dev, &key, "0.1.0", Some("0")).is_err());
+        assert!(parse(&dev, Dev, &key, "0.1.0", None).unwrap().is_none());
+        assert!(parse(&dev, Dev, &key, "0.0.1", None).unwrap().is_some());
     }
 
     #[test]
     fn rechecks_the_private_file_before_installing() {
-        let (data, key) = fixture("stable", "0.2.0", 3);
-        let release = parse(&data, Stable, &key, "0.1.0", 2).unwrap().unwrap();
+        let (data, key) = fixture("stable", "0.2.0", 3, None);
+        let release = parse(&data, Stable, &key, "0.1.0", None).unwrap().unwrap();
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(b"abc").unwrap();
         let item = Download { release, file: file.into_temp_path() };

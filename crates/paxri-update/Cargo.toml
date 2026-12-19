@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1"
+chrono = { version = "0.4.45", default-features = false }
 ed25519-dalek = { version = "3", default-features = false }
 hex = "0.4"
 paxri-config = { path = "../paxri-config" }

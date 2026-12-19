@@ -282,7 +282,9 @@ On desktop, Paxri asks before interrupting active terminal tabs or gateway activ
 
 On Android, select **Close tabs and update** to continue with active terminal tabs. On either platform, **Cancel** keeps your work and the verified download. If installation fails, you can retry with the same package while the app stays open. If the package is missing or damaged, choose **Download** again. See [Upgrading](installation.md#upgrading) for permissions and manual installation.
 
-**Update channel** defaults to **Stable**. Choose **Dev** for development builds from `main`. The installed build number appears beside the version on **Dev** builds from CI. Each channel checks only its own signed update list. Changing channels discards a pending download. Switching back waits for a newer stable version. Automatic checks run shortly after startup and daily while the app stays open.
+**Update channel** defaults to **Stable**. Choose **Dev** for development builds from `main`. Each channel checks only its own signed update list. Changing channels discards a pending download. Switching back waits for a newer stable version. Automatic checks run shortly after startup and daily while the app stays open.
+
+On **Dev**, the build time appears beside the installed version, for example `2026-12-19 06:30:00 UTC`. Paxri offers an update only if the published build is later and the app version is not lower. A different commit with the same or an earlier timestamp does not trigger an update. If you built Paxri from source without a timestamp, only a higher app version qualifies.
 
 ## Reset app settings
 

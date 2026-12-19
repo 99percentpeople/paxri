@@ -1,5 +1,6 @@
 """Publish the completed main build to paxri's dev GitHub prerelease."""
 
+from datetime import UTC, datetime
 import hashlib
 import json
 import os
@@ -7,7 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from update_manifest import sign
+from update_manifest import sign, verify_manifest
 
 
 def output(*args):
@@ -31,6 +32,16 @@ def release_assets(release_path):
     return {asset["name"]: asset for page in pages for asset in page}
 
 
+def can_replace(current, timestamp, run_id):
+    if current["schema"] != 1 or current["channel"] != "dev":
+        raise ValueError("Unexpected dev update manifest")
+    if "timestamp" not in current:
+        return True  # Legacy manifests only had a run ID, not a timestamp.
+    if current["timestamp"] == timestamp:
+        return current["build"] == int(run_id)  # Only a retry of the same run.
+    return current["timestamp"] < timestamp
+
+
 def rename(asset, name):
     api(f"/assets/{asset['id']}", "PATCH", name=name)
 
@@ -39,8 +50,11 @@ def main():
     tag = "dev"
     sha = os.environ["GITHUB_SHA"]
     root = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
-    run = f"{root}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-    notes = f"Paxri built from [`{sha[:12]}`]({root}/commit/{sha}). [Build logs]({run})"
+    run_id = os.environ["GITHUB_RUN_ID"]
+    timestamp = int(os.environ["PAXRI_BUILD_TIMESTAMP"])
+    created = datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    run = f"{root}/actions/runs/{run_id}"
+    notes = f"Paxri dev {created} built from [`{sha[:12]}`]({root}/commit/{sha}). [Build logs]({run})"
     dist = Path("dist/release")
     manifest = dist / "SHA256SUMS"
     hashes = {}
@@ -48,7 +62,7 @@ def main():
         digest, name = line.split("  ", 1)
         hashes[name] = "sha256:" + digest
     hashes[manifest.name] = "sha256:" + hashlib.sha256(manifest.read_bytes()).hexdigest()
-    sign(dist, tag, os.environ["GITHUB_RUN_ID"], hashes, os.environ.pop("PAXRI_UPDATE_SIGNING_KEY"))
+    sign(dist, tag, run_id, hashes, os.environ.pop("PAXRI_UPDATE_SIGNING_KEY"), timestamp=timestamp)
     # Switch the signed pointer only after all of its downloads have been replaced.
     files = sorted(dist.iterdir(), key=lambda p: (p.name == "update.json", p.name))
     if {path.name for path in files} != hashes.keys():
@@ -65,6 +79,13 @@ def main():
                       name="Paxri dev build", prerelease=True, draft=True)
     release_path = f"/{release['id']}"
     assets = release_assets(release_path)
+    if "update.json" in assets:
+        # Look up the current asset by ID, not the cacheable /download/dev URL.
+        path = f"repos/{{owner}}/{{repo}}/releases/assets/{assets['update.json']['id']}"
+        current = verify_manifest(output("gh", "api", "-H", "Accept: application/octet-stream", path))
+        if not can_replace(current, timestamp, run_id):
+            print(f"Skipping dev {created}: the published build is at least as recent.")
+            return False
     changed = [p for p in files if assets.get(p.name, {}).get("digest") != hashes[p.name]]
 
     # Stage large uploads before touching the downloads already linked from the release.
@@ -117,7 +138,10 @@ def main():
     for name, asset in assets.items():
         if name not in hashes:
             api(f"/assets/{asset['id']}", "DELETE")
+    return True
 
 
 if __name__ == "__main__":
-    main()
+    if main() and (outputs := os.getenv("GITHUB_OUTPUT")):
+        with open(outputs, "a") as stream:
+            print("published=true", file=stream)

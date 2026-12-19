@@ -15,10 +15,26 @@ concurrency:
 
 env:
   RUSTUP_TOOLCHAIN: 1.98.1
-  PAXRI_BUILD_NUMBER: ${{ github.run_id }}
   IMAGE_TAG: sha-${{ github.sha }}
 
 jobs:
+  metadata:
+    name: Build timestamp
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      timestamp: ${{ steps.build.outputs.timestamp }}
+    steps:
+      - id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # All platforms and retries must use the original run's creation time.
+          created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
+          timestamp=$(date -u -d "${created:?Missing workflow creation time}" +%s)
+          echo "timestamp=$timestamp" >> "$GITHUB_OUTPUT"
+
   test:
     name: Native tests
     runs-on: ubuntu-24.04
@@ -47,6 +63,7 @@ jobs:
 
   android:
     name: Android APK (arm64-v8a)
+    needs: metadata
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     environment:
@@ -54,6 +71,7 @@ jobs:
       deployment: false
     env:
       CARGO_INCREMENTAL: '0'
+      PAXRI_BUILD_TIMESTAMP: ${{ needs.metadata.outputs.timestamp }}
       ANDROID_CARGO_PROFILE: ${{ github.ref == 'refs/heads/main' && 'android-release' || 'android-dev' }}
       NDK_VERSION: 27.3.13750724
     steps:
@@ -140,6 +158,7 @@ jobs:
           path: dist/android/paxri-android-arm64.apk
 
   native:
+    needs: metadata
     if: github.event_name != 'pull_request'
     name: Native ${{ matrix.platform }}
     strategy:
@@ -157,6 +176,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TARGET_DIR: target/ci-native
+      PAXRI_BUILD_TIMESTAMP: ${{ needs.metadata.outputs.timestamp }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal
@@ -175,7 +195,7 @@ jobs:
         run: |
           docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src \
             -v "$HOME/.cargo/registry:/usr/local/cargo/registry" -e CARGO_TARGET_DIR \
-            -e CARGO_INCREMENTAL -e PAXRI_BUILD_NUMBER -e GITHUB_SERVER_URL -e GITHUB_REPOSITORY -e GITHUB_SHA \
+            -e CARGO_INCREMENTAL -e PAXRI_BUILD_TIMESTAMP -e GITHUB_SERVER_URL -e GITHUB_REPOSITORY -e GITHUB_SHA \
             "$RUST_IMAGE" sh packaging/linux/build-in-container.sh
       - name: Give the cache action access to container build files
         if: runner.os == 'Linux' && steps.rust-cache.outputs.cache-hit != 'true'
@@ -277,7 +297,7 @@ jobs:
     environment:
       name: update-signing
       deployment: false
-    needs: [test, android, native, docker]
+    needs: [metadata, test, android, native, docker]
     if: github.ref == 'refs/heads/main'
     concurrency:
       group: distribution-${{ github.ref }}
@@ -314,10 +334,12 @@ jobs:
             echo 'publish=true' >> "$GITHUB_OUTPUT"
           fi
       - name: Update the dev prerelease
+        id: dev
         if: steps.order.outputs.publish == 'true'
         env:
+          PAXRI_BUILD_TIMESTAMP: ${{ needs.metadata.outputs.timestamp }}
           PAXRI_UPDATE_SIGNING_KEY: ${{ secrets.PAXRI_UPDATE_SIGNING_KEY }}
         run: python3 packaging/publish-dev.py
       - name: Point the dev image at the published commit
-        if: steps.order.outputs.publish == 'true'
+        if: steps.dev.outputs.published == 'true'
         run: docker buildx imagetools create -t "$IMAGE:dev" "$IMAGE:$IMAGE_TAG"

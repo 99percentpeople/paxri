@@ -60,7 +60,7 @@ class ReleaseTest(unittest.TestCase):
 
     @patch.dict(os.environ, GITHUB_SHA=sha, GITHUB_SERVER_URL="https://github.com",
                 GITHUB_REPOSITORY="owner/project", GITHUB_RUN_ID="123",
-                PAXRI_UPDATE_SIGNING_KEY="test")
+                PAXRI_BUILD_TIMESTAMP="1797661800", PAXRI_UPDATE_SIGNING_KEY="test")
     @patch.object(dev, "sign")
     @patch.object(dev, "api")
     @patch.object(dev, "output")
@@ -72,13 +72,46 @@ class ReleaseTest(unittest.TestCase):
         command.side_effect = [json.dumps([[stable, preview]]), f"{self.sha} refs/tags/dev"]
         with patch.object(dev, "Path", return_value=self.dist), \
              patch.object(dev, "release_assets", return_value=assets):
-            dev.main()
-        self.assertEqual(sign.call_args.args[1], "dev")
+            self.assertTrue(dev.main())
+        self.assertEqual(sign.call_args.args[1:3], ("dev", "123"))
+        self.assertEqual(sign.call_args.kwargs["timestamp"], 1_797_661_800)
         self.assertEqual(api.call_args.args, ("/2", "PATCH"))
+        self.assertIn("dev 2026-12-19 06:30:00 UTC", api.call_args.kwargs["body"])
         self.assertEqual(api.call_count, 1)
         self.assertTrue(api.call_args.kwargs["prerelease"])
         self.assertEqual(api.call_args.kwargs["make_latest"], "false")
         self.assertEqual(command.call_args.args[-1], "refs/tags/dev")
+
+    def test_dev_order_across_migration_and_retries(self):
+        current = dict(schema=1, channel="dev", build=50_000_000_000)
+        stamp = 1_797_661_800
+        self.assertTrue(dev.can_replace(current, stamp, "123"))
+        current["timestamp"] = stamp
+        self.assertTrue(dev.can_replace(current, stamp + 1, "123"))
+        self.assertTrue(dev.can_replace(current, stamp, "50000000000"))
+        self.assertFalse(dev.can_replace(current, stamp, "50000000001"))
+        self.assertFalse(dev.can_replace(current, stamp - 1, "50000000002"))
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            dev.can_replace(dict(current, channel="stable"), stamp + 1, "123")
+
+    @patch.dict(os.environ, GITHUB_SHA=sha, GITHUB_SERVER_URL="https://github.com",
+                GITHUB_REPOSITORY="owner/project", GITHUB_RUN_ID="123",
+                PAXRI_BUILD_TIMESTAMP="1797661800", PAXRI_UPDATE_SIGNING_KEY="test")
+    @patch.object(dev, "sign")
+    @patch.object(dev, "api")
+    @patch.object(dev, "output")
+    def test_older_dev_run_skips_publication(self, command, api, sign):
+        preview = {"id": 2, "tag_name": "dev", "prerelease": True}
+        current = dict(schema=1, channel="dev", build=100, timestamp=1_797_661_801)
+        command.side_effect = [json.dumps([[preview]]), "signed manifest"]
+        with patch.object(dev, "Path", return_value=self.dist), \
+             patch.object(dev, "release_assets", return_value={"update.json": {"id": 42}}), \
+             patch.object(dev, "verify_manifest", return_value=current) as verify, \
+             patch.object(dev.subprocess, "run") as upload:
+            self.assertFalse(dev.main())
+        verify.assert_called_once_with("signed manifest")
+        upload.assert_not_called()
+        api.assert_not_called()
 
     @patch.dict(os.environ, GITHUB_SHA=sha, GITHUB_SERVER_URL="https://github.com",
                 GITHUB_REPOSITORY="owner/project")
@@ -129,7 +162,7 @@ class ReleaseTest(unittest.TestCase):
 class UpdateManifestTest(unittest.TestCase):
     def test_signatures_and_signed_inventory(self):
         import subprocess
-        from update_manifest import sign
+        from update_manifest import sign, verify_manifest
         with TemporaryDirectory() as temp:
             dist = Path(temp)
             key = subprocess.check_output(["openssl", "genpkey", "-algorithm", "Ed25519"])
@@ -141,23 +174,29 @@ class UpdateManifestTest(unittest.TestCase):
                 (dist / name).write_bytes(name.encode())
                 hashes[name] = "sha256:" + release.digest(dist / name)
             for channel in ("dev", "stable"):
-                sign(dist, channel, "123", hashes, key.decode(), public)
-                envelope = json.loads((dist / "update.json").read_text())
-                payload = json.loads(envelope["payload"])
+                sign(dist, channel, "123", hashes, key.decode(), public,
+                     timestamp=1_797_661_800 if channel == "dev" else None)
+                data = (dist / "update.json").read_bytes()
+                payload = verify_manifest(data, public)
                 self.assertEqual((payload["channel"], payload["build"]), (channel, 123))
                 self.assertEqual(set(payload["packages"]), {
                     name for name in hashes if name.startswith("paxri-") and "docker" not in name
                 })
-                (dist / "signature").write_bytes(bytes.fromhex(envelope["signature"]))
-                (dist / "payload").write_text(envelope["payload"])
-                (dist / "public.der").write_bytes(pub)
-                subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
-                                "-inkey", dist / "public.der", "-sigfile", dist / "signature",
-                                "-in", dist / "payload"], check=True, stdout=subprocess.DEVNULL)
+                if channel == "dev":
+                    self.assertEqual(payload["timestamp"], 1_797_661_800)
+                    envelope = json.loads(data)
+                    envelope["payload"] = envelope["payload"].replace("1797661800", "1797661801")
+                    with self.assertRaisesRegex(ValueError, "signature"):
+                        verify_manifest(json.dumps(envelope), public)
+                else:
+                    self.assertNotIn("timestamp", payload)
             with self.assertRaisesRegex(ValueError, "Unknown channel"):
                 sign(dist, "preview", 123, hashes, key.decode(), public)
             with self.assertRaisesRegex(ValueError, "Signing key"):
                 sign(dist, "stable", 123, hashes, key.decode())
+            for invalid in (None, 0, -1, 1_797_661_800_000, True):
+                with self.assertRaisesRegex(ValueError, "timestamp"):
+                    sign(dist, "dev", 123, hashes, key.decode(), public, timestamp=invalid)
             (dist / "paxri-windows-x64.zip").write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "digest"):
-                sign(dist, "dev", 123, hashes, key.decode(), public)
+                sign(dist, "dev", 123, hashes, key.decode(), public, timestamp=1_797_661_800)

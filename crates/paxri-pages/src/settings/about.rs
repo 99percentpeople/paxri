@@ -39,10 +39,10 @@ impl SettingsGroup {
         let mut group = Self::new(catalog::ABOUT);
         let dev = paxri_ui::theme::current(cx).updates.channel == UpdateChannel::Dev;
         let downloads = if dev { DEV } else { DOWNLOADS };
-        let version = if dev && let Some(build) = updater::BUILD {
-            format!("v{} · #{build}", updater::VERSION)
+        let version = if dev && let Some(time) = updater::installed_build_time() {
+            format!("v{} {time}", updater::VERSION)
         } else {
-            format!("Version {}", updater::VERSION)
+            format!("v{}", updater::VERSION)
         };
         let status = updates.status();
         // Only the text column can shrink. Keep the action in place as progress changes.
@@ -144,7 +144,7 @@ impl SettingsGroup {
             catalog::RESET_APP.description("Update the gateway to reset app settings.")
         };
         let button = ui
-            .button(Secondary, "reset-app", "Reset…")
+            .button(Secondary, "reset-app", "Reset")
             .disabled(!can_reset);
         group.setting(
             spec,

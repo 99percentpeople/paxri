@@ -84,7 +84,7 @@ Open **Settings → About Paxri**. The icon beside the version changes as you up
 
 Android checks for updates silently. You can also download and install updates from the icon beside your device name at the bottom of the Android navigation drawer or the desktop **Devices** sidebar.
 
-If the desktop asks to stop active work, **Stop and update** ends sessions hosted on this device and interrupts transfers and forwarded connections. Choose **Cancel** to keep working and install later. Automatic checks use **Stable** by default. Select **Dev** to follow development builds. **Reset app settings** restores interface and terminal preferences without removing paired devices.
+If the desktop asks to stop active work, **Stop and update** ends sessions hosted on this device and interrupts transfers and forwarded connections. Choose **Cancel** to keep working and install later. Automatic checks use **Stable** by default. Select **Dev** to follow development builds. Paxri shows the build time in UTC and only offers later builds that do not lower the app version. **Reset app settings** restores interface and terminal preferences without removing paired devices.
 
 ## Documentation
 
